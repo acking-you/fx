@@ -20,6 +20,9 @@ const provider_set = @import("../core/gateway/provider_set.zig");
 const Allocator = std.mem.Allocator;
 const endpoint = "https://chatgpt.com/backend-api/codex/responses";
 const e2e_endpoint_env = "FX_TEST_OPENAI_CODEX_RESPONSES_URL";
+/// fork(byok): a Codex API root (or one of its endpoints) every Codex
+/// request goes to in place of chatgpt.com: https, or http on loopback.
+pub const base_url_env = "FX_CODEX_BASE_URL";
 const max_error_body_bytes: usize = 1024 * 1024;
 const max_sse_line_bytes: usize = 32 * 1024 * 1024;
 const max_sse_aggregate_bytes: usize = 64 * 1024 * 1024;
@@ -115,6 +118,12 @@ pub fn buildRequest(
     try writer.writeAll(",\"tool_choice\":");
     try text_utils.writeJsonCompact(request.tool_choice.label(), writer);
     try writer.writeAll(",\"parallel_tool_calls\":true,\"include\":[\"reasoning.encrypted_content\"]");
+    // fork(byok): Codex keys its prompt cache by the session, as its own
+    // client does.
+    if (request.session_id) |session_id| if (session_id.len > 0) {
+        try writer.writeAll(",\"prompt_cache_key\":");
+        try text_utils.writeJsonCompact(session_id, writer);
+    };
     // Codex exposes Fast mode as its priority service tier for supported
     // ChatGPT subscription models.
     if (request.provider_options.fast) try writer.writeAll(",\"service_tier\":\"priority\"");
@@ -226,26 +235,80 @@ pub fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
     return source == .chatgpt_subscription or source == .host_managed;
 }
 
-/// The Responses endpoint, or a loopback test endpoint from the environment.
-/// Borrowed; static or environment-owned.
-pub fn responsesEndpoint() error{InvalidE2EOpenAICodexEndpoint}![]const u8 {
-    const override = io_mod.getenv(e2e_endpoint_env) orelse return endpoint;
-    if (!gateway_client.isLoopbackHttpUrl(override)) return error.InvalidE2EOpenAICodexEndpoint;
-    return override;
+pub const EndpointError = Allocator.Error || error{ InvalidE2EOpenAICodexEndpoint, InvalidCodexBaseUrl };
+
+/// The Responses endpoint: a loopback test endpoint from the environment,
+/// else `FX_CODEX_BASE_URL`'s, else chatgpt.com's. The caller owns it.
+pub fn responsesEndpointAlloc(alloc: Allocator) EndpointError![]u8 {
+    if (io_mod.getenv(e2e_endpoint_env)) |override| {
+        if (!gateway_client.isLoopbackHttpUrl(override)) return error.InvalidE2EOpenAICodexEndpoint;
+        return alloc.dupe(u8, override);
+    }
+    return codexEndpointAlloc(alloc, "/responses") orelse alloc.dupe(u8, endpoint);
 }
 
-pub const max_extra_headers = 6;
+/// fork(byok): `FX_CODEX_BASE_URL` as the endpoint at `suffix` (such as
+/// `/responses` or `/alpha/search`), or null when it is unset. A base that
+/// already names one of Codex's endpoints is cut back to its root first.
+pub fn codexEndpointAlloc(alloc: Allocator, suffix: []const u8) ?EndpointError![]u8 {
+    const base = io_mod.getenv(base_url_env) orelse return null;
+    return codexEndpointFromBaseAlloc(alloc, base, suffix);
+}
+
+pub fn codexEndpointFromBaseAlloc(alloc: Allocator, base: []const u8, suffix: []const u8) EndpointError![]u8 {
+    if (!validBaseUrl(base)) return error.InvalidCodexBaseUrl;
+    var root = std.mem.trimEnd(u8, base, "/");
+    for ([_][]const u8{ "/responses/compact", "/responses", "/alpha/search" }) |known| {
+        if (std.mem.endsWith(u8, root, known)) {
+            root = std.mem.trimEnd(u8, root[0 .. root.len - known.len], "/");
+            break;
+        }
+    }
+    return std.mem.concat(alloc, u8, &.{ root, suffix });
+}
+
+/// https anywhere, or http with a port on loopback; no user info, query or
+/// fragment (byok `provider_route.validateBaseUrl`).
+fn validBaseUrl(base: []const u8) bool {
+    if (base.len == 0) return false;
+    for (base) |byte| if (std.ascii.isWhitespace(byte) or std.ascii.isControl(byte)) return false;
+    const uri = std.Uri.parse(base) catch return false;
+    if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return false;
+    const host_component = uri.host orelse return false;
+    var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = host_component.toRaw(&host_buffer) catch return false;
+    if (host.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or uri.port == null) return false;
+    return std.mem.eql(u8, host, "127.0.0.1") or std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "[::1]") or std.mem.eql(u8, host, "::1");
+}
+
+pub const max_extra_headers = 9;
+
+/// What the Codex headers carry beside the fixed ones. Borrowed.
+pub const HeaderOptions = struct {
+    account_id: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    /// fork(byok): the account is a FedRAMP account.
+    fedramp: bool = false,
+    /// fork(byok): `x-codex-beta-features`, such as `remote_compaction_v2`.
+    beta_features: ?[]const u8 = null,
+};
 
 /// Writes the Codex headers other than authorization and content type into
 /// `buf` and returns the used prefix. Values are borrowed from the arguments.
 pub fn extraHeaders(
     buf: *[max_extra_headers]std.http.Header,
-    account_id: ?[]const u8,
-    session_id: ?[]const u8,
+    options: HeaderOptions,
 ) []std.http.Header {
     var count: usize = 0;
-    if (account_id) |value| {
+    if (options.account_id) |value| {
         buf[count] = .{ .name = "chatgpt-account-id", .value = value };
+        count += 1;
+    }
+    if (options.fedramp) {
+        buf[count] = .{ .name = "X-OpenAI-Fedramp", .value = "true" };
         count += 1;
     }
     buf[count] = .{ .name = "originator", .value = "fx" };
@@ -254,8 +317,15 @@ pub fn extraHeaders(
     count += 1;
     buf[count] = .{ .name = "accept", .value = "text/event-stream" };
     count += 1;
-    if (session_id) |value| if (value.len > 0) {
+    if (options.beta_features) |value| if (value.len > 0) {
+        buf[count] = .{ .name = "x-codex-beta-features", .value = value };
+        count += 1;
+    };
+    if (options.session_id) |value| if (value.len > 0) {
         buf[count] = .{ .name = "session-id", .value = value };
+        count += 1;
+        // fork(byok): Codex's own client names the thread by the session.
+        buf[count] = .{ .name = "thread-id", .value = value };
         count += 1;
         buf[count] = .{ .name = "x-client-request-id", .value = value };
         count += 1;
@@ -263,9 +333,17 @@ pub fn extraHeaders(
     return buf[0..count];
 }
 
+/// fork(byok): the beta features a request with these options needs.
+pub fn betaFeatures(options: @import("../core/config/model_capabilities.zig").ResolvedProviderOptions) ?[]const u8 {
+    _ = options;
+    return null;
+}
+
 pub const RequestAuthHeaders = struct {
     authorization: ?[]u8 = null,
     account_id: ?[]u8 = null,
+    /// fork(byok): the token's account is a FedRAMP account.
+    fedramp: bool = false,
 
     pub fn deinit(self: *RequestAuthHeaders, alloc: Allocator) void {
         if (self.authorization) |value| secret.zeroAndFree(alloc, value);
@@ -293,6 +371,7 @@ pub fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLeas
             break :blk .{
                 .authorization = authorization,
                 .account_id = account_id,
+                .fedramp = chatgpt_oauth.accountIsFedramp(alloc, direct.secret_bytes),
             };
         },
     };
@@ -306,11 +385,20 @@ pub fn streamPrepared(
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
     var auth_headers = try requestAuthHeaders(alloc, request.credential);
     defer auth_headers.deinit(alloc);
-    const request_endpoint = responsesEndpoint() catch |err| return stream_provider.failResult(err);
+    const request_endpoint = responsesEndpointAlloc(alloc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return stream_provider.failResult(err),
+    };
+    defer alloc.free(request_endpoint);
     const uri = try std.Uri.parse(request_endpoint);
 
     var extra_headers_buf: [max_extra_headers]std.http.Header = undefined;
-    const extra_headers = extraHeaders(&extra_headers_buf, auth_headers.account_id, request.session_id);
+    const extra_headers = extraHeaders(&extra_headers_buf, .{
+        .account_id = auth_headers.account_id,
+        .session_id = request.session_id,
+        .fedramp = auth_headers.fedramp,
+        .beta_features = betaFeatures(request.provider_options),
+    });
 
     const connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
@@ -1437,4 +1525,65 @@ test "eb03: ChatMessage.input_id leaves Codex request body byte-identical" {
     });
     defer alloc.free(body_with);
     try std.testing.expectEqualStrings(body_without, body_with);
+}
+
+fn headerValueForTest(headers: []const std.http.Header, name: []const u8) ?[]const u8 {
+    for (headers) |header| if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
+    return null;
+}
+
+test "fork(byok): Codex headers carry the thread id, FedRAMP and beta features as byok sent them" {
+    var buf: [max_extra_headers]std.http.Header = undefined;
+    const all = extraHeaders(&buf, .{ .account_id = "acct", .session_id = "sess_1", .fedramp = true, .beta_features = "remote_compaction_v2" });
+    try std.testing.expectEqual(@as(usize, max_extra_headers), all.len);
+    try std.testing.expectEqualStrings("acct", headerValueForTest(all, "chatgpt-account-id").?);
+    try std.testing.expectEqualStrings("true", headerValueForTest(all, "X-OpenAI-Fedramp").?);
+    try std.testing.expectEqualStrings("remote_compaction_v2", headerValueForTest(all, "x-codex-beta-features").?);
+    try std.testing.expectEqualStrings("sess_1", headerValueForTest(all, "session-id").?);
+    try std.testing.expectEqualStrings("sess_1", headerValueForTest(all, "thread-id").?);
+    try std.testing.expectEqualStrings("sess_1", headerValueForTest(all, "x-client-request-id").?);
+    try std.testing.expectEqualStrings("fx", headerValueForTest(all, "originator").?);
+
+    var plain_buf: [max_extra_headers]std.http.Header = undefined;
+    const plain = extraHeaders(&plain_buf, .{});
+    try std.testing.expect(headerValueForTest(plain, "X-OpenAI-Fedramp") == null);
+    try std.testing.expect(headerValueForTest(plain, "x-codex-beta-features") == null);
+    try std.testing.expect(headerValueForTest(plain, "thread-id") == null);
+}
+
+test "fork(byok): a Codex request keys the prompt cache by its session" {
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "hi" }};
+    const with_session = try buildRequest(std.testing.allocator, .{ .model = "gpt-5.4", .messages = &messages, .tool_choice = .auto, .provider_options = .{}, .session_id = "sess_42" });
+    defer std.testing.allocator.free(with_session);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, with_session, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("sess_42", parsed.value.object.get("prompt_cache_key").?.string);
+    const without = try buildRequest(std.testing.allocator, .{ .model = "gpt-5.4", .messages = &messages, .tool_choice = .auto, .provider_options = .{} });
+    defer std.testing.allocator.free(without);
+    try std.testing.expect(std.mem.find(u8, without, "prompt_cache_key") == null);
+}
+
+test "fork(byok): FX_CODEX_BASE_URL names Codex's root, https or loopback http" {
+    const alloc = std.testing.allocator;
+    const Case = struct { base: []const u8, suffix: []const u8, expected: ?[]const u8 };
+    for ([_]Case{
+        .{ .base = "https://codex.example.test/team/codex-proxy", .suffix = "/responses", .expected = "https://codex.example.test/team/codex-proxy/responses" },
+        .{ .base = "http://127.0.0.1:43123/backend-api/codex/", .suffix = "/responses", .expected = "http://127.0.0.1:43123/backend-api/codex/responses" },
+        .{ .base = "http://127.0.0.1:43123/backend-api/codex/responses/compact", .suffix = "/alpha/search", .expected = "http://127.0.0.1:43123/backend-api/codex/alpha/search" },
+        .{ .base = "https://chatgpt.com/backend-api/codex/responses", .suffix = "/responses", .expected = "https://chatgpt.com/backend-api/codex/responses" },
+        .{ .base = "http://codex.example.test:80/codex", .suffix = "/responses", .expected = null },
+        .{ .base = "http://127.0.0.1/codex", .suffix = "/responses", .expected = null },
+        .{ .base = "https://user:pw@codex.example.test/codex", .suffix = "/responses", .expected = null },
+        .{ .base = "https://codex.example.test/codex?x=1", .suffix = "/responses", .expected = null },
+        .{ .base = "", .suffix = "/responses", .expected = null },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.base});
+        if (case.expected) |expected| {
+            const url = try codexEndpointFromBaseAlloc(alloc, case.base, case.suffix);
+            defer alloc.free(url);
+            try std.testing.expectEqualStrings(expected, url);
+        } else {
+            try std.testing.expectError(error.InvalidCodexBaseUrl, codexEndpointFromBaseAlloc(alloc, case.base, case.suffix));
+        }
+    }
 }

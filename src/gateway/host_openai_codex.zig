@@ -76,12 +76,21 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const payload = request.prepared_request_body orelse
         try openai_codex.buildRequest(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
-    const endpoint = openai_codex.responsesEndpoint() catch |err| return stream_provider.failResult(err);
+    const endpoint = openai_codex.responsesEndpointAlloc(alloc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return stream_provider.failResult(err),
+    };
+    defer alloc.free(endpoint);
 
     var auth = try openai_codex.requestAuthHeaders(alloc, request.credential);
     defer auth.deinit(alloc);
     var extra_buf: [openai_codex.max_extra_headers]std.http.Header = undefined;
-    const extra = openai_codex.extraHeaders(&extra_buf, auth.account_id, request.session_id);
+    const extra = openai_codex.extraHeaders(&extra_buf, .{
+        .account_id = auth.account_id,
+        .session_id = request.session_id,
+        .fedramp = auth.fedramp,
+        .beta_features = openai_codex.betaFeatures(request.provider_options),
+    });
     var headers_buf: [openai_codex.max_extra_headers + 2]std.http.Header = undefined;
     var count: usize = 0;
     headers_buf[count] = .{ .name = "content-type", .value = "application/json" };
@@ -147,6 +156,7 @@ test "host Codex stream sends the CLI's request without credentials and parses t
             "{\"name\":\"OpenAI-Beta\",\"value\":\"responses=experimental\"}," ++
             "{\"name\":\"accept\",\"value\":\"text/event-stream\"}," ++
             "{\"name\":\"session-id\",\"value\":\"session-1\"}," ++
+            "{\"name\":\"thread-id\",\"value\":\"session-1\"}," ++
             "{\"name\":\"x-client-request-id\",\"value\":\"session-1\"}]",
         fake.headers[0],
     );

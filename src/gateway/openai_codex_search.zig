@@ -8,6 +8,7 @@ const web_search_policy = @import("../core/tooling/web_search_policy.zig");
 const web_search_provider = @import("../core/tooling/web_search_provider.zig");
 const gateway_client = @import("client.zig");
 const search_http = @import("search_http.zig");
+const openai_codex = @import("openai_codex.zig");
 
 const Allocator = std.mem.Allocator;
 const Request = web_search_contract.ProviderRequest;
@@ -67,7 +68,8 @@ fn execute(
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     try reportProgress(on_progress, progress_ctx, .{ .query_update = request.query });
 
-    const endpoint = try searchEndpoint();
+    const endpoint = try searchEndpointAlloc(alloc);
+    defer alloc.free(endpoint);
     const commands = if (request.commands_json) |raw|
         try alloc.dupe(u8, raw)
     else
@@ -125,12 +127,14 @@ fn execute(
     };
 }
 
-/// The search endpoint, or a loopback test endpoint from the environment.
-/// Borrowed; static or environment-owned.
-fn searchEndpoint() error{InvalidE2EOpenAICodexSearchEndpoint}![]const u8 {
-    const override = io_mod.getenv(e2e_search_endpoint_env) orelse return default_search_endpoint;
-    if (!gateway_client.isLoopbackHttpUrl(override)) return error.InvalidE2EOpenAICodexSearchEndpoint;
-    return override;
+/// The search endpoint: a loopback test endpoint from the environment, else
+/// `FX_CODEX_BASE_URL`'s, else chatgpt.com's. The caller owns it.
+fn searchEndpointAlloc(alloc: Allocator) (openai_codex.EndpointError || error{InvalidE2EOpenAICodexSearchEndpoint})![]u8 {
+    if (io_mod.getenv(e2e_search_endpoint_env)) |override| {
+        if (!gateway_client.isLoopbackHttpUrl(override)) return error.InvalidE2EOpenAICodexSearchEndpoint;
+        return alloc.dupe(u8, override);
+    }
+    return openai_codex.codexEndpointAlloc(alloc, "/alpha/search") orelse alloc.dupe(u8, default_search_endpoint);
 }
 
 fn reportProgress(
@@ -377,5 +381,14 @@ test "fork(byok): Codex search refuses a test endpoint off loopback" {
     const raw_answer_testing = @import("raw_answer_testing.zig");
     const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_search_endpoint_env, "https://example.com/alpha/search" }});
     defer environment.deinit();
-    try std.testing.expectError(error.InvalidE2EOpenAICodexSearchEndpoint, searchEndpoint());
+    try std.testing.expectError(error.InvalidE2EOpenAICodexSearchEndpoint, searchEndpointAlloc(std.testing.allocator));
+}
+
+test "fork(byok): Codex search follows FX_CODEX_BASE_URL" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ openai_codex.base_url_env, "https://codex.example.test/codex/responses" }});
+    defer environment.deinit();
+    const url = try searchEndpointAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(url);
+    try std.testing.expectEqualStrings("https://codex.example.test/codex/alpha/search", url);
 }

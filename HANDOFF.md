@@ -133,6 +133,18 @@
   image is "Steer input must contain text only"; resource blocks are refused (byok folded resource text in).
   Tests: method parser, steering runtime admission, steer text parsing, boundary drain + replay, handler
   end-to-end over all error texts. Build matrix green.
+- Stage 3b (2026-12-12): Codex route details (`src/gateway/openai_codex.zig`). Headers as byok sent them:
+  `thread-id` (= session id, beside `session-id`/`x-client-request-id`), `X-OpenAI-Fedramp: true` when the
+  token's `https://api.openai.com/auth` claim has `chatgpt_account_is_fedramp: true`
+  (`chatgpt_oauth.accountIsFedramp`; byok always sent false, so the claim name is unverified against a real
+  FedRAMP token), and an `x-codex-beta-features` slot (`betaFeatures`, filled by 3c); `extraHeaders` takes a
+  `HeaderOptions`. Body: `prompt_cache_key` = session id (`RequestData.session_id`, set by the orchestrator and
+  copied by `ModelRequest.data()`). `FX_CODEX_BASE_URL`: Codex's root (a base naming `/responses`,
+  `/responses/compact` or `/alpha/search` is cut back), https anywhere or http with a port on loopback, no
+  userinfo/query/fragment; invalid fails the request (`InvalidCodexBaseUrl`); used for `/responses` (CLI and host
+  transport) and `/alpha/search`; the loopback e2e env vars still win. Not ported: byok's per-route base URL
+  table. Tests: headers, prompt cache key, base URL normalization/validation, search endpoint, FedRAMP claim.
+  Build matrix green.
 - infx after 2e-1 (`/tmp/libfx-s2` from this tree, `cargo test --offline --no-fail-fast --workspace
   --no-default-features --exclude 'infx-native-*'`): tools 3/3, native 2/2, cancellation 1/1 pass;
   acp 3/5 (`sdk_and_two_acp_peers_share_session_and_disconnect_independently` and

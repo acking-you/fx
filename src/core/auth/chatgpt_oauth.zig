@@ -732,6 +732,20 @@ pub fn extractAccountId(alloc: Allocator, token: []const u8) ![]u8 {
         return error.InvalidChatGptAccessToken;
 }
 
+/// fork(byok): the token's account is a FedRAMP ChatGPT account
+/// (`chatgpt_account_is_fedramp` in its auth claim), whose Codex requests
+/// carry `X-OpenAI-Fedramp: true`. False for a token fx cannot read.
+pub fn accountIsFedramp(alloc: Allocator, token: []const u8) bool {
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = accessTokenClaims(&wiping, token) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const claim = parsed.value.object.get(jwt_auth_claim) orelse return false;
+    if (claim != .object) return false;
+    const value = claim.object.get("chatgpt_account_is_fedramp") orelse return false;
+    return value == .bool and value.bool;
+}
+
 fn accessTokenClaims(wiping: *secret.Wiping, token: []const u8) !std.json.Parsed(std.json.Value) {
     return jwt_claims.parse(wiping, token) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -1249,4 +1263,24 @@ test "a Codex refresh reply or code exchange gives back no block that still hold
         set.deinit(alloc);
         try scan.expectWiped();
     }
+}
+
+test "fork(byok): a FedRAMP ChatGPT account is read from the namespaced JWT claim" {
+    const alloc = std.testing.allocator;
+    const Case = struct { payload: []const u8, fedramp: bool };
+    for ([_]Case{
+        .{ .payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"a\",\"chatgpt_account_is_fedramp\":true}}", .fedramp = true },
+        .{ .payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"a\",\"chatgpt_account_is_fedramp\":false}}", .fedramp = false },
+        .{ .payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"a\"}}", .fedramp = false },
+        .{ .payload = "{\"chatgpt_account_is_fedramp\":true}", .fedramp = false },
+    }) |case| {
+        const encoder = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null);
+        const encoded = try alloc.alloc(u8, encoder.calcSize(case.payload.len));
+        defer alloc.free(encoded);
+        _ = encoder.encode(encoded, case.payload);
+        const token = try alloc.print("header.{s}.signature", .{encoded});
+        defer alloc.free(token);
+        try std.testing.expectEqual(case.fedramp, accountIsFedramp(alloc, token));
+    }
+    try std.testing.expect(!accountIsFedramp(alloc, "not-a-jwt"));
 }

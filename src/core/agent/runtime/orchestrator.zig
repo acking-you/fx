@@ -11579,6 +11579,7 @@ fn processQueuedPromptLoop(
                 .provider_options = provider_opts,
                 .max_output_tokens = stepOutputTokens(request_capabilities, cut_reply_output_tokens),
                 .budget = .{ .cancel_flag = config.cancel_flag },
+                .session_id = lifecycle.scope.session_id,
             };
             // What this conversation learned for this provider and model.
             const attempt_route = try model_provider.routeKey(arena, job.provider, gateway_model);
