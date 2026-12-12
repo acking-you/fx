@@ -1,4 +1,5 @@
 const std = @import("std");
+const byok_binding = @import("../auth/byok_binding.zig");
 const build_options = @import("build_options");
 const agent_steps = @import("agent_steps.zig");
 const auto_compact_percent = @import("auto_compact_percent.zig");
@@ -467,7 +468,9 @@ pub fn settingsModelFor(
     return models.get(provider) orelse switch (provider) {
         .gateway => default_model,
         .google => run_model orelse google_gemini_models.default_model,
-        .codex, .grok, .configured => run_model orelse return modelNotSelectedError(provider).?,
+        // fork(byok): the built-in BYOK connection has fx's OpenAI default.
+        .configured => run_model orelse if (byok_binding.isProvider(provider)) byok_binding.default_model else return modelNotSelectedError(provider).?,
+        .codex, .grok => run_model orelse return modelNotSelectedError(provider).?,
     };
 }
 
@@ -562,10 +565,10 @@ pub fn loadConfiguredProviders(alloc: Allocator) !configured_provider.Registry {
             settings_reg = try configured_provider.Registry.parse(alloc, definitions);
         }
     }
-    if (comptime build_options.libfx) return settings_reg orelse .{};
+    if (comptime build_options.libfx) return byok_binding.withDefinition(alloc, settings_reg);
     const mods_root = try modsDirFromPaths(alloc, paths);
     defer if (mods_root) |path| alloc.free(path);
-    return (try mergeProfileAndModProviders(alloc, settings_reg, mods_root, null)) orelse .{};
+    return byok_binding.withDefinition(alloc, try mergeProfileAndModProviders(alloc, settings_reg, mods_root, null));
 }
 
 fn modsDirFromPaths(alloc: Allocator, paths: Paths) !?[]u8 {
@@ -1249,6 +1252,7 @@ pub fn loadMergedSettingsDetailedFor(
         defer if (mods_root) |path| alloc.free(path);
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, &diagnostics);
     }
+    settings.providers = try byok_binding.withDefinition(alloc, settings.providers);
 
     const profile_provider = if (settings.provider) |named| named.bind(settings.providers orelse .{}) catch null else null;
     try resolve_provider_selection(&settings, default_provider);
@@ -1997,6 +2001,7 @@ fn loadMergedSettingsFromPathsFor(alloc: Allocator, paths: Paths, default_provid
         defer if (mods_root) |path| alloc.free(path);
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, null);
     }
+    settings.providers = try byok_binding.withDefinition(alloc, settings.providers);
     try resolve_provider_selection(&settings, default_provider);
     return settings;
 }
@@ -6780,7 +6785,9 @@ test "mods merge with settings: settings win, two-mod clash drops both, off/brok
     defer direct.deinit(alloc);
 
     for ([_]configured_provider.Registry{ detailed.settings.providers.?, merged_settings.providers.?, direct }) |reg| {
-        try std.testing.expectEqual(@as(usize, 4), reg.definitions.len);
+        // fork(byok): three connections and the built-in `byok`.
+        try std.testing.expectEqual(@as(usize, 5), reg.definitions.len);
+        try std.testing.expect(reg.get(byok_binding.provider_id) != null);
         try std.testing.expectEqualStrings("https://settings.example.com/v1", reg.get("winner").?.base_url);
         try std.testing.expect(reg.get("winner").?.mod_name == null);
         try std.testing.expect(reg.get("clash") == null);
@@ -6857,7 +6864,9 @@ test "with experimental.mods off, every loader keeps the settings providers and 
     defer direct.deinit(alloc);
 
     for ([_]configured_provider.Registry{ detailed.settings.providers.?, merged_settings.providers.?, direct }) |reg| {
-        try std.testing.expectEqual(@as(usize, 1), reg.definitions.len);
+        // fork(byok): the built-in `byok` connection joins every loader's list.
+        try std.testing.expectEqual(@as(usize, 2), reg.definitions.len);
+        try std.testing.expect(reg.get(byok_binding.provider_id) != null);
         try std.testing.expectEqualStrings("https://settings.example.com/v1", reg.get("winner").?.base_url);
         try std.testing.expect(reg.get("from-mod") == null);
     }

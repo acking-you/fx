@@ -150,6 +150,7 @@ test {
     _ = @import("core/auth/auth_runtime.zig");
     _ = @import("core/auth/auth_transition.zig");
     _ = @import("core/auth/browser_callback.zig");
+    _ = @import("core/auth/byok_binding.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
     _ = @import("core/auth/chatgpt_session.zig");
     _ = @import("core/auth/command_auth.zig");

@@ -1,4 +1,5 @@
 const std = @import("std");
+const byok_binding = @import("byok_binding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
@@ -464,6 +465,8 @@ pub fn resolveForProvider(
         return switch (definition.auth) {
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
             .bearer => |env| .{ .credential = try loadEnvCredential(alloc, env, .configured) },
+            // fork(byok): the saved binding's key, else OPENAI_API_KEY.
+            .byok_profile => .{ .credential = if (try byok_binding.loadApiKey(alloc)) |key| .{ .token = key, .source = .configured } else null },
             // Startup never runs the helper (RULES.md R2.2); the transport asks
             // `command_auth` at request time.
             .command => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },

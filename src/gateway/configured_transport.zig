@@ -12,6 +12,7 @@ const chat_codec = @import("chat_completions_protocol.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const streams = @import("../core/agent/stream_provider.zig");
 const io = @import("../core/shared/io.zig");
+const byok_binding = @import("../core/auth/byok_binding.zig");
 const secret = @import("../core/auth/secret.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const request_deadlines = @import("request_deadlines.zig");
@@ -187,7 +188,7 @@ pub fn tokenOf(definition: *const definitions.Definition, request: streams.Model
     }
     switch (definition.auth) {
         .none => if (token != null) return error.UnexpectedConfiguredProviderCredential,
-        .bearer => if (token == null) return error.MissingConfiguredProviderCredential,
+        .bearer, .byok_profile => if (token == null) return error.MissingConfiguredProviderCredential,
         .command => if (token != null) return error.UnexpectedConfiguredProviderCredential,
     }
     return token;
@@ -495,6 +496,11 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
             for (token) |byte| if (byte <= 0x20 or byte >= 0x7f) return .{ .failure = .credential };
             authorization = try secret.allocPrint(alloc, "Bearer {s}", .{token});
         },
+        .byok_profile => {
+            const token = (try byok_binding.loadApiKey(alloc)) orelse return .{ .failure = .credential };
+            defer secret.zeroAndFree(alloc, token);
+            authorization = try secret.allocPrint(alloc, "Bearer {s}", .{token});
+        },
         .command => return .{ .failure = .credential },
     }
     return fetchModelsWithAuth(alloc, definition, cancel, deadline, bound_ms, authorization, headers.list, null);
@@ -732,7 +738,7 @@ const CaptureServer = struct {
             .answers = answers,
         };
         errdefer state.server.deinit(zio);
-        const thread = try std.Thread.spawn(.{}, State.run, .{state});
+        const thread = try io.spawn(.{}, State.run, .{state});
         return .{ .alloc = alloc, .state = state, .thread = thread };
     }
 
