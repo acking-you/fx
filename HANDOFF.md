@@ -77,6 +77,39 @@
   malformed host). Not changed: `permissions.zig` `domain:` rule matching stays (unused by admission
   for web_fetch now), `tests/tla/web/FetchAdmission.tla` and e2e TS tests still describe the old
   policy.
+- STOPPED HERE (2026-12-12): stage 2e-2, the single `web_search` (spec `docs/fork-port/exec-tools.md`
+  §6), is not started; nothing of it is in the tree. Still upstream: `builtins/tools.zig` `web_search`
+  is `provider_executed` with `writeWebSearchGatewayAdvertisement` (Vercel gateway provider tools),
+  labels `Searching`/`Searched`, upstream description; `Bundle.fx_search`/`capabilities.fx_search`
+  feed `ctx.web_search_backend`. To do, in order: (1) port byok's `core/gateway/web_search_projection.zig`
+  + `codex_web_run_tool.json`, `core/gateway/responses_search.zig`, `gateway/openai_codex_search.zig`,
+  `gateway/configured_responses_search.zig` (FX_WEB_SEARCH_API_KEY/MODEL/BASE_URL), and byok's
+  changes to `core/tooling/web_search_{contract,provider,runtime}.zig`, `tools/web/search{,_args}.zig`;
+  (2) `provider_set.Bundle.WebSearchRoute{projection, executor}` with
+  nativeAvailable/available/executionProvider/effectiveProjection, set in `builtins/providers.zig`
+  (codex → codex_namespace + openai_codex_search; configured Responses → hosted when the catalog's
+  `supports_backend_search` allows, else configured_responses_search) and grok (hosted only for
+  catalog-confirmed search models); decide what the Vercel gateway route keeps (spec: keep
+  `isProviderSearchAlias` harmless); (3) call `projectToolsAlloc` in `gateway/openai_codex.zig`,
+  `gateway/configured_responses.zig`, `gateway/xai_grok.zig` request builders (upstream
+  `responses_protocol.writeTools` currently drops provider-executed tools, so these routes send no
+  search today) and parse/replay hosted `web_search_call` items as provider_tool_started/completed;
+  (4) `tool_projection.Options.web_search_available` from the selected route (acp/prompt.zig,
+  cli_ask.zig, main.zig, modes.zig as byok); (5) byok ToolSpec (function, not provider-executed, no
+  advertisement, `Searching web`/`Searched web`, byok description), Linux contract hash, byok tests,
+  `docs/web-search.md`.
+- infx after 2e-1 (`/tmp/libfx-s2` from this tree, `cargo test --offline --no-fail-fast --workspace
+  --no-default-features --exclude 'infx-native-*'`): tools 3/3, native 2/2, cancellation 1/1 pass;
+  acp 3/5 (`sdk_and_two_acp_peers_share_session_and_disconnect_independently` and
+  `private_host_tool_method_disconnects_only_the_requesting_peer` fail on `fx/turn/status`
+  method-not-found: stage 3); auth 2/4 (`codex_and_grok_oauth_complete_and_remain_observable`,
+  `device_codes_are_the_default_and_sdk_acp_share_authorization` fail after login with "Codex
+  subscription sent a model list fx could not read (HTTP 200)"). The fixture's `/codex/models` answer
+  is readable (checked with curl), so the catalog request most likely did not reach the fixture: the
+  runtime maps `FX_E2E_OPENAI_CODEX_MODELS_URL` to `FX_TEST_OPENAI_CODEX_MODELS_URL` only in its
+  scoped environment, and a thread that does not carry `environment_scope` reads the process
+  environment and asks chatgpt.com. Not investigated further (provider port, not stage 2); check the
+  catalog fetch thread first.
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
@@ -99,6 +132,8 @@
    ask the owner before moving `byok`.
 8. infx: `crates/infx-sys/build.rs` asserts Zig 0.16.0 -> 0.17.1; bump `vendor/fx` and
    `native-release.json` to the new fx; update OAuth fixture env names per `provider.md`; run its tests and CI.
+   No infx change is needed for stages 2c-2e-1: `tools.rs`, `native.rs` (bashFirst, host tools,
+   two runtimes) and `cancellation.rs` pass unchanged; the acp/auth failures are fx-side (above).
 
 ## Build / test
 Zig 0.17.1 (`pip install ziglang==0.17.1`). Matrix:
