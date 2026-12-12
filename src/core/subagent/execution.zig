@@ -303,7 +303,7 @@ test "a hosted agent's waiter wakes when the last hold lets go, or times out" {
             target.release();
         }
     };
-    const thread = try std.Thread.spawn(.{}, Releaser.run, .{&hosted});
+    const thread = try io_mod.spawn(.{}, Releaser.run, .{&hosted});
     defer thread.join();
     try std.testing.expect(hosted.waitReleased(5_000));
 }
@@ -1331,7 +1331,7 @@ test "a request is not counted as noted while its note is being posted" {
     defer turn.worker.finishProcessing();
     var response: ?permission_request.OwnedPermissionResponse = null;
     var done: std.Io.Event = .unset;
-    const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
+    const thread = try io_mod.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
 
     // Once the note returned, its mark is visible to the fallback.
     var marked_seen = false;
@@ -1466,7 +1466,7 @@ test "a refused stop answer ends a child's permission wait with the reason" {
     };
     var response: ?permission_request.OwnedPermissionResponse = null;
     var done: std.Io.Event = .unset;
-    const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
+    const thread = try io_mod.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
     registered.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
         thread.join();
         return error.Timeout;

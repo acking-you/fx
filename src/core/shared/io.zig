@@ -5,6 +5,10 @@ const darwin_process_spawn = @import("darwin_process_spawn.zig");
 const net_connect = @import("net_connect.zig");
 const os_errors = @import("os_errors.zig");
 const profile_paths = @import("profile_paths.zig");
+const environment_scope = @import("environment_scope.zig");
+
+/// Spawns a thread that inherits the caller's embedded environment scope.
+pub const spawn = environment_scope.spawn;
 
 pub const RawEnviron = [*:null]const ?[*:0]const u8;
 
@@ -1261,6 +1265,7 @@ pub fn resetEnvironForTest() void {
 }
 
 pub fn getenv(key: []const u8) ?[]const u8 {
+    if (environment_scope.current()) |environment| return environment.get(key);
     if (global_environ) |m| return m.get(key);
     if (global_environ_block) |block| return getenvFromBlock(block, key);
     if (global_raw_environ) |raw| return getenvFromLibc(key) orelse getenvFromRaw(raw, key);
@@ -1332,6 +1337,7 @@ pub fn e2eFailIfDurableMutationAttempted() void {
 }
 
 pub fn environMap() ?*const std.process.Environ.Map {
+    if (environment_scope.current()) |environment| return environment;
     return global_environ;
 }
 
@@ -1342,6 +1348,7 @@ pub const CloneEnvironMapError = std.mem.Allocator.Error ||
 pub fn cloneEnvironMap(
     alloc: std.mem.Allocator,
 ) CloneEnvironMapError!std.process.Environ.Map {
+    if (environment_scope.current()) |environment| return environment.clone(alloc);
     if (global_environ) |map| return map.clone(alloc);
     if (global_environ_block) |block| {
         return std.process.Environ.createMap(.{ .block = block }, alloc);

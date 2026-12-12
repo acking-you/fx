@@ -7239,7 +7239,7 @@ test "ACP command output from a worker thread keeps its own lock beside the turn
     // fx installs its process Io before it starts any thread; a test sets up
     // its fallback Io on first use, so do that before the worker starts.
     _ = io_mod.getIo();
-    const worker = try std.Thread.spawn(.{}, Worker.run, .{&ctx});
+    const worker = try io_mod.spawn(.{}, Worker.run, .{&ctx});
     // Meanwhile the turn goes on: other calls print, finish, and get cards.
     for (0..rounds) |index| {
         var buffer: [32]u8 = undefined;
@@ -8216,9 +8216,9 @@ test "a refresh and a tool call share the server's sign-in" {
     // Both threads join once when this block ends, so a failing assertion
     // below cannot join one twice.
     {
-        const caller = try std.Thread.spawn(.{}, Caller.run, .{ &ctx, alloc, &calls, &failures });
+        const caller = try io_mod.spawn(.{}, Caller.run, .{ &ctx, alloc, &calls, &failures });
         defer caller.join();
-        const adopter = try std.Thread.spawn(.{}, Adopter.run, .{ &state, alloc, &adopted, &failures });
+        const adopter = try io_mod.spawn(.{}, Adopter.run, .{ &state, alloc, &adopted, &failures });
         defer adopter.join();
     }
     // Both threads ran every round without a failure, so neither stopped early.
@@ -9899,9 +9899,9 @@ test "ACP turn sign-in is one whole credential while a refresh publishes beside 
     // Both threads join once when this block ends, so a failing assertion
     // below cannot join one twice.
     {
-        const publisher = try std.Thread.spawn(.{}, SignInRace.runPublisher, .{&race});
+        const publisher = try io_mod.spawn(.{}, SignInRace.runPublisher, .{&race});
         defer publisher.join();
-        const capturer = try std.Thread.spawn(.{}, SignInRace.runCapturer, .{&race});
+        const capturer = try io_mod.spawn(.{}, SignInRace.runCapturer, .{&race});
         defer capturer.join();
     }
 
@@ -10534,11 +10534,11 @@ test "2019_T1: toolContext copies session grants without aliasing and published_
 
     var failures = std.atomic.Value(usize).init(0);
     {
-        const t1 = try std.Thread.spawn(.{}, Retainer.run, .{ &ctx, &failures });
+        const t1 = try io_mod.spawn(.{}, Retainer.run, .{ &ctx, &failures });
         defer t1.join();
-        const t2 = try std.Thread.spawn(.{}, Reader.run, .{ &ctx, alloc, &failures });
+        const t2 = try io_mod.spawn(.{}, Reader.run, .{ &ctx, alloc, &failures });
         defer t2.join();
-        const t3 = try std.Thread.spawn(.{}, Reader.run, .{ &ctx, alloc, &failures });
+        const t3 = try io_mod.spawn(.{}, Reader.run, .{ &ctx, alloc, &failures });
         defer t3.join();
     }
     try std.testing.expectEqual(@as(usize, 0), failures.load(.monotonic));
@@ -10643,8 +10643,8 @@ test "B2118 T1: concurrent sendToolCallPending with same call.id and failing wri
         }
     };
 
-    const t1 = try std.Thread.spawn(.{}, Thread1.run, .{ &ctx, alloc, &shared, call, &t1_err });
-    const t2 = try std.Thread.spawn(.{}, Thread2.run, .{ &ctx, alloc, &shared, call, &t2_err, &t2_ok });
+    const t1 = try io_mod.spawn(.{}, Thread1.run, .{ &ctx, alloc, &shared, call, &t1_err });
+    const t2 = try io_mod.spawn(.{}, Thread2.run, .{ &ctx, alloc, &shared, call, &t2_err, &t2_ok });
     {
         const io = io_mod.getIo();
         shared.mutex.lockUncancelable(io);
@@ -10865,8 +10865,8 @@ test "B2118 T2: concurrent sendToolCallPending with same call.id sends pending t
         }
     };
 
-    const t1 = try std.Thread.spawn(.{}, Thread1.run, .{ &ctx, &hook, call, &t1_err });
-    const t2 = try std.Thread.spawn(.{}, Thread2.run, .{ &ctx, &hook, call, &t2_err });
+    const t1 = try io_mod.spawn(.{}, Thread1.run, .{ &ctx, &hook, call, &t1_err });
+    const t2 = try io_mod.spawn(.{}, Thread2.run, .{ &ctx, &hook, call, &t2_err });
     {
         const io = io_mod.getIo();
         hook.mutex.lockUncancelable(io);

@@ -4796,7 +4796,7 @@ test "a fast or ultrafast change writes the worker's settings under its lock whi
     var app = SpeedChangeFakeApp{ .alloc = std.testing.allocator };
     const agent = &app.main_agent;
     var turns: Turns = .{};
-    const thread = try std.Thread.spawn(.{}, Turns.run, .{ &turns, &agent.worker });
+    const thread = try io_mod.spawn(.{}, Turns.run, .{ &turns, &agent.worker });
     defer thread.join();
     defer turns.stop.store(true, .release);
 

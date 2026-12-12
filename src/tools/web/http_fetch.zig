@@ -449,7 +449,7 @@ const ResolveJob = struct {
         // Detached thread: std.Io cannot cancel an uninterruptible or
         // EINTR-retrying getaddrinfo, so the caller must walk away without
         // joining (`tests/tla/web_fetch_dns/WebFetchDns.tla` CancelIsPrompt).
-        const thread = try std.Thread.spawn(.{}, run, .{job});
+        const thread = try io_mod.spawn(.{}, run, .{job});
         thread.detach();
         return job;
     }
@@ -1945,7 +1945,7 @@ test "once a close saved, web_fetch's own connect holds before it connects, and 
     };
     var dialer = PinnedDial{ .address = server.socket.address };
     close_latch.close();
-    const thread = try std.Thread.spawn(.{}, PinnedDial.run, .{&dialer});
+    const thread = try io_mod.spawn(.{}, PinnedDial.run, .{&dialer});
     while (close_latch.heldForTest() == 0) {
         // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
@@ -4067,7 +4067,7 @@ test "web_fetch poll deadline is not extended by interrupted syscalls" {
     const started_ms = monotonicMillis();
     const deadline_ms = started_ms + 75;
     var stop: std.atomic.Value(bool) = .init(false);
-    const storm = try std.Thread.spawn(
+    const storm = try io_mod.spawn(
         .{},
         PollSignalStorm.run,
         .{PollSignalStorm{
@@ -4441,7 +4441,7 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
             flag.store(true, .seq_cst);
         }
     };
-    const trigger = try std.Thread.spawn(.{}, CancelStarter.run, .{ &fake, &cancel_flag });
+    const trigger = try io_mod.spawn(.{}, CancelStarter.run, .{ &fake, &cancel_flag });
     defer trigger.join();
 
     var caller_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -4496,7 +4496,7 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     defer test_resolve_poll_ms = null;
     test_resolve_waits_while_running.store(0, .monotonic);
     var held = HeldLookup{};
-    const releaser = try std.Thread.spawn(.{}, Releaser.run, .{&held});
+    const releaser = try io_mod.spawn(.{}, Releaser.run, .{&held});
     defer releaser.join();
 
     const host_name = try std.Io.net.HostName.init("example.com");
@@ -4552,7 +4552,7 @@ test "web_fetch resolve in a cancelled task walks away at once, and the lookup f
     var held = HeldLookup{};
     var destroyed: std.Io.Event = .unset;
     var cancel_returned: std.Io.Event = .unset;
-    const guard = try std.Thread.spawn(.{}, Guard.run, .{ &held, &cancel_returned });
+    const guard = try io_mod.spawn(.{}, Guard.run, .{ &held, &cancel_returned });
     defer {
         cancel_returned.set(zio);
         guard.join();
@@ -4606,7 +4606,7 @@ test "web_fetch resolve wakes at once when the lookup fails" {
     defer test_resolve_poll_ms = null;
     test_resolve_waits_while_running.store(0, .monotonic);
     var failing = FailingLookup{};
-    const releaser = try std.Thread.spawn(.{}, Releaser.run, .{&failing});
+    const releaser = try io_mod.spawn(.{}, Releaser.run, .{&failing});
     defer releaser.join();
 
     const host_name = try std.Io.net.HostName.init("example.com");

@@ -938,7 +938,7 @@ const TestResponseFixture = struct {
     }
 
     fn start(self: *@This()) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try io_mod.spawn(.{}, run, .{self});
     }
 
     fn stop(self: *@This()) void {
@@ -1933,7 +1933,7 @@ test "Google Gemini cancel stops an open stream fast" {
         }
     };
     var canceller: Canceller = .{ .flag = &server.state.cancelled, .event = &server.fixture.stage_reached_event };
-    const cancel_thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    const cancel_thread = try io_mod.spawn(.{}, Canceller.run, .{&canceller});
     var cancel_joined = false;
     defer if (!cancel_joined) cancel_thread.join();
 

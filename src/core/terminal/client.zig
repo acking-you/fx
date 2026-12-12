@@ -389,7 +389,7 @@ pub const Runtime = struct {
             return err;
         };
         if (self.thread == null) {
-            self.thread = std.Thread.spawn(.{}, workerMain, .{self}) catch {
+            self.thread = io_mod.spawn(.{}, workerMain, .{self}) catch {
                 var rollback = self.rollbackAdmissionLocked(correlation_id);
                 rollback.deinit(alloc);
                 return error.WorkerStartFailed;
@@ -791,7 +791,7 @@ fn workerMain(runtime: *Runtime) void {
         if (operation.requiresOrderedMutation(worker.intent.request.value)) {
             worker.ordered_ticket = runtime.ordered.issue();
         }
-        var thread = std.Thread.spawn(.{}, RequestWorker.run, .{worker}) catch {
+        var thread = io_mod.spawn(.{}, RequestWorker.run, .{worker}) catch {
             if (worker.ordered_ticket) |ticket| {
                 runtime.ordered.wait(ticket);
                 runtime.ordered.complete(ticket);

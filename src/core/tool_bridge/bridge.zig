@@ -2025,7 +2025,7 @@ test "a shell call that follows a command returns at once while the command's ca
     try waitFor(&tool.calling);
     // The shell call yields, returns, or takes a steer while the call runs (B7).
     var unfollower: Unfollower = .{ .registration = registration };
-    const returner = try std.Thread.spawn(.{}, Unfollower.run, .{&unfollower});
+    const returner = try io_mod.spawn(.{}, Unfollower.run, .{&unfollower});
     const at_once = waitFor(&unfollower.returned);
     releaseHold(&tool);
     returner.join();
@@ -2267,7 +2267,7 @@ test "a command that ends while its request is in its check returns at once, and
     // such as a terminal's, comes while the request waits in its check.
     unfollow(registration);
     var ender: CommandEnder = .{ .id = id };
-    const thread = try std.Thread.spawn(.{}, CommandEnder.run, .{&ender});
+    const thread = try io_mod.spawn(.{}, CommandEnder.run, .{&ender});
     const returned_at_once = waitOnBridge(&ender, CommandEnder.hasReturned);
     tool.gate.store(false, .release);
     thread.join();
@@ -2296,7 +2296,7 @@ test "a shell call that stops following its ended command waits for the command'
     // cancels the turn: its end cancels the call.
     commandEnded(commandId(registration));
     var unfollower: Unfollower = .{ .registration = registration };
-    const thread = try std.Thread.spawn(.{}, Unfollower.run, .{&unfollower});
+    const thread = try io_mod.spawn(.{}, Unfollower.run, .{&unfollower});
     const waits = waitOnBridge({}, struct {
         fn done(_: void) bool {
             return bridge.follower_waits > 0;
@@ -2328,7 +2328,7 @@ test "a shell call that stops following an ended command returns at once while t
     try waitFor(&tool.authorizing);
     commandEnded(commandId(registration));
     var unfollower: Unfollower = .{ .registration = registration };
-    const thread = try std.Thread.spawn(.{}, Unfollower.run, .{&unfollower});
+    const thread = try io_mod.spawn(.{}, Unfollower.run, .{&unfollower});
     const returned_at_once = waitOnBridge(&unfollower, unfollowerReturned);
     tool.gate.store(false, .release);
     thread.join();
@@ -2383,7 +2383,7 @@ test "an agent that ends while a request of its ended command is in its check re
     // stays, no longer running, with the request inside its check.
     commandEnded(commandId(registration));
     var ender: AgentEnder = .{ .agent_id = tool.agent_id };
-    const thread = try std.Thread.spawn(.{}, AgentEnder.run, .{&ender});
+    const thread = try io_mod.spawn(.{}, AgentEnder.run, .{&ender});
     const seen = waitOnBridge(&ender, AgentEnder.returnedOrWaits);
     const returned_early = ender.returned.load(.acquire);
     tool.gate.store(false, .release);
@@ -2413,7 +2413,7 @@ test "an agent that ends while its command's request waits in its review stops t
     // The shell call returned; the command still runs when its agent ends.
     unfollow(registration);
     var ender: AgentEnder = .{ .agent_id = tool.agent_id };
-    const thread = try std.Thread.spawn(.{}, AgentEnder.run, .{&ender});
+    const thread = try io_mod.spawn(.{}, AgentEnder.run, .{&ender});
     // The gate stays shut, as a review that no answer ends: only the cancel
     // ends the check.
     const returned = ender.awaitReturn();
@@ -2439,7 +2439,7 @@ test "an agent that ends while a shell call follows its command waits for the co
         defer finishCalls(&calls, &threads);
         try waitFor(&tool.authorizing);
         var ender: AgentEnder = .{ .agent_id = tool.agent_id };
-        const ending = try std.Thread.spawn(.{}, AgentEnder.run, .{&ender});
+        const ending = try io_mod.spawn(.{}, AgentEnder.run, .{&ender});
         // Under the mutex, a registration no longer running means `agentEnded`
         // waits: it holds the mutex from that change until its wait.
         try waitOnBridge(registration, struct {
@@ -2448,7 +2448,7 @@ test "an agent that ends while a shell call follows its command waits for the co
             }
         }.done);
         var unfollower: Unfollower = .{ .registration = registration };
-        const leaving = try std.Thread.spawn(.{}, Unfollower.run, .{&unfollower});
+        const leaving = try io_mod.spawn(.{}, Unfollower.run, .{&unfollower});
         // The follower's `unfollow` returns at once: once it no longer
         // follows, the request frees the registration when it ends.
         try waitOnBridge(registration, struct {
@@ -2506,7 +2506,7 @@ fn startCalls(calls: []PendingCall, threads: []std.Thread, registration: *Regist
         .socket_path = registration.environment()[0].value,
         .token = wire.parseToken(registration.environment()[1].value).?,
     };
-    for (calls, threads) |*pending, *thread| thread.* = try std.Thread.spawn(.{}, PendingCall.run, .{pending});
+    for (calls, threads) |*pending, *thread| thread.* = try io_mod.spawn(.{}, PendingCall.run, .{pending});
 }
 
 fn finishCalls(calls: []PendingCall, threads: []std.Thread) void {

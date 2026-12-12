@@ -8165,9 +8165,9 @@ test "profile quota serializes concurrent commitments at fixed limits" {
         // Both threads join once when this block ends, so a failing assertion
         // below cannot join one twice.
         {
-            const first_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&first_attempt});
+            const first_thread = try io_mod.spawn(.{}, ConcurrentAppend.run, .{&first_attempt});
             defer first_thread.join();
-            const second_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&second_attempt});
+            const second_thread = try io_mod.spawn(.{}, ConcurrentAppend.run, .{&second_attempt});
             defer second_thread.join();
         }
         const failures = @as(usize, @intFromBool(first_attempt.result != null)) +
@@ -8202,9 +8202,9 @@ test "profile quota serializes concurrent commitments at fixed limits" {
         // Both threads join once when this block ends, so a failing assertion
         // below cannot join one twice.
         {
-            const first_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&first_attempt});
+            const first_thread = try io_mod.spawn(.{}, ConcurrentResize.run, .{&first_attempt});
             defer first_thread.join();
-            const second_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&second_attempt});
+            const second_thread = try io_mod.spawn(.{}, ConcurrentResize.run, .{&second_attempt});
             defer second_thread.join();
         }
         const failures = @as(usize, @intFromBool(first_attempt.result != null)) +

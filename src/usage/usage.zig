@@ -13,6 +13,7 @@ pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
 const secret = @import("../core/auth/secret.zig");
+const io_mod = @import("../core/shared/io.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
@@ -686,7 +687,7 @@ pub const Dashboard = struct {
                 self.worker = null;
             }
             self.cancel.store(false, .release);
-            self.worker = std.Thread.spawn(.{}, runJob, .{ self, job }) catch {
+            self.worker = io_mod.spawn(.{}, runJob, .{ self, job }) catch {
                 var j = job;
                 j.deinit(self.gpa);
                 return false;

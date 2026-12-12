@@ -711,7 +711,7 @@ pub const Owner = struct {
             // capture still marks the result dirty.
             .fingerprint = currentFingerprint(shell_path, null),
         };
-        self.capture_thread = try std.Thread.spawn(.{}, runPendingCapture, .{pending});
+        self.capture_thread = try io_mod.spawn(.{}, runPendingCapture, .{pending});
         self.state = .capturing;
         self.dirty = false;
         debug_trace.logf("core", "shell snapshot capture started shell={s} epoch={d}", .{ shell_path, self.epoch });
@@ -1202,7 +1202,7 @@ test "snapshot owner captures once for concurrent first commands" {
     };
     var ids: [4]?u64 = @splat(null);
     var threads: [4]std.Thread = undefined;
-    for (&threads, &ids) |*thread, *id| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &owner, id });
+    for (&threads, &ids) |*thread, *id| thread.* = try io_mod.spawn(.{}, Worker.run, .{ &owner, id });
     for (threads) |thread| thread.join();
 
     try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));

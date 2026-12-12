@@ -308,7 +308,7 @@ test "credits lookup wakes a waiter when it finishes, and a wait with none runni
 
     _ = try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0);
     const seen = lookup.wakeCount();
-    const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fake, &lookup.task.?.sleepers, 2 * wait_ms });
+    const releaser = try io_mod.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fake, &lookup.task.?.sleepers, 2 * wait_ms });
     started_ms = io_mod.awakeMilliTimestamp();
     try lookup.awaitFinish(seen, wait_ms);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;

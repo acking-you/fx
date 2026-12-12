@@ -7162,7 +7162,7 @@ test "linked metadata FIFO is rejected before descriptor open" {
     defer candidate_dir.close(io_mod.getIo());
     var mark = MarkOpen{};
     var writer = BlockedWriter{ .path = fifo_path_z };
-    const writer_thread = try std.Thread.spawn(.{}, BlockedWriter.run, .{&writer});
+    const writer_thread = try io_mod.spawn(.{}, BlockedWriter.run, .{&writer});
     defer {
         // The reader stays open until the join. The blocked writer wakes
         // only while a reader exists, so a reader closed at once can be

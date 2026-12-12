@@ -48,7 +48,7 @@ pub const StuckLookups = struct {
     /// Sets `flag`, as Esc or shutdown would, once a lookup hangs. Join the
     /// returned thread.
     pub fn cancelOnceStuck(_: *const StuckLookups, flag: *std.atomic.Value(bool)) !std.Thread {
-        return std.Thread.spawn(.{}, setOnceEntered, .{flag});
+        return io_mod.spawn(.{}, setOnceEntered, .{flag});
     }
 
     fn setOnceEntered(flag: *std.atomic.Value(bool)) void {

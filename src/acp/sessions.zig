@@ -5199,7 +5199,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
     defer ctx.frames.deinit(alloc);
     state.writer = jsonrpc.Writer.initCallback(&ctx, SyncWriter.write);
 
-    const holder = try std.Thread.spawn(.{}, SyncWriter.holdLock, .{&ctx});
+    const holder = try io_mod.spawn(.{}, SyncWriter.holdLock, .{&ctx});
     ctx.locked_ready.waitUncancelable(io_mod.getIo());
     try notifyPendingAcceptedInputs(&state, alloc, sid);
     holder.join();

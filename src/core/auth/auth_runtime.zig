@@ -1038,7 +1038,7 @@ const ApiKeySaveRuntime = struct {
         self.deps = deps;
         self.mutex.unlock(io_mod.getIo());
 
-        self.thread = std.Thread.spawn(.{}, workerMain, .{ self, alloc }) catch {
+        self.thread = io_mod.spawn(.{}, workerMain, .{ self, alloc }) catch {
             self.mutex.lockUncancelable(io_mod.getIo());
             self.running = false;
             var abandoned = self.key;
@@ -1220,7 +1220,7 @@ const PromptCredentialRefreshTask = struct {
             .source = source,
             .expected_account_id = owned_account_id,
         };
-        task.thread = try std.Thread.spawn(.{}, workerMain, .{task});
+        task.thread = try io_mod.spawn(.{}, workerMain, .{task});
         return task;
     }
 
@@ -1651,7 +1651,7 @@ const StartupCredentialTask = struct {
         const task = try alloc.create(StartupCredentialTask);
         errdefer alloc.destroy(task);
         task.* = .{ .secret_store = secret_store, .request = request };
-        task.thread = try std.Thread.spawn(.{}, workerMain, .{task});
+        task.thread = try io_mod.spawn(.{}, workerMain, .{task});
         return task;
     }
 
@@ -1764,7 +1764,7 @@ pub const ProviderPreparation = struct {
         if (input.primary_model) |value| self.input.primary_model = try alloc.dupe(u8, value);
         if (input.preferred_model) |value| self.input.preferred_model = try alloc.dupe(u8, value);
         if (input.candidate) |candidate| self.input.candidate = try candidate.clone(alloc);
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try io_mod.spawn(.{}, run, .{self});
         return self;
     }
 
@@ -2180,7 +2180,7 @@ const InventoryRefreshTask = struct {
             .action = action,
             .deps = deps,
         };
-        task.thread = std.Thread.spawn(.{}, workerMain, .{task}) catch |err| {
+        task.thread = io_mod.spawn(.{}, workerMain, .{task}) catch |err| {
             alloc.destroy(task);
             return err;
         };

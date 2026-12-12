@@ -892,7 +892,7 @@ fn expectChangeEndsWait(registry: *Registry, change: PendingChange, worker: *Tes
     var seen_wait: cond_wait.TestWaker = .{ .condition = &registry.pending_changed, .mutex = &registry.mutex };
     seen_wait.watch();
     defer seen_wait.unwatch();
-    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    const thread = try io_mod.spawn(.{}, Waiter.run, .{&waiter});
     var joined = false;
     // A check that fails leaves the wait to its own limit.
     defer if (!joined) thread.join();

@@ -6514,7 +6514,7 @@ fn caseBeforeSlotReserved(mode: StartMode) !void {
     defer StartGate.disarm();
     var start = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.callShell, .{&start});
+    const start_thread = try io_mod.spawn(.{}, StartCall.callShell, .{&start});
     defer start_thread.join();
     defer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.held);
@@ -6557,7 +6557,7 @@ fn caseNamesForgottenTerminal(mode: StartMode) !void {
     defer StartGate.disarm();
     var second = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
     defer second.deinit();
-    const second_thread = try std.Thread.spawn(.{}, StartCall.callShell, .{&second});
+    const second_thread = try io_mod.spawn(.{}, StartCall.callShell, .{&second});
     defer second_thread.join();
     defer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.held);
@@ -6599,7 +6599,7 @@ fn caseWideWindow(mode: StartMode) !void {
         .steered = mode.steered,
     };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.callShell, .{&start});
+    const start_thread = try io_mod.spawn(.{}, StartCall.callShell, .{&start});
     defer start_thread.join();
     defer StartGate.releaseAll();
     // A test that failed lets the command go on, so the start returns.
@@ -6777,7 +6777,7 @@ fn caseFailsAfterStart(failure: EarlyFailure) !void {
         .steered = true,
     };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.callShell, .{&start});
+    const start_thread = try io_mod.spawn(.{}, StartCall.callShell, .{&start});
     defer start_thread.join();
     defer StartGate.releaseAll();
 

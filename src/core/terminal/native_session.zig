@@ -493,12 +493,12 @@ pub fn runLauncher(alloc: Allocator) !void {
         .child_pid = child_pid,
         .watchdog = &watchdog,
     };
-    var control_thread = try std.Thread.spawn(
+    var control_thread = try io_mod.spawn(
         .{},
         LauncherControl.run,
         .{&control},
     );
-    var watchdog_thread = std.Thread.spawn(
+    var watchdog_thread = io_mod.spawn(
         .{},
         LauncherWatchdog.run,
         .{&watchdog},
@@ -1783,7 +1783,7 @@ const Session = struct {
     fn startTimeoutWatcher(self: *Session) !void {
         if (self.timeout_thread != null or self.timeout_at_ms == null or
             self.timeout_done.isSet()) return;
-        self.timeout_thread = try std.Thread.spawn(.{}, timeoutMain, .{self});
+        self.timeout_thread = try io_mod.spawn(.{}, timeoutMain, .{self});
     }
 
     fn stopTimeoutWatcher(self: *Session) void {
@@ -1967,12 +1967,12 @@ const Session = struct {
         self.control_file = control;
         control_open = false;
         self.output_active.store(true, .release);
-        self.output_thread = std.Thread.spawn(.{}, outputMain, .{self}) catch |err| {
+        self.output_thread = io_mod.spawn(.{}, outputMain, .{self}) catch |err| {
             self.output_active.store(false, .release);
             return err;
         };
         self.backend_started = true;
-        self.control_thread = std.Thread.spawn(.{}, controlMain, .{self}) catch |err| {
+        self.control_thread = io_mod.spawn(.{}, controlMain, .{self}) catch |err| {
             self.backend_started = false;
             closeFd(self.master_fd.?);
             self.master_fd = null;
@@ -5867,7 +5867,7 @@ const SecondCloser = struct {
         _ = root;
         if (started.swap(true, .acq_rel)) return;
         const target = session orelse return;
-        thread = std.Thread.spawn(.{}, run, .{target}) catch return;
+        thread = io_mod.spawn(.{}, run, .{target}) catch return;
         // The lock reads as contended once a second caller waits on it. Only
         // a closer that does not wait leaves the limit to run out.
         const deadline = io_mod.milliTimestamp() + 5_000;
@@ -6472,7 +6472,7 @@ test "a release wait that ends with the shell is not a failed start when the mar
         .report_fd = report[1],
         .phase = .shell_ready,
     };
-    const thread = try std.Thread.spawn(.{}, LauncherControl.run, .{&control});
+    const thread = try io_mod.spawn(.{}, LauncherControl.run, .{&control});
     var joined = false;
     defer if (!joined) {
         control.done.store(true, .release);

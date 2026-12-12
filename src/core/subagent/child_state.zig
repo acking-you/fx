@@ -3817,7 +3817,7 @@ test "a wait for a registry change wakes on each save and each close" {
     // A save while the other thread waits wakes it.
     var saved: RegistryWaiter = .{ .store = store, .child_id = reviewer, .listed = true };
     {
-        const waiter = try std.Thread.spawn(.{}, RegistryWaiter.run, .{&saved});
+        const waiter = try io_mod.spawn(.{}, RegistryWaiter.run, .{&saved});
         defer waiter.join();
         try saved.holds.waitTimeout(io, RegistryWaiter.limit);
         var lock = store.acquireLock();
@@ -3839,7 +3839,7 @@ test "a wait for a registry change wakes on each save and each close" {
     // So does a close.
     var closed: RegistryWaiter = .{ .store = store, .child_id = reviewer, .listed = false };
     {
-        const waiter = try std.Thread.spawn(.{}, RegistryWaiter.run, .{&closed});
+        const waiter = try io_mod.spawn(.{}, RegistryWaiter.run, .{&closed});
         defer waiter.join();
         try closed.holds.waitTimeout(io, RegistryWaiter.limit);
         var lock = store.acquireLock();

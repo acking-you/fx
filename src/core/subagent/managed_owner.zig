@@ -573,7 +573,7 @@ pub const Owner = struct {
                 try self.slots.append(self.alloc, slot);
                 errdefer _ = self.slots.pop();
                 if (start_test_controls.spawnFails()) return error.ThreadSpawnFailed;
-                slot.thread = std.Thread.spawn(.{}, slotMain, .{slot}) catch
+                slot.thread = io_mod.spawn(.{}, slotMain, .{slot}) catch
                     return error.ThreadSpawnFailed;
                 return .started;
             };
@@ -1321,7 +1321,7 @@ test "closing the owner frees no slot that another slot's thread can still reach
         const slot = try alloc.create(Slot);
         slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, name) };
         try owner.slots.append(alloc, slot);
-        slot.thread = try std.Thread.spawn(.{}, TeardownTest.slotMain, .{ &fixture, slot, index == 1 });
+        slot.thread = try io_mod.spawn(.{}, TeardownTest.slotMain, .{ &fixture, slot, index == 1 });
     }
 
     // The owner cancels both works, joins and frees the first slot, and the
@@ -1654,7 +1654,7 @@ test "a turn that begins on a starting work's worker wakes a message waiting for
             _ = on.beginDirectProcessing(1);
         }
     };
-    const thread = try std.Thread.spawn(.{}, Begin.run, .{&worker});
+    const thread = try io_mod.spawn(.{}, Begin.run, .{&worker});
     defer thread.join();
     const asked_ms = io_mod.milliTimestamp();
     owner.awaitStartChange(seen, .{ .duration = .{ .raw = .fromMilliseconds(limit_ms), .clock = .awake } });
@@ -2802,7 +2802,7 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
     try owner.slots.append(alloc, slot);
     var fixture = CancellationJoinTest{ .owner = &owner, .slot = slot, .end = end };
     owner.services = .{ .context = &fixture, .capture_fn = CancellationJoinTest.capture, .run_fn = CancellationJoinTest.run };
-    slot.thread = try std.Thread.spawn(.{}, CancellationJoinTest.childMain, .{&fixture});
+    slot.thread = try io_mod.spawn(.{}, CancellationJoinTest.childMain, .{&fixture});
     // Release every gate and stop the real worker even when an assertion fails.
     errdefer {
         fixture.start.set(io_mod.getIo());
@@ -2819,7 +2819,7 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
     }
     var rescued = false;
     {
-        const joiner = try std.Thread.spawn(.{}, CancellationJoinTest.joinMain, .{&fixture});
+        const joiner = try io_mod.spawn(.{}, CancellationJoinTest.joinMain, .{&fixture});
         var route_pinned = false;
         const route = workerRoute(slot);
         defer joiner.join();
@@ -2918,7 +2918,7 @@ test "subagent failure to publish completion returns state unavailable instead o
         }
     };
     var waiter = Waiter{ .owner = &owner };
-    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    const thread = try io_mod.spawn(.{}, Waiter.run, .{&waiter});
     var joined = false;
     defer if (!joined) {
         slot.done.set(io_mod.getIo());
@@ -3302,7 +3302,7 @@ test "an approval resolution does not wait for the owner's lock a stop holds" {
     // owner -> worker). It fails the deadline here instead of hanging.
     var done: std.Io.Event = .unset;
     owner.mutex.lockUncancelable(io_mod.getIo());
-    const thread = try std.Thread.spawn(.{}, Runner.run, .{ &approvals, &done });
+    const thread = try io_mod.spawn(.{}, Runner.run, .{ &approvals, &done });
     const resolved = if (done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } })) |_| true else |_| false;
     owner.mutex.unlock(io_mod.getIo());
     thread.join();
@@ -3392,10 +3392,10 @@ test "invalidateChild cancels the child's worker without the registry held" {
     var invalidated: std.Io.Event = .unset;
     var noted: std.Io.Event = .unset;
     owner.mutex.lockUncancelable(io_mod.getIo());
-    const invalidator = try std.Thread.spawn(.{}, Invalidate.run, .{ &approvals, &invalidated });
+    const invalidator = try io_mod.spawn(.{}, Invalidate.run, .{ &approvals, &invalidated });
     // Deterministic: the cancel is inside the invalidation, blocked on the lock.
     try entered.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-    const noter = try std.Thread.spawn(.{}, Note.run, .{ &approvals, &noted });
+    const noter = try io_mod.spawn(.{}, Note.run, .{ &approvals, &noted });
     const note_finished = if (noted.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } })) |_| true else |_| false;
     owner.mutex.unlock(io_mod.getIo());
     invalidator.join();
@@ -3478,8 +3478,8 @@ test "a resolution completes while the route closes and reopens" {
     // resolution that read an open route and found it closed after incrementing
     // would stall here.
     owner.mutex.lockUncancelable(io_mod.getIo());
-    const toggler = try std.Thread.spawn(.{}, Toggle.run, .{ slot, &stop });
-    const resolver = try std.Thread.spawn(.{}, Rounds.run, .{ &approvals, route, &done });
+    const toggler = try io_mod.spawn(.{}, Toggle.run, .{ slot, &stop });
+    const resolver = try io_mod.spawn(.{}, Rounds.run, .{ &approvals, route, &done });
     const finished = if (done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } })) |_| true else |_| false;
     stop.store(true, .seq_cst);
     owner.mutex.unlock(io_mod.getIo());

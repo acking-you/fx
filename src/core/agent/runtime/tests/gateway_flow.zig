@@ -13743,7 +13743,7 @@ test "a closed window holds the turn before its next request, which never reache
     var close_in_tool = CloseInTool{ .hooks = &hooks };
     hooks.tool_execution_override = .{ .context = &close_in_tool, .execute_fn = CloseInTool.execute };
     var prompt = ClosingPrompt{ .gateway = &gateway, .hooks = &hooks };
-    const thread = try std.Thread.spawn(.{}, ClosingPrompt.run, .{&prompt});
+    const thread = try io_mod.spawn(.{}, ClosingPrompt.run, .{&prompt});
     prompt.waitHeldOrDone();
     const requests = gateway.request_bodies.items.len;
     const records = hooks.recovery_record_writes + hooks.session_log_record_saves;
@@ -13792,7 +13792,7 @@ test "a closed window holds the turn before a tool its reply asks for" {
     var count_tools = CountTools{};
     hooks.tool_execution_override = .{ .context = &count_tools, .execute_fn = CountTools.execute };
     var prompt = ClosingPrompt{ .gateway = &gateway, .hooks = &hooks };
-    const thread = try std.Thread.spawn(.{}, ClosingPrompt.run, .{&prompt});
+    const thread = try io_mod.spawn(.{}, ClosingPrompt.run, .{&prompt});
     prompt.waitHeldOrDone();
     const started = count_tools.started.load(.seq_cst);
     const requests = gateway.request_bodies.items.len;
@@ -13834,7 +13834,7 @@ test "a closed window holds the request a refreshed sign-in sends again, which n
     // with it.
     hooks.credential_refresh_tokens = &.{ "read-before-401", "stored-by-other-fx", "must-not-use" };
     var prompt = ClosingPrompt{ .gateway = &gateway, .hooks = &hooks, .fx_login = true };
-    const thread = try std.Thread.spawn(.{}, ClosingPrompt.run, .{&prompt});
+    const thread = try io_mod.spawn(.{}, ClosingPrompt.run, .{&prompt});
     prompt.waitHeldOrDone();
     const requests = gateway.request_bodies.items.len;
     RequestRecovery.resetClosingForTest();

@@ -1442,7 +1442,7 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
         lifecycle.user_hooks = &runtime;
         lifecycle.scope.session_id = "session-1";
         var canceller: CancelWhenHookStarts = .{ .dir = user_fixture.tmp.dir, .started = "workspace/started", .cancel = &fixture.cancel_flag };
-        const thread = try std.Thread.spawn(.{}, CancelWhenHookStarts.run, .{&canceller});
+        const thread = try io_mod.spawn(.{}, CancelWhenHookStarts.run, .{&canceller});
 
         const result = runOverflowTurnWith(&gateway, &deps, lifecycle, &fixture);
         thread.join();
@@ -3919,7 +3919,7 @@ test "a closed window runs no PreModelRequest hook for the request a refreshed s
     var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
     var prompt = ClosingHookedPrompt{ .gateway = &gateway, .deps = &deps, .lifecycle = lifecycle };
-    const thread = try std.Thread.spawn(.{}, ClosingHookedPrompt.run, .{&prompt});
+    const thread = try io_mod.spawn(.{}, ClosingHookedPrompt.run, .{&prompt});
     prompt.waitHeldOrDone();
     const requests = gateway.request_bodies.items.len;
     const ran = try readHookOutput(alloc, &user_fixture, "workspace/pre_model.txt");

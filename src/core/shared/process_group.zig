@@ -1179,7 +1179,7 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
     const result = result: {
         // Joins the stopper on each exit, before the stop is reset above, so
         // it never calls stopAll after this test ends.
-        const thread = try std.Thread.spawn(.{}, Stopper.run, .{&abort});
+        const thread = try io_mod.spawn(.{}, Stopper.run, .{&abort});
         defer thread.join();
         errdefer abort.store(true, .seq_cst);
         break :result try run(std.testing.allocator, std.testing.io, .{
@@ -1318,7 +1318,7 @@ test "a close's pass counts a start that took its slot, which then cannot outliv
         }
     };
     var started: ?Spawned = null;
-    const thread = try std.Thread.spawn(.{}, Start.run, .{ io, &started });
+    const thread = try io_mod.spawn(.{}, Start.run, .{ io, &started });
     // A failed yield only makes this look again sooner.
     while (!slot_taken.load(.seq_cst)) std.Thread.yield() catch {};
     // The start holds between its slot and its spawn: the pass waits for it
@@ -1374,10 +1374,10 @@ test "a stop closes the door first: a run that entered before it starts no child
         }
     };
     var outcome: anyerror = error.RunNotEnded;
-    const runner = try std.Thread.spawn(.{}, Run.go, .{&outcome});
+    const runner = try io_mod.spawn(.{}, Run.go, .{&outcome});
     // A failed yield only makes this look again sooner.
     while (!enter_reached.load(.seq_cst)) std.Thread.yield() catch {};
-    const releaser = try std.Thread.spawn(.{}, Run.goOnceStopped, .{});
+    const releaser = try io_mod.spawn(.{}, Run.goOnceStopped, .{});
     // A window's hang-up while no turn runs, between the run's entry and its
     // start: the run's start finds the door closed, and the stop returns
     // only after the run left, so fx gives SIGHUP back with no run in flight
@@ -1499,7 +1499,7 @@ test "no child starts once a close saved" {
     };
     var done: std.atomic.Value(bool) = .init(false);
     const argv = [_][]const u8{ "/bin/sh", "-c", script };
-    const thread = try std.Thread.spawn(.{}, Start.run, .{ io, &argv, &done });
+    const thread = try io_mod.spawn(.{}, Start.run, .{ io, &argv, &done });
     // A failed yield only makes this wait look again sooner.
     while (close_latch.heldForTest() == 0) std.Thread.yield() catch {};
     const ran_while_closing = blk: {

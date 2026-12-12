@@ -882,7 +882,7 @@ const ListServer = struct {
     }
 
     fn start(self: *ListServer) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try io_mod.spawn(.{}, run, .{self});
     }
 
     /// Joins the server thread, so `served` is final; safe to call again.

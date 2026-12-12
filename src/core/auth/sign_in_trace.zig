@@ -257,14 +257,14 @@ test "sign-in events from several threads at once are all counted, in order" {
     {
         // Joins every thread on each exit, a failed spawn included, before the
         // stack values they point at go away.
-        const reader = try std.Thread.spawn(.{}, Worker.read, .{ &done, &ordered });
+        const reader = try io_mod.spawn(.{}, Worker.read, .{ &done, &ordered });
         defer reader.join();
         defer done.store(true, .release);
         var threads: [writers]std.Thread = undefined;
         var spawned: usize = 0;
         defer for (threads[0..spawned]) |thread| thread.join();
         while (spawned < writers) : (spawned += 1) {
-            threads[spawned] = try std.Thread.spawn(.{}, Worker.write, .{spawned});
+            threads[spawned] = try io_mod.spawn(.{}, Worker.write, .{spawned});
         }
     }
 

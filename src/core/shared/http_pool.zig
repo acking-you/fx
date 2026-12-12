@@ -150,7 +150,7 @@ pub const HttpPool = struct {
     pub fn warmAsync(self: *HttpPool, url: []const u8) void {
         if (comptime builtin.is_test) return;
         if (self.warm_started.swap(true, .acq_rel)) return;
-        const thread = std.Thread.spawn(.{}, warmThreadMain, .{ self, url }) catch {
+        const thread = io_mod.spawn(.{}, warmThreadMain, .{ self, url }) catch {
             self.warm_started.store(false, .release);
             return;
         };

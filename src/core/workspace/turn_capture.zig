@@ -1268,7 +1268,7 @@ test "the end capture of a turn that ran no tool waits for its start capture" {
     captures.begin(context, true);
     captures.start(context, &lock);
     GateRecorder.waitStarted();
-    const ender = try std.Thread.spawn(.{}, endIn, .{ &captures, context, &lock });
+    const ender = try io_mod.spawn(.{}, endIn, .{ &captures, context, &lock });
     GateRecorder.calling.waitUncancelable(std.testing.io);
     GateRecorder.release();
     ender.join();
@@ -1467,9 +1467,9 @@ test "parallel reaches of different repositories capture at once" {
     // Both threads join once when this block ends, so a failing assertion below
     // cannot join one twice.
     {
-        const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
+        const first = try io_mod.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
         defer first.join();
-        const second = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, b, &lock });
+        const second = try io_mod.spawn(.{}, reachIn, .{ &captures, context, b, &lock });
         defer second.join();
     }
     // Serialized captures would each wait 2 s alone and never overlap.
@@ -1495,7 +1495,7 @@ test "a parallel reach of the same repository waits for its one start capture" {
     // below cannot leave it running.
     var saved_when_returned = false;
     {
-        const first = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
+        const first = try io_mod.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
         defer first.join();
         while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
         captures.reach(context, a, "write_file", &lock);
@@ -1521,7 +1521,7 @@ test "a reach racing the turn's commit leaves no repository behind" {
     defer std.testing.allocator.free(a);
     captures.begin(context, true);
     const turn = captures.current;
-    const racer = try std.Thread.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
+    const racer = try io_mod.spawn(.{}, reachIn, .{ &captures, context, a, &lock });
     while (FakeRecorder.starts.load(.seq_cst) == 0) io_mod.sleep(std.time.ns_per_ms);
     captures.committed(turn);
     racer.join();
@@ -2146,7 +2146,7 @@ test "a cancel ends a capture in flight, recorded as unavailable with reason can
     defer arena_state.deinit();
     SlowCapture.saw_cancel.store(false, .seq_cst);
     var cancel: std.atomic.Value(bool) = .init(false);
-    const thread = try std.Thread.spawn(.{}, SlowCapture.cancelSoon, .{&cancel});
+    const thread = try io_mod.spawn(.{}, SlowCapture.cancelSoon, .{&cancel});
     defer thread.join();
     const began = io_mod.milliTimestamp();
     const outcome = try runCapture(arena_state.allocator(), &cancel, .{
@@ -2211,7 +2211,7 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
         defer worker.finishProcessing();
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
-        const thread = try std.Thread.spawn(.{}, if (user_cancels) Turn.cancel else Turn.followUp, .{&worker});
+        const thread = try io_mod.spawn(.{}, if (user_cancels) Turn.cancel else Turn.followUp, .{&worker});
         const outcome = runCapture(arena_state.allocator(), &worker.turn_cancel_requested, .{
             .profile_root = "/p",
             .path = "/w",

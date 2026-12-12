@@ -572,7 +572,7 @@ test "stop returns only once the watch's task has ended, also when the task is i
         }
     };
     var returned = std.atomic.Value(bool).init(false);
-    const stopper = try std.Thread.spawn(.{}, Stopper.run, .{ &watch, &returned });
+    const stopper = try io_mod.spawn(.{}, Stopper.run, .{ &watch, &returned });
     // A stop that does not await the task returns within this window, while
     // the read is still held. A stop that awaits it returns only after the
     // release below, so the window adds no wait to what the test proves.
@@ -767,7 +767,7 @@ test "a cancel behind more than 64 KiB of other lines still ends the wait, and t
     // The pipe holds less than this, so the send goes on only as the watch
     // reads; another thread sends, so a watch that stops early fails the
     // checks below rather than hanging the test.
-    const sender = try std.Thread.spawn(.{}, sendThenEnd, .{ &input, lines, cancel ++ "\n" });
+    const sender = try io_mod.spawn(.{}, sendThenEnd, .{ &input, lines, cancel ++ "\n" });
     // The task ends on its own once it reads the cancel.
     awaitOwnEnd(&watch);
     const cancelled = watch.cancelled.load(.seq_cst);
@@ -810,7 +810,7 @@ test "past the read ahead's limit the watch stops reading, and the reader takes 
     watch.start();
     // The watch stops at the limit, so the rest waits in the pipe until the
     // reader takes it: another thread sends.
-    const sender = try std.Thread.spawn(.{}, sendThenEnd, .{ &input, lines, cancel ++ "\n" });
+    const sender = try io_mod.spawn(.{}, sendThenEnd, .{ &input, lines, cancel ++ "\n" });
     // The task ends on its own at the limit, without the cancel.
     awaitOwnEnd(&watch);
     const cancelled = watch.cancelled.load(.seq_cst);

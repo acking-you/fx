@@ -3237,7 +3237,7 @@ fn startPromptWithInputId(
         jsonrpc.freeMessage(active.alloc, &active.msg);
         active.alloc.destroy(active);
     } else {
-        active.thread = try std.Thread.spawn(.{}, promptWorkerMain, .{active});
+        active.thread = try io_mod.spawn(.{}, promptWorkerMain, .{active});
         unused_v2_input_id = null;
         state.active_prompt = active;
     }
@@ -4057,7 +4057,7 @@ test "ACP prompt's Token Pass wait ends as soon as session/cancel arrives, not w
     // The client cancels 3 ms into the prompt's wait.
     var reader: ReaderDuringWait = .{ .state = state, .input = .session_cancel };
     FakeAwakeClock.releaseAt(3, &reader.due);
-    const thread = try std.Thread.spawn(.{}, ReaderDuringWait.run, .{&reader});
+    const thread = try io_mod.spawn(.{}, ReaderDuringWait.run, .{&reader});
     awaitTokenPassForPrompt(state, &session.cancel_flag);
     thread.join();
 
@@ -4077,7 +4077,7 @@ test "ACP prompt's Token Pass wait ends as soon as the client's input ends, not 
     // The client closes its input 3 ms into the prompt's wait.
     var reader: ReaderDuringWait = .{ .state = state, .input = .end_of_input };
     FakeAwakeClock.releaseAt(3, &reader.due);
-    const thread = try std.Thread.spawn(.{}, ReaderDuringWait.run, .{&reader});
+    const thread = try io_mod.spawn(.{}, ReaderDuringWait.run, .{&reader});
     awaitTokenPassForPrompt(state, &session.cancel_flag);
     thread.join();
 
@@ -4120,7 +4120,7 @@ test "ACP's reader and a prompt's thread take the Token Pass answer at the same 
         }
     };
     var prompt_done = std.atomic.Value(bool).init(false);
-    const prompt = try std.Thread.spawn(.{}, Prompt.wait, .{ state, &prompt_done });
+    const prompt = try io_mod.spawn(.{}, Prompt.wait, .{ state, &prompt_done });
     fixture.credits.release();
     while (!prompt_done.load(.acquire) or !fixture.check().hasPass()) {
         takeTokenPassAnswer(state);
@@ -4174,7 +4174,7 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
     const state = &fixture.state;
     startTokenPassCheck(state, state.alloc, .compiled_default);
 
-    const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fixture.credits, fixture.lookupSleepers(), 2 * token_pass_check.first_prompt_wait_ms });
+    const releaser = try io_mod.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fixture.credits, fixture.lookupSleepers(), 2 * token_pass_check.first_prompt_wait_ms });
     const started_ms = io_mod.awakeMilliTimestamp();
     try awaitTokenPassForNewSession(state);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
@@ -8483,7 +8483,7 @@ test "ACP model commits honor the active session write boundary" {
         .active = &active,
     };
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
-    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    const thread = try io_mod.spawn(.{}, Worker.run, .{&worker});
     while (!worker.started.load(.seq_cst)) std.Thread.yield() catch {};
     for (0..100) |_| std.Thread.yield() catch {};
     const blocked_at_boundary = !worker.done.load(.seq_cst);
