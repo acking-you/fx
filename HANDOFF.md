@@ -111,6 +111,11 @@
   but not published as provider-tool start/complete events (upstream StreamCallbacks has none);
   napi/wasm hosts give Codex/Grok no web_search route (hidden there); Darwin contract hash not
   recomputed; byok's `docs/web-search.md` not ported (it describes byok's gateway handling).
+- infx after 2e-2 (`/tmp/libfx-s2b`, ReleaseFast, same cargo command): auth 4/4, tools 3/3, native 2/2,
+  cancellation 1/1 pass; acp 3/5 — only `sdk_and_two_acp_peers_share_session_and_disconnect_independently`
+  and `private_host_tool_method_disconnects_only_the_requesting_peer` fail, on `fx/turn/status`
+  "Method not found" (stage 3). Build matrix green (default, libfx ReleaseFast, wasm core ReleaseSmall,
+  napi core, aarch64-macos). Next: stage 3.
 - infx after 2e-1 (`/tmp/libfx-s2` from this tree, `cargo test --offline --no-fail-fast --workspace
   --no-default-features --exclude 'infx-native-*'`): tools 3/3, native 2/2, cancellation 1/1 pass;
   acp 3/5 (`sdk_and_two_acp_peers_share_session_and_disconnect_independently` and
