@@ -85,9 +85,6 @@ function env(fixture: Fixture, gateway: { baseUrl: string; chatUrl: string }) {
   };
 }
 
-
-
-
 const crcTable = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n += 1) {
@@ -1301,7 +1298,6 @@ test("fx ask keeps the conversation language when a resumed turn has no language
   }
 }, TIMEOUT * 2);
 
-
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 for (const userHeavy of [false, true]) {
@@ -2462,8 +2458,6 @@ async function quitApp(app: { session: TmuxSession; stderrPath: string }) {
   expect(readFileSync(app.stderrPath, "utf8")).toBe("");
 }
 
-
-
 async function scrollbackContains(session: TmuxSession, marker: string) {
   const deadline = Date.now() + TIMEOUT;
   let latest = "";
@@ -3354,7 +3348,6 @@ test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 6);
-
 
 const forkTest = "/fork starts a session before a chosen prompt and leaves the source as it was";
 test.skipIf(!tmuxAvailable())(forkTest, async () => {
@@ -5143,7 +5136,6 @@ test.skipIf(!tmuxAvailable())("ACP load after a compaction shows every earlier t
   }
 }, TIMEOUT * 4);
 
-
 /// In `fx ask` and ACP a child's requests never offer the subagent tool, so
 /// they tell apart.
 const isChildRequest = (body: string) => !body.includes('"name":"subagent"');
@@ -5827,7 +5819,6 @@ test("a crash while a named subagent works records it interrupted, and its next 
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 3);
-
 
 /// A subagent's own session holds a start and an end capture of each of its
 /// turns, beside its parent's.
@@ -7403,7 +7394,6 @@ test("a v1 session.json whose text is a list of its UTF-8 bytes is not converted
   }
 }, TIMEOUT * 6);
 
-
 test("fx sessions --live and fx session --tail refuse bad flags with exit 2", async () => {
   const fixture = createFixture("fx-v2-live-flags-");
   const gateway = startFakeGateway([fakeGatewayFinalText("FLAGS_ANSWER")]);
@@ -7756,7 +7746,6 @@ test("an older session moves off its side folder on its next open, and the model
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 3);
-
 
 /// Adds a `set` line to the end of session `id`'s log, sealed as fx seals
 /// its own, for a value another writer saved.
@@ -8289,7 +8278,6 @@ test("a parent killed while a named child runs a tool records that work interrup
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
-
 
 // The user keeps talking to the parent while its child works, and the
 // child's report arrives on its own when the work ends.

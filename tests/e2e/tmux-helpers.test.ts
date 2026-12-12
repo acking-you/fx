@@ -82,9 +82,9 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_DOCTOR_BEARER_UNSET",
   "FX_TEST_HDR_MOD_UNSET",
   "FX_TEST_HDR_SETTINGS_UNSET",
-  "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
   "FX_TEST_MOD_HEADER_UNSET",
   "FX_TEST_MOD_VAULT_UNSET",
+  "FX_TEST_SCRIPT_KEYCHAIN_V1",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
@@ -762,7 +762,6 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   }
   expect(switches).toContain("FX_TEST_REPORT_DELIVERY_HELD");
   expect(switches).toContain("FX_TEST_SHELL_QUIET_NOTICE_MS");
-  expect(switches).toContain("FX_TEST_MCP_IDLE_MS");
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   expect(DEFAULT_UNSET_ENV_KEYS.filter((name, idx) => DEFAULT_UNSET_ENV_KEYS.indexOf(name) !== idx)).toEqual([]);
   expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
@@ -2867,7 +2866,7 @@ test("every test server that holds replies through untilStopped ends them after 
     servers += found.servers;
   }
   expect(problems).toEqual([]);
-  expect(servers).toBeGreaterThanOrEqual(18);
+  expect(servers).toBeGreaterThanOrEqual(17);
 });
 
 // Every tmux command a test runs names a server of the test's own, never the

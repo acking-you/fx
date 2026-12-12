@@ -1779,7 +1779,7 @@ test.skipIf(!tmuxAvailable())("on a custom connection, an effort the model does 
 }, TIMEOUT);
 
 // Other menus hold the composer as their query too: Help, Settings, the
-// session list, the MCP list, the command skills menu, and the model picker.
+// session list, the command skills menu, and the model picker.
 // Under each, the composer text is only that query.
 
 /// Waits for the catalog that Enter opens after "/help". The command menu
@@ -2150,16 +2150,13 @@ const COMPOSER_MENUS: { menu: string; open: string; shown: (pane: string) => boo
   { menu: "model", open: "/model", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null },
   { menu: "skills", open: "/skills", shown: (pane) => catalogMenuItemCount(pane.split("\n"), "skills") !== null },
   { menu: "sessions", open: "/resume", shown: (pane) => pane.includes("Sessions") },
-  { menu: "mcp", open: "/mcp", shown: (pane) => catalogMenuShown(pane, "MCP servers") },
 ];
 
-/// A demo skill for `/skills`, and a project MCP server for `/mcp` that
-/// waits for approval, so it never starts.
+/// A demo skill for `/skills`.
 function prepareComposerMenus(workspace: string): void {
   const dir = join(workspace, ".agents", "skills", "demo");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "SKILL.md"), "---\nname: demo\ndescription: A skill for the menu test\n---\n\nbody\n");
-  writeFileSync(join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj: { command: "node", args: ["proj.js"] } } }));
 }
 
 test.skipIf(!tmuxAvailable())("Ctrl+C closes each menu that borrows the composer and clears its query, and a later Ctrl+C still arms the exit", async () => {
@@ -2270,60 +2267,6 @@ test.skipIf(!tmuxAvailable())("Right on /provider codex opens no picker under /e
     expect(readFileSync(current.stderrPath, "utf8")).toBe("");
     await quit(current);
   }
-}, TIMEOUT);
-
-test.skipIf(!tmuxAvailable())("/mcp filter stays literal on inline slash text, Tab, and @file queries", async () => {
-  const current = await launch({
-    prepare: (workspace) => {
-      prepareComposerMenus(workspace);
-      writeFileSync(join(workspace, "mcp-filter-note.txt"), "hello\n");
-    },
-  });
-  const { session } = current;
-  const composerLine = (pane: string) => pane.split("\n").find((line) => line.startsWith("┃")) ?? "";
-  await session.sendText("/mcp");
-  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers"), 10_000);
-  await session.sendLiteral("explain /he");
-  const typed = await session.waitForPane(
-    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ explain \/he$/m.test(pane),
-    5_000,
-  );
-  expect(composerLine(typed)).toBe("┃ explain /he");
-
-  await session.sendKeys("Tab");
-  await session.sendLiteral("!");
-  const afterExplainTab = await session.waitForPane(
-    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ explain \/he!$/m.test(pane),
-    5_000,
-  );
-  expect(composerLine(afterExplainTab)).toBe("┃ explain /he!");
-
-  await session.sendKeys("C-u");
-  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ *$/m.test(pane), 5_000);
-  await session.sendLiteral("/he");
-  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ \/he$/m.test(pane), 5_000);
-  await session.sendKeys("Tab");
-  await session.sendLiteral("!");
-  const afterSlashTab = await session.waitForPane(
-    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ \/he!$/m.test(pane),
-    5_000,
-  );
-  expect(composerLine(afterSlashTab)).toBe("┃ /he!");
-
-  await session.sendKeys("C-u");
-  await session.waitForPane((pane) => catalogMenuShown(pane, "MCP servers") && /^┃ *$/m.test(pane), 5_000);
-  await session.sendLiteral("@mcp-filter");
-  const afterAt = await session.waitForPane(
-    (pane) => catalogMenuShown(pane, "MCP servers") && /^┃ @mcp-filter$/m.test(pane),
-    5_000,
-  );
-  expect(afterAt).not.toContain("mcp-filter-note.txt");
-  await session.sendKeys("Escape");
-  await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && /^┃ *$/m.test(pane), 5_000);
-  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
-  await quit(current);
-  const trace = readFileSync(current.trace, "utf8");
-  expect(trace).toContain("tab ignored reason=mcp_menu_active");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("/help and /settings ignore Shift+Enter and Alt+Enter instead of adding newlines to the filter", async () => {

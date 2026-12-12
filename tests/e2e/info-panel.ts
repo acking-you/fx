@@ -50,7 +50,7 @@ export const PERMISSIONS_PANEL_LABELS = [
 ] as const;
 
 /// A row the `/permissions` panel adds after the configured rules for each
-/// rule that names an MCP tool by a name that may cover no tool now.
+/// rule it warns about.
 export const PERMISSIONS_WARNING_LABEL = "Warning";
 
 /// Each panel's title, the command that opens it, and its labels. A label

@@ -27,23 +27,7 @@ import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, waitForNewTraceReport } from "./trace-report";
-import {
-  canonicalSubagentIdForStore,
-  confirmationReplay,
-  fakeGatewayHeldDecision,
-  fakeGatewayPermissionDecision,
-  fakeGatewaySerializedToolCall,
-  fakeGatewayTitleDefault,
-  heldFakeGatewayFinalText,
-  isVolatileTokenStatusRow,
-  shellQuote,
-  startDynamicFakeGateway,
-  TITLE_GENERATION_MARKER,
-  TmuxSession,
-  tmuxAvailable,
-  rethrowUnlessNothingFound,
-  processRuns,
-} from "./tmux-helpers";
+import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayPermissionDecision, fakeGatewaySerializedToolCall, fakeGatewayTitleDefault, heldFakeGatewayFinalText, isVolatileTokenStatusRow, shellQuote, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, rethrowUnlessNothingFound, processRuns } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";

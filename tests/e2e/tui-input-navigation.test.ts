@@ -1491,7 +1491,6 @@ tmuxTest(
     // outside it until the menu closes.
     const menus: { command: string; open: (pane: string) => boolean }[] = [
       { command: "/settings", open: (pane) => /Settings [1-9]\d*/.test(pane) },
-      { command: "/mcp", open: (pane) => catalogMenuShown(pane, "MCP servers") },
       { command: "/skills", open: (pane) => /^skills\s/m.test(pane) && pane.includes("draft-review") },
       { command: "/resume", open: (pane) => /Sessions \d+/.test(pane) },
     ];

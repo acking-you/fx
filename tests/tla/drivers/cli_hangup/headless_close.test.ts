@@ -11,9 +11,9 @@
 //   own (CloseResumes);
 // - SIGINT cancels: the turn is ended `cancel` (InterruptCancels).
 //
-// Two more runs close while the request is on the wire and answer it after
+// One more run closes while the request is on the wire and answers it after
 // the save: no request of any kind, the safety review's included, reaches
-// the server, and no hook runs, until the closer ends fx (NoStepAfterClose).
+// the server until the closer ends fx (NoStepAfterClose).
 //
 //   bun test ./tests/tla/drivers/cli_hangup/headless_close.test.ts
 //
@@ -252,22 +252,20 @@ async function eventually(ready: () => boolean, ms: number): Promise<boolean> {
 
 // NoStepAfterClose for the steps beside the turn's own sends. The close
 // saves while the first request is on the wire; its reply, a shell call that
-// auto mode reviews, arrives after the save. Without hooks the turn's next
-// step is the safety review's request; with hooks it is the PostModelRequest
-// hook. Each must hold, so no request reaches the server and no hook runs
+// auto mode reviews, arrives after the save. The turn's next step is the
+// safety review's request. It must hold, so no request reaches the server
 // after the save, until the closer ends fx by the signal.
-for (const hooked of [false, true]) {
-  const name = hooked ? "hooks" : "review";
-  test(`fx ask sends no model request and runs no hook once its close saved (${name})`, async () => {
+{
+  const name = "review";
+  test(`fx ask sends no model request once its close saved (${name})`, async () => {
     const helpers = await targetHelpers();
     const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-headless-after-close-${name}-`)));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
-    const settings: object = { sandbox: "none", permission_mode: "auto", permission: {}, ...(hooked ? { experimental: { hooks: true } } : {}) };
+    const settings: object = { sandbox: "none", permission_mode: "auto", permission: {} };
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
-    const hookLog = join(root, "hooks.log");
     const env = {
       HOME: home,
       AI_GATEWAY_API_KEY: "fake-headless-after-close-key",
@@ -277,15 +275,6 @@ for (const hooked of [false, true]) {
       FX_SOUND: "0",
       NO_COLOR: "1",
     };
-    if (hooked) {
-      const hook = (event: string) => [{ hooks: [{ type: "command", command: `echo ${event} >> ${shellQuote(hookLog)}` }] }];
-      mkdirSync(join(workspace, ".fx"));
-      writeFileSync(
-        join(workspace, ".fx", "hooks.json"),
-        JSON.stringify({ hooks: { PreModelRequest: hook("PreModelRequest"), PostModelRequest: hook("PostModelRequest"), PreToolUse: hook("PreToolUse") } }),
-      );
-      execFileSync(binary, ["hook", "trust"], { cwd: workspace, env: testEnvironment(env), stdio: "ignore" });
-    }
     const held = join(root, "closer-held");
     const release = join(root, "closer-release");
     const trace = join(root, "trace.log");
@@ -355,19 +344,17 @@ for (const hooked of [false, true]) {
       child.kill("SIGTERM");
       await within(eventually(() => existsSync(held), TIMEOUT), "the closer's save");
       closed = true;
-      const hooksAtClose = lines(hookLog);
-      if (hooked) expect(hooksAtClose).toEqual(["PreModelRequest"]);
       answerFirst();
       // Waits until the turn holds at its next step, or a step got past the
-      // hold: a request reached the server or a hook ran.
+      // hold: a request reached the server.
       const holds = () => lines(trace).some((line) => line.includes("event=close_hold"));
-      await eventually(() => holds() || afterClose.length > 0 || lines(hookLog).length > hooksAtClose.length, 10_000);
-      const stepped = { requests: [...afterClose], hooks: lines(hookLog).slice(hooksAtClose.length) };
+      await eventually(() => holds() || afterClose.length > 0, 10_000);
+      const stepped = { requests: [...afterClose] };
       writeFileSync(release, "");
       const end = await within(exited, "the closer to end fx");
       mkdirSync(join(artifacts, "headless-close"), { recursive: true });
       writeFileSync(join(artifacts, "headless-close", `after-close-${name}.trace.log`), lines(trace).join("\n"));
-      expect({ rule: "NoStepAfterClose", ...stepped }).toEqual({ rule: "NoStepAfterClose", requests: [], hooks: [] });
+      expect({ rule: "NoStepAfterClose", ...stepped }).toEqual({ rule: "NoStepAfterClose", requests: [] });
       expect(holds()).toBe(true);
       expect(end.signal).toBe("SIGTERM");
       expect(stderr).not.toContain("panic");

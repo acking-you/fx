@@ -1,5 +1,4 @@
-// The trace bridge for tests/tla/auth/SharedLoginRefreshTrace.tla, the way
-// drivers/mcp_host/trace.ts bridges its models: it writes TraceObs.tla from
+// The trace bridge for tests/tla/auth/SharedLoginRefreshTrace.tla: it writes TraceObs.tla from
 // the ordered log of tests/e2e/shared-login-fakes.ts and runs TLC with
 // sentinel invariants. NotDone is violated exactly when the whole log is a
 // behavior of the wrapper; NotDoneClean and NotDoneDirty then tell whether

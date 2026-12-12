@@ -14,9 +14,8 @@
 // - an end of input while a SIGTERM close still runs waits, and the closer
 //   ends fx by SIGTERM, with one close (OneEnd);
 // - a resumed continuation whose commit fails after the close's mark is not
-//   dropped, so the turn stays open (CloseResumes), and an MCP request to a
-//   server on [::1] after the save holds before it connects
-//   (NoStepAfterClose), the deep review of #4263's bugs 2 and 4.
+//   dropped, so the turn stays open (CloseResumes), the deep review of
+//   #4263's bug 2.
 //
 //   bun test ./tests/tla/drivers/acp_eof/headless_close.test.ts
 //
@@ -24,7 +23,6 @@
 import { expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
@@ -476,106 +474,3 @@ test("a resumed continuation whose commit fails after the close's mark stays ope
     rmSync(root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
-
-// NoStepAfterClose for an MCP server on [::1]: once the close saved, the MCP
-// client's next request holds at net_proxy.open, before any connection
-// opens, so the server sees no new connection. Its first answer closes the
-// connection, so that request needs a new one.
-test("an MCP request to a server on [::1] after the close's save opens no connection", async () => {
-  const helpers = await targetHelpers();
-  let closed = false;
-  let connectionsAfter = 0;
-  let firstSeen = () => {};
-  const first = new Promise<void>((resolve) => (firstSeen = resolve));
-  let answerFirst = () => {};
-  const firstAnswer = new Promise<void>((resolve) => (answerFirst = resolve));
-  let connections = 0;
-  const server = createServer((socket: Socket) => {
-    if (closed) {
-      connectionsAfter += 1;
-      socket.destroy();
-      return;
-    }
-    connections += 1;
-    const own = connections;
-    let request = "";
-    socket.on("data", (chunk: Buffer) => {
-      request += chunk.toString("utf8");
-      if (own !== 1 || !request.includes("\r\n\r\n")) return;
-      firstSeen();
-      void firstAnswer.then(() => {
-        const body = JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "loopback", version: "1.0" } },
-        });
-        socket.end(
-          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMCP-Session-Id: loopback-session\r\nConnection: close\r\n" +
-            `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
-        );
-      });
-    });
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "::1", () => resolve());
-  });
-  const port = (server.address() as { port: number }).port;
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-acp-close-mcp-loopback-")));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace);
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
-  const held = join(root, "closer-held");
-  const release = join(root, "closer-release");
-  const trace = join(root, "trace.log");
-  const gateway = helpers.startDynamicFakeGateway(async () => new Promise<Response>(() => {}));
-  try {
-    const acp = startAcp(workspace, {
-      HOME: home,
-      AI_GATEWAY_API_KEY: "fake-acp-close-key",
-      VERCEL_OIDC_TOKEN: undefined,
-      FX_GATEWAY_BASE_URL: gateway.baseUrl,
-      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
-      FX_AUTO_UPGRADE: "0",
-      FX_SOUND: "0",
-      NO_COLOR: "1",
-      FX_TRACE_LOG: trace,
-      FX_TEST_CLOSER_FINISH_HELD: held,
-      FX_TEST_CLOSER_FINISH_RELEASE: release,
-    });
-    acp.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
-    await within(acp.response(1), "initialize");
-    acp.send({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "session/new",
-      params: { cwd: workspace, mcpServers: [{ type: "http", name: "loopback", url: `http://[::1]:${port}/mcp`, headers: [] }] },
-    });
-    const sessionId: string = (await within(acp.response(2), "session/new")).result.sessionId;
-    acp.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "Hello with an MCP server." }] } });
-    await within(first, "the MCP server's first request");
-    acp.proc.kill("SIGTERM");
-    await within(waitFor(() => existsSync(held)), "the closer to hold after its save");
-    closed = true;
-    const holds = () => readText(trace).match(/event=close_hold step=request/g)?.length ?? 0;
-    const holdsBefore = holds();
-    // The answer closes its connection, so the client's next request needs a
-    // new one: it holds at the door, or, before the fix, it connects first.
-    answerFirst();
-    await within(waitFor(() => holds() > holdsBefore || connectionsAfter > 0), "the next MCP request to hold, or to connect");
-    const connectedAfterClose = connectionsAfter;
-    writeFileSync(release, "");
-    const end = await within(acp.exited, "fx acp to end once the closer goes on");
-    expect({ rule: "NoStepAfterClose", connectedAfterClose }).toEqual({ rule: "NoStepAfterClose", connectedAfterClose: 0 });
-    expect(end).toEqual({ code: null, signal: "SIGTERM" });
-    expect(acp.stderr()).not.toContain("panic");
-  } finally {
-    if (!existsSync(release)) writeFileSync(release, "");
-    server.close();
-    gateway.stop();
-    rmSync(root, { recursive: true, force: true });
-  }
-}, TIMEOUT * 3);

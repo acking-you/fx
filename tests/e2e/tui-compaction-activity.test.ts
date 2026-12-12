@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -1823,18 +1823,13 @@ const REOPEN_LARGE_ROWS: ReopenScenario = {
   resizes: [40, 120],
 };
 
-// MCP tool names whose part after `mcp_<server>_` holds a color change and
-// a link, and a provider's own web search. The rows name each, and show the
-// escapes as text (RULES.md R4.6).
-const COLORED_MCP_TOOL = "mcp_s_\x1b[31mboom";
-const LINKED_MCP_TOOL = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07";
+// A provider's own web search whose query holds a color change and a link.
+// The row names the query, and shows the escapes as text (RULES.md R4.6).
 const HOSTILE_SEED: ReopenTurn = {
   prompt: "Seed the hostile saved calls.", done: "HOSTILE_SEED_DONE_9d0", rows: [], full: [],
   calls: [
-    { id: "hostile-colored", name: "toolbox", input: { run: COLORED_MCP_TOOL, arguments: {} } },
-    { id: "hostile-linked", name: "toolbox", input: { run: LINKED_MCP_TOOL, arguments: {} } },
     {
-      id: "hostile-search", name: "exa_search", input: { query: "zig 0.17" },
+      id: "hostile-search", name: "exa_search", input: { query: "zig 0.17 \x1b[31mboom" },
       providerResult: { results: [{ title: "Zig 0.17", url: "https://ziglang.org", text: "zig 0.17 notes" }] },
     },
     { id: "hostile-bulk-1", name: "read_file", input: { path: "bulk-1.txt" } },
@@ -1843,22 +1838,10 @@ const HOSTILE_SEED: ReopenTurn = {
 };
 const HOSTILE_TURNS: ReopenTurn[] = [
   {
-    prompt: "Reopen the colored tool.", done: "HOSTILE_COLORED_DONE_0e1",
-    calls: [{ id: "reopen-colored", name: "read_tool_result", input: { handle: "T1" } }],
-    rows: ["● Reopened earlier use of S to \\x1b[31mboom"],
-    full: ["● Reopened earlier use of S to \\x1b[31mboom (T1)"],
-  },
-  {
-    prompt: "Reopen the linked tool.", done: "HOSTILE_LINKED_DONE_1f2",
-    calls: [{ id: "reopen-linked", name: "read_tool_result", input: { handle: "T2" } }],
-    rows: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07"],
-    full: ["● Reopened earlier use of S to \\x1b]8;;https://evil.example\\x07click\\x1b]8;;\\x07 (T2)"],
-  },
-  {
     prompt: "Reopen the provider search.", done: "HOSTILE_SEARCH_DONE_2a3",
-    calls: [{ id: "reopen-search", name: "read_tool_result", input: { handle: "T3" } }],
-    rows: ["● Reopened earlier search for \"zig 0.17\""],
-    full: ["● Reopened earlier search for \"zig 0.17\" (T3)"],
+    calls: [{ id: "reopen-search", name: "read_tool_result", input: { handle: "T1" } }],
+    rows: ["● Reopened earlier search for \"zig 0.17 \\x1b[31mboom\""],
+    full: ["● Reopened earlier search for \"zig 0.17 \\x1b[31mboom\" (T1)"],
   },
 ];
 const REOPEN_HOSTILE_ROWS: ReopenScenario = {
@@ -2071,7 +2054,7 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
     expect(full).not.toContain("tool call T");
   }, 180_000);
 
-  test("a reopened MCP tool whose name holds escapes shows them as text, live, in Ctrl+O and after resume, and a provider's search names its query", async () => {
+  test("a reopened provider search names its query and shows its escapes as text, live, in Ctrl+O and after resume", async () => {
     const scenario = REOPEN_HOSTILE_ROWS;
     const { rows, full, tapes } = await reopenSavedCalls(120, scenario);
     for (const { turn, live, resumed } of rows) {
@@ -2084,9 +2067,9 @@ describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction"
       for (const line of turn.full) expect(full).toContain(line);
     });
     // No byte fx wrote, live with Ctrl+O or after resume, is a raw escape
-    // from the names.
+    // from the query.
     expect(tapes).toHaveLength(2);
-    const written = tapes.flatMap((tape, run) => ["\x1b[31mboom", "\x1b]8;;https://evil.example"]
+    const written = tapes.flatMap((tape, run) => ["\x1b[31mboom"]
       .filter((raw) => tape.includes(Buffer.from(raw)))
       .map((raw) => `run ${run + 1}: ${JSON.stringify(raw)}`));
     expect(written).toEqual([]);

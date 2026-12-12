@@ -86,7 +86,7 @@ afterEach(async () => {
 });
 
 function createRoot() {
-  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  // Keep the root under /tmp so Unix socket paths stay within macOS's 103-byte address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
   roots.push(root);
   const home = join(root, "home");
@@ -130,34 +130,7 @@ function terminalCommand(args: string[], stdinFrom?: string): string {
   const script = `${fx}${redirect}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
   return `/bin/sh -c ${shellQuote(script)}`;
 }
-
-const MCP_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
-const MCP_TOOL = "mcp_fixture_echo";
-const MCP_MODEL = "openai/gpt-5";
-const MCP_TIMEOUT = 60_000;
-
-/** A profile whose MCP fixture asks one form, with `field` as its only question. */
-function writeMcpFormProfile(root: { root: string; home: string }, field: Record<string, unknown>): void {
-  mkdirSync(join(root.home, ".fx"), { recursive: true });
-  writeFileSync(
-    join(root.home, ".fx", "mcp.json"),
-    JSON.stringify({
-      mcp: {
-        fixture: {
-          type: "local",
-          command: [process.execPath, MCP_FIXTURE],
-          enabled: true,
-          environment: {
-            FX_MCP_WIRE_LOG: join(root.root, "mcp-wire.jsonl"),
-            FX_MCP_PID_PATH: join(root.root, "mcp.pid"),
-            FX_MCP_MODE: "mrtr_input_required",
-            FX_MCP_COMPACT_FIELD: JSON.stringify(field),
-          },
-        },
-      },
-    }),
-  );
-}
+const APPROVAL_TIMEOUT = 60_000;
 
 function directCommand(args: string[]): string {
   return [FX_BIN, ...args].map(shellQuote).join(" ");
@@ -205,37 +178,6 @@ function fakeGatewayStreamingText(lines: string[], delayMs: number) {
     }),
     { headers: { "content-type": "text/event-stream" } },
   );
-}
-
-/** A profile whose MCP fixture asks for one form field with the given schema. */
-function createMcpFormRoot(field: Record<string, unknown>) {
-  const root = createRoot();
-  mkdirSync(join(root.home, ".fx"), { recursive: true });
-  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({}));
-  writeFileSync(
-    join(root.home, ".fx", "mcp.json"),
-    JSON.stringify({
-      mcp: {
-        fixture: {
-          type: "local",
-          command: [process.execPath, MCP_FIXTURE],
-          enabled: true,
-          environment: {
-            FX_MCP_WIRE_LOG: join(root.root, "mcp-wire.jsonl"),
-            FX_MCP_PID_PATH: join(root.root, "mcp.pid"),
-            FX_MCP_MODE: "mrtr_input_required",
-            FX_MCP_EXPECT_ELICITATION: "both",
-            FX_MCP_COMPACT_FIELD: JSON.stringify(field),
-          },
-        },
-      },
-    }),
-  );
-  return root;
-}
-
-function mcpFormEnv(home: string, gateway: ReturnType<typeof startFakeGateway>) {
-  return { ...gatewayEnv(home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined };
 }
 
 /** Real permission prompts: the settings file picks "ask", so the env must not override it. */
@@ -2950,255 +2892,12 @@ describe("fx ask presentation", () => {
     );
   }
 
-  // A profile that serves the MCP fixture under each name in `servers`,
-  // with that server's own variables.
-  function writeNamedMcpServers(root: { root: string; home: string }, servers: Record<string, Record<string, string>>): void {
-    mkdirSync(join(root.home, ".fx"), { recursive: true });
-    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({}));
-    const mcp = Object.fromEntries(Object.entries(servers).map(([name, environment], index) => [name, {
-      type: "local",
-      command: [process.execPath, MCP_FIXTURE],
-      enabled: true,
-      environment: { FX_MCP_WIRE_LOG: join(root.root, `mcp-wire-${index}.jsonl`), ...environment },
-    }]));
-    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
-  }
-
   // The rows fx ask draws on a terminal, from the first marker on.
   function askRows(screen: string): string[] {
     return screen.split("\n").map((line) => line.trim()).filter((line) => /^[●├└▪] /.test(line));
   }
 
   const echoTool = (name: string) => ({ name, description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
-
-  test.skipIf(!tmuxAvailable())(
-    "fx ask on a terminal names MCP tools by the catalog's names, for a tool whose plain alias another tool's name spells too and a server whose name has a _",
-    async () => {
-      const root = createRoot();
-      // get.item and get_item both spell mcp_fixture_get_item. Only get_item
-      // needs no change, so it keeps that name though the list has get.item
-      // first. my_srv's echo could be my's srv_echo, so only the catalog says
-      // which it is.
-      const list = { resultType: "complete", tools: [echoTool("get.item"), echoTool("get_item")], ttlMs: 60_000, cacheScope: "public" };
-      writeNamedMcpServers(root, { fixture: { FX_MCP_LIST_REPLY: `"result":${JSON.stringify(list)}` }, my_srv: {} });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("open_item", "toolbox", { open: "mcp_fixture_get_item" }),
-        fakeGatewayToolCall("run_item", "toolbox", { run: "mcp_fixture_get_item", arguments: { text: "hello" } }),
-        fakeGatewayToolCall("open_echo", "toolbox", { open: "mcp_my_srv_echo" }),
-        fakeGatewayToolCall("run_echo", "toolbox", { run: "mcp_my_srv_echo", arguments: { text: "hello" } }),
-        fakeGatewayFinalText("NAMED_MCP_ROWS_DONE\n"),
-      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
-      gateways.push(gateway);
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Use the MCP tools."]),
-        cwd: root.workspace,
-        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
-        width: 120,
-        height: 40,
-        minimumHistoryLines: 200,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
-      // Each row without its marker, which says where it sits in its group.
-      const rows = askRows(await session.captureFullScrollback()).map((line) => line.slice(2));
-      expect(rows).toContain("Used Fixture to get item");
-      expect(rows).toContain("Used My_srv to echo");
-      expect(rows.filter((line) => line.includes("get item 2") || line.includes("an MCP tool") || line.includes("mcp_"))).toEqual([]);
-    },
-    90_000,
-  );
-
-  test.skipIf(!tmuxAvailable())(
-    "fx ask on a terminal names an MCP tool the request didn't send by the catalog's names when the model calls it directly",
-    async () => {
-      const root = createRoot();
-      writeNamedMcpServers(root, { my_srv: {} });
-      const gateway = startFakeGateway([
-        // The search loads my_srv's list, so the catalog knows its tool.
-        fakeGatewayToolCall("search_echo", "toolbox", { search: "echo", server: "my_srv" }),
-        fakeGatewayToolCall("direct_echo", "mcp_my_srv_echo", { text: "hello" }),
-        fakeGatewayFinalText("UNSELECTED_MCP_DONE\n"),
-      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
-      gateways.push(gateway);
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Echo hello."]),
-        cwd: root.workspace,
-        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
-        width: 160,
-        height: 40,
-        minimumHistoryLines: 200,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
-      const rows = askRows(await session.captureFullScrollback());
-      expect(rows.some((line) => line.includes("My_srv to echo wasn't in this request's tools, so fx didn't run it"))).toBe(true);
-      expect(rows.filter((line) => line.includes("an MCP tool") || line.includes("An MCP tool") || line.includes("mcp_"))).toEqual([]);
-    },
-    90_000,
-  );
-
-  test.skipIf(!tmuxAvailable())(
-    "a titled MCP choice lists each option with one number and reviews its title",
-    async () => {
-      const root = createRoot();
-      writeMcpFormProfile(root, {
-        type: "string",
-        title: "Team",
-        oneOf: [
-          { const: "design", title: "Design" },
-          { const: "documentation", title: "Documentation" },
-          { const: "operations", title: "Operations" },
-          { const: "acme-playground", title: "Acme Playground" },
-        ],
-      });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
-        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
-        fakeGatewayFinalText("Team saved.\n"),
-      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
-      gateways.push(gateway);
-
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
-        cwd: root.workspace,
-        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
-        width: 100,
-        height: 40,
-        minimumHistoryLines: 200,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-
-      await session.waitForText("Choose a number or enter a value:", 60_000);
-      const menu = await session.captureFullScrollback();
-      expect(menu).toMatch(/^ {2}1\. Design$/m);
-      expect(menu).toMatch(/^ {2}4\. Acme Playground$/m);
-      expect(menu).not.toContain("[4]");
-
-      await session.sendText("4");
-      await session.waitForText("Current values:", TIMEOUT);
-      const review = await session.captureFullScrollback();
-      expect(review).toMatch(/^- Team: Acme Playground$/m);
-      expect(review).not.toContain("acme-playground");
-
-      await session.sendText("1");
-      await session.waitForText("Team saved.", TIMEOUT);
-      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
-      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain(
-        '"answer":"acme-playground"',
-      );
-    },
-    90_000,
-  );
-
-  test.skipIf(!tmuxAvailable())(
-    "a typed label that matches two titled choices asks again, and a number names its choice",
-    async () => {
-      const root = createRoot();
-      writeMcpFormProfile(root, {
-        type: "string",
-        title: "Team",
-        oneOf: [
-          { const: "a", title: "Decline" },
-          { const: "c", title: "Decline" },
-          { const: "d", title: "Decline (c)" },
-        ],
-      });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
-        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
-        fakeGatewayFinalText("Team saved.\n"),
-      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
-      gateways.push(gateway);
-      const tracePath = join(root.root, "fx-trace.log");
-
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
-        cwd: root.workspace,
-        env: {
-          ...gatewayEnv(root.home, gateway),
-          FX_MODEL: MCP_MODEL,
-          NO_COLOR: undefined,
-          FX_TRACE_LOG: tracePath,
-          FX_TRACE_SCOPES: "mcp",
-        },
-        width: 100,
-        height: 40,
-        minimumHistoryLines: 200,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-
-      await session.waitForText("Choose a number or enter a value:", 60_000);
-      await session.sendText("Decline (c)");
-      await session.waitForText("That matches more than one choice. Type its number.", 15_000);
-      await session.sendText("3");
-      await session.waitForText("Current values:", TIMEOUT);
-      const review = await session.captureFullScrollback();
-      expect(review).toMatch(/^- Team: Decline \(c\)$/m);
-
-      await session.sendText("1");
-      await session.waitForText("Team saved.", TIMEOUT);
-      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
-      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain('"answer":"d"');
-      const trace = readFileSync(tracePath, "utf8");
-      expect(trace).toContain("dropped an ambiguous typed choice answer");
-      expect(trace).not.toContain("Decline (c)");
-    },
-    90_000,
-  );
-
-  test.skipIf(!tmuxAvailable())(
-    "a typed title shaped like an option index names its own choice",
-    async () => {
-      const root = createRoot();
-      writeMcpFormProfile(root, {
-        type: "string",
-        title: "Team",
-        oneOf: [
-          { const: "a", title: '{"option":1}' },
-          { const: "b", title: "Beta" },
-        ],
-      });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
-        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
-        fakeGatewayFinalText("Team saved.\n"),
-      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
-      gateways.push(gateway);
-
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Choose the team."]),
-        cwd: root.workspace,
-        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
-        width: 100,
-        height: 40,
-        minimumHistoryLines: 200,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-
-      await session.waitForText("Choose a number or enter a value:", 60_000);
-      await session.sendText('{"option":1}');
-      await session.waitForText("Current values:", TIMEOUT);
-      const review = await session.captureFullScrollback();
-      expect(review).toContain('- Team: {"option":1}');
-      expect(review).not.toContain("- Team: Beta");
-
-      await session.sendText("1");
-      await session.waitForText("Team saved.", TIMEOUT);
-      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
-      expect(readFileSync(join(root.root, "mcp-wire.jsonl"), "utf8")).toContain('"answer":"a"');
-    },
-    90_000,
-  );
 
   test.skipIf(!tmuxAvailable())(
     "fx ask in a terminal answers ask_user_question as unavailable and opens no choice prompt",
@@ -3235,123 +2934,6 @@ describe("fx ask presentation", () => {
       expect(gateway.requests[1]?.body).toContain("only available in the interactive shell");
     },
     TIMEOUT,
-  );
-
-  test.skipIf(!tmuxAvailable())(
-    "an MCP form answered mid-turn keeps its lines, and the next tool and the final reply stay visible",
-    async () => {
-      const root = createMcpFormRoot({ type: "string", title: "Release note" });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
-        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
-        fakeGatewayToolCall("after_form", "shell", {
-          request: { action: "run", profile: "clean", yield_time_ms: 30_000, command: "printf after-form-output" },
-        }),
-        fakeGatewayFinalText("Form and shell complete.\n"),
-      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
-      gateways.push(gateway);
-
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Fill the form, then run a command."]),
-        cwd: root.workspace,
-        env: mcpFormEnv(root.home, gateway),
-        width: 120,
-        height: 40,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-
-      await session.waitForText("Enter a value:", MCP_TIMEOUT);
-      await session.sendText("local-value");
-      await session.waitForText("Current values:", MCP_TIMEOUT);
-      await session.sendText("1");
-      await session.waitForText("Form and shell complete.", MCP_TIMEOUT);
-      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
-
-      const scrollback = await session.captureFullScrollback();
-      expect(scrollback).toContain("Enter a value: local-value");
-      expect(scrollback).toContain("Running printf after-form-output");
-      expect(scrollback).toContain("Form and shell complete.");
-    },
-    MCP_TIMEOUT,
-  );
-
-  test.skipIf(!tmuxAvailable())(
-    "a long MCP form prompt line keeps its full text at 120 columns",
-    async () => {
-      const question =
-        "Describe the release note for the ask presentation fix, keeping every word of this long prompt line " +
-        "visible across the wrapped rows until the tail LONG_PROMPT_TAIL is printed.";
-      const root = createMcpFormRoot({ type: "string", title: question });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
-        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
-        fakeGatewayFinalText("Long prompt answered.\n"),
-      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
-      gateways.push(gateway);
-
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Answer the long prompt."]),
-        cwd: root.workspace,
-        env: mcpFormEnv(root.home, gateway),
-        width: 120,
-        height: 40,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-
-      await session.waitForText("Enter a value:", MCP_TIMEOUT);
-      await session.sendText("local-value");
-      await session.waitForText("Current values:", MCP_TIMEOUT);
-      await session.sendText("1");
-      await session.waitForText("Long prompt answered.", MCP_TIMEOUT);
-      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
-
-      const scrollback = await session.captureFullScrollback();
-      expect(withoutWhitespace(scrollback)).toContain(withoutWhitespace(question));
-    },
-    MCP_TIMEOUT,
-  );
-
-  test.skipIf(!tmuxAvailable())(
-    "an approval prompt in terminal mode keeps its lines, and the next tool and the final reply stay visible",
-    async () => {
-      const root = createAskPermissionRoot();
-      writeFileSync(join(root.workspace, "approval-fixture.txt"), "approval fixture contents\n");
-      const marker = join(root.workspace, "approved-marker.txt");
-      const gateway = startFakeGateway([
-        fakeShellRun("approve_shell", `touch ${JSON.stringify(marker)}`, { timeout_ms: 600_000 }),
-        fakeGatewayToolCall("after_approval", "read_file", { path: "approval-fixture.txt" }),
-        fakeGatewayFinalText("Approval flow complete.\n"),
-      ]);
-      gateways.push(gateway);
-
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: terminalCommand(["ask", "--no-save", "Touch the marker, then read the fixture."]),
-        cwd: root.workspace,
-        env: permissionAskEnv(root.home, gateway),
-        width: 120,
-        height: 40,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-
-      await session.waitForText("Approve? [y/N]", MCP_TIMEOUT);
-      await session.sendText("y");
-      await session.waitForText("Approval flow complete.", MCP_TIMEOUT);
-      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
-
-      const scrollback = await session.captureFullScrollback();
-      expect(scrollback).toMatch(/^fx wants to run:\s*$/m);
-      expect(scrollback).toContain("Approve? [y/N] y");
-      expect(scrollback).toContain("Reading approval-fixture.txt");
-      expect(scrollback).toContain("Approval flow complete.");
-      expect(existsSync(marker)).toBe(true);
-    },
-    MCP_TIMEOUT,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -3395,9 +2977,9 @@ describe("fx ask presentation", () => {
       session.startPaneOutputCapture(rawPath);
       writeFileSync(ready, "");
 
-      await session.waitForText("Approve? [y/N]", MCP_TIMEOUT);
+      await session.waitForText("Approve? [y/N]", APPROVAL_TIMEOUT);
       await session.sendText("n");
-      await session.waitForText("__FX_EXIT_", MCP_TIMEOUT);
+      await session.waitForText("__FX_EXIT_", APPROVAL_TIMEOUT);
       const raw = () => (existsSync(rawPath) ? readFileSync(rawPath, "latin1") : "");
       expect(await waitForCondition(() => raw().includes("__FX_EXIT_"), 5_000)).toBe(true);
 
@@ -3410,7 +2992,7 @@ describe("fx ask presentation", () => {
       expect(resetColor).toBeGreaterThan(prompt);
       expect(resetColor).toBeGreaterThan(output.lastIndexOf("\x1b]10;"));
     },
-    MCP_TIMEOUT,
+    APPROVAL_TIMEOUT,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -3436,7 +3018,7 @@ describe("fx ask presentation", () => {
       sessions.push(session);
 
       // A refused call ends the run with status 1, so no later reply prints.
-      await session.waitForText("__FX_EXIT_1__", MCP_TIMEOUT);
+      await session.waitForText("__FX_EXIT_1__", APPROVAL_TIMEOUT);
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toMatch(
@@ -3444,54 +3026,7 @@ describe("fx ask presentation", () => {
       );
       expect(scrollback).toContain("fx ask: rerun with --auto to review this exact action automatically");
     },
-    MCP_TIMEOUT,
-  );
-
-  test.skipIf(!tmuxAvailable())(
-    "Ctrl-C while an MCP form is open ends fx and turns autowrap back on",
-    async () => {
-      const root = createMcpFormRoot({ type: "string", title: "Release note" });
-      const gateway = startFakeGateway([
-        fakeGatewayToolCall("select_mcp", "toolbox", { open: MCP_TOOL }),
-        fakeGatewayToolCall("call_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
-        fakeGatewayFinalText("Form was not answered.\n"),
-      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
-      gateways.push(gateway);
-
-      // fx is the pane's own process, so the Ctrl-C reaches fx and no wrapper shell.
-      const session = await TmuxSession.create({
-        isolated: true,
-        cmd: directCommand(["ask", "--auto", "--no-save", "Fill the form, then cancel it."]),
-        cwd: root.workspace,
-        env: mcpFormEnv(root.home, gateway),
-        width: 120,
-        height: 40,
-        remainOnExit: true,
-      });
-      sessions.push(session);
-      const outputPath = join(root.root, "pane-output.bin");
-      session.startPaneOutputCapture(outputPath);
-
-      await session.waitForText("Enter a value:", MCP_TIMEOUT);
-      await session.sendKeys("C-c");
-      await session.waitForText("Pane is dead", MCP_TIMEOUT);
-
-      const scrollback = await session.captureFullScrollback();
-      expect(scrollback).toMatch(/^MCP server fixture requests Release note \(required\)\s*$/m);
-      expect(scrollback).toMatch(/^Reason: Choose the next step\s*$/m);
-      expect(scrollback).toMatch(/^Enter a value: \^C\s*$/m);
-      // fx ends by re-raising SIGINT, which a shell reports as exit 130. tmux 3.6 names the
-      // signal "2" in its dead-pane line and tmux 3.6a names it "int".
-      expect(session.paneStatus()).toEqual({ dead: true, status: null });
-      expect(scrollback).toMatch(/Pane is dead \(signal (2|int),/);
-
-      // The restore sequence comes after the last autowrap change, and it turns autowrap on.
-      const output = await readOutputUntil(outputPath, "\x1b[?25h\x1b[?7h");
-      const lastAutowrapOff = output.lastIndexOf("\x1b[?7l");
-      expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
-      expect(output.slice(lastAutowrapOff)).toContain("\x1b[?25h\x1b[?7h");
-    },
-    MCP_TIMEOUT,
+    APPROVAL_TIMEOUT,
   );
 });
 

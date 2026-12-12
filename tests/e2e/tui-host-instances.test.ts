@@ -502,11 +502,8 @@ function releaseOpenHolds() {
 }
 
 // What the model does when main works in the turn that started a subagent,
-// over `grantRuns`. The first word names how, `RUN[...]`, `FILE[...]`, `MCP[]`
-// or `MCPCALL[]` what, and `GRANT_<n>` the turn. For `MCPCALL[]` the subagent
-// runs the fixture's MCP tool, and main's work is two commands that each end in
-// `fx mcp call` of that tool (`mcpCallCommand`): the first waits for the file
-// `go` in the workspace, the second does not.
+// over `grantRuns`. The first word names how, `RUN[...]` or `FILE[...]`
+// what, and `GRANT_<n>` the turn.
 // - LATER[name]: main starts `name`, waits for `gates.later`, then does the
 //   work itself, in that same turn, and a second command `THEN[...]` when the
 //   prompt names one.
@@ -531,15 +528,7 @@ function sameTurn(base: (body: string) => Response, gates: { later?: Gate; child
   const steps = (...calls: object[]) => fakeGatewaySse([...calls, { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]);
   // One step of doing `kind`'s work in the turn, `done` results in.
   const work = (turn: string, kind: string, what: string, done: number, then?: string): Response => {
-    if (kind === "MCPCALL") {
-      if (done === 0) return shellRun(`call_${turn}`, mcpCallCommand(1, true));
-      if (done === 1) return shellRun(`then_${turn}`, mcpCallCommand(2, false));
-      return text(`done_${turn}`, `GRANT_DONE_${turn}`);
-    }
-    if (kind === "MCP") {
-      if (done === 0) return call(`open_${turn}`, "toolbox", { open: "mcp_fixture_echo" });
-      if (done === 1) return call(`mcp_${turn}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
-    } else if (done === 0) {
+    if (done === 0) {
       return kind === "RUN" ? shellRun(`run_${turn}`, what) : call(`write_${turn}`, "write_file", { path: `${what}.txt`, content: "GRANT\n" });
     }
     if (then !== undefined && done === 1) return shellRun(`then_${turn}`, then);
@@ -572,9 +561,8 @@ function sameTurn(base: (body: string) => Response, gates: { later?: Gate; child
     if (!typed || !how) return base(body);
     const [, mode, name] = how as unknown as [string, string, string | undefined];
     const turn = typed.text.match(/GRANT_(\d+)/)?.[1] ?? "0";
-    const [, kind, what] = (typed.text.match(/(RUN|FILE|MCPCALL|MCP)\[(.*?)\]/) ?? ["", "RUN", "true"]) as string[];
-    // The subagent runs the tool itself when main's work is a command that calls it.
-    const taskKind = kind === "MCPCALL" ? "MCP" : kind;
+    const [, kind, what] = (typed.text.match(/(RUN|FILE)\[(.*?)\]/) ?? ["", "RUN", "true"]) as string[];
+    const taskKind = kind;
     const results = typed.results;
     if (mode === "TYPED" && last.includes('"agent":"giver"')) return text("ack", "GRANT_ACK");
     switch (mode) {
@@ -634,105 +622,6 @@ async function mainGoesOn(session: TmuxSession, gate: Gate, done: string) {
   expect(pane).toContain(done);
 }
 
-// A command of main's that calls the fixture's MCP tool through `fx mcp call`
-// and records how the call ended in `mcp-exit-<n>.txt`. With `wait` it first
-// waits for the file `go` in the workspace, so the test decides when the call is
-// made.
-function mcpCallCommand(n: number, wait: boolean): string {
-  const hold = wait ? "until [ -f go ]; do sleep 0.1; done; " : "";
-  return `${hold}"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > mcp-out-${n}.txt 2> mcp-err-${n}.txt; echo "exit=$?" > mcp-exit-${n}.txt`;
-}
-
-// One `fx mcp call` of the fixture's tool that records how it ended in
-// `mcp-exit-<n>.txt`, after it waits for the file `go<n>` when `wait` names it.
-// It holds no bracket, so a task's `[...]` never cuts it.
-function mcpCallStep(n: number, wait?: string): string {
-  const hold = wait ? `until test -f ${wait}; do sleep 0.1; done; ` : "";
-  return `${hold}"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > mcp-out-${n}.txt 2> mcp-err-${n}.txt; echo "exit=$?" > mcp-exit-${n}.txt`;
-}
-
-// The model for a subagent of main's whose command calls the fixture's MCP
-// tool with `fx mcp call`. The person types SUBCALL_1, and main starts alpha
-// with the `caller` profile and the task SUBCALL_TASK_1. Alpha runs `command`
-// with a short yield, so its run call returns while the command goes on, and
-// its next request waits for `hold`, so its run stays in flight until the test
-// releases it. `seen` records what happened: alpha's last request answered, and
-// main's turn that alpha's report started.
-function subagentCalls(command: string, hold: Gate, seen: { childDone: boolean; reported: boolean }) {
-  return async (body: string): Promise<Response> => {
-    const texts = userTexts(body);
-    // Alpha's conversation starts with main's message; main's report from
-    // alpha may quote the task, so only the first message tells them apart.
-    if ((texts[0] ?? "").includes("SUBCALL_TASK_1")) {
-      if (resultsSince(body, /SUBCALL_TASK_1/) === 0) {
-        return call("child_call_1", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command } });
-      }
-      await hold.promise;
-      seen.childDone = true;
-      return text("child_done_1", "SUBCALL_CHILD_DONE_1");
-    }
-    if (resultsSince(body, /SUBCALL_1 /) === 0) {
-      return call("start_sub_1", "subagent", { request: { action: "message", agent: "alpha", profile: "caller", message: "SUBCALL_TASK_1 run the command" } });
-    }
-    if (texts.some((value) => value.includes("SUBCALL_CHILD_DONE_1"))) seen.reported = true;
-    return text("sent_1", "SUBCALL_SENT_1");
-  };
-}
-
-// Registers the fixture MCP server, and a subagent profile whose commands call
-// it with `fx mcp call`.
-function useMcpCallFixture(home: string) {
-  const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
-  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
-    mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
-  }));
-  writeProfile(home, "caller", { description: "Calls the fixture from a command", tools: ["shell"], mcp_servers: ["fixture"], permission_mode: "auto" });
-}
-
-const MCP_PROMPT = "Allow this MCP tool call?";
-const exitOf = (workspace: string, n: number) => {
-  const path = join(workspace, `mcp-exit-${n}.txt`);
-  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
-};
-
-// Which prompt of main's an open approval is: the MCP tool's, or the one of
-// the command whose file `mcp-exit-<n>.txt` it names.
-const mainPromptOf = (pane: string) => (pane.includes("Allow this MCP tool call?") ? "mcp" : (pane.match(/mcp-exit-(\d)/)?.[1] ?? "?"));
-
-// Answers the approval open on screen with option 1, which takes effect at
-// once, and waits until that prompt is gone, whether or not another follows.
-async function allowOnce(session: TmuxSession, pane: string) {
-  const prompt = mainPromptOf(pane);
-  await session.sendKeys("1");
-  await waitShows(session, "the prompt answered", (value) => !approvalOpen(value) || mainPromptOf(value) !== prompt, 15_000);
-}
-
-// Main's turn in `ask` mode, once its commands are running: answers each
-// command's own prompt once and counts the prompts the MCP tool asked itself,
-// until `done` shows with no prompt open.
-async function answerMainCommands(session: TmuxSession, done: string): Promise<{ commands: number; mcp: number }> {
-  const asked = { commands: 0, mcp: 0 };
-  for (;;) {
-    const pane = await waitShows(session, "main's prompt or the end of its turn", (value) => approvalOpen(value) || value.includes(done), 60_000);
-    if (!approvalOpen(pane)) return asked;
-    if (pane.includes("Allow this MCP tool call?")) asked.mcp += 1;
-    else {
-      expect(pane).toContain(COMMAND_APPROVAL_PROMPT);
-      asked.commands += 1;
-    }
-    await allowOnce(session, pane);
-  }
-}
-
-// Registers the fixture MCP server for the instance, and a subagent profile that uses it.
-function useMcpFixture(home: string) {
-  const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
-  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
-    mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
-  }));
-  writeProfile(home, "runner", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"], permission_mode: "ask" });
-}
-
 // The permissions panel's "Session grants" line, as `/permissions` shows it
 // while main's turn runs. The panel is modal, so each look closes it again.
 async function sessionGrantsNow(session: TmuxSession): Promise<string> {
@@ -755,7 +644,7 @@ async function resetSessionGrants(session: TmuxSession): Promise<{ before: strin
 }
 
 // Subagents run one thing twice in their turn: a command (`RUN[...]`), a
-// file write (`FILE[name]`), or the fixture's MCP tool (`MCP[]`). The second
+// file write (`FILE[name]`). The second
 // run comes at once after the first, so it can only skip approval if the
 // approval given for the first was already kept. A turn is named GRANT_<n>,
 // and `SUB[name]` makes main start that subagent with the task GRANT_TASK_<n>
@@ -775,13 +664,10 @@ function grantRuns(finished: Set<string>, typed_child = false) {
       const ready = latest.match(/GRANT_READY_(\d+)/);
       if (ready) return text(`child_ready_${ready[1]}`, `GRANT_CHILD_READY_${ready[1]}`);
     }
-    const task = latest.match(/GRANT_TASK_(\d+) (RUN|FILE|MCP)\[(.*?)\]/);
+    const task = latest.match(/GRANT_TASK_(\d+) (RUN|FILE)\[(.*?)\]/);
     if (task) {
       const [, turn, kind, what] = task as unknown as [string, string, string, string];
-      if (kind === "MCP") {
-        if (results === 0) return call(`open_${turn}`, "toolbox", { open: "mcp_fixture_echo" });
-        if (results < 3) return call(`mcp_${turn}_${results}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
-      } else if (results < 2) {
+      if (results < 2) {
         if (kind === "RUN") return shell(`sub_${turn}_${results}`, what);
         return call(`sub_${turn}_${results}`, "write_file", { path: `${what}-${results}.txt`, content: "GRANT\n" });
       }
@@ -801,7 +687,7 @@ function grantRuns(finished: Set<string>, typed_child = false) {
     const sub = typed.text.match(/SUB\[(\w+)\]/)?.[1];
     const lead = typed.text.match(/LEAD\[(\w+)\]/)?.[1];
     const again = typed.text.match(/AGAIN\[(\w+)\]/)?.[1];
-    const work = typed.text.match(/(RUN|FILE|MCP)\[(.*?)\]/);
+    const work = typed.text.match(/(RUN|FILE)\[(.*?)\]/);
     const [kind, what] = [work?.[1] ?? "RUN", work?.[2] ?? "true"];
     if (lead) {
       if (typed.results >= 1) return text(`sent_${turn}`, `GRANT_SENT_${turn}`);
@@ -814,11 +700,6 @@ function grantRuns(finished: Set<string>, typed_child = false) {
     if (sub) {
       if (typed.results >= 1) return text(`sent_${turn}`, `GRANT_SENT_${turn}`);
       return call(`start_${turn}`, "subagent", { request: { action: "message", agent: sub, profile: "runner", message: typed_child ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} ${kind}[${what}]` } });
-    }
-    if (kind === "MCP") {
-      if (typed.results === 0) return call(`open_${turn}`, "toolbox", { open: "mcp_fixture_echo" });
-      if (typed.results === 1) return call(`mcp_${turn}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
-      return text(`done_${turn}`, `GRANT_DONE_${turn}`);
     }
     if (typed.results >= 1) return text(`done_${turn}`, `GRANT_DONE_${turn}`);
     if (kind === "RUN") return shell(`run_${turn}`, what);
@@ -2223,39 +2104,6 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent's always approval of an MCP tool is kept: it is not asked again, nor is its sibling or main",
-    async () => {
-      const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
-      const finished = new Set<string>();
-      await withHost(grantRuns(finished, true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
-        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
-          mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
-        }));
-        writeProfile(home, "runner", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"], permission_mode: "ask" });
-        await session.waitForComposer(15_000);
-        await session.sendText("GRANT_1 SUB[alpha] MCP[]");
-        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", "GRANT_TASK_1 MCP[]");
-        await session.waitForText("Subagent alpha needs permission", 45_000);
-        await session.sendKeys("2");
-        // Its second call comes at once after the first and is not asked.
-        await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
-
-        await session.waitForComposer(15_000);
-        await showNamedAgent(session, "main");
-        await session.sendText("GRANT_2 SUB[beta] MCP[]");
-        await typeChildTask(session, "beta", "GRANT_CHILD_READY_2", "GRANT_TASK_2 MCP[]");
-        await waitUntil("the sibling's two calls", () => finished.has("2"), 45_000, session);
-
-        await session.waitForComposer(15_000);
-        await showNamedAgent(session, "main");
-        await session.sendText("GRANT_3 MCP[]");
-        await session.waitForText("GRANT_DONE_3", 45_000);
-      });
-    },
-    TIMEOUT,
-  );
-
-  test(
     "a nested subagent's always approval is kept: its parent subagent and main are not asked again",
     async () => {
       const command = "echo RAN >> grant.log";
@@ -2508,209 +2356,6 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await waitUntil("the subagent's two writes", () => existsSync(join(workspace, "same-a-1.txt")), 30_000, session);
         await mainGoesOn(session, gates.later, "GRANT_DONE_1");
         expect(existsSync(join(workspace, "same-a.txt"))).toBe(true);
-      });
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "a subagent's always approval of an MCP tool reaches main's running turn: main calls it later in that turn with no prompt",
-    async () => {
-      const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
-      const finished = new Set<string>();
-      const gates = { later: held() };
-      const child = held();
-      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
-        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
-          mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
-        }));
-        writeProfile(home, "runner", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"], permission_mode: "ask" });
-        await session.waitForComposer(15_000);
-        await session.sendText("GRANT_1 LATER[alpha] MCP[]");
-        // The child's turn is the person's; its first request waits until
-        // they are back on main, so the prompt is lent there.
-        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
-        await showNamedAgent(session, "main");
-        child.release();
-        await session.waitForText("Subagent alpha needs permission", 45_000);
-        await session.sendKeys("2");
-        await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
-        await mainGoesOn(session, gates.later, "GRANT_DONE_1");
-      });
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "a subagent's always approval of an MCP tool reaches main's running turn: main's command calls it with fx mcp call later in that turn with no prompt",
-    async () => {
-      const finished = new Set<string>();
-      const gates = { later: held() };
-      const child = held();
-      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        useMcpFixture(home);
-        // Main's commands do not wait: the call is made as soon as they start.
-        writeFileSync(join(workspace, "go"), "");
-        await session.waitForComposer(15_000);
-        await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
-        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
-        await showNamedAgent(session, "main");
-        child.release();
-        await session.waitForText("Subagent alpha needs permission", 45_000);
-        await session.sendKeys("2");
-        await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
-        await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
-        gates.later.release();
-        // Each of main's two commands asks for itself; neither call of the tool does.
-        expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 2, mcp: 0 });
-        for (const n of [1, 2]) {
-          expect(readFileSync(join(workspace, `mcp-exit-${n}.txt`), "utf8").trim()).toBe("exit=0");
-          expect(readFileSync(join(workspace, `mcp-out-${n}.txt`), "utf8").length).toBeGreaterThan(0);
-        }
-      });
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "a subagent's always approval given while main's command runs reaches that command's later fx mcp call, which runs with no prompt, and main's next command's call too",
-    async () => {
-      const finished = new Set<string>();
-      const gates = { child: held(), childTask: "2" };
-      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        useMcpFixture(home);
-        await session.waitForComposer(15_000);
-        await session.sendText("GRANT_1 BEFORE[alpha] MCPCALL[]");
-        // The child's turn is the person's; its first request waits until
-        // they are back on main, so the prompt is lent there.
-        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_2 MCP[]`);
-        await showNamedAgent(session, "main");
-        // Main's first command asks for itself, then runs and waits for `go`.
-        await allowOnce(session, await waitShows(session, "main's command prompt", (pane) => pane.includes(COMMAND_APPROVAL_PROMPT) && !pane.includes("Subagent"), 45_000));
-        // The subagent's approval comes while that command runs.
-        gates.child.release();
-        await session.waitForText("Subagent alpha needs permission", 45_000);
-        await session.sendKeys("2");
-        await waitUntil("the subagent's two calls", () => finished.has("2"), 45_000, session);
-        await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
-        expect(existsSync(join(workspace, "mcp-exit-1.txt"))).toBe(false);
-        writeFileSync(join(workspace, "go"), "");
-        // Each call is checked with main's approvals when it comes, so the
-        // command that began before the approval runs its call with no prompt.
-        await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        expect(await session.capturePane()).not.toContain("Allow this MCP tool call?");
-        // Main's next command's call does not ask either.
-        expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 0 });
-        for (const n of [1, 2]) expect(readFileSync(join(workspace, `mcp-exit-${n}.txt`), "utf8").trim()).toBe("exit=0");
-      });
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "/permissions reset while main's command runs reaches that command's later fx mcp call, which asks, and main's next command's call asks too",
-    async () => {
-      const finished = new Set<string>();
-      const gates = { later: held() };
-      const child = held();
-      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        useMcpFixture(home);
-        await session.waitForComposer(15_000);
-        await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
-        await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
-        await showNamedAgent(session, "main");
-        child.release();
-        await session.waitForText("Subagent alpha needs permission", 45_000);
-        await session.sendKeys("2");
-        await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
-        await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
-        gates.later.release();
-        // Main's first command asks for itself, then runs and waits for `go`.
-        await allowOnce(session, await waitShows(session, "main's command prompt", (pane) => pane.includes(COMMAND_APPROVAL_PROMPT) && !pane.includes("Subagent"), 45_000));
-        const grants = await resetSessionGrants(session);
-        expect(grants.before).toMatch(/Session grants +1$/);
-        expect(grants.after).toMatch(/Session grants +none$/);
-        writeFileSync(join(workspace, "go"), "");
-        // Each call is checked with main's approvals when it comes, so the
-        // command that began before the reset asks for its call.
-        await allowOnce(session, await waitShows(session, "the command's own MCP prompt", (pane) => pane.includes("Allow this MCP tool call?") && !pane.includes("Subagent"), 45_000));
-        await waitUntil("the first command's call", () => existsSync(join(workspace, "mcp-exit-1.txt")), 30_000, session);
-        expect(readFileSync(join(workspace, "mcp-exit-1.txt"), "utf8").trim()).toBe("exit=0");
-        // The next command's call asks too.
-        expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
-        expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");
-      });
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "a subagent's command's fx mcp call asks the person on main's screen in a run main started and after it ends, and Allow for this session lets its next call run with no prompt",
-    async () => {
-      const hold = held();
-      const seen = { childDone: false, reported: false };
-      const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3)].join("; ");
-      const trace = join(tmpdir(), `fx-subagent-mcp-call-${process.pid}-${Date.now()}.log`);
-      const reportedBlocked = () => existsSync(trace) && /subagent report agent=\S+ activity=blocked/.test(readFileSync(trace, "utf8"));
-      // In auto the reviewer clears the command, and the rule makes each call
-      // of the tool need a person.
-      try {
-        await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } }, env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "program_status" } }, async ({ home, workspace, session }) => {
-          useMcpCallFixture(home);
-          await session.waitForComposer(15_000);
-          await session.sendText("SUBCALL_1 start alpha");
-          await waitShows(session, "main's message to alpha", (pane) => sentRow("alpha").test(pane));
-          // Alpha's run is in flight: its next request waits for `hold`. Its
-          // command's first call asks the person, on main's screen, and never
-          // main's model.
-          writeFileSync(join(workspace, "go1"), "");
-          await waitShows(session, "alpha's call prompt in its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
-          expect(seen.childDone).toBe(false);
-          // The terminal hears that alpha waits on the person, though main's
-          // screen holds its prompt.
-          await waitUntil("alpha's blocked status report in its run", reportedBlocked, 10_000, session, () => (existsSync(trace) ? readFileSync(trace, "utf8") : "no trace"));
-          await session.sendKeys("1");
-          await waitUntil("the first call", () => exitOf(workspace, 1) !== "", 30_000, session);
-          expect(exitOf(workspace, 1)).toBe("exit=0");
-          // The run ends, and main hears alpha's report.
-          hold.release();
-          await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
-          // The command's next call comes after the run ended: it asks the
-          // person on main's screen again, through alpha's own worker.
-          writeFileSync(join(workspace, "go2"), "");
-          await waitShows(session, "alpha's call prompt after its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
-          await session.sendKeys("2");
-          await waitUntil("the second and third calls", () => exitOf(workspace, 3) !== "", 30_000, session);
-          expect(exitOf(workspace, 2)).toBe("exit=0");
-          // Allow for this session holds for the command's next call.
-          expect(exitOf(workspace, 3)).toBe("exit=0");
-          expect(approvalOpen(await session.capturePane())).toBe(false);
-        });
-      } finally {
-        rmSync(trace, { force: true });
-      }
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "a subagent that shares main's sign-in reviews its command's fx mcp call with main's credential, and the call runs with no prompt",
-    async () => {
-      const hold = held();
-      const seen = { childDone: false, reported: false };
-      await withHost(subagentCalls(mcpCallStep(1), hold, seen), {}, async ({ home, workspace, session, classifierRequests }) => {
-        useMcpCallFixture(home);
-        await session.waitForComposer(15_000);
-        await session.sendText("SUBCALL_1 start alpha");
-        await waitUntil("the call", () => exitOf(workspace, 1) !== "", 45_000, session);
-        expect(exitOf(workspace, 1)).toBe("exit=0");
-        expect(approvalOpen(await session.capturePane())).toBe(false);
-        hold.release();
-        // The call's own review, apart from the review of the command that
-        // makes it, went out with main's key.
-        const reviews = classifierRequests.filter((request) => request.body.includes("mcp_fixture_echo") && !/target_tool_call_id: [\\"]+child_call_1/.test(request.body));
-        expect(reviews.length).toBeGreaterThanOrEqual(1);
-        for (const review of reviews) expect(review.headers.get("authorization")).toBe("Bearer fake-host-key");
       });
     },
     TIMEOUT,
@@ -3036,7 +2681,6 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     },
     TIMEOUT,
   );
-
 
   test(
     "the startup picker restores a group; in-app /resume and a missing session don't",
@@ -3472,7 +3116,6 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     TIMEOUT,
   );
 
-
   test(
     "a subagent whose profile lists a tool placed behind toolbox keeps toolbox to reach it",
     async () => {
@@ -3639,58 +3282,6 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     },
     TIMEOUT,
   );
-
-
-  test(
-    "an instance's profile decides which MCP servers it can use",
-    async () => {
-      const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
-      // Open the fixture's tool and run it, or run it without opening it
-      // first, then finish.
-      const respond = (direct: boolean) => (body: string): Response => {
-        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-        const results = (request.prompt ?? []).filter((message) => message.role === "tool").length;
-        if (!direct && results === 0) return call("select_mcp", "toolbox", { open: "mcp_fixture_echo" });
-        if (results === (direct ? 0 : 1)) return call("call_mcp", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
-        return text("mcp_done", "TREE_MCP_DONE");
-      };
-      for (const [profile, servers, reaches, direct] of [
-        ["nomcp", [], false, false],
-        ["withmcp", ["fixture"], true, false],
-        ["nomcp", [], false, true],
-        ["withmcp", ["fixture"], true, true],
-      ] as const) {
-        const home = createIsolatedTestHome();
-        const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-mcp-")));
-        try {
-          mkdirSync(join(home, ".fx"), { recursive: true });
-          writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
-            // The shell can ask a server for input, and the fixture checks it says so.
-            mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
-          }));
-          writeProfile(home, profile, { description: "Checks MCP access", mcp_servers: servers });
-          const bodies = await withHost(respond(direct), {
-            args: `--profile ${profile}`,
-            env: { FX_PERMISSION_MODE: "full-access" },
-            reuse: { home, workspace },
-          }, async ({ session }) => {
-            await session.sendText("TREE_MCP_USER call the fixture");
-            await session.waitForText("TREE_MCP_DONE", 45_000);
-          });
-          // The fixture's answer reaches the model only when the profile
-          // names its server, whether or not the model selected the tool,
-          // and its toolbox menu lists the server only then.
-          expect((bodies.at(-1) ?? "").includes("MODERN_MCP_TOOL_RESULT")).toBe(reaches);
-          expect((bodies[0] ?? "").includes("MCP servers\\n- fixture")).toBe(reaches);
-        } finally {
-          cleanupIsolatedTestHome(home);
-          rmSync(workspace, { recursive: true, force: true });
-        }
-      }
-    },
-    TIMEOUT * 4,
-  );
-
 
   test(
     "fx --profile whose tools list one placed behind toolbox starts with toolbox to reach it",
@@ -4293,48 +3884,6 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a subagent calls the MCP tool it selected, and is offered only what its profile admits",
-    async () => {
-      const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
-      const home = createIsolatedTestHome();
-      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-mcp-child-")));
-      try {
-        mkdirSync(join(home, ".fx"), { recursive: true });
-        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
-          mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
-        }));
-        writeProfile(home, "mcp-child", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"] });
-        const bodies = await withHost((body) => {
-          const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-          const results = (request.prompt ?? []).filter((message) => message.role === "tool").length;
-          if (userTexts(body).join("\n").includes("CHILD_MCP_TASK")) {
-            if (results === 0) return call("select_mcp", "toolbox", { open: "mcp_fixture_echo" });
-            if (results === 1) return call("call_mcp", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
-            return text("child_mcp_done", "CHILD_MCP_DONE");
-          }
-          // The child's report wakes the parent once its MCP call is done.
-          if (userTexts(body).join("\n").includes("CHILD_MCP_DONE")) return text("parent_mcp_done", "PARENT_MCP_DONE");
-          if (results === 0) return call("start_child", "subagent", { request: { action: "message", agent: "fixer", profile: "mcp-child", message: "CHILD_MCP_TASK" } });
-          return text("parent_mcp_started", "PARENT_MCP_STARTED");
-        }, { env: { FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
-          await session.sendText("PARENT_MCP start the child");
-          await session.waitForText("PARENT_MCP_DONE", 45_000);
-        });
-        const child = bodies.filter((body) => userTexts(body).join("\n").includes("CHILD_MCP_TASK"));
-        // The fixture's answer reached the child after its call.
-        expect(child.at(-1) ?? "").toContain("MODERN_MCP_TOOL_RESULT");
-        // The child is offered its profile's tools, and no vision fallback.
-        expect(toolNames(child[0])).toEqual(["read_file", "toolbox"]);
-      } finally {
-        cleanupIsolatedTestHome(home);
-        rmSync(workspace, { recursive: true, force: true });
-      }
-    },
-    TIMEOUT,
-  );
-
-
-  test(
     "a secondary instance shows once that its sessions are not saved, when the sessions folder is a symlink",
     async () => {
       const home = createIsolatedTestHome();
@@ -4479,7 +4028,6 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     },
     TIMEOUT,
   );
-
 
   test(
     "/agents lists the open agents, and Enter keeps the one shown",

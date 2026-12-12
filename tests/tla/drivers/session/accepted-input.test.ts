@@ -1,6 +1,6 @@
 // Runs the real fx binary along tests/tla/session/AcceptedInput.tla (Design
-// "a2"): launches fx in tmux with a fake gateway and the stalled HTTP MCP
-// fixture across five scenarios covering Submit during a held MCP call,
+// "a2"): launches fx in tmux with a fake gateway and a held shell command
+// across five scenarios covering Submit during a held tool call,
 // delivery at a steering boundary, retract via Up, /new, SIGKILL, -c, and
 // resubmitting restored composer text as a new prompt. After each step the
 // driver reads fx's session log (`input_accepted`, `input_delivered`,
@@ -23,13 +23,13 @@ const {
   TmuxSession,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
+  fakeShellRun,
   hasEmptyComposer,
   isComposerLine,
   startDynamicFakeGateway,
   tmuxAvailable,
   turnSettled,
 } = await targetModule("tmux-helpers.ts");
-const { startModernMcpHttpFixture } = await targetModule("fixtures/mcp-modern-http.ts");
 const { logLines, onlySessionId, rootSessionIds, savedText, storeRoot } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT = 90_000;
@@ -209,21 +209,18 @@ function createFixture(prefix: string) {
   return { root, home, workspace: realpathSync(workspace) };
 }
 
-function writeStalledMcpConfig(home: string, url: string) {
-  writeFileSync(
-    join(home, ".fx", "mcp.json"),
-    JSON.stringify({
-      mcp: {
-        fixture: {
-          type: "http",
-          url,
-          headers: { "X-Workspace": "one" },
-          startup_timeout_ms: 5_000,
-          operation_timeout_ms: 30_000,
-        },
-      },
-    }),
-  );
+// A shell command that marks its start and then waits for its release, so a
+// turn stays busy on a tool call for as long as a scenario needs. It gives up
+// on its own after 30 seconds, so a killed fx leaves nothing behind for long.
+function startHeldCommand(root: string) {
+  const started = join(root, "held-started");
+  const release = join(root, "held-release");
+  const command = `touch '${started}'; i=0; while [ ! -f '${release}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done`;
+  return {
+    command,
+    started: () => existsSync(started),
+    release: () => writeFileSync(release, ""),
+  };
 }
 
 function gatewayEnv(home: string, gateway: ReturnType<typeof startDynamicFakeGateway>) {
@@ -468,14 +465,13 @@ let keptKillTrace: Observation[] | null = null;
 // Scenarios
 
 test.skipIf(!tmuxAvailable())(
-  "scenario 1: prompt submitted during held MCP call survives SIGKILL and restores on -c",
+  "scenario 1: prompt submitted during held command survives SIGKILL and restores on -c",
   async () => {
     const fixture = createFixture("fx-tla-eb03-kill-");
-    const mcpFixture = startModernMcpHttpFixture("stall_call");
-    writeStalledMcpConfig(fixture.home, mcpFixture.url);
+    const held = startHeldCommand(fixture.root);
 
-    const p1 = "Start the stalled MCP call for TLA kill trace.";
-    const p2 = "QUEUED_DURING_MCP_KILL_TRACE";
+    const p1 = "Start the held command for TLA kill trace.";
+    const p2 = "QUEUED_DURING_HELD_KILL_TRACE";
     const resumedMarker = "RESUMED_OK_KILL_TRACE";
     const prompts: PromptSpec[] = [
       { id: 1, text: p1 },
@@ -489,18 +485,8 @@ test.skipIf(!tmuxAvailable())(
         resumeReqCount += 1;
         return fakeGatewayFinalText(resumedMarker);
       }
-      if (body.includes("call_mcp")) return fakeGatewayFinalText("MCP_DONE");
-      if (body.includes("select_mcp")) {
-        return fakeGatewayToolCall("call_mcp", "toolbox", {
-          run: "mcp_fixture_echo",
-          arguments: { text: "hello" },
-        });
-      }
-      if (body.includes(p1)) {
-        return fakeGatewayToolCall("select_mcp", "toolbox", {
-          open: "mcp_fixture_echo",
-        });
-      }
+      if (body.includes("call_held")) return fakeGatewayFinalText("HELD_DONE");
+      if (body.includes(p1)) return fakeShellRun("call_held", held.command);
       return fakeGatewayFinalText("UNEXPECTED");
     });
 
@@ -510,8 +496,8 @@ test.skipIf(!tmuxAvailable())(
       active = (await launchFx(fixture, gateway, "", "first")).session;
       await active.sendText(p1);
       await waitForCondition(
-        () => mcpFixture.requests.some((req: any) => req.message.method === "tools/call"),
-        "MCP tools/call held",
+        () => held.started(),
+        "the held command started",
       );
       await waitForCondition(
         () => existsSync(storeRoot(fixture.home)) && rootSessionIds(fixture.home).length === 1,
@@ -559,11 +545,11 @@ test.skipIf(!tmuxAvailable())(
     } finally {
       await active?.kill();
       gateway.stop();
-      mcpFixture.stop();
+      held.release();
       rmSync(fixture.root, { recursive: true, force: true });
     }
 
-    const dir = join(artifacts, "kill-during-mcp");
+    const dir = join(artifacts, "kill-during-held");
     writeJson(join(dir, "observations.json"), observations);
     const result = await checkTrace(observations, dir);
     if (result.verdict === "ACCEPTED") keptKillTrace = observations;
@@ -576,10 +562,9 @@ test.skipIf(!tmuxAvailable())(
   "scenario 2: restored composer text after SIGKILL and -c can be resubmitted as a new prompt",
   async () => {
     const fixture = createFixture("fx-tla-eb03-resubmit-");
-    const mcpFixture = startModernMcpHttpFixture("stall_call");
-    writeStalledMcpConfig(fixture.home, mcpFixture.url);
+    const held = startHeldCommand(fixture.root);
 
-    const p1 = "Start the stalled MCP call before resubmit.";
+    const p1 = "Start the held command before resubmit.";
     const p2 = "RESUBMIT_FROM_COMPOSER_PROMPT";
     const resumedMarker = "RESUMED_TURN_ONE_OK";
     const resubmittedMarker = "RESUBMITTED_TURN_OK";
@@ -606,18 +591,8 @@ test.skipIf(!tmuxAvailable())(
         resumeReqCount += 1;
         return fakeGatewayFinalText(resumedMarker);
       }
-      if (body.includes("call_mcp")) return fakeGatewayFinalText("MCP_DONE");
-      if (body.includes("select_mcp")) {
-        return fakeGatewayToolCall("call_mcp", "toolbox", {
-          run: "mcp_fixture_echo",
-          arguments: { text: "hello" },
-        });
-      }
-      if (body.includes(p1)) {
-        return fakeGatewayToolCall("select_mcp", "toolbox", {
-          open: "mcp_fixture_echo",
-        });
-      }
+      if (body.includes("call_held")) return fakeGatewayFinalText("HELD_DONE");
+      if (body.includes(p1)) return fakeShellRun("call_held", held.command);
       return fakeGatewayFinalText("UNEXPECTED");
     });
 
@@ -627,8 +602,8 @@ test.skipIf(!tmuxAvailable())(
       active = (await launchFx(fixture, gateway, "", "first")).session;
       await active.sendText(p1);
       await waitForCondition(
-        () => mcpFixture.requests.some((req: any) => req.message.method === "tools/call"),
-        "MCP tools/call held",
+        () => held.started(),
+        "the held command started",
       );
       await waitForCondition(
         () => existsSync(storeRoot(fixture.home)) && rootSessionIds(fixture.home).length === 1,
@@ -720,7 +695,7 @@ test.skipIf(!tmuxAvailable())(
       releaseResubmit?.();
       await active?.kill();
       gateway.stop();
-      mcpFixture.stop();
+      held.release();
       rmSync(fixture.root, { recursive: true, force: true });
     }
 
@@ -843,11 +818,10 @@ test.skipIf(!tmuxAvailable())(
   "scenario 4: retracted queued prompt writes input_withdrawn and does not restore after SIGKILL",
   async () => {
     const fixture = createFixture("fx-tla-eb03-retract-");
-    const mcpFixture = startModernMcpHttpFixture("stall_call");
-    writeStalledMcpConfig(fixture.home, mcpFixture.url);
+    const held = startHeldCommand(fixture.root);
 
-    const p1 = "Start the stalled MCP call before retract trace.";
-    const p2 = "RETRACTED_DURING_MCP_TRACE";
+    const p1 = "Start the held command before retract trace.";
+    const p2 = "RETRACTED_DURING_HELD_TRACE";
     const resumedMarker = "RESUMED_OK_RETRACT_TRACE";
     const prompts: PromptSpec[] = [
       { id: 1, text: p1 },
@@ -861,18 +835,8 @@ test.skipIf(!tmuxAvailable())(
         resumeReqCount += 1;
         return fakeGatewayFinalText(resumedMarker);
       }
-      if (body.includes("call_mcp")) return fakeGatewayFinalText("MCP_DONE");
-      if (body.includes("select_mcp")) {
-        return fakeGatewayToolCall("call_mcp", "toolbox", {
-          run: "mcp_fixture_echo",
-          arguments: { text: "hello" },
-        });
-      }
-      if (body.includes(p1)) {
-        return fakeGatewayToolCall("select_mcp", "toolbox", {
-          open: "mcp_fixture_echo",
-        });
-      }
+      if (body.includes("call_held")) return fakeGatewayFinalText("HELD_DONE");
+      if (body.includes(p1)) return fakeShellRun("call_held", held.command);
       return fakeGatewayFinalText("UNEXPECTED");
     });
 
@@ -882,8 +846,8 @@ test.skipIf(!tmuxAvailable())(
       active = (await launchFx(fixture, gateway, "", "first")).session;
       await active.sendText(p1);
       await waitForCondition(
-        () => mcpFixture.requests.some((req: any) => req.message.method === "tools/call"),
-        "MCP tools/call held",
+        () => held.started(),
+        "the held command started",
       );
       await waitForCondition(
         () => existsSync(storeRoot(fixture.home)) && rootSessionIds(fixture.home).length === 1,
@@ -936,7 +900,7 @@ test.skipIf(!tmuxAvailable())(
     } finally {
       await active?.kill();
       gateway.stop();
-      mcpFixture.stop();
+      held.release();
       rmSync(fixture.root, { recursive: true, force: true });
     }
 
@@ -952,10 +916,9 @@ test.skipIf(!tmuxAvailable())(
   "scenario 5: /new keeps pending accepted records and --resume restores them to composer",
   async () => {
     const fixture = createFixture("fx-tla-eb03-new-resume-");
-    const mcpFixture = startModernMcpHttpFixture("stall_call");
-    writeStalledMcpConfig(fixture.home, mcpFixture.url);
+    const held = startHeldCommand(fixture.root);
 
-    const p1 = "Start the stalled MCP call before /new trace.";
+    const p1 = "Start the held command before /new trace.";
     const p2 = "QUEUED_LEFT_BY_NEW_TRACE";
     const prompts: PromptSpec[] = [
       { id: 1, text: p1 },
@@ -965,18 +928,8 @@ test.skipIf(!tmuxAvailable())(
 
     const gateway = startDynamicFakeGateway((body) => {
       if (inResume) return fakeGatewayFinalText("UNEXPECTED_RESUME");
-      if (body.includes("call_mcp")) return fakeGatewayFinalText("MCP_DONE");
-      if (body.includes("select_mcp")) {
-        return fakeGatewayToolCall("call_mcp", "toolbox", {
-          run: "mcp_fixture_echo",
-          arguments: { text: "hello" },
-        });
-      }
-      if (body.includes(p1)) {
-        return fakeGatewayToolCall("select_mcp", "toolbox", {
-          open: "mcp_fixture_echo",
-        });
-      }
+      if (body.includes("call_held")) return fakeGatewayFinalText("HELD_DONE");
+      if (body.includes(p1)) return fakeShellRun("call_held", held.command);
       return fakeGatewayFinalText("UNEXPECTED");
     });
 
@@ -986,8 +939,8 @@ test.skipIf(!tmuxAvailable())(
       active = (await launchFx(fixture, gateway, "", "first")).session;
       await active.sendText(p1);
       await waitForCondition(
-        () => mcpFixture.requests.some((req: any) => req.message.method === "tools/call"),
-        "MCP tools/call held",
+        () => held.started(),
+        "the held command started",
       );
       await waitForCondition(
         () => existsSync(storeRoot(fixture.home)) && rootSessionIds(fixture.home).length === 1,
@@ -1060,7 +1013,7 @@ test.skipIf(!tmuxAvailable())(
     } finally {
       await active?.kill();
       gateway.stop();
-      mcpFixture.stop();
+      held.release();
       rmSync(fixture.root, { recursive: true, force: true });
     }
 
