@@ -179,6 +179,14 @@
   environment and asks chatgpt.com. Not investigated further (provider port, not stage 2); check the
   catalog fetch thread first.
 
+- Stage 3 done (2026-12-12, 528c4dd82): 3a/3b/3c above committed; wasm host now names the Codex
+  compaction functions directly (it pulled in the threaded stream). Build matrix (native, libfx ReleaseFast,
+  wasm core, napi core, aarch64-macos) green; compaction/Codex/orchestrator/responses_protocol filtered tests
+  pass. infx against this libfx: all 15 tests pass (acp 5, auth 4, cancellation 1, native 2, tools 3).
+  Open issue for review: during infx's auth tests something still tried to reach the real
+  auth.openai.com (blocked by the sandbox proxy; tests still pass). Find which env alias is missing
+  (likely the OAuth token/refresh URL fixture name) so tests never touch real hosts.
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
