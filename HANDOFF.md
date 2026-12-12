@@ -187,6 +187,18 @@
   auth.openai.com (blocked by the sandbox proxy; tests still pass). Find which env alias is missing
   (likely the OAuth token/refresh URL fixture name) so tests never touch real hosts.
 
+- Stage 4 done (2026-12-12): fx d7d5ca93b restores byok's `-Dgit-revision` option (infx's source
+  build passes it) and lets `build.zig` configure without `tests/fuzz/targets.json`, so a source archive
+  of src/ + build files builds libfx (checked: bundle in /tmp, `zig build libfx` rc=0). infx branch
+  `zig-0.17.1-fx-rebuild` (b47c443): Zig 0.17.1 checks and docs, `vendor/fx` -> d7d5ca93b,
+  bundle-native.py also ships `build_test_env.zig` and `build_cold_blobs.zig`, new `scripts/pin-zig.py`.
+  infx source build (`--features build-from-source`, ZIG=0.17.1): all 15 tests pass, clippy -D warnings
+  clean, fmt clean. Not done yet: `zig-toolchains.json` has 0.17.1 URLs but empty checksums, because
+  ziglang.org is blocked from the sandbox; run `scripts/pin-zig.py` where ziglang.org is reachable
+  (CI needs it for the automatic source-build job). `native-release.json` still pins fx v0.0.11 prebuilt
+  archives; it needs a new fx release (tag + archives) before the prebuilt path uses the rebuild.
+  The Windows source-build CI job will fail until stage 3b.
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
@@ -206,7 +218,7 @@
 6. Review rounds (fresh reviewer each round) until one finds nothing.
 7. Final commit = merge with `byok` as first parent and the rebuilt tree; push as a new branch;
    ask the owner before moving `byok`.
-8. infx: `crates/infx-sys/build.rs` asserts Zig 0.16.0 -> 0.17.1; bump `vendor/fx` and
+8. infx: (done on branch zig-0.17.1-fx-rebuild except checksums/native release) bump
    `native-release.json` to the new fx; update OAuth fixture env names per `provider.md`; run its tests and CI.
    No infx change is needed for stages 2c-2e-1: `tools.rs`, `native.rs` (bashFirst, host tools,
    two runtimes) and `cancellation.rs` pass unchanged; the acp/auth failures are fx-side (above).
