@@ -45,6 +45,12 @@
 //!
 //! Every child the door starts gets the close signals at their default,
 //! whatever fx itself does with them (`setChildDefaults`).
+//!
+//! Windows has no process groups or signals. There an entry packs the
+//! child's process id, a stop ends it with TerminateProcess, and a run's
+//! child starts suspended in a kill-on-close Job object (`windows_process`)
+//! that stands in for its group: the run ends the job when it ends, and a
+//! stop ends every listed job. No signal is forwarded.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -52,6 +58,13 @@ const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
 const signal_disposition = @import("signal_disposition.zig");
+const windows_process = @import("windows_process.zig");
+
+const is_windows = builtin.target.os.tag == .windows;
+
+/// What an entry packs: the pid on POSIX, the process id on Windows (whose
+/// `std.posix.pid_t` is a handle).
+const ListedPid = if (is_windows) u32 else std.posix.pid_t;
 
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
@@ -82,8 +95,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = 0,
-    }, .{}) catch |err| return switch (err) {
+        .pgid = if (is_windows) null else 0,
+    }, .{ .windows_job = true }) catch |err| return switch (err) {
         error.TooManyChildren => error.SystemResources,
         else => |e| e,
     };
@@ -91,10 +104,12 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
     const pid = child.id.?;
     const slot = spawned.slot;
     var reaped = false;
+    // Closing the job ends whatever the child left in it.
+    defer if (comptime is_windows) if (spawned.job) |job| job.close();
     defer if (!reaped) {
         // The child is not reaped yet, so the id that names its group is
         // still its own.
-        killGroup(pid);
+        killRunGroup(spawned, pid);
         release(slot);
         child.kill(io);
     };
@@ -126,7 +141,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
     // The group id stays taken while any member lives, so this reaches only
     // what the child started; an empty group fails with no such process,
     // which leaves nothing to do.
-    killGroup(pid);
+    killRunGroup(spawned, pid);
     const stdout_slice = try multi_reader.toOwnedSlice(0);
     errdefer gpa.free(stdout_slice);
     const stderr_slice = try multi_reader.toOwnedSlice(1);
@@ -163,6 +178,10 @@ pub const How = struct {
     supervisor: bool = false,
     /// The child is a terminal's launcher (`Stop.terminal`).
     terminal: bool = false,
+    /// Windows only: start the child suspended in a Job object of its own,
+    /// which stands in for the process group `pgid = 0` gives on POSIX. The
+    /// caller owns `Spawned.job`.
+    windows_job: bool = false,
 };
 
 /// A listed child: its entry and the value the entry holds, which `release`
@@ -179,6 +198,9 @@ pub const Word = if (@bitSizeOf(usize) >= 64) u64 else usize;
 pub const Spawned = struct {
     child: std.process.Child,
     slot: Slot,
+    /// Windows: the job `How.windows_job` asked for, which the caller ends
+    /// and closes once the child is reaped.
+    job: if (is_windows) ?windows_process.Job else void = if (is_windows) null else {},
 };
 
 pub const SpawnError = std.process.SpawnError || error{
@@ -201,6 +223,7 @@ pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError
 const can_start = builtin.target.os.tag != .wasi and @bitSizeOf(Word) >= 64;
 
 fn spawnListed(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    if (comptime is_windows) return spawnListedWindows(io, options, how);
     const leads_group = if (options.pgid) |group| group == 0 else false;
     const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else if (leads_group) .group else .process;
     // A supervisor and a launcher make their own session; a group of their
@@ -226,6 +249,48 @@ fn spawnListed(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnErr
     // stop does not.
     if (close_latch.isClosing() or stopBegun()) stopEntry(value);
     return .{ .child = child, .slot = .{ .index = index, .value = value } };
+}
+
+/// `spawnListed` on Windows. A child that asked for a job starts suspended
+/// and resumes only once it is in the job, so nothing it starts escapes it.
+fn spawnListedWindows(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else if (how.windows_job) .group else .process;
+    try takeStart();
+    defer endStart();
+    const index = reserve() orelse {
+        debug_trace.logf("process_group", "refused kind=child reason=every list entry is taken", .{});
+        return error.TooManyChildren;
+    };
+    if (builtin.is_test) if (test_after_slot) |hook| hook();
+    var spawn_options = options;
+    spawn_options.pgid = null;
+    if (how.windows_job) spawn_options.start_suspended = true;
+    var child = std.process.spawn(io, spawn_options) catch |err| {
+        entries[index].store(0, .seq_cst);
+        return err;
+    };
+    var job: ?windows_process.Job = null;
+    if (how.windows_job) {
+        job = windows_process.Job.create(child.id.?) catch |err| blk: {
+            debug_trace.logf("process_group", "job unavailable err={s}; the child runs without one", .{@errorName(err)});
+            break :blk null;
+        };
+        if (job) |held| jobs[index].store(held.toInt(), .seq_cst);
+        windows_process.resumeThread(child.thread_handle) catch {
+            if (job) |held| {
+                jobs[index].store(0, .seq_cst);
+                held.close();
+            }
+            entries[index].store(0, .seq_cst);
+            child.kill(io);
+            return error.Unexpected;
+        };
+    }
+    const pid = windows_process.processId(child.id.?);
+    const value = pack(if (pid == 0) 1 else pid, stop);
+    entries[index].store(value, .seq_cst);
+    if (close_latch.isClosing() or stopBegun()) stopAt(index, value);
+    return .{ .child = child, .slot = .{ .index = index, .value = value }, .job = job };
 }
 
 /// Takes a start's place in the door's word, in one step with the check
@@ -261,7 +326,9 @@ fn startsInFlight() u32 {
 /// Ends a child's listing once its caller reaped it, or is about to, so no
 /// stop reaches the id after it is free. A second call does nothing.
 pub fn release(slot: Slot) void {
-    _ = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst);
+    if (entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst) == null) {
+        if (comptime is_windows) jobs[slot.index].store(0, .seq_cst);
+    }
 }
 
 var child_defaults_set = std.atomic.Value(bool).init(false);
@@ -274,7 +341,7 @@ var child_defaults_mutex: std.Io.Mutex = .init;
 /// macOS fx spawns with posix_spawn, whose attributes set the same signals
 /// (`darwin_process_spawn.zig`).
 fn setChildDefaults(io: std.Io) void {
-    if (comptime !builtin.link_libc) return;
+    if (comptime !builtin.link_libc or is_windows) return;
     if (child_defaults_set.load(.acquire)) return;
     child_defaults_mutex.lockUncancelable(io);
     defer child_defaults_mutex.unlock(io);
@@ -345,7 +412,7 @@ pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOpti
 /// closes its pipe. Async-signal-safe:
 /// atomic loads and kill(2).
 pub fn killLive() void {
-    for (&entries) |*entry| stopEntry(entry.load(.seq_cst));
+    for (&entries, 0..) |*entry, index| stopAt(index, entry.load(.seq_cst));
 }
 
 /// Whether an entry is free: a hint for a caller that refuses before it
@@ -407,6 +474,7 @@ fn liveCount() usize {
 }
 
 fn pause() void {
+    if (comptime is_windows) return windows_process.sleepMs(stop_poll_ms);
     // A plain nanosleep: fx's normal exit stops from atexit, when its
     // `std.Io` may be gone.
     const time: std.c.timespec = .{ .sec = 0, .nsec = stop_poll_ms * std.time.ns_per_ms };
@@ -458,6 +526,8 @@ const SigInt = @typeInfo(std.posix.SIG).@"enum".tag_type;
 /// child's pid with another's stop; 0 is free, and `reserved` holds an entry
 /// for a start that has not spawned yet.
 var entries: [max_children]std.atomic.Value(Word) = @splat(.init(0));
+/// Windows: the job handle of each entry spawned with `How.windows_job`, or 0.
+var jobs: if (is_windows) [max_children]std.atomic.Value(usize) else void = if (is_windows) @splat(.init(0)) else {};
 const max_children = 512;
 const reserved: Word = std.math.maxInt(Word);
 /// Runs from before their spawn until their group is killed.
@@ -504,6 +574,11 @@ fn enter(io: std.Io) error{Canceled}!void {
     forward_mutex.lockUncancelable(io);
     defer forward_mutex.unlock(io);
     if (stopBegun()) return error.Canceled;
+    if (comptime is_windows) {
+        // No signals to forward; a run's job ends its tree.
+        _ = in_flight.fetchAdd(1, .seq_cst);
+        return;
+    }
     if (in_flight.load(.seq_cst) == 0) {
         for (ending_signals, &taken) |sig, *took| {
             var current: std.posix.Sigaction = undefined;
@@ -528,6 +603,7 @@ fn leave(io: std.Io) void {
     forward_mutex.lockUncancelable(io);
     defer forward_mutex.unlock(io);
     if (in_flight.fetchSub(1, .seq_cst) != 1) return;
+    if (comptime is_windows) return;
     for (ending_signals, &taken) |sig, *took| {
         if (!took.*) continue;
         took.* = false;
@@ -571,6 +647,16 @@ fn stopAllAtExit() callconv(.c) void {
 
 extern "c" fn atexit(function: *const fn () callconv(.c) void) c_int;
 
+/// Ends what is left of a run's group: its job on Windows (or the child
+/// alone when no job could be made), its process group elsewhere.
+fn killRunGroup(spawned: Spawned, pid: std.posix.pid_t) void {
+    if (comptime is_windows) {
+        if (spawned.job) |job| job.terminate() else _ = windows_process.terminatePid(pidOf(spawned.slot.value));
+        return;
+    }
+    killGroup(pid);
+}
+
 fn killGroup(pid: std.posix.pid_t) void {
     // No such process: the group is already empty.
     std.posix.kill(-pid, .KILL) catch {};
@@ -578,12 +664,12 @@ fn killGroup(pid: std.posix.pid_t) void {
 
 /// The pid in the low 32 bits, the stop in
 /// the next 3.
-fn pack(id: std.posix.pid_t, stop: Stop) Word {
+fn pack(id: ListedPid, stop: Stop) Word {
     std.debug.assert(id > 0);
     return @intCast((@as(u64, @backingInt(stop)) << 32) | @as(u32, @bitCast(id)));
 }
 
-fn pidOf(value: Word) std.posix.pid_t {
+fn pidOf(value: Word) ListedPid {
     return @bitCast(@as(u32, @truncate(value)));
 }
 
@@ -607,8 +693,26 @@ fn stopEntry(value: Word) void {
     if (comptime can_start) stopListed(value);
 }
 
+/// `stopEntry` for the entry at `index`; on Windows it also ends the
+/// entry's job, which holds the child's whole tree.
+fn stopAt(index: usize, value: Word) void {
+    if (comptime is_windows) {
+        if (value == 0 or value == reserved) return;
+        if (stopOf(value) == .terminal) return;
+        const job = jobs[index].load(.seq_cst);
+        if (job != 0) windows_process.Job.fromInt(job).terminate();
+        _ = windows_process.terminatePid(pidOf(value));
+        return;
+    }
+    stopEntry(value);
+}
+
 fn stopListed(value: Word) void {
     if (value == 0 or value == reserved) return;
+    if (comptime is_windows) {
+        if (stopOf(value) != .terminal) _ = windows_process.terminatePid(pidOf(value));
+        return;
+    }
     const pid = pidOf(value);
     switch (stopOf(value)) {
         .group => _ = std.c.kill(-pid, std.c.SIG.KILL),
@@ -619,7 +723,7 @@ fn stopListed(value: Word) void {
     }
 }
 
-fn isListed(pid: std.posix.pid_t) bool {
+fn isListed(pid: ListedPid) bool {
     for (&entries) |*entry| {
         const value = entry.load(.seq_cst);
         if (value != 0 and value != reserved and pidOf(value) == pid) return true;

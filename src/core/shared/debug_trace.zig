@@ -1063,7 +1063,7 @@ fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
     defer file.close(zio);
     file.lock(zio, .exclusive) catch return;
     defer file.unlock(zio);
-    _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
+    io_mod.seekFileToEnd(file) catch return;
     // A failed write loses one trace line; the trace is best effort.
     file.writeStreamingAll(zio, line) catch {};
 }

@@ -2982,6 +2982,7 @@ pub const LockStatus = union(enum) {
 
 fn currentPid() i64 {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return 0;
+    if (comptime builtin.target.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
     return std.c.getpid();
 }
 

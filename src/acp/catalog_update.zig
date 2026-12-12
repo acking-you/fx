@@ -40,15 +40,19 @@ pub const FollowUp = struct {
 /// The pipe each catalog load writes to when it ends
 /// (`CapabilityResolver.load_ended_fd`), so the reader wakes for it while it
 /// waits for input. Closed only when the resolver has joined every load.
+/// Windows never opens it: its console and pipe handles cannot be polled
+/// beside a pipe, so the session loads the catalog after the reply instead,
+/// as for a reader with no file.
 pub const Wake = struct {
-    fds: [2]std.posix.fd_t = .{ -1, -1 },
+    fds: [2]std.posix.fd_t = if (builtin.target.os.tag == .windows) .{ undefined, undefined } else .{ -1, -1 },
 
     pub fn isOpen(self: *const Wake) bool {
+        if (comptime builtin.target.os.tag == .windows) return false;
         return self.fds[0] >= 0;
     }
 
     pub fn close(self: *Wake) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return;
         if (!self.isOpen()) return;
         _ = std.c.close(self.fds[0]);
         _ = std.c.close(self.fds[1]);
@@ -58,6 +62,7 @@ pub const Wake = struct {
     /// Reads every byte the loads wrote. The pipe does not block, so this
     /// ends once it is empty.
     fn drain(self: *const Wake) void {
+        if (comptime builtin.target.os.tag == .windows) return;
         var bytes: [64]u8 = undefined;
         while (true) {
             const count = std.c.read(self.fds[0], &bytes, bytes.len);
@@ -70,7 +75,7 @@ pub const Wake = struct {
 /// reader with no file, such as libfx's callback, gets none: its session
 /// loads the catalog right after the reply instead (`afterSetupReply`).
 pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void {
-    if (comptime host_target.is_wasm or builtin.single_threaded) return;
+    if (comptime host_target.is_wasm or builtin.single_threaded or builtin.target.os.tag == .windows) return;
     const input = reader.fd orelse return;
     // macOS does not poll some devices; such an input is read as a callback's.
     var probe = [_]std.posix.pollfd{.{ .fd = input, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -208,7 +213,7 @@ fn waitsForLoad(state: *const server.ServerState) bool {
 /// more input. The reader opens the pipe before any prompt and closes it
 /// after it joined the last one.
 pub fn wakeReader(state: *const server.ServerState) void {
-    if (comptime host_target.is_wasm) return;
+    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return;
     // Set at `initialize`, before any prompt's thread starts.
     if (!state.client_config_option_updates or !state.catalog_wake.isOpen()) return;
     // A write that fails finds the pipe full, which already holds a wake.
@@ -220,7 +225,7 @@ pub fn wakeReader(state: *const server.ServerState) void {
 /// it, so the reader sends the update before it reads on. It returns false
 /// at once when nothing waits or a whole line is already buffered.
 pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Reader) bool {
-    if (comptime host_target.is_wasm or builtin.single_threaded) return false;
+    if (comptime host_target.is_wasm or builtin.single_threaded or builtin.target.os.tag == .windows) return false;
     if (!waitsForLoad(state)) return false;
     const fd = reader.fd orelse return false;
     if (reader.ended or std.mem.findScalar(u8, reader.unread(), '\n') != null) return false;

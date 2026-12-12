@@ -64,7 +64,7 @@ pub const Read = struct {
         self.done.set(io_mod.getIo());
         if (comptime host_target.is_wasm) return;
         // A write that fails finds the pipe full, which already holds a wake.
-        if (self.ended_fd) |fd| _ = std.c.write(fd, &[1]u8{0}, 1);
+        if (self.ended_fd) |fd| io_mod.writeWakeByte(fd);
     }
 
     pub fn isFinished(self: *const Read) bool {

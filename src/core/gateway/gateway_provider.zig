@@ -723,7 +723,7 @@ const CatalogLoad = struct {
         self.done.set(io_mod.getIo());
         // The owner keeps the file open until it joined this thread. A write
         // that fails finds the pipe full, which already holds a wake.
-        if (ended_fd) |fd| _ = std.c.write(fd, &[1]u8{0}, 1);
+        if (ended_fd) |fd| io_mod.writeWakeByte(fd);
     }
 
     fn serves(self: *const CatalogLoad, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {

@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const select_watch = @import("../shared/select_watch.zig");
 const cold_blob = @import("../shared/cold_blob.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -13,6 +15,11 @@ const poll_ms: i32 = 100;
 const socket_timeout_seconds: i64 = 30;
 const silence_ms: i64 = 250;
 const max_accepts_per_poll: usize = 16;
+
+/// Windows' `std.Io` sockets are AFD handles that poll(2)-style readiness
+/// cannot wait on, so there the accept and the request read each race a
+/// watch over the cancel flags and their time budget instead.
+const is_windows = builtin.target.os.tag == .windows;
 
 pub const Response = enum {
     ok,
@@ -100,10 +107,14 @@ fn await_request(
 ) !?Accepted(Callback) {
     var accepts: usize = 0;
     while (accepts < max_accepts_per_poll) : (accepts += 1) {
-        if (!try listenerReady(listener, cancel_flag)) return null;
-        var stream = listener.accept(io_mod.getIo()) catch |err| switch (err) {
-            error.ConnectionAborted, error.WouldBlock => continue,
-            else => return err,
+        var stream = if (comptime is_windows)
+            (try acceptWindows(listener, cancel_flag)) orelse return null
+        else stream: {
+            if (!try listenerReady(listener, cancel_flag)) return null;
+            break :stream listener.accept(io_mod.getIo()) catch |err| switch (err) {
+                error.ConnectionAborted, error.WouldBlock => continue,
+                else => return err,
+            };
         };
         var handed_off = false;
         defer if (!handed_off) stream.close(io_mod.getIo());
@@ -196,6 +207,8 @@ fn requestReadable(
     cancel_flag: Cancellation,
     deadline_ms: i64,
 ) !bool {
+    // Windows bounds the whole read with a watch instead (`readRequestWindows`).
+    if (comptime is_windows) return true;
     while (true) {
         if (cancel_flag.cancelled()) return error.Cancelled;
         const remaining_ms = deadline_ms - io_mod.milliTimestamp();
@@ -228,6 +241,158 @@ fn readRequest(
     form_origin: ?[]const u8,
     port: u16,
 ) !?Request {
+    if (comptime is_windows) return readRequestWindows(alloc, stream, cancel_flag, allowed_cors_origin, form_origin, port);
+    return readRequestStream(alloc, stream, cancel_flag, allowed_cors_origin, form_origin, port);
+}
+
+/// The cancel flags and a time budget, as a select watch reads them.
+const WaitCondition = struct {
+    cancellation: Cancellation,
+    deadline: std.Io.Clock.Timestamp,
+
+    pub fn cancelled(self: WaitCondition) bool {
+        return self.cancellation.cancelled();
+    }
+
+    pub fn expired(self: WaitCondition, io: std.Io) bool {
+        return !std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io, .awake), .lt, self.deadline);
+    }
+};
+
+const WaitWatch = select_watch.Watch(WaitCondition);
+
+fn waitCondition(io: std.Io, cancel_flag: Cancellation, budget_ms: i64) WaitCondition {
+    return .{
+        .cancellation = cancel_flag,
+        .deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(budget_ms) }),
+    };
+}
+
+const AcceptEvent = union(enum) {
+    connection: anyerror!std.Io.net.Stream,
+    watch: std.Io.Cancelable!select_watch.Outcome,
+};
+
+fn acceptConnection(io: std.Io, listener: *std.Io.net.Server) anyerror!std.Io.net.Stream {
+    return listener.accept(io);
+}
+
+fn cancelAccept(io: std.Io, select: *std.Io.Select(AcceptEvent)) void {
+    while (select.cancel()) |event| switch (event) {
+        .connection => |result| {
+            const stream = result catch continue;
+            stream.close(io);
+        },
+        .watch => {},
+    };
+}
+
+/// One accept raced against the cancel flags and the poll interval: null
+/// when no connection came within it.
+fn acceptWindows(listener: *std.Io.net.Server, cancel_flag: Cancellation) !?std.Io.net.Stream {
+    if (cancel_flag.cancelled()) return error.Cancelled;
+    const io = io_mod.getIo();
+    var watch: WaitWatch = .{};
+    var buffer: [2]AcceptEvent = undefined;
+    var select: std.Io.Select(AcceptEvent) = .init(io, &buffer);
+    try select.concurrent(.watch, WaitWatch.run, .{ &watch, io, waitCondition(io, cancel_flag, poll_ms) });
+    select.concurrent(.connection, acceptConnection, .{ io, listener }) catch |err| {
+        watch.finish(&select);
+        return err;
+    };
+    const event = select.await() catch |err| {
+        watch.stop(io);
+        cancelAccept(io, &select);
+        return err;
+    };
+    switch (event) {
+        .connection => |result| {
+            watch.finish(&select);
+            const stream = result catch |err| switch (err) {
+                error.ConnectionAborted, error.WouldBlock => return null,
+                else => return err,
+            };
+            if (cancel_flag.cancelled()) {
+                stream.close(io);
+                return error.Cancelled;
+            }
+            return stream;
+        },
+        .watch => |result| {
+            cancelAccept(io, &select);
+            const outcome = try result;
+            if (outcome == .cancelled) return error.Cancelled;
+            return null;
+        },
+    }
+}
+
+const ReadEvent = union(enum) {
+    request: anyerror!?Request,
+    watch: std.Io.Cancelable!select_watch.Outcome,
+};
+
+fn cancelRead(alloc: Allocator, select: *std.Io.Select(ReadEvent)) void {
+    while (select.cancel()) |event| switch (event) {
+        .request => |result| {
+            var request = (result catch continue) orelse continue;
+            request.deinit(alloc);
+        },
+        .watch => {},
+    };
+}
+
+/// `readRequestStream` raced against the cancel flags and the silence
+/// budget: null when the connection stayed silent.
+fn readRequestWindows(
+    alloc: Allocator,
+    stream: std.Io.net.Stream,
+    cancel_flag: Cancellation,
+    allowed_cors_origin: ?[]const u8,
+    form_origin: ?[]const u8,
+    port: u16,
+) !?Request {
+    const io = io_mod.getIo();
+    var watch: WaitWatch = .{};
+    var buffer: [2]ReadEvent = undefined;
+    var select: std.Io.Select(ReadEvent) = .init(io, &buffer);
+    try select.concurrent(.watch, WaitWatch.run, .{ &watch, io, waitCondition(io, cancel_flag, silence_ms) });
+    select.concurrent(.request, readRequestStream, .{ alloc, stream, cancel_flag, allowed_cors_origin, form_origin, port }) catch |err| {
+        watch.finish(&select);
+        return err;
+    };
+    const event = select.await() catch |err| {
+        watch.stop(io);
+        cancelRead(alloc, &select);
+        return err;
+    };
+    var request = switch (event) {
+        .request => |result| blk: {
+            watch.finish(&select);
+            break :blk try result;
+        },
+        .watch => |result| blk: {
+            cancelRead(alloc, &select);
+            const outcome = try result;
+            if (outcome == .cancelled) return error.Cancelled;
+            break :blk null;
+        },
+    };
+    if (cancel_flag.cancelled()) {
+        if (request) |*value| value.deinit(alloc);
+        return error.Cancelled;
+    }
+    return request;
+}
+
+fn readRequestStream(
+    alloc: Allocator,
+    stream: std.Io.net.Stream,
+    cancel_flag: Cancellation,
+    allowed_cors_origin: ?[]const u8,
+    form_origin: ?[]const u8,
+    port: u16,
+) anyerror!?Request {
     const deadline_ms = io_mod.milliTimestamp() + silence_ms;
     var socket_buffer: [4096]u8 = undefined;
     var reader = stream.reader(io_mod.getIo(), &socket_buffer);
@@ -444,6 +609,8 @@ fn writePreflightResponse(stream: std.Io.net.Stream, origin: []const u8) !void {
 }
 
 fn setSocketTimeouts(socket: std.posix.socket_t) void {
+    // Windows' reads are bounded by `readRequestWindows`'s watch.
+    if (comptime is_windows) return;
     const timeout = std.posix.timeval{ .sec = socket_timeout_seconds, .usec = 0 };
     const receive_rc = std.c.setsockopt(
         socket,

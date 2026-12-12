@@ -955,6 +955,9 @@ fn storeScriptValueMacControlled(
     value: []const u8,
     cancel_flag: ?*const std.atomic.Value(bool),
 ) Error!void {
+    // The script store drives macOS's `security` tool and kills it with
+    // POSIX signals; Windows has neither.
+    if (comptime builtin.target.os.tag == .windows) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);

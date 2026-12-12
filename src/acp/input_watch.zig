@@ -13,6 +13,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 
 const Allocator = std.mem.Allocator;
+const is_windows = builtin.target.os.tag == .windows;
 
 pub const Watch = struct {
     alloc: Allocator,
@@ -28,7 +29,7 @@ pub const Watch = struct {
     /// The task that runs `run`, from `start` until `stop` awaits it.
     task: ?std.Io.Future(void) = null,
     /// `stop` writes to it to wake the task.
-    stop_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+    stop_pipe: [2]std.posix.fd_t = if (is_windows) .{ undefined, undefined } else .{ -1, -1 },
 
     /// Starts the task. The watch must stay where it is until `stop`. After
     /// the end of the input it only sets the flag. A reader that reads
@@ -41,7 +42,9 @@ pub const Watch = struct {
             self.cancelled.store(true, .seq_cst);
             return;
         }
-        if (comptime builtin.single_threaded) return;
+        // Windows: a console or pipe read cannot be woken by a stop pipe, so
+        // the wait goes on as for a reader with no file.
+        if (comptime builtin.single_threaded or is_windows) return;
         if (reader.fd == null) return;
         self.stop_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
             debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
@@ -56,6 +59,7 @@ pub const Watch = struct {
 
     /// Ends the task and gives the reader back to the reader's thread.
     pub fn stop(self: *Watch) void {
+        if (comptime is_windows) return;
         const task = if (self.task) |*task| task else return;
         const byte = [1]u8{0};
         _ = std.c.write(self.stop_pipe[1], &byte, 1);
@@ -65,6 +69,7 @@ pub const Watch = struct {
     }
 
     fn closeStopPipe(self: *Watch) void {
+        if (comptime is_windows) return;
         _ = std.c.close(self.stop_pipe[0]);
         _ = std.c.close(self.stop_pipe[1]);
         self.stop_pipe = .{ -1, -1 };

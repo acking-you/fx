@@ -15,6 +15,14 @@ const url_policy = @import("url_policy.zig");
 const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
 const posix = std.posix;
+const select_watch = @import("../../core/shared/select_watch.zig");
+
+/// Windows sockets come from `std.Io` (AFD handles), which neither poll(2)
+/// nor Winsock's WSAPoll can wait on. There a fetch connects through
+/// `std.Io` raced against its cancel flag and deadline, and reads and writes
+/// through `std.Io` operations bounded by the same one-second chunks the
+/// POSIX poll uses (`windowsSocketOperation`).
+const is_windows = builtin.target.os.tag == .windows;
 
 pub const max_body_bytes: usize = 10 * 1024 * 1024;
 const max_redirect_hops: usize = 10;
@@ -1405,6 +1413,7 @@ fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
     try checkControl(options);
     // As the lookup does (`collectLookup`).
     close_latch.holdWhileClosing("web_fetch_connect");
+    if (comptime is_windows) return connectWindows(address, options);
     const family: posix.sa_family_t = switch (address) {
         .ip4 => posix.AF.INET,
         .ip6 => posix.AF.INET6,
@@ -1546,6 +1555,11 @@ fn connectErrorFromCode(code: c_int) anyerror {
 }
 
 fn closeFd(fd: posix.fd_t) void {
+    if (comptime is_windows) {
+        const socket: std.Io.net.Socket = .{ .handle = fd, .address = undefined };
+        socket.close(io_mod.getIo());
+        return;
+    }
     while (true) switch (posix.errno(posix.system.close(fd))) {
         .SUCCESS => return,
         .INTR => continue,
@@ -1776,6 +1790,7 @@ fn classifyWriteErrno(err: posix.E) SyscallErrorAction {
 }
 
 fn rawRead(fd: posix.fd_t, buf: []u8, options: FetchOptions) !usize {
+    if (comptime is_windows) return rawReadWindows(fd, buf, options);
     return rawReadWith(fd, buf, options, default_poller, default_read_syscall);
 }
 
@@ -1802,6 +1817,7 @@ fn rawReadWith(
 }
 
 fn rawWriteAll(fd: posix.fd_t, bytes: []const u8, options: FetchOptions) !void {
+    if (comptime is_windows) return rawWriteAllWindows(fd, bytes, options);
     return rawWriteAllWith(fd, bytes, options, default_poller);
 }
 
@@ -1910,6 +1926,138 @@ fn checkControl(options: FetchOptions) !void {
     }
     if (options.deadline) |deadline| {
         if (monotonicMillis() >= deadline.deadline_ms) return error.Timeout;
+    }
+}
+
+const WindowsConnectEvent = union(enum) {
+    connection: anyerror!posix.fd_t,
+    watch: std.Io.Cancelable!select_watch.Outcome,
+};
+
+/// A fetch's cancel flag and deadline, as the connect's watch reads them.
+const FetchCondition = struct {
+    options: FetchOptions,
+
+    pub fn cancelled(condition: FetchCondition) bool {
+        const flag = condition.options.cancel_flag orelse return false;
+        return flag.load(.acquire);
+    }
+
+    pub fn expired(condition: FetchCondition, _: std.Io) bool {
+        const deadline = condition.options.deadline orelse return false;
+        return monotonicMillis() >= deadline.deadline_ms;
+    }
+};
+
+const WindowsConnectWatch = select_watch.Watch(FetchCondition);
+
+fn connectWindowsStream(address: IpAddress) anyerror!posix.fd_t {
+    const stream = try address.connect(io_mod.getIo(), .{ .mode = .stream });
+    return stream.socket.handle;
+}
+
+/// Connects through `std.Io`, which on Windows takes no connect timeout, so
+/// the connect races a watch over the fetch's cancel flag and deadline.
+fn connectWindows(address: IpAddress, options: FetchOptions) !posix.fd_t {
+    if (options.cancel_flag == null and options.deadline == null) return connectWindowsStream(address);
+    const zio = io_mod.getIo();
+    var watch: WindowsConnectWatch = .{};
+    var buffer: [2]WindowsConnectEvent = undefined;
+    var select: std.Io.Select(WindowsConnectEvent) = .init(zio, &buffer);
+    const condition: FetchCondition = .{ .options = options };
+    try select.concurrent(.watch, WindowsConnectWatch.run, .{ &watch, zio, condition });
+    select.concurrent(.connection, connectWindowsStream, .{address}) catch |err| {
+        watch.finish(&select);
+        return err;
+    };
+    const event = select.await() catch |err| {
+        watch.stop(zio);
+        cancelWindowsConnect(&select);
+        return err;
+    };
+    switch (event) {
+        .connection => |connection| {
+            watch.finish(&select);
+            const fd = try connection;
+            checkControl(options) catch |err| {
+                closeFd(fd);
+                return err;
+            };
+            return fd;
+        },
+        .watch => |result| {
+            cancelWindowsConnect(&select);
+            const outcome = try result;
+            if (outcome == .cancelled or condition.cancelled()) return error.Canceled;
+            return error.Timeout;
+        },
+    }
+}
+
+fn cancelWindowsConnect(select: *std.Io.Select(WindowsConnectEvent)) void {
+    while (select.cancel()) |item| switch (item) {
+        .connection => |connection| {
+            const fd = connection catch continue;
+            closeFd(fd);
+        },
+        .watch => {},
+    };
+}
+
+/// Runs one socket operation in chunks of at most a second, checking the
+/// fetch's cancel flag and deadline between chunks as the POSIX poll does. A
+/// chunk that times out cancels the operation; one that completed anyway is
+/// taken.
+fn windowsSocketOperation(operation: std.Io.Operation, options: FetchOptions) !std.Io.Operation.Result {
+    const zio = io_mod.getIo();
+    while (true) {
+        const timeout_ms = try pollTimeoutMs(options);
+        var storage: [1]std.Io.Operation.Storage = undefined;
+        var batch: std.Io.Batch = .init(&storage);
+        batch.addAt(0, operation);
+        batch.awaitConcurrent(zio, .{ .duration = .{
+            .raw = .fromMilliseconds(timeout_ms),
+            .clock = .awake,
+        } }) catch |err| {
+            batch.cancel(zio);
+            if (batch.next()) |completion| return completion.result;
+            switch (err) {
+                error.Timeout => continue,
+                else => |e| return e,
+            }
+        };
+        return batch.next().?.result;
+    }
+}
+
+fn rawReadWindows(fd: posix.fd_t, buf: []u8, options: FetchOptions) !usize {
+    var buffers = [_][]u8{buf};
+    const result = try windowsSocketOperation(.{ .net_read = .{ .socket_handle = fd, .data = &buffers } }, options);
+    const read = result.net_read catch |err| return switch (err) {
+        error.ConnectionResetByPeer => error.ConnectionResetByPeer,
+        error.SocketUnconnected => error.SocketUnconnected,
+        error.NetworkDown => error.NetworkDown,
+        error.SystemResources => error.SystemResources,
+        error.ConnectionTimedOut => error.Timeout,
+        else => error.ReadFailed,
+    };
+    return read.data_len;
+}
+
+fn rawWriteAllWindows(fd: posix.fd_t, bytes: []const u8, options: FetchOptions) !void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const data = [_][]const u8{bytes[written..]};
+        const result = try windowsSocketOperation(.{ .net_write = .{ .socket_handle = fd, .data = &data } }, options);
+        const n = result.net_write catch |err| return switch (err) {
+            error.ConnectionResetByPeer => error.ConnectionResetByPeer,
+            error.SocketUnconnected => error.SocketUnconnected,
+            error.NetworkDown => error.NetworkDown,
+            error.SystemResources => error.SystemResources,
+            else => error.WriteFailed,
+        };
+        if (n == 0) return error.UnexpectedClose;
+        written += n;
     }
 }
 

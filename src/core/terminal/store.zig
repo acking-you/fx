@@ -1,4 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
+/// A pid as records spell it. `std.posix.pid_t` is a handle on Windows, so
+/// there records keep the same 32-bit number POSIX writes.
+const OwnerPid = if (builtin.target.os.tag == .windows) i32 else std.posix.pid_t;
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const contracts = @import("contracts.zig");
@@ -397,7 +401,7 @@ pub const Record = struct {
             return error.InvalidTerminalRecord;
         }
         if (self.takeover_owner_pid) |pid| {
-            _ = std.fmt.parseInt(std.posix.pid_t, pid, 10) catch
+            _ = std.fmt.parseInt(OwnerPid, pid, 10) catch
                 return error.InvalidTerminalRecord;
             _ = process_identity.ProcessInstanceToken.parse(
                 self.takeover_owner_process_token.?,
@@ -1410,7 +1414,7 @@ pub const max_owner_identity_bytes = owner_identity_prefix.len +
 pub fn formatOwnerIdentity(
     buffer: []u8,
     instance_hex: []const u8,
-    pid: std.posix.pid_t,
+    pid: OwnerPid,
     token: process_identity.ProcessInstanceToken,
 ) error{ NoSpaceLeft, InvalidOwnerIdentity }![]const u8 {
     if (instance_hex.len != owner_instance_hex_len) return error.InvalidOwnerIdentity;
@@ -1433,7 +1437,7 @@ fn parse_owner_identity(text: []const u8) ?OwnerProcess {
     const instance = parts.next() orelse return null;
     if (instance.len != owner_instance_hex_len) return null;
     const pid = parts.next() orelse return null;
-    _ = std.fmt.parseInt(std.posix.pid_t, pid, 10) catch return null;
+    _ = std.fmt.parseInt(OwnerPid, pid, 10) catch return null;
     const token = process_identity.ProcessInstanceToken.parse(parts.rest()) catch
         return null;
     return .{ .pid = pid, .token = token };

@@ -864,6 +864,16 @@ const append_file_mode = 0o600;
 /// waits: `O_NONBLOCK` makes a FIFO with no reader fail with `ENXIO`, and a FIFO
 /// with a reader opens and is then refused by the descriptor check. Every other
 /// non-regular file is refused by that check too.
+/// Moves `file`'s own position to its end, so the next streaming write
+/// appends.
+pub fn seekFileToEnd(file: std.Io.File) !void {
+    if (comptime builtin.target.os.tag == .windows) {
+        const zio = getIo();
+        return zio.vtable.fileSeekTo(zio.userdata, file, try file.length(zio));
+    }
+    _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
+}
+
 fn openRegularFileForAppend(
     dir: std.Io.Dir,
     sub_path: []const u8,
@@ -890,6 +900,9 @@ fn openRegularFileForAppend(
         var file = try dir.createFile(zio, sub_path, .{ .truncate = false });
         errdefer file.close(zio);
         try verifyOpenedRegularFileWithPolicy(try file.stat(zio), policy);
+        // No O_APPEND: start the file's own position at its end, so
+        // streaming writes append.
+        if (comptime builtin.target.os.tag == .windows) try seekFileToEnd(file);
         return file;
     }
 
@@ -1271,6 +1284,16 @@ pub fn resetEnvironForTest() void {
 }
 
 pub fn getenv(key: []const u8) ?[]const u8 {
+    const value = getenvExact(key);
+    if (value != null) return value;
+    // Windows sets no HOME; its profile folder is USERPROFILE.
+    if (comptime builtin.target.os.tag == .windows) {
+        if (std.ascii.eqlIgnoreCase(key, "HOME")) return getenvExact("USERPROFILE");
+    }
+    return null;
+}
+
+fn getenvExact(key: []const u8) ?[]const u8 {
     if (environment_scope.current()) |environment| return environment.get(key);
     if (global_environ) |m| return m.get(key);
     if (global_environ_block) |block| return getenvFromBlock(block, key);
@@ -1316,13 +1339,34 @@ pub fn absolutePath(value: ?[]const u8) ?[]const u8 {
 /// The environment array libc holds now, valid only until the process next
 /// changes its environment.
 fn liveLibcEnviron() ?RawEnviron {
-    if (comptime !builtin.link_libc) return null;
+    // The CRT's narrow `environ` (`_environ`) is in the ANSI code page, not
+    // UTF-8; Windows reads the wide block instead (`cloneEnvironMap`).
+    if (comptime !builtin.link_libc or builtin.target.os.tag == .windows) return null;
     return @ptrCast(std.c.environ);
 }
 
 /// What fx tells the user when `homeDir` returns null, after a prefix such as
 /// `fx mod: `.
 pub const no_home_dir_reason = "HOME is not set to an absolute path";
+
+/// Writes one byte to a wake pipe's write end. A write that fails finds the
+/// pipe full, which already holds a wake. Windows opens no wake pipes (their
+/// readers cannot wait on them beside a console or pipe handle), so there
+/// this never runs and writes nothing.
+pub fn writeWakeByte(fd: std.posix.fd_t) void {
+    if (comptime builtin.target.os.tag == .windows) return;
+    _ = std.c.write(fd, &[1]u8{0}, 1);
+}
+
+/// A process id that prints as a number on every target: `std.posix.pid_t`
+/// on POSIX, the process id (not a handle) on Windows.
+pub const ProcessId = if (builtin.target.os.tag == .windows) u32 else std.posix.pid_t;
+
+/// This process's id, as `ProcessId`.
+pub fn currentProcessId() ProcessId {
+    if (comptime builtin.target.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
+    return std.c.getpid();
+}
 
 /// The home directory fx keeps its own files under: `HOME` when it is an
 /// absolute path, otherwise `FX_HOME`'s parent, or null when `FX_HOME` is
@@ -1360,7 +1404,10 @@ pub fn cloneEnvironMap(
         return std.process.Environ.createMap(.{ .block = block }, alloc);
     }
     if (global_raw_environ) |raw| return mapFromRaw(alloc, raw);
-    if (global_libc_environ) return mapFromRaw(alloc, liveLibcEnviron() orelse return error.EnvironmentUnavailable);
+    if (global_libc_environ) {
+        if (comptime builtin.target.os.tag == .windows) return std.process.Environ.createMap(.{ .block = .global }, alloc);
+        return mapFromRaw(alloc, liveLibcEnviron() orelse return error.EnvironmentUnavailable);
+    }
     if (comptime builtin.is_test) return std.process.Environ.createMap(std.testing.environ, alloc);
     return error.EnvironmentUnavailable;
 }
@@ -1706,7 +1753,9 @@ fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
 
 /// The handle must come from an `openDir` that requested iteration. Linux returns an
 /// `O_PATH` descriptor otherwise, and `fsync` rejects those with `EBADF`.
-pub fn syncVerifiedDir(dir: std.Io.Dir) !void {
+pub const SyncDirError = error{ OperationUnsupported, NoSpaceLeft, DiskQuota, ReadOnlyFileSystem, DirectorySyncFailed };
+
+pub fn syncVerifiedDir(dir: std.Io.Dir) SyncDirError!void {
     if (comptime builtin.target.os.tag == .windows) return error.OperationUnsupported;
     while (true) {
         const rc = std.c.fsync(dir.handle);
@@ -2505,7 +2554,33 @@ test "realFolderAlloc resolves a link to the folder it names, and names no folde
     try std.testing.expect((try realFolderAlloc(alloc, "real")) == null);
 }
 
-pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+pub const RealpathError = error{
+    OutOfMemory,
+    FileNotFound,
+    NotDir,
+    SymLinkLoop,
+    AccessDenied,
+    PermissionDenied,
+    NameTooLong,
+    BadPathName,
+    InputOutput,
+    Unexpected,
+};
+
+pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) RealpathError![]u8 {
+    if (comptime builtin.target.os.tag == .windows) {
+        const resolved = std.Io.Dir.cwd().realPathFileAlloc(getIo(), path, alloc) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.FileNotFound => error.FileNotFound,
+            error.NotDir => error.NotDir,
+            error.AccessDenied => error.AccessDenied,
+            error.NameTooLong => error.NameTooLong,
+            error.BadPathName => error.BadPathName,
+            else => error.FileNotFound,
+        };
+        defer alloc.free(resolved);
+        return alloc.dupe(u8, resolved);
+    }
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;
     var result_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2528,7 +2603,12 @@ pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
 }
 
 fn handlePathAlloc(alloc: std.mem.Allocator, handle: std.Io.File.Handle) ![]u8 {
-    if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
+    if (comptime builtin.target.os.tag == .windows) {
+        var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const file: std.Io.File = .{ .handle = handle, .flags = .{ .nonblocking = false } };
+        const len = file.realPath(getIo(), &path_buf) catch return error.HandlePathUnavailable;
+        return alloc.dupe(u8, path_buf[0..len]);
+    } else if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
         // F_GETPATH (macOS fcntl command 50): resolve filesystem path for an fd.
         var path_buf: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
         const rc = std.c.fcntl(handle, @as(c_int, 50), @intFromPtr(&path_buf));
@@ -2585,6 +2665,16 @@ pub fn dirRealpathAlloc(alloc: std.mem.Allocator, dir: std.Io.Dir, sub_path: []c
     } else if (comptime builtin.target.os.tag == .wasi) {
         if (std.Io.Dir.path.isAbsolute(sub_path)) return alloc.dupe(u8, sub_path);
         return std.Io.Dir.path.resolveAlloc(alloc, &.{sub_path});
+    } else if (comptime builtin.target.os.tag == .windows) {
+        const resolved = dir.realPathFileAlloc(getIo(), if (sub_path.len == 0) "." else sub_path, alloc) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.NotDir => error.NotDir,
+            error.AccessDenied => error.AccessDenied,
+            error.NameTooLong => error.NameTooLong,
+            else => error.FileNotFound,
+        };
+        defer alloc.free(resolved);
+        return alloc.dupe(u8, resolved);
     } else {
         @compileError("dirRealpathAlloc not implemented for this OS");
     }

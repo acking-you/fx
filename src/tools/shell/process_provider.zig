@@ -21,6 +21,9 @@ fn captureToken(
     alloc: Allocator,
     pid_text: []const u8,
 ) process_provider.ProviderError!process_identity.ProcessInstanceToken {
+    // Windows has no stable process instance token here (std.posix.pid_t is
+    // a HANDLE), so hosted-terminal ownership checks stay unsupported.
+    if (comptime builtin.target.os.tag == .windows) return error.ProcessIdentityUnsupported;
     const pid = std.fmt.parseInt(std.posix.pid_t, pid_text, 10) catch
         return error.InvalidPid;
     return switch (builtin.target.os.tag) {
@@ -237,6 +240,8 @@ fn signalProcess(
         .unavailable => return error.ProcessIdentityIndeterminate,
     }
     if (!host.current().process_control) return error.Unsupported;
+    // Tree signalling is POSIX-only; captureToken already refuses Windows.
+    if (comptime builtin.target.os.tag == .windows) return error.Unsupported;
     const pid = std.fmt.parseInt(std.posix.pid_t, pid_text, 10) catch
         return error.InvalidPid;
     var tracker = try process_tree.Tracker.init(alloc);
