@@ -29,7 +29,7 @@ pub const Queue = struct {
         const available = self.bytes.items.len - self.offset;
         if (value.len > self.limit - available) return error.Backpressure;
         if (self.offset > 0) {
-            std.mem.copyForwards(u8, self.bytes.items[0..available], self.bytes.items[self.offset..]);
+            @memmove(self.bytes.items[0..available], self.bytes.items[self.offset..]);
             self.bytes.shrinkRetainingCapacity(available);
             self.offset = 0;
         }
