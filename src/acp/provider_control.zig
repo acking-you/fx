@@ -343,8 +343,9 @@ fn handleStatus(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !v
     });
 }
 
-/// The same provider-neutral summary the TUI's usage footer reads, from the
-/// server's own counters. It asks no provider, so it never waits.
+/// A provider-neutral summary from the active session's own counters: the
+/// tokens and prompts it has run and its context. It asks no provider, so it
+/// never waits, and it carries no account limits (`/usage` reads those).
 fn handleUsage(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     var params = (try parseParams(state, alloc, msg)) orelse return;
     defer params.deinit();
@@ -358,6 +359,8 @@ fn handleUsage(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !vo
         .account_id_present = current and state.account_id != null,
     };
     if (current) if (state.active_session) |*active| {
+        const totals = active.provider_usage_totals;
+        summary.setCounters(totals.input_tokens orelse 0, totals.output_tokens orelse 0, active.provider_request_count);
         summary.context_used = active.context_used.load(.acquire);
     };
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -691,7 +694,15 @@ fn prepareConfigure(job: *Job, landed: *Landed) !void {
     const alloc = job.alloc;
     const base_url = job.base_url.?;
     const api_key = job.api_key.?;
-    landed.previous_binding = byok_binding.load(alloc) catch null;
+    // A pair that cannot be read cannot be put back if this configure fails,
+    // so it is left as it is.
+    landed.previous_binding = byok_binding.load(alloc) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            debug_trace.logf("auth", "BYOK binding read before save failed err={t}", .{err});
+            return fail(job, ErrorCode.internal_error, "Failed to save Gateway URL and API key", .{});
+        },
+    };
     landed.had_binding = landed.previous_binding != null;
     byok_binding.save(alloc, base_url, api_key) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -799,6 +810,12 @@ fn applyJob(job: *Job, landed: *Landed) ![]u8 {
         .switch_provider, .configure, .refresh => {
             const model = landed.model.?;
             {
+                // What can fail runs before the session moves, so a failure
+                // leaves the server and the session as they were.
+                try state.provider_control.retired_registries.ensureUnusedCapacity(alloc, 1);
+                const model_copy = try alloc.dupe(u8, model);
+                var model_kept = false;
+                defer if (!model_kept) alloc.free(model_copy);
                 state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
                 defer state.subagent_authority_mutex.unlock(io_mod.getIo());
                 if (state.active_session) |*session| {
@@ -806,12 +823,12 @@ fn applyJob(job: *Job, landed: *Landed) ![]u8 {
                         return fail(job, ErrorCode.internal_error, "Failed to persist session provider", .{});
                 }
                 if (landed.registry) |registry| {
-                    try state.provider_control.retired_registries.append(alloc, state.configured_providers);
+                    state.provider_control.retired_registries.appendAssumeCapacity(state.configured_providers);
                     state.configured_providers = registry;
                     state.cfg.provider_set.definitions = registry.definitions;
                     landed.registry = null;
                 }
-                const model_copy = try alloc.dupe(u8, model);
+                model_kept = true;
                 if (state.selected_model.len > 0) alloc.free(state.selected_model);
                 state.selected_model = model_copy;
                 state.provider = target;
@@ -1166,6 +1183,7 @@ test "provider control maps wire names to providers and back" {
     try std.testing.expect(launchProviderFromWire("vercel").? == .gateway);
     try std.testing.expect(launchProviderFromWire("codex").? == .codex);
     try std.testing.expectEqualStrings("lab", launchProviderFromWire("lab").?.label());
+    try std.testing.expect(launchProviderFromWire("Codex") == null);
 }
 
 test "provider control picks the session's model, then the saved one, then the list's first" {

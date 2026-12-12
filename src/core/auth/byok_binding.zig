@@ -375,11 +375,16 @@ pub fn providerFromWire(name: []const u8, registry: configured_provider.Registry
 
 /// The provider a launch names, before any registry is read: `gateway` is the
 /// `byok` connection, `vercel` is AI Gateway.
+/// It takes the same names as `providerFromWire`, in the same case.
 pub fn launchProviderFromWire(name: []const u8) ?ProviderId {
-    if (std.mem.eql(u8, name, "gateway")) return model_provider.parse(provider_id);
+    if (std.mem.eql(u8, name, "gateway") or std.mem.eql(u8, name, provider_id)) return model_provider.parse(provider_id);
     if (std.mem.eql(u8, name, "vercel")) return .gateway;
+    if (std.mem.eql(u8, name, "codex")) return .codex;
+    if (std.mem.eql(u8, name, "grok")) return .grok;
+    if (std.mem.eql(u8, name, "google")) return .google;
     const parsed = model_provider.parse(name) orelse return null;
-    if (parsed == .gateway) return model_provider.parse(provider_id);
+    // fx's own names in another case are not wire names.
+    if (parsed != .configured) return null;
     return parsed;
 }
 

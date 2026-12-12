@@ -289,6 +289,10 @@ pub const ActiveSessionState = struct {
     /// context `usage_update` reports; 0 until a completion reports both.
     /// `usize` keeps it atomic on wasm32.
     context_used: std.atomic.Value(usize) = .init(0),
+    /// fork(byok): what every prompt the session ran used, and how many ran,
+    /// for `fx/provider/usage`. Written on the serve thread as a prompt is reaped.
+    provider_usage_totals: types.Usage = .{},
+    provider_request_count: u64 = 0,
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
     mode: []const u8,
@@ -3539,6 +3543,10 @@ fn reapActivePrompt(state: *ServerState, wait: bool) void {
         if (!wait and !active.reapable.load(.seq_cst)) return;
         prompt_test_controls.noteReapBeforeJoin();
         active.thread.join();
+        if (state.active_session) |*session| {
+            session.provider_usage_totals.add(active.usage);
+            session.provider_request_count +|= 1;
+        }
         jsonrpc.freeMessage(active.alloc, &active.msg);
         active.alloc.destroy(active);
         state.active_prompt = null;
