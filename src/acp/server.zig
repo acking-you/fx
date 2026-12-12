@@ -363,6 +363,9 @@ const ActivePrompt = struct {
     /// Mid-turn mode changes apply to the next prompt, never the running one.
     mode: []const u8,
     permission_mode: types.PermissionMode,
+    /// fork(byok): captured with the prompt so a mid-turn toggle applies
+    /// only to the next turn.
+    bash_first: types.BashFirstPreference = .auto,
     accepts_steering: bool = true,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
@@ -472,6 +475,10 @@ pub const ServerState = struct {
     /// `fx acp`'s own process, which ends when its input ends. False inside
     /// libfx, whose process is the host's.
     owns_process: bool = false,
+    /// fork(byok): connection/session-local tool projection preference.
+    /// `.auto` follows the captured permission mode of each prompt. Guarded
+    /// by `subagent_authority_mutex`.
+    bash_first: types.BashFirstPreference = .auto,
     subagent_authority_mutex: std.Io.Mutex = .init,
     skills: skill_runtime.Runtime = .{},
     /// The workspace's skills did not load: its last load failed, or could not
@@ -1934,10 +1941,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .fx_background_terminals_list => prompt_handler.handleBackgroundTerminalsList(state, alloc, msg),
         .fx_unified_exec_write_stdin => prompt_handler.handleUnifiedExecWriteStdin(state, alloc, msg),
         .fx_unified_exec_kill => prompt_handler.handleUnifiedExecKill(state, alloc, msg),
-        .fx_tool_mode_set => state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.method_not_found,
-            .message = "Method not found",
-        }),
+        .fx_tool_mode_set => handleToolModeSet(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -2944,6 +2948,7 @@ fn startPromptWithInputId(
         .msg = try cloneMessage(alloc, msg),
         .mode = session.mode,
         .permission_mode = session.permission_mode,
+        .bash_first = state.bash_first,
         .accepts_steering = accepts_steering,
         .v2_input_id = unused_v2_input_id,
     };
@@ -3053,6 +3058,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         &active.msg,
         active.mode,
         active.permission_mode,
+        active.bash_first,
         &active.usage,
         active.v2_input_id,
         !active.accepts_steering,
@@ -5480,6 +5486,17 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             pointWebSearchAtSession(state);
             if (!try dropUnsupportedSpeeds(state, alloc, msg, session)) return;
         }
+    } else if (std.mem.eql(u8, config_id, "bash_first")) {
+        // fork(byok): applies to the next prompt; a running turn keeps the
+        // preference it captured.
+        const bash_first = types.BashFirstPreference.parse(value) orelse
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Invalid bash-first mode",
+            });
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        state.bash_first = bash_first;
     } else if (std.mem.eql(u8, config_id, "mode")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
@@ -5980,6 +5997,64 @@ fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !
     if (!try selectSessionMode(state, alloc, msg, session, mode_id)) return;
 
     try state.writer.writeResponse(alloc, msg.id, "null");
+}
+
+/// fork(byok): `fx/toolMode/set` switches the connection's bash-first tool
+/// projection. It applies to the next prompt; a running turn keeps the
+/// preference it captured.
+fn handleToolModeSet(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_params,
+        .message = "Missing params",
+    });
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "Invalid params",
+        });
+    defer parsed.deinit();
+    if (parsed.value != .object) return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_params,
+        .message = "Expected an object with mode or bashFirst",
+    });
+
+    const preference: types.BashFirstPreference = if (parsed.value.object.get("bashFirst")) |value| switch (value) {
+        .bool => |flag| if (flag) .on else .off,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "bashFirst must be a boolean",
+        }),
+    } else if (parsed.value.object.get("mode")) |value| switch (value) {
+        .string => |mode| types.BashFirstPreference.parse(mode) orelse
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "mode must be bash-first, standard, or auto",
+            }),
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "mode must be a string",
+        }),
+    } else return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_params,
+        .message = "Expected mode or bashFirst",
+    });
+
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    state.bash_first = preference;
+    const permission_mode: types.PermissionMode = if (state.active_session) |*session| session.permission_mode else .ask;
+    state.subagent_authority_mutex.unlock(io_mod.getIo());
+    const enabled = preference.resolve(permission_mode);
+
+    var response: std.Io.Writer.Allocating = .init(alloc);
+    defer response.deinit();
+    try response.writer.writeAll("{\"mode\":");
+    try jsonrpc.writeJsonStr(switch (preference) {
+        .on => "bash-first",
+        .off => "standard",
+        .auto => "auto",
+    }, &response.writer);
+    try response.writer.print(",\"bashFirst\":{s}}}", .{if (enabled) "true" else "false"});
+    try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
 }
 
 /// Switches the session to a registered mode. Returns null and leaves the
@@ -8526,4 +8601,66 @@ test "ACP missingCredentialMessage returns provider-specific guidance for every 
     try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
     try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
     try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
+}
+
+test "ACP fx/toolMode/set switches bash-first and resolves auto against the permission mode" {
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    const cases = [_]struct { params: ?[]const u8, expected: []const u8, preference: types.BashFirstPreference }{
+        .{ .params = "{\"mode\":\"bash-first\"}", .expected = "\"result\":{\"mode\":\"bash-first\",\"bashFirst\":true}", .preference = .on },
+        .{ .params = "{\"bashFirst\":false}", .expected = "\"result\":{\"mode\":\"standard\",\"bashFirst\":false}", .preference = .off },
+        // No session reads as ask, where auto keeps the standard tools.
+        .{ .params = "{\"mode\":\"auto\"}", .expected = "\"result\":{\"mode\":\"auto\",\"bashFirst\":false}", .preference = .auto },
+        .{ .params = "{\"bashFirst\":true}", .expected = "\"result\":{\"mode\":\"bash-first\",\"bashFirst\":true}", .preference = .on },
+        .{ .params = null, .expected = "Missing params", .preference = .on },
+        .{ .params = "[]", .expected = "Expected an object with mode or bashFirst", .preference = .on },
+        .{ .params = "{}", .expected = "Expected mode or bashFirst", .preference = .on },
+        .{ .params = "{\"bashFirst\":\"yes\"}", .expected = "bashFirst must be a boolean", .preference = .on },
+        .{ .params = "{\"mode\":\"loud\"}", .expected = "mode must be bash-first, standard, or auto", .preference = .on },
+        .{ .params = "{\"mode\":1}", .expected = "mode must be a string", .preference = .on },
+    };
+    for (cases) |case| {
+        capture.buf.clearRetainingCapacity();
+        var msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "fx/toolMode/set", .params_raw = case.params };
+        try handleToolModeSet(&state, alloc, &msg);
+        std.testing.expect(std.mem.find(u8, capture.buf.items, case.expected) != null) catch |err| {
+            std.debug.print("got: {s}\n", .{capture.buf.items});
+            return err;
+        };
+        try std.testing.expectEqual(case.preference, state.bash_first);
+    }
+}
+
+test "ACP bash-first config option reports the effective state for the session mode" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try sessions.writeBashFirstConfigOption(&out.writer, .auto, .auto);
+    try std.testing.expectEqualStrings(
+        "{\"id\":\"bash_first\",\"name\":\"Bash-first mode\",\"description\":\"Prefer exec_command with rg for workspace discovery and code search (auto follows the permission mode; currently enabled)\",\"category\":\"tools\",\"type\":\"select\",\"currentValue\":\"auto\",\"options\":[{\"value\":\"auto\",\"name\":\"Auto\"},{\"value\":\"off\",\"name\":\"Off\"},{\"value\":\"on\",\"name\":\"On\"}]}",
+        out.written(),
+    );
+    var ask: std.Io.Writer.Allocating = .init(alloc);
+    defer ask.deinit();
+    try sessions.writeBashFirstConfigOption(&ask.writer, .auto, .ask);
+    try std.testing.expect(std.mem.find(u8, ask.written(), "currently disabled") != null);
+    var off: std.Io.Writer.Allocating = .init(alloc);
+    defer off.deinit();
+    try sessions.writeBashFirstConfigOption(&off.writer, .off, .yolo);
+    try std.testing.expect(std.mem.find(u8, off.written(), "\"currentValue\":\"off\"") != null);
 }

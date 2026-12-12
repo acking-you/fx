@@ -403,6 +403,7 @@ pub fn Handlers(comptime App: type) type {
                 .paste_clipboard = commandPasteClipboard,
                 .handle_fast = commandHandleFast,
                 .handle_ultrafast = commandHandleUltrafast,
+                .handle_bash_first = commandBashFirst,
                 .handle_statusline = commandHandleStatusline,
                 .rename_session = commandRenameSession,
                 .handle_notifications = commandHandleNotifications,
@@ -1762,6 +1763,58 @@ pub fn Handlers(comptime App: type) type {
         fn commandHandleUltrafast(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try session_commands.Commands(App).handleUltrafast(app, agents.screenAgentOf(app), rest);
+        }
+
+        /// fork(byok): `/bash-first [on|off|auto]`; no argument toggles the
+        /// effective mode. Applies from the next turn.
+        fn commandBashFirst(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (comptime !@hasField(App, "bash_first") or !@hasField(App, "permission_state")) {
+                try app.writeDomainNotice(.{
+                    .topic = "tool_mode",
+                    .tone = .@"error",
+                    .body = "bash-first mode is not available in this runtime",
+                }, true);
+                return;
+            }
+
+            const trimmed = std.mem.trim(u8, rest, " \t");
+            const permission_mode = app.permission_engine.mode;
+            const currently_effective = app.bash_first.resolve(permission_mode);
+            const next: types.BashFirstPreference = if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "toggle"))
+                (if (currently_effective) .off else .on)
+            else if (std.mem.eql(u8, trimmed, "on"))
+                .on
+            else if (std.mem.eql(u8, trimmed, "off"))
+                .off
+            else if (std.mem.eql(u8, trimmed, "auto"))
+                .auto
+            else {
+                try app.writeDomainNotice(.{
+                    .topic = "tool_mode",
+                    .tone = .neutral,
+                    .body = "Use: /bash-first [on|off|auto] (no argument toggles the mode; auto follows the permission mode).",
+                }, true);
+                return;
+            };
+
+            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+            app.bash_first = next;
+            app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            const effective = next.resolve(permission_mode);
+            try app.writeDomainNotice(.{
+                .topic = "tool_mode",
+                .tone = .neutral,
+                .body = switch (next) {
+                    .on => "Bash-first mode enabled. Workspace search uses exec_command with rg.",
+                    .off => "Bash-first mode disabled. Specialized workspace search tools are available.",
+                    .auto => if (effective)
+                        "Bash-first mode set to auto: enabled because the current permission mode does not require approval."
+                    else
+                        "Bash-first mode set to auto: disabled while the permission mode is ask.",
+                },
+            }, true);
+            app.shell.render_requests.request(.footer);
         }
 
         fn commandHandleStatusline(ctx: *anyopaque, rest: []const u8) !void {

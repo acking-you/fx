@@ -58,7 +58,9 @@ test "built-in mode projections carry included custom provider guidance" {
         defer projection.deinit(std.testing.allocator);
 
         try std.testing.expect(tool_projection.containsName(projection.advertised_names, "web_search"));
-        try std.testing.expectEqualStrings(builtin_tools.web_search.description, projection.custom_guidance);
+        try std.testing.expect(std.mem.startsWith(u8, projection.custom_guidance, builtin_tools.web_search.description));
+        // fork(byok): exec_command also names the host's default shell.
+        try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "The default shell for exec_command") != null);
     }
 }
 

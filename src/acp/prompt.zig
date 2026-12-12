@@ -685,6 +685,9 @@ const AcpContext = struct {
     /// session/set_mode changes never mutate a running turn.
     captured_mode: ?[]const u8 = null,
     captured_permission_mode: ?PermissionMode = null,
+    /// fork(byok): bash-first preference captured with the prompt, so a
+    /// mid-turn toggle applies only to the next turn.
+    bash_first: types.BashFirstPreference = .auto,
     current_prompt_input: ?*ParsedPromptInput = null,
     observer: ?*observation.Observer = null,
     /// The web host's steering as this turn saw it: open at least once, and
@@ -2469,7 +2472,7 @@ pub fn handlePrompt(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
 ) !TerminalOutcome {
-    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
+    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, state.bash_first, usage_total, null, null);
 }
 
 /// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
@@ -2782,6 +2785,7 @@ pub fn handlePromptWithInputId(
     msg: *jsonrpc.Message,
     captured_mode: []const u8,
     captured_permission_mode: PermissionMode,
+    captured_bash_first: types.BashFirstPreference,
     usage_total: *types.Usage,
     v2_input_id: ?u64,
     preclassified_manual_compact: ?bool,
@@ -2915,6 +2919,7 @@ pub fn handlePromptWithInputId(
         .user_turn_id = nextPromptTurnId(),
         .captured_mode = captured_mode,
         .captured_permission_mode = captured_permission_mode,
+        .bash_first = captured_bash_first,
         .current_prompt_input = &prompt_input,
     };
     scope.ctx = &ctx;
@@ -3069,6 +3074,7 @@ pub fn handlePromptWithInputId(
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
         .behind_toolbox = state.toolbox_behind.slice(),
+        .bash_first = captured_bash_first,
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
 
@@ -3354,6 +3360,8 @@ pub fn runSubagentChild(
     };
     const session_id = active.session_id;
     const captured_mode = active.mode;
+    // fork(byok): the child follows the connection's bash-first preference.
+    const bash_first = state.bash_first;
     // A reload that keeps this child running sets it under this lock, so
     // the turn reads it here once.
     const captured_hooks = active.observer_hooks;
@@ -3379,6 +3387,7 @@ pub fn runSubagentChild(
         .session_id = session_id,
         .captured_mode = captured_mode,
         .captured_permission_mode = admission.permission_mode,
+        .bash_first = bash_first,
         .route = &route,
     };
     defer ctx.deinitPublishedToolCalls();
@@ -3401,6 +3410,7 @@ pub fn runSubagentChild(
             .permission_rules = admission.rules,
             .subagent_available = true,
             .behind_toolbox = state.toolbox_behind.slice(),
+            .bash_first = bash_first,
         },
         .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },
     ) catch return error.OutOfMemory;
@@ -9303,7 +9313,7 @@ test "ACP full advertisement includes direct provider search with explicit permi
     });
     defer projection.deinit(std.testing.allocator);
     try std.testing.expect(tool_projection_mod.containsName(projection.advertised_names, "web_search"));
-    try std.testing.expectEqualStrings(builtin_tools.web_search.description, projection.custom_guidance);
+    try std.testing.expect(std.mem.startsWith(u8, projection.custom_guidance, builtin_tools.web_search.description));
 }
 
 test "ACP turn sign-in outlives a refreshed credential the server publishes" {

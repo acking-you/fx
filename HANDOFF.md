@@ -42,6 +42,14 @@
   "FXC-2260: ProcessObserver.abort…"). Linux tool-contract hash updated; the macOS hash needs a Mac.
   Shell-only upstream tests were deleted or moved to exec_command. `fx/toolMode/set` answers
   method-not-found until 2c.
+- Stage 2c (2026-12-12): bash-first tool mode as byok: `types.BashFirstPreference` auto|on|off
+  (auto = on unless the permission mode is ask), `tool_projection.Options.bash_first` hides
+  glob_files/grep_files (also behind toolbox) and adds the rg guidance when exec_command is
+  advertised; the default-shell sentence is always added with exec_command. ACP `fx/toolMode/set`
+  (`{bashFirst}` or `{mode}`), `bash_first` session config option, captured per prompt; TUI
+  `/bash-first [on|off|auto]`. Not ported: byok listed `bash-first` in ACP available commands, but
+  upstream only advertises commands ACP handles natively, so it is not listed. Three upstream
+  resume-projection tests that replayed `shell` records were deleted (they fail since 2b).
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

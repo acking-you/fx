@@ -7650,21 +7650,21 @@ test "fx ask default user commands require configured authority or review" {
 
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
         .id = "direct",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"pwd\"}",
     }, .ask, &.{}, &.{}));
 
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
         .id = "blocked",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch blocked.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch blocked.txt\"}",
     }, .ask, &.{}, &.{}));
 
     ctx.permission_rules = try testPermissionRuleSet(alloc, "bash", "touch *", .allow);
     const configured = (try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "configured",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch configured.txt\"}",
     }, .ask, &.{}, &.{}));
     switch ((configured.execution_authority orelse return error.TestExpectedEqual).run_command) {
         .direct_only => return error.TestExpectedShellAllowed,
@@ -7675,8 +7675,8 @@ test "fx ask default user commands require configured authority or review" {
     ctx.permission_rules = .{};
     const automatic = try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "automatic",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch automatic.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch automatic.txt\"}",
     }, .auto, &.{}, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.deny, automatic.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, automatic.denial_reason.?);
@@ -7719,8 +7719,8 @@ test "fx ask automatic review observes worker cancellation" {
 
     const call: ToolCall = .{
         .id = "cancelled-review",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch cancelled.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch cancelled.txt\"}",
     };
     var review_turn = TestReviewTurn.init("Create cancelled.txt.", call);
     try std.testing.expectError(
@@ -8344,8 +8344,8 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
 
     const direct_call: ToolCall = .{
         .id = "direct",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"pwd\"}",
     };
     var direct_review = TestReviewTurn.init("Inspect the workspace.", direct_call);
     const direct = try requestToolPermissionOutcomeWithRequest(&ctx, arena, direct_call, direct_review.context(), .auto, &.{}, null, null, &.{});
@@ -8357,8 +8357,8 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
 
     const accepted_call: ToolCall = .{
         .id = "accepted",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch accepted.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch accepted.txt\"}",
     };
     var accepted_review = TestReviewTurn.init("Create accepted.txt.", accepted_call);
     const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, accepted_call, accepted_review.context(), .auto, &.{}, null, null, &.{});
@@ -8374,8 +8374,8 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     fake.decision = .caution;
     const check_call: ToolCall = .{
         .id = "check",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch check.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch check.txt\"}",
     };
     var check_review = TestReviewTurn.init("Check this command.", check_call);
     const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, check_call, check_review.context(), .auto, &.{}, null, null, &.{});
@@ -8426,8 +8426,8 @@ test "fx ask terminal permission prompt approves and denies run_command" {
 
     const approved = (try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "approved",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch approved.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch approved.txt\"}",
     }, .ask, &.{}, &.{}));
     switch ((approved.execution_authority orelse return error.TestExpectedEqual).run_command) {
         .direct_only => return error.TestExpectedShellAllowed,
@@ -8446,8 +8446,8 @@ test "fx ask terminal permission prompt approves and denies run_command" {
 
     const denied = try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "denied",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch denied.txt\"}",
     }, .ask, &.{}, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, denied.denial_reason.?);
@@ -8483,8 +8483,8 @@ test "fx ask permission attention fires once after a prompt is published" {
 
     _ = try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "attention",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch attention.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch attention.txt\"}",
     }, .ask, &.{}, &.{});
 
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
@@ -8494,8 +8494,8 @@ test "fx ask permission attention fires once after a prompt is published" {
     prompt.result = .unavailable;
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
         .id = "unavailable",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch unavailable.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch unavailable.txt\"}",
     }, .ask, &.{}, &.{}));
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
 }
@@ -8595,12 +8595,12 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
     ctx.output_mode = .json;
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
         .id = "captured",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch captured.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch captured.txt\"}",
     }, .ask, &.{}, &.{}));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
-    try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
+    try std.testing.expectEqualStrings("exec_command", ctx.tool_call_records.items[0].name);
     try std.testing.expectEqualStrings("error", ctx.tool_call_records.items[0].status);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "noninteractive_permission_prompt_unavailable") != null);
 
@@ -8608,8 +8608,8 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
     ctx.output_mode = .quiet;
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
         .id = "quiet",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch quiet.txt\"}",
     }, .ask, &.{}, &.{}));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "noninteractive_permission_prompt_unavailable") != null);
@@ -8684,8 +8684,8 @@ test "fx ask captured permission prompt opt in uses the existing prompter" {
     ctx.output_mode = .json;
     const approved = try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "captured-approved",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch captured-approved.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch captured-approved.txt\"}",
     }, .ask, &.{}, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.once, approved.decision);
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
@@ -8696,8 +8696,8 @@ test "fx ask captured permission prompt opt in uses the existing prompter" {
     ctx.output_mode = .quiet;
     const denied = try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "quiet-denied",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet-denied.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch quiet-denied.txt\"}",
     }, .ask, &.{}, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
     try std.testing.expectEqual(@as(usize, 2), prompt.calls);
@@ -8705,8 +8705,8 @@ test "fx ask captured permission prompt opt in uses the existing prompter" {
     ctx.deps.stdin_is_tty = TestTty.no;
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
         .id = "quiet-non-tty",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet-non-tty.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch quiet-non-tty.txt\"}",
     }, .ask, &.{}, &.{}));
     try std.testing.expectEqual(@as(usize, 2), prompt.calls);
 }
@@ -8741,8 +8741,8 @@ test "fx ask terminal permission prompt propagates prompt hook errors" {
 
     try std.testing.expectError(error.PromptFailure, requestToolPermissionOutcome(&ctx, arena, .{
         .id = "prompt-failure",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompt-failure.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch prompt-failure.txt\"}",
     }, .ask, &.{}, &.{}));
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "noninteractive_permission_prompt_unavailable") == null);
 }
@@ -8918,8 +8918,8 @@ test "fx ask preserves CLI headless blocker diagnostics" {
     ctx.permission_rules = try testPermissionRuleSet(alloc, "bash", "touch configured.txt", .ask);
     const configured_rule_ask = ToolCall{
         .id = "configured-rule-ask",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch configured.txt\"}",
     };
     const configured_label = try tool_presentation.formatPlainAction(arena, .{ .tool_registry = ctx.toolRegistry(), .call = configured_rule_ask });
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(
@@ -8947,8 +8947,8 @@ test "fx ask preserves CLI headless blocker diagnostics" {
 
     const approval_required = ToolCall{
         .id = "approval-required",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch approval.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch approval.txt\"}",
     };
     const approval_label = try tool_presentation.formatPlainAction(arena, .{ .tool_registry = ctx.toolRegistry(), .call = approval_required });
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(

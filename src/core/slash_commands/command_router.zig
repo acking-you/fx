@@ -42,6 +42,8 @@ pub const ParsedCommand = union(enum) {
     paste,
     fast: []const u8,
     ultrafast: []const u8,
+    // fork(byok)
+    bash_first: []const u8,
     statusline: []const u8,
     notifications: []const u8,
     theme: []const u8,
@@ -150,6 +152,8 @@ pub const CommandHandlers = struct {
     paste_clipboard: *const fn (ctx: *anyopaque) anyerror!void,
     handle_fast: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_ultrafast: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    // fork(byok)
+    handle_bash_first: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_statusline: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     rename_session: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_notifications: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -209,6 +213,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .paste => .paste,
         .fast => .{ .fast = payload },
         .ultrafast => .{ .ultrafast = payload },
+        .bash_first => .{ .bash_first = payload },
         .statusline => .{ .statusline = payload },
         .notifications => .{ .notifications = payload },
         .theme => .{ .theme = payload },
@@ -277,6 +282,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .paste => try handlers.paste_clipboard(handlers.ctx),
         .fast => |rest| try handlers.handle_fast(handlers.ctx, rest),
         .ultrafast => |rest| try handlers.handle_ultrafast(handlers.ctx, rest),
+        .bash_first => |rest| try handlers.handle_bash_first(handlers.ctx, rest),
         .statusline => |rest| try handlers.handle_statusline(handlers.ctx, rest),
         .notifications => |rest| try handlers.handle_notifications(handlers.ctx, rest),
         .theme => |rest| try handlers.handle_theme(handlers.ctx, rest),
@@ -435,6 +441,18 @@ test "parse extracts fast command payload" {
     switch (parse(testSlashRegistry(), "/fast off")) {
         .fast => |rest| try std.testing.expectEqualStrings("off", rest),
         else => return error.TestExpectedEqual,
+    }
+}
+
+// fork(byok)
+test "parse extracts bash-first mode payload and supports toggling" {
+    switch (parse(testSlashRegistry(), "/bash-first on")) {
+        .bash_first => |rest| try std.testing.expectEqualStrings("on", rest),
+        else => return error.TestExpectedBashFirstCommand,
+    }
+    switch (parse(testSlashRegistry(), "/bash-first")) {
+        .bash_first => |rest| try std.testing.expectEqualStrings("", rest),
+        else => return error.TestExpectedBashFirstCommand,
     }
 }
 
@@ -657,6 +675,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .paste_clipboard = unexpectedNoPayload,
         .handle_fast = unexpectedPayload,
         .handle_ultrafast = unexpectedPayload,
+        .handle_bash_first = unexpectedPayload,
         .handle_statusline = unexpectedPayload,
         .rename_session = unexpectedPayload,
         .handle_notifications = unexpectedPayload,
