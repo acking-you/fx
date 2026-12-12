@@ -16,6 +16,7 @@ const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
+const model_capabilities = @import("../core/config/model_capabilities.zig");
 
 const Allocator = std.mem.Allocator;
 const endpoint = "https://chatgpt.com/backend-api/codex/responses";
@@ -51,7 +52,67 @@ pub const agent_stream_provider = stream_provider.Provider{
     // keep it only after the exact messages it was written after.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .provider_compaction_fn = providerCompaction,
+    .holds_compaction_block_fn = holdsCompactionBlock,
 };
+
+/// fork(byok): Codex remote compaction V2 (byok
+/// `src/core/gateway/responses_compaction.zig`). A compaction request is the
+/// conversation's normal streamed request with one `compaction_trigger` item
+/// appended last and the `remote_compaction_v2` beta feature; its reply ends
+/// with one opaque `compaction` item, which later requests send back in
+/// place of the turns it compacted.
+pub const compaction_trigger_type = "compaction_trigger";
+pub const compaction_beta_feature = "remote_compaction_v2";
+pub const compaction_item_type = "compaction";
+
+/// Every model the Codex catalog serves compacts remotely, as in byok.
+pub fn providerCompaction(model: []const u8) ?model_capabilities.ProviderCompaction {
+    _ = model;
+    return .responses_trigger;
+}
+
+pub const CompactionReplyError = error{
+    InvalidCompactionReply,
+    MissingCompactionItem,
+    MultipleCompactionItems,
+    InvalidCompactionItem,
+    CompactionTriggerInReply,
+};
+
+/// The reply's kept items are a compaction block: exactly one `compaction`
+/// item, last, with non-empty `encrypted_content`, and no trigger.
+pub fn validateCompactionReply(alloc: Allocator, parts_json: []const u8) (CompactionReplyError || Allocator.Error)!void {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, parts_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidCompactionReply,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .array) return error.InvalidCompactionReply;
+    const items = parsed.value.array.items;
+    var found: ?usize = null;
+    for (items, 0..) |item, index| {
+        if (item != .object) return error.InvalidCompactionReply;
+        const kind = item.object.get("type") orelse return error.InvalidCompactionReply;
+        if (kind != .string) return error.InvalidCompactionReply;
+        if (std.mem.eql(u8, kind.string, compaction_trigger_type)) return error.CompactionTriggerInReply;
+        if (!std.mem.eql(u8, kind.string, compaction_item_type)) continue;
+        if (found != null) return error.MultipleCompactionItems;
+        found = index;
+    }
+    const index = found orelse return error.MissingCompactionItem;
+    if (index + 1 != items.len) return error.InvalidCompactionItem;
+    const content = items[index].object.get("encrypted_content") orelse return error.InvalidCompactionItem;
+    if (content != .string or content.string.len == 0) return error.InvalidCompactionItem;
+}
+
+pub fn holdsCompactionBlock(alloc: Allocator, parts_json: []const u8) bool {
+    validateCompactionReply(alloc, parts_json) catch |err| {
+        debug_trace.logf("compaction", "codex compaction reply refused err={s} parts_bytes={d}", .{ @errorName(err), parts_json.len });
+        return false;
+    };
+    return true;
+}
 
 fn validateModel(model: []const u8) !void {
     if (model.len == 0 or model.len > durable_model.max_bytes) return error.InvalidOpenAICodexModel;
@@ -108,6 +169,14 @@ pub fn buildRequest(
     try writer.writeByte(',');
     const items_start = out.written().len;
     try writeResponsesInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, budget, request.tools.advertisedFunction("web_search") != null);
+    if (request.provider_options.compaction) |kind| {
+        // fork(byok): remote compaction V2 asks with one trigger, the last
+        // input item. A stored replay never writes one (`writeInput` refuses
+        // the type), so it occurs once.
+        if (kind != .responses_trigger) return error.UnsupportedOpenAICodexCompaction;
+        if (out.written().len > items_start) try writer.writeByte(',');
+        try writer.writeAll("{\"type\":\"" ++ compaction_trigger_type ++ "\"}");
+    }
     // No message wrote an item, so drop the separator: JSON has no trailing comma.
     if (out.written().len == items_start) out.shrinkRetainingCapacity(developer_end);
     try writer.writeByte(']');
@@ -334,9 +403,9 @@ pub fn extraHeaders(
 }
 
 /// fork(byok): the beta features a request with these options needs.
-pub fn betaFeatures(options: @import("../core/config/model_capabilities.zig").ResolvedProviderOptions) ?[]const u8 {
-    _ = options;
-    return null;
+pub fn betaFeatures(options: model_capabilities.ResolvedProviderOptions) ?[]const u8 {
+    const kind = options.compaction orelse return null;
+    return if (kind == .responses_trigger) compaction_beta_feature else null;
 }
 
 pub const RequestAuthHeaders = struct {
@@ -576,10 +645,13 @@ fn mapReducerError(err: anyerror) anyerror {
     };
 }
 
-test "OpenAI Codex replies bind their reasoning from GPT-6 on, and Codex writes no compaction block" {
+test "OpenAI Codex replies bind their reasoning from GPT-6 on, and Codex writes a remote compaction block for every model" {
     try std.testing.expect(agent_stream_provider.bindsReasoning("gpt-6.1-sol"));
     try std.testing.expect(!agent_stream_provider.bindsReasoning("gpt-5.4-mini"));
-    try std.testing.expect(agent_stream_provider.providerCompaction("gpt-6.1-sol") == null);
+    // fork(byok): remote compaction V2 for every Codex model.
+    for ([_][]const u8{ "gpt-6.1-sol", "gpt-5.4-mini", "gpt-5.3-codex" }) |model| {
+        try std.testing.expectEqual(@as(?model_capabilities.ProviderCompaction, .responses_trigger), agent_stream_provider.providerCompaction(model));
+    }
 }
 
 test "every model Codex sign-in serves is OpenAI's" {
@@ -1586,4 +1658,126 @@ test "fork(byok): FX_CODEX_BASE_URL names Codex's root, https or loopback http" 
             try std.testing.expectError(error.InvalidCodexBaseUrl, codexEndpointFromBaseAlloc(alloc, case.base, case.suffix));
         }
     }
+}
+
+
+test "fork(byok): a Codex compaction request ends its input with one trigger and asks for the V2 beta" {
+    const alloc = std.testing.allocator;
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "hello" },
+        .{ .role = .assistant, .content = "hi" },
+    };
+    const body = try buildRequest(alloc, .{ .model = "gpt-5.4", .messages = &messages, .tool_choice = .auto, .provider_options = .{ .compaction = .responses_trigger } });
+    defer alloc.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), input.len);
+    try std.testing.expectEqualStrings(compaction_trigger_type, input[input.len - 1].object.get("type").?.string);
+    var triggers: usize = 0;
+    for (input) |item| if (item.object.get("type")) |kind| if (kind == .string and std.mem.eql(u8, kind.string, compaction_trigger_type)) {
+        triggers += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), triggers);
+    // The rest of the request goes as the conversation's own.
+    try std.testing.expect(parsed.value.object.get("stream").?.bool);
+    try std.testing.expectEqualStrings("auto", parsed.value.object.get("tool_choice").?.string);
+    try std.testing.expect(parsed.value.object.get("max_output_tokens") == null);
+    try std.testing.expectEqualStrings(compaction_beta_feature, betaFeatures(.{ .compaction = .responses_trigger }).?);
+
+    // A request with no input message still ends with the trigger.
+    const bare = try buildRequest(alloc, .{ .model = "gpt-5.4", .messages = &.{}, .tool_choice = .auto, .provider_options = .{ .compaction = .responses_trigger } });
+    defer alloc.free(bare);
+    try std.testing.expect(std.mem.find(u8, bare, "}]}},{\"type\":\"compaction_trigger\"}]") != null or
+        std.mem.find(u8, bare, "}]},{\"type\":\"compaction_trigger\"}]") != null);
+
+    // A normal request has neither.
+    const normal = try buildRequest(alloc, .{ .model = "gpt-5.4", .messages = &messages, .tool_choice = .auto, .provider_options = .{} });
+    defer alloc.free(normal);
+    try std.testing.expect(std.mem.find(u8, normal, compaction_trigger_type) == null);
+    try std.testing.expect(betaFeatures(.{}) == null);
+    // Another provider's compaction is no Codex request.
+    try std.testing.expectError(error.UnsupportedOpenAICodexCompaction, buildRequest(alloc, .{ .model = "gpt-5.4", .messages = &messages, .tool_choice = .auto, .provider_options = .{ .compaction = .openai } }));
+}
+
+test "fork(byok): a stored trigger never replays, so a compaction request holds one" {
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "hello" },
+        .{ .role = .assistant, .content = "", .provider_replay = .{ .source = .{ .provider = .codex, .model = "gpt-5.4" }, .parts_json = "[{\"type\":\"compaction_trigger\"},{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}]" } },
+    };
+    try std.testing.expectError(error.InvalidOpenAICodexProviderState, buildRequest(std.testing.allocator, .{ .model = "gpt-5.4", .messages = &messages, .tool_choice = .auto, .provider_options = .{ .compaction = .responses_trigger } }));
+}
+
+test "fork(byok): a Codex compaction reply is one final compaction item with encrypted content" {
+    const alloc = std.testing.allocator;
+    try validateCompactionReply(alloc, "[{\"id\":\"cmp_1\",\"type\":\"compaction\",\"encrypted_content\":\"opaque\",\"future\":true}]");
+    try validateCompactionReply(alloc, "[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"r\"},{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}]");
+    const Case = struct { parts: []const u8, err: anyerror };
+    for ([_]Case{
+        .{ .parts = "[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}]", .err = error.MissingCompactionItem },
+        .{ .parts = "[]", .err = error.MissingCompactionItem },
+        .{ .parts = "[{\"type\":\"compaction\",\"encrypted_content\":\"a\"},{\"type\":\"compaction\",\"encrypted_content\":\"b\"}]", .err = error.MultipleCompactionItems },
+        .{ .parts = "[{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"},{\"type\":\"reasoning\",\"encrypted_content\":\"r\"}]", .err = error.InvalidCompactionItem },
+        .{ .parts = "[{\"type\":\"compaction\",\"encrypted_content\":\"\"}]", .err = error.InvalidCompactionItem },
+        .{ .parts = "[{\"type\":\"compaction\"}]", .err = error.InvalidCompactionItem },
+        .{ .parts = "[{\"type\":\"compaction_trigger\"},{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}]", .err = error.CompactionTriggerInReply },
+        .{ .parts = "{\"type\":\"compaction\"}", .err = error.InvalidCompactionReply },
+        .{ .parts = "not json", .err = error.InvalidCompactionReply },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.parts});
+        try std.testing.expectError(case.err, validateCompactionReply(alloc, case.parts));
+        try std.testing.expect(!agent_stream_provider.holdsCompactionBlock(alloc, case.parts));
+    }
+    try std.testing.expect(agent_stream_provider.holdsCompactionBlock(alloc, "[{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}]"));
+}
+
+test "fork(byok): a Codex compaction reply's item is kept from the stream and replayed verbatim ahead of the kept turns" {
+    const alloc = std.testing.allocator;
+    const sse_text =
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"r\"}}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"cmp_1\",\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"r\"},{\"id\":\"cmp_1\",\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n";
+    const completion = try consumeOpenAICodexTestSse(sse_text, .{});
+    defer freeOpenAICodexTestCompletion(completion);
+    const parts = completion.provider_state_json.?;
+    try std.testing.expectEqualStrings(
+        "[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"r\"},{\"id\":\"cmp_1\",\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}]",
+        parts,
+    );
+    try std.testing.expect(agent_stream_provider.holdsCompactionBlock(alloc, parts));
+    try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
+
+    // The checkpoint replays as the block's assistant message, its items as
+    // they came, before the turns kept after it.
+    const replay: types.ProviderReplay = .{ .source = .{ .provider = .codex, .model = "gpt-5.4" }, .parts_json = parts };
+    const messages = [_]types.ChatMessage{
+        .{ .role = .assistant, .content = "", .provider_replay = replay, .replay_fallback = "fx text", .context_origin = .handoff },
+        .{ .role = .user, .content = "next" },
+    };
+    const body = try buildRequest(alloc, .{ .model = "gpt-5.4", .messages = &messages, .tool_choice = .auto, .provider_options = .{} });
+    defer alloc.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), input.len);
+    try std.testing.expectEqualStrings("reasoning", input[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("compaction", input[2].object.get("type").?.string);
+    try std.testing.expectEqualStrings("opaque", input[2].object.get("encrypted_content").?.string);
+    try std.testing.expectEqualStrings("cmp_1", input[2].object.get("id").?.string);
+    try std.testing.expectEqualStrings("user", input[3].object.get("role").?.string);
+
+    // Replay that keeps only the text or only the reasoning still keeps the
+    // compaction item, which stands for every turn before it.
+    for ([_][2]bool{ .{ true, false }, .{ false, true } }) |flags| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const selected = (try agent_stream_provider.projectReplay(arena_state.allocator(), replay, &.{}, flags[0], flags[1])).?;
+        try std.testing.expect(std.mem.find(u8, selected.parts_json, "\"compaction\"") != null);
+    }
+
+    // Another model reads fx's text of the same turns instead.
+    const other = try buildRequest(alloc, .{ .model = "gpt-5.4-mini", .messages = &messages, .tool_choice = .auto, .provider_options = .{} });
+    defer alloc.free(other);
+    try std.testing.expect(std.mem.find(u8, other, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, other, "fx text") != null);
 }

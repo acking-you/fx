@@ -32,7 +32,9 @@ pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay
     for (parsed.value.array.items) |item| {
         if (item != .object) return error.InvalidProviderState;
         const kind = stringField(item.object, "type") orelse return error.InvalidProviderState;
-        const keep = if (std.mem.eql(u8, kind, "reasoning") or std.mem.eql(u8, kind, hosted_search_item)) reasoning else if (std.mem.eql(u8, kind, "message")) text else return error.InvalidProviderState;
+        // fork(byok): a compaction item stands for every turn before it, so
+        // it goes wherever any part of its reply goes.
+        const keep = if (std.mem.eql(u8, kind, compaction_item)) true else if (std.mem.eql(u8, kind, "reasoning") or std.mem.eql(u8, kind, hosted_search_item)) reasoning else if (std.mem.eql(u8, kind, "message")) text else return error.InvalidProviderState;
         if (!keep) continue;
         if (count > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
         text_utils.writeJsonCompact(item, &out.writer) catch return error.OutOfMemory;
@@ -58,6 +60,10 @@ pub const ReplayLimits = struct {
 /// fork(byok): a hosted Responses web search item, kept in provider replay
 /// beside the reasoning that leads to it.
 const hosted_search_item = "web_search_call";
+
+/// fork(byok): the opaque checkpoint a Codex remote compaction (V2) reply
+/// ends with, replayed verbatim ahead of the turns kept after it.
+const compaction_item = "compaction";
 
 /// Verifies captured image files and releases replay/image scratch before returning.
 /// Scratch must be independent of the writer's request-body arena.
@@ -148,7 +154,8 @@ pub fn writeInput(
                             continue;
                         }
                         if (!std.mem.eql(u8, kind.string, "reasoning") and
-                            !std.mem.eql(u8, kind.string, hosted_search_item)) return error.InvalidProviderState;
+                            !std.mem.eql(u8, kind.string, hosted_search_item) and
+                            !std.mem.eql(u8, kind.string, compaction_item)) return error.InvalidProviderState;
                         try writeComma(writer, &first);
                         try text_utils.writeJsonCompact(item, writer);
                     }
@@ -1112,7 +1119,7 @@ pub const Reducer = struct {
                 try self.reconcile_reasoning(alloc, output_index, item.object, .completed, limits);
             } else if (std.mem.eql(u8, item_type, "message")) {
                 try self.finalize_text_message(alloc, output_index, item.object, callbacks, cancel_flag, content_capture_limit, limits);
-            } else if (std.mem.eql(u8, item_type, hosted_search_item)) {
+            } else if (std.mem.eql(u8, item_type, hosted_search_item) or std.mem.eql(u8, item_type, compaction_item)) {
                 try self.reconcile_hosted_search(alloc, output_index, item.object, limits);
             } else {
                 try self.check_output_kind(output_index, .unknown);
@@ -1142,7 +1149,7 @@ pub const Reducer = struct {
                         try self.reconcile_reasoning(alloc, index, item.object, .completed, limits);
                     } else if (std.mem.eql(u8, item_type, "message")) {
                         try self.finalize_text_message(alloc, index, item.object, callbacks, cancel_flag, content_capture_limit, limits);
-                    } else if (std.mem.eql(u8, item_type, hosted_search_item)) {
+                    } else if (std.mem.eql(u8, item_type, hosted_search_item) or std.mem.eql(u8, item_type, compaction_item)) {
                         try self.reconcile_hosted_search(alloc, index, item.object, limits);
                     } else {
                         try self.check_output_kind(index, .unknown);
@@ -1238,10 +1245,11 @@ pub const Reducer = struct {
         self.reasoning_bytes = total;
     }
 
-    /// fork(byok): keeps a finished hosted `web_search_call` item for
-    /// replay, in output order with the reasoning items: a reasoning item
-    /// replays only beside the item that followed it. Kept once; a later
-    /// copy of the same output (the terminal event's list) adds nothing.
+    /// fork(byok): keeps a finished hosted `web_search_call` item, or a
+    /// remote compaction's `compaction` item, for replay, in output order
+    /// with the reasoning items: a reasoning item replays only beside the
+    /// item that followed it. Kept once; a later copy of the same output (the
+    /// terminal event's list) adds nothing.
     fn reconcile_hosted_search(self: *Reducer, alloc: std.mem.Allocator, output_index: i64, fields: std.json.ObjectMap, limits: StreamLimits) !void {
         try self.check_output_kind(output_index, .reasoning);
         var low: usize = 0;

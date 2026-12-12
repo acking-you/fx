@@ -198,6 +198,10 @@ pub const Result = struct {
     /// Where the compacted part ends.
     cut: types.ContextHistoryCut,
     tool_count: usize,
+    /// fork(byok): why the summary model failed, when fx wrote its model-free
+    /// text in place of the summary (`summary_fallback_notice`); null when
+    /// the model's summary or the provider's block stands.
+    fallback_reason: ?[]const u8 = null,
 
     pub fn deinit(self: *Result) void {
         const child = self.arena.child_allocator;
@@ -292,28 +296,58 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     trace.info(trace_ctx, .provider_start, "model={s} turns={d} earlier={} store={}", .{ caller.model, turns.len, chosen_fx.earlier != null, request.records != null });
     // `work`, so the summary gives its working memory back as it goes
     // instead of keeping it in this result.
+    const kept_turns = try turnsFrom(out, chosen_fx.kept, request.append_messages);
+    var fallback_reason: ?[]const u8 = null;
     var summary = summarize.compact(work, .{
         .model = caller.model,
         .earlier = earlier,
         .turns = turns,
         .last_turn_open = chosen_fx.splitsLastTurn(),
-        .kept = try turnsFrom(out, chosen_fx.kept, request.append_messages),
+        .kept = kept_turns,
         .max_prompt_tokens = request.size.summaryRequestTokens(),
         .conversation_room = if (caller.sends_after_conversation) request.size.roomAfterConversation() else null,
         .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
         .counter = if (counts) &counter else null,
         .toolbox_name = request.toolbox_name,
         .instructions = request.instructions,
-    }, summarizer.model(), request.records) catch |err| {
+    }, summarizer.model(), request.records) catch |err| summary: {
         if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
-        return err;
+        // fork(byok): the last resort when the model cannot write the
+        // summary: fx's own text of the same turns, written without asking
+        // any model (user messages and final replies exact, tool lines), as
+        // a provider block's checkpoint holds. Never after a cancel.
+        switch (err) {
+            error.ModelFailed, error.SummaryIncomplete, error.SummaryTooLong => {},
+            else => return err,
+        }
+        if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        trace.failure(trace_ctx, .summary_fallback, "model={s} reason={s} requests_sent={d}; fx writes its model-free text of the same turns", .{ caller.model, @errorName(err), summarizer.summaries });
+        fallback_reason = @errorName(err);
+        break :summary try summarize.compact(work, .{
+            .model = caller.model,
+            .earlier = earlier,
+            .turns = turns,
+            .last_turn_open = chosen_fx.splitsLastTurn(),
+            .kept = kept_turns,
+            .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
+            .notes = false,
+            .toolbox_name = request.toolbox_name,
+        }, summarizer.model(), request.records);
     };
     defer summary.deinit();
     trace.info(trace_ctx, .provider_completed, "model={s} summaries={d} shown_turns={d} turns={d} tools={d} entries={d} used={d} text_bytes={d} fallback={s}", .{ caller.model, summarizer.summaries, summary.compacted.turns.len, summary.compacted.turn_count, summary.compacted.tool_count, summary.compacted.entries.len, summary.compacted.used.len, summary.text.len, summarizer.fallback_used orelse "none" });
     var payload = summary.compacted;
     payload.toolbox_menu = request.toolbox_menu;
     payload.runtime_context = request.summary_runtime_context;
-    return try finished(arena, request.history, chosen_fx, payload, summary.text);
+    var result = try finished(arena, request.history, chosen_fx, payload, summary.text);
+    result.fallback_reason = fallback_reason;
+    return result;
+}
+
+/// fork(byok): what the person reads when `Result.fallback_reason` is set.
+/// The caller owns the returned text.
+pub fn summaryFallbackNotice(alloc: Allocator, reason: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(alloc, "Context compacted with a bounded local fallback after the active model failed ({s}). Recent conversation evidence was kept.", .{reason});
 }
 
 /// The result of a compaction that replaces the part of `history` before
@@ -771,6 +805,76 @@ test "a provider's block counts the raw turns it keeps, as fx's own summary does
     // A session that stays open after the compaction reads the same kept
     // turns as a resume of it (`Agent.restoreRequestTokenCalibration`).
     try std.testing.expectEqual(result.retained_history.len, result.checkpoint.kept_turns);
+}
+
+test "fork(byok): when the model cannot write the summary, fx's model-free text stands and says why" {
+    const Down = struct {
+        cancel_on_send: ?*std.atomic.Value(bool) = null,
+        sends: usize = 0,
+
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        // Every summary request fails.
+        fn send(raw: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sends += 1;
+            if (self.cancel_on_send) |flag| flag.store(true, .seq_cst);
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        // Each turn ran a tool, so its summary needs the model's notes.
+        fn appendWorked(arena: Allocator, messages: *std.ArrayList(types.ChatMessage), turns: []const types.HistoryTurn) AppendMessagesError!void {
+            for (turns) |_| {
+                const calls = try arena.alloc(types.ToolCall, 1);
+                calls[0] = .{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"zig build\"}" };
+                try messages.appendSlice(arena, &.{
+                    .{ .role = .user, .content = "build it", .context_origin = .user_turn },
+                    .{ .role = .assistant, .tool_calls = calls },
+                    .{ .role = .tool, .tool_call_id = "call-1", .tool_name = "shell", .content = "Build Summary: 3/3 steps succeeded" },
+                    .{ .role = .assistant, .content = "Built." },
+                });
+            }
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("build it") }, .assistant = @constCast("Built.") } };
+    var down: Down = .{};
+    const request: Request = .{
+        .history = &history,
+        .append_messages = Down.appendWorked,
+        .toolbox_name = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &down,
+            .vtable = &.{ .capabilities = Down.capabilities, .send = Down.send },
+            .model = "gpt-5.4",
+            .provider = .codex,
+            .credential_source = .chatgpt_subscription,
+        },
+        .records = null,
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+        .fold_every_turn = true,
+    };
+    var result = (try compact(std.testing.allocator, std.testing.allocator, request)).?;
+    defer result.deinit();
+    try std.testing.expect(down.sends > 0);
+    try std.testing.expectEqualStrings("ModelFailed", result.fallback_reason.?);
+    // The user's words and the final replies stay exact.
+    try std.testing.expect(std.mem.find(u8, result.model_text, "build it") != null);
+    try std.testing.expect(std.mem.find(u8, result.model_text, "Built.") != null);
+    const notice = try summaryFallbackNotice(std.testing.allocator, result.fallback_reason.?);
+    defer std.testing.allocator.free(notice);
+    try std.testing.expectEqualStrings("Context compacted with a bounded local fallback after the active model failed (ModelFailed). Recent conversation evidence was kept.", notice);
+
+    // A cancel while the model fails ends the compaction instead.
+    var cancelling: Down = .{ .cancel_on_send = &cancel };
+    var cancelled_request = request;
+    cancelled_request.caller.context = &cancelling;
+    try std.testing.expectError(error.Cancelled, compact(std.testing.allocator, std.testing.allocator, cancelled_request));
 }
 
 test "a question's result gives the user's answers, not the questions" {

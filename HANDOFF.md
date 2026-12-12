@@ -145,6 +145,27 @@
   transport) and `/alpha/search`; the loopback e2e env vars still win. Not ported: byok's per-route base URL
   table. Tests: headers, prompt cache key, base URL normalization/validation, search endpoint, FedRAMP claim.
   Build matrix green.
+- Stage 3c (2026-12-12): Codex remote compaction V2 in upstream's provider-block slot
+  (`ProviderCompaction.responses_trigger`; as built: `docs/fork-port/turn-compaction-removal.md` B3).
+  `openai_codex` (CLI and host transport) names it for every model; the compaction request is the
+  conversation's own request with one final `{"type":"compaction_trigger"}` and
+  `x-codex-beta-features: remote_compaction_v2`; a reply counts as a block only with exactly one final
+  `compaction` item with `encrypted_content` (`validateCompactionReply`). `responses_protocol` keeps the item
+  from the stream, keeps it under any replay selection and replays it verbatim (a stored trigger is refused).
+  `CompactorCaller` lost its AI Gateway guard (fallback model stays Gateway-only); TUI `/compact` defers to the
+  next message for Codex too. All compaction still goes through `compactor.compact` from
+  `orchestrator.compactContext`; `check-compactor-boundary.sh` passes. Last resort: on `ModelFailed`/
+  `SummaryIncomplete`/`SummaryTooLong` (not after a cancel) `compactor.compact` writes
+  `summarize.compact(.notes = false)`, traces `summary_fallback`, sets `Result.fallback_reason`, and the
+  orchestrator pushes byok's notice via `push_session_notice`. Upstream tests changed: the Codex "writes no
+  compaction block" test is inverted; two orchestrator compaction-activity tests no longer fail on a model
+  failure (one now fails at publication, the other's Timeout case expects the fallback and its notice).
+  Deviation: account binding of the checkpoint (B2 step 5) not built: the ChatGPT account id is only read from
+  the token in the transport, not where the body is built, and host-managed credentials have none; replay
+  stays filtered by provider + model. Consequences: on Codex fx's own summary keeps no raw turns; ACP
+  `/compact` (no conversation) writes fx's summary. Smoke: `fx ask` on the Codex route against a loopback fake
+  (`FX_CODEX_BASE_URL`) ran exec_command, sent `prompt_cache_key`/`thread-id`, auto-compacted with the
+  trigger + beta header and replayed the `compaction` item after the developer item.
 - infx after 2e-1 (`/tmp/libfx-s2` from this tree, `cargo test --offline --no-fail-fast --workspace
   --no-default-features --exclude 'infx-native-*'`): tools 3/3, native 2/2, cancellation 1/1 pass;
   acp 3/5 (`sdk_and_two_acp_peers_share_session_and_disconnect_independently` and

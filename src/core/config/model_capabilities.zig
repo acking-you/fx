@@ -9,8 +9,11 @@ const image_route = @import("../images/image_route.zig");
 pub const CacheMarkers = enum { none, anthropic, openai, bedrock };
 
 /// The provider whose own on-demand compaction writes a model's compaction
-/// block (`vercel_model_policy.providerCompaction`).
-pub const ProviderCompaction = enum { anthropic, openai };
+/// block (`vercel_model_policy.providerCompaction`). fork(byok):
+/// `responses_trigger` is Codex's remote compaction V2: a normal streamed
+/// Responses request whose input ends with a `compaction_trigger` item, whose
+/// reply holds one opaque `compaction` item (`openai_codex.providerCompaction`).
+pub const ProviderCompaction = enum { anthropic, openai, responses_trigger };
 
 pub const ResolvedProviderOptions = struct {
     reasoning: ?types.ReasoningEffort = null,

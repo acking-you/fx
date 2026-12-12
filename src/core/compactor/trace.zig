@@ -71,6 +71,8 @@ pub const Kind = enum {
     overflow_recovery_incomplete,
     provider_overflow_recovery,
     provider_block_failed,
+    /// fork(byok): the summary model failed and fx wrote its model-free text.
+    summary_fallback,
 };
 
 pub const Event = struct {
