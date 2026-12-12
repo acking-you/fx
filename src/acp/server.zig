@@ -73,6 +73,7 @@ const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("libfx_steering.zig");
+pub const provider_control = @import("provider_control.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const mcp_access_policy = @import("../core/mcp/access_policy.zig");
@@ -112,6 +113,8 @@ const AcpMethod = enum {
     libfx_journal_images,
     mcp_message,
     fx_session_history,
+    /// fork(byok): `fx/provider/*` (`provider_control.Method`).
+    fx_provider,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -140,6 +143,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
         if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
+        if (provider_control.Method.parse(method) != null) return .fx_provider;
         return .unknown;
     }
 
@@ -161,6 +165,8 @@ const AcpMethod = enum {
             .libfx_follow_up,
             // A page reads saved lines only, so it is answered while a turn runs.
             .fx_session_history,
+            // Provider control refuses its own changes while a turn runs.
+            .fx_provider,
             => false,
             .session_list,
             .session_remove,
@@ -386,6 +392,8 @@ pub const StartupNote = struct {
 
 pub const ServerState = struct {
     configured_providers: @import("../core/config/configured_provider.zig").Registry = .{},
+    /// fork(byok): `fx/provider/*` state: its job, sign-in and import.
+    provider_control: provider_control.State = .{},
     alloc: Allocator,
     cfg: Config,
     writer: jsonrpc.Writer,
@@ -558,6 +566,8 @@ pub const ServerState = struct {
 
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        // A provider job applies to this state, so it ends first.
+        self.provider_control.deinit(self.alloc);
         dropStartupCredential(self);
         self.clearStartupNotes();
         self.clearStoreNotices();
@@ -710,7 +720,7 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
 /// worker model again. The runtime borrows them, and a switch of the model or
 /// of the credential frees what it borrowed. Call with
 /// `subagent_authority_mutex` held.
-fn pointWebSearchAtSession(state: *ServerState) void {
+pub fn pointWebSearchAtSession(state: *ServerState) void {
     const session = if (state.active_session) |*active| active else return;
     state.web_search_runtime.configure(.{
         .api_key = session.api_key,
@@ -758,7 +768,7 @@ pub fn selectCredentialForProvider(
 
 /// True when requests on the provider's route carry no credential from this
 /// server because the host authorizes them at its fetch edge.
-fn hostManagesRoute(cfg: Config, provider: model_provider.ProviderId) bool {
+pub fn hostManagesRoute(cfg: Config, provider: model_provider.ProviderId) bool {
     return model_provider.hostManagesRoute(provider, hostManagesProviderRoutes(cfg));
 }
 
@@ -768,7 +778,7 @@ fn hostManagesProviderRoutes(cfg: Config) bool {
 }
 
 /// A tokenless credential that marks a route as authorized by the host.
-fn hostManagedCredential() credentials.Credential {
+pub fn hostManagedCredential() credentials.Credential {
     return .{ .token = &.{}, .source = .host_managed };
 }
 
@@ -1500,12 +1510,18 @@ fn serve(
     state.input_reader = &reader;
     catalog_update.openWake(&state, &reader);
     while (!state.terminate_connection) {
+        // fork(byok): a provider job applies its result to the state under
+        // this lock, which the loop leaves only while it waits for input.
+        provider_control.lockReader(&state);
         reapActivePrompt(&state, false);
         takeEndedStartupRead(&state);
         catalog_update.sendLanded(&state, alloc);
+        provider_control.unlockReader(&state);
         if (catalog_update.waitForInputOrLoad(&state, &reader)) continue;
         const line_result = reader.readLine(alloc) catch break;
         if (line_result == null) break;
+        provider_control.lockReader(&state);
+        defer provider_control.unlockReader(&state);
         const line = switch (line_result.?) {
             .overflow => {
                 // A frame over the limit is a request fx does not take.
@@ -1556,6 +1572,7 @@ fn serve(
         state.handled_request = null;
         if (state.terminate_connection) break;
     }
+    provider_control.finishJob(&state);
     endOfInput(&state);
 }
 
@@ -2110,6 +2127,7 @@ fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
     switch (AcpMethod.parse(msg.method)) {
         .request_cancel => handleRequestCancellation(state, alloc, msg.params_raw),
         .session_cancel => {
+            provider_control.cancelJob(state);
             // A notification gets no answer, taken or not.
             if (notificationTargetsActiveSession(state, alloc, msg.params_raw)) {
                 _ = handleUserCancel(state);
@@ -2140,7 +2158,25 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         });
     }
 
+    // fork(byok): while a provider job runs, the server's provider and
+    // credential are about to change, so only reads and cancels go on.
+    if (provider_control.jobRunning(state)) {
+        const allowed = switch (method) {
+            .session_cancel, .request_cancel, .fx_session_history => true,
+            .fx_provider => provider_control.Method.parse(msg.method).?.allowedDuringJob(),
+            else => false,
+        };
+        if (!allowed) return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Provider operation in progress",
+        });
+    }
+    if (method == .fx_provider) {
+        return provider_control.dispatch(state, alloc, msg, provider_control.Method.parse(msg.method).?);
+    }
+
     if (method == .session_cancel) {
+        provider_control.cancelJob(state);
         if (!try requireActiveSessionTarget(state, alloc, msg)) return;
         if (handleUserCancel(state)) return state.writer.writeResponse(alloc, msg.id, "null");
         // fx never answers success for a cancel it did not take, and the
@@ -2216,6 +2252,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .session_cancel,
         .session_remove,
         .mcp_message,
+        .fx_provider,
         .unknown,
         => state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.method_not_found,
@@ -2258,6 +2295,7 @@ fn handleRequestCancellation(
     if (parsed.value != .object) return;
     const value = parsed.value.object.get("requestId") orelse return;
     const requested = requestIdFromValue(value) orelse return;
+    if (provider_control.cancelJobRequest(state, requested)) return;
     if (state.active_prompt) |active| {
         if (active.msg.id) |active_id| {
             if (requestIdsEqual(active_id, requested)) {
@@ -4423,6 +4461,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                     // there, which asks nothing of the person; the Keychain
                     // read runs beside the request loop.
                     if (!credentials.savedCredentialMayExist(state.cfg.secret_store, state.provider, preferred)) {
+                        // fork(byok): an embedded host signs in later.
+                        if (state.cfg.allow_missing_credential) break :routed null;
                         return state.writer.writeError(alloc, msg.id, .{
                             .code = ErrorCode.invalid_request,
                             .message = missingCredentialMessage(state.provider),
@@ -4461,6 +4501,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                 else => return err,
             };
             if (routed_credential == null) {
+                if (state.cfg.allow_missing_credential) break :routed null;
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = missingCredentialMessage(state.provider),
@@ -4468,8 +4509,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             }
             break :routed &routed_credential.?;
         };
-        if (found) |credential| {
+        if (found) |credential| adopt: {
             if (credential.token.len == 0 and credential.source != .configured) {
+                if (state.cfg.allow_missing_credential) break :adopt;
                 return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_request,
                     .message = missingCredentialMessage(state.provider),
@@ -4585,6 +4627,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .mcp_over_acp = false,
         .mcp_sse = false,
         .history_pages = session_sink.hostReadsHistoryPages(),
+        .provider_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
@@ -4878,7 +4921,7 @@ fn writeUnknownProvider(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
 /// `workspace_root`, the workspace a session runs in. A session's own
 /// workspace comes from its request's `cwd` before the server adopts it
 /// (`workspace_binding.commit`), so the caller names it. Caller owns them.
-fn loadMergedSettings(state: *const ServerState, alloc: Allocator, workspace_root: []const u8) !config_runtime.Settings {
+pub fn loadMergedSettings(state: *const ServerState, alloc: Allocator, workspace_root: []const u8) !config_runtime.Settings {
     // The server picks the provider (`state.provider`); these loads read
     // only `models`, so a stale default provider fails none of them.
     return config_runtime.loadMergedSettingsFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), workspace_root, .chosen_by_caller);
@@ -5958,7 +6001,7 @@ pub fn mayRefreshCatalog(state: *const ServerState) bool {
     return subagents.quiet();
 }
 
-fn commitActiveSessionProvider(
+pub fn commitActiveSessionProvider(
     alloc: Allocator,
     session: *ActiveSessionState,
     provider: model_provider.ProviderId,

@@ -14,6 +14,7 @@ test {
     _ = @import("acp/mcp_servers.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("acp/prompt_test_controls.zig");
+    _ = @import("acp/provider_control.zig");
     _ = @import("acp/server.zig");
     _ = @import("acp/session_pair.zig");
     _ = @import("acp/sessions.zig");

@@ -17,6 +17,9 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// fork(byok): how `fx/provider/login/start` signs in.
+pub const LoginMethod = enum { device_code, browser };
+
 pub const Config = struct {
     auth_mode: credentials.AuthMode = .local,
     default_model: []const u8,
@@ -76,6 +79,13 @@ pub const Config = struct {
     /// initialize. Its tools are added after fx's native tools; none may
     /// take a native tool's name. `fx acp` leaves this off.
     embedded_host_tools: bool = false,
+    /// fork(byok): the sign-in `fx/provider/login/start` uses when its params
+    /// name none. Embedded hosts default to a device code.
+    default_login_method: LoginMethod = .browser,
+    /// fork(byok): `initialize` succeeds without a credential for the
+    /// startup provider; the host signs in or configures one through
+    /// `fx/provider/*` afterwards. `fx acp` leaves this off.
+    allow_missing_credential: bool = false,
     /// The ACP kernel's switches. Unit tests run both kernels in one
     /// binary, so they set these per config; every other build takes them
     /// from `build_options.libfx_kernel`, so a kernel's unused branches are
