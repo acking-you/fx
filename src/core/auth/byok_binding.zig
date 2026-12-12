@@ -19,6 +19,7 @@ const model_provider = @import("../config/model_provider.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 const subscription_session = @import("subscription_session.zig");
+const environment_scope = @import("../shared/environment_scope.zig");
 
 const Allocator = std.mem.Allocator;
 const ProviderId = model_provider.ProviderId;
@@ -186,17 +187,48 @@ pub fn stringify(alloc: Allocator, binding: Binding) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The key the `byok` connection sends: the binding's when one is saved,
-/// else `OPENAI_API_KEY`, else null. Caller owns and wipes it.
-pub fn loadApiKey(alloc: Allocator) !?[]u8 {
+/// The key the `byok` connection sends to `base_url`, the URL its
+/// definition was built with: the binding's when one is saved, else
+/// `OPENAI_API_KEY`, else null. Null too when the pair now names another URL,
+/// as after a configure by another fx on the same home: the key never goes to
+/// a host it was not saved for, and the connection reads both again on its
+/// next switch. Caller owns and wipes it.
+pub fn loadApiKeyFor(alloc: Allocator, base_url: []const u8) !?[]u8 {
     if (load(alloc) catch null) |found| {
-        const binding = found;
+        var binding = found;
+        const bound_url = normalizeBaseUrl(alloc, binding.base_url) catch |err| {
+            binding.deinit(alloc);
+            return err;
+        };
+        defer alloc.free(bound_url);
+        if (!std.mem.eql(u8, bound_url, base_url)) {
+            debug_trace.logf("auth", "BYOK key withheld: the saved binding names another base URL", .{});
+            binding.deinit(alloc);
+            return null;
+        }
         alloc.free(binding.base_url);
         return binding.api_key;
     }
     const value = io_mod.envOverrideText(api_key_env) orelse return null;
     if (!validApiKey(value)) return null;
+    const env_url = try resolveBaseUrl(alloc);
+    defer alloc.free(env_url);
+    if (!std.mem.eql(u8, env_url, base_url)) {
+        debug_trace.logf("auth", "BYOK key withheld: the environment names another base URL", .{});
+        return null;
+    }
     return try alloc.dupe(u8, value);
+}
+
+/// Whether `token` is still the key the pair for `base_url` holds, checked
+/// before each request: a connection built before another fx saved a new pair
+/// on the same home sends neither key to the old URL.
+pub fn sendsTo(base_url: []const u8, token: []const u8) bool {
+    var wiping: secret.Wiping = .init(std.heap.page_allocator);
+    const alloc = wiping.allocator();
+    const key = (loadApiKeyFor(alloc, base_url) catch return false) orelse return false;
+    defer secret.zeroAndFree(alloc, key);
+    return std.mem.eql(u8, key, token);
 }
 
 /// Where the key came from, for `fx/provider/status`.
@@ -460,4 +492,33 @@ test "BYOK connection never pushes the registry past max_providers" {
     try std.testing.expectEqual(configured_provider.max_providers, view.definitions.len);
     try std.testing.expect(view.arena == null);
     try std.testing.expect(view.get(provider_id) == null);
+}
+
+test "BYOK key goes only to the base URL its pair names" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io_mod.getIo(), ".", alloc);
+    defer alloc.free(home);
+    var values = std.process.Environ.Map.init(alloc);
+    try values.put("HOME", home);
+    try values.put(api_key_env, "sk-env");
+    const environment = try environment_scope.Environment.create(alloc, values);
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+
+    const from_env = (try loadApiKeyFor(alloc, default_base_url)).?;
+    defer secret.zeroAndFree(alloc, from_env);
+    try std.testing.expectEqualStrings("sk-env", from_env);
+
+    try save(alloc, "https://gateway.example.test/v1/responses", "sk-gateway");
+    // A definition built before the save still names the old URL.
+    try std.testing.expect(try loadApiKeyFor(alloc, default_base_url) == null);
+    const bound = (try loadApiKeyFor(alloc, "https://gateway.example.test/v1")).?;
+    defer secret.zeroAndFree(alloc, bound);
+    try std.testing.expectEqualStrings("sk-gateway", bound);
+    try std.testing.expect(sendsTo("https://gateway.example.test/v1", "sk-gateway"));
+    try std.testing.expect(!sendsTo(default_base_url, "sk-env"));
+    try std.testing.expect(!sendsTo(default_base_url, "sk-gateway"));
 }

@@ -188,7 +188,10 @@ pub fn tokenOf(definition: *const definitions.Definition, request: streams.Model
     }
     switch (definition.auth) {
         .none => if (token != null) return error.UnexpectedConfiguredProviderCredential,
-        .bearer, .byok_profile => if (token == null) return error.MissingConfiguredProviderCredential,
+        .bearer => if (token == null) return error.MissingConfiguredProviderCredential,
+        // fork(byok): the key goes only to the URL its saved pair names.
+        .byok_profile => if (token == null or !byok_binding.sendsTo(definition.base_url, token.?))
+            return error.MissingConfiguredProviderCredential,
         .command => if (token != null) return error.UnexpectedConfiguredProviderCredential,
     }
     return token;
@@ -497,7 +500,7 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
             authorization = try secret.allocPrint(alloc, "Bearer {s}", .{token});
         },
         .byok_profile => {
-            const token = (try byok_binding.loadApiKey(alloc)) orelse return .{ .failure = .credential };
+            const token = (try byok_binding.loadApiKeyFor(alloc, definition.base_url)) orelse return .{ .failure = .credential };
             defer secret.zeroAndFree(alloc, token);
             authorization = try secret.allocPrint(alloc, "Bearer {s}", .{token});
         },

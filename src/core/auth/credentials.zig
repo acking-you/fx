@@ -466,7 +466,7 @@ pub fn resolveForProvider(
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
             .bearer => |env| .{ .credential = try loadEnvCredential(alloc, env, .configured) },
             // fork(byok): the saved binding's key, else OPENAI_API_KEY.
-            .byok_profile => .{ .credential = if (try byok_binding.loadApiKey(alloc)) |key| .{ .token = key, .source = .configured } else null },
+            .byok_profile => .{ .credential = if (try byok_binding.loadApiKeyFor(alloc, definition.base_url)) |key| .{ .token = key, .source = .configured } else null },
             // Startup never runs the helper (RULES.md R2.2); the transport asks
             // `command_auth` at request time.
             .command => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
