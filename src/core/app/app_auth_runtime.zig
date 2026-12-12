@@ -25,6 +25,7 @@ const grok_oauth = @import("../auth/grok_oauth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const auth_transition = @import("../auth/auth_transition.zig");
+const byok_binding = @import("../auth/byok_binding.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const catalog_failure_text = @import("../gateway/catalog_failure_text.zig");
@@ -666,11 +667,12 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .warning,
                     .body = switch (err) {
                         error.DisconnectNeedsGoogle => "/logout: --disconnect works only with google",
-                        else => "usage: /" ++ builtin_commands.logout_usage,
+                        else => "usage: /" ++ builtin_commands.tui_logout_usage,
                     },
                 });
                 return;
             };
+            if (logout_args.byok) return logoutByok(app, agent);
             const requested_provider = logout_args.provider;
             try app.flushBeforeBlockingExternalWork();
             const selected_provider: model_provider.ProviderId = if (comptime provider_runtime.supported(App))
@@ -709,6 +711,38 @@ pub fn Runtime(comptime App: type) type {
             if (logout_provider == .grok) return logoutGrok(app, agent);
             if (logout_provider == .codex) return logoutCodex(app, agent);
             return logoutFxLogin(app);
+        }
+
+        /// fork(byok): `/logout gateway` deletes the saved BYOK pair. The
+        /// `byok` connection falls back to `OPENAI_API_KEY` and
+        /// `FX_RESPONSES_BASE_URL`/`OPENAI_BASE_URL`.
+        fn logoutByok(app: *App, agent: *AppAgent) !void {
+            const removed = byok_binding.delete() catch |err| {
+                debug_trace.logf("auth", "BYOK binding delete failed err={t}", .{err});
+                try writeAuthNotice(app, .{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = "Could not remove the saved gateway URL and API key.",
+                });
+                return;
+            };
+            if (comptime @hasField(App, "provider_selection")) {
+                try byok_binding.refreshDefinition(app.alloc, &app.provider_selection.definitions);
+            }
+            const active = if (comptime provider_runtime.supported(App))
+                byok_binding.isProvider(provider_runtime.providerOf(app, agent))
+            else
+                false;
+            try writeAuthNotice(app, .{
+                .topic = "auth",
+                .tone = .neutral,
+                .body = if (removed == .missing)
+                    "No gateway URL and API key were saved."
+                else if (active)
+                    "Removed the saved gateway URL and API key. The current provider keeps its key until you switch provider."
+                else
+                    "Removed the saved gateway URL and API key.",
+            });
         }
 
         fn logoutGoogle(app: *App, agent: *AppAgent) !void {
@@ -1001,7 +1035,11 @@ pub fn Runtime(comptime App: type) type {
             }, true);
         }
 
-        pub fn runProviderCommand(app: *App, agent: *AppAgent) !void {
+        /// `/provider` opens the picker. fork(byok): `/provider <id>` switches
+        /// to a provider by its wire name (`gateway` is the BYOK connection,
+        /// `vercel` is AI Gateway), and `/provider gateway <base-url>
+        /// <api-key>` saves the BYOK binding and switches to it.
+        pub fn runProviderCommand(app: *App, agent: *AppAgent, args: []const u8) !void {
             if (comptime !runtime_profile.allows(App, .native_auth)) {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
@@ -1010,7 +1048,71 @@ pub fn Runtime(comptime App: type) type {
                 }, true);
                 return;
             }
-            try beginProviderPickerInventoryRefresh(app, agent, .provider_picker_command);
+            const trimmed = std.mem.trim(u8, args, " \t\r\n");
+            if (trimmed.len == 0) return beginProviderPickerInventoryRefresh(app, agent, .provider_picker_command);
+            if (comptime !@hasField(App, "provider_selection")) {
+                try app.writeDomainNotice(.{
+                    .topic = "provider",
+                    .tone = .warning,
+                    .body = "Provider switching is unavailable in this host.",
+                }, true);
+                return;
+            }
+            const split = std.mem.findAny(u8, trimmed, " \t");
+            const name = trimmed[0 .. split orelse trimmed.len];
+            if (split) |at| {
+                if (!std.mem.eql(u8, name, "gateway")) return writeProviderUsage(app);
+                const pair = byok_binding.parseConfigureArgs(trimmed[at + 1 ..]) orelse {
+                    try app.writeDomainNotice(.{
+                        .topic = "provider",
+                        .tone = .warning,
+                        .body = "Usage: /provider gateway <base-url> <api-key> (HTTPS, or loopback HTTP with a port)",
+                    }, true);
+                    return;
+                };
+                return configureByok(app, agent, pair);
+            }
+            const target = byok_binding.providerFromWire(name, app.provider_selection.definitions) orelse
+                return writeProviderUsage(app);
+            try switchProvider(app, agent, target, true, .manual);
+        }
+
+        fn writeProviderUsage(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "provider",
+                .tone = .warning,
+                .body = provider_command_usage,
+            }, true);
+        }
+
+        /// Saves the BYOK pair, points the `byok` connection at it and
+        /// switches to it, reading the new key even when `byok` is already the
+        /// provider.
+        fn configureByok(app: *App, agent: *AppAgent, pair: byok_binding.ConfigureArgs) !void {
+            if (comptime !@hasField(App, "provider_selection")) return;
+            if (try rejectPendingPreparation(app)) return;
+            if (try reject_provider_picker_if_busy(app, agent)) return;
+            byok_binding.save(app.alloc, pair.base_url, pair.api_key) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                debug_trace.logf("auth", "BYOK binding save failed err={t}", .{err});
+                try app.writeDomainNotice(.{
+                    .topic = "provider",
+                    .tone = .@"error",
+                    .body = "Could not save the gateway URL and API key. The current provider is unchanged.",
+                }, true);
+                return;
+            };
+            try byok_binding.refreshDefinition(app.alloc, &app.provider_selection.definitions);
+            const target = (model_provider.parse(byok_binding.provider_id).?).bind(app.provider_selection.definitions) catch {
+                try app.writeDomainNotice(.{
+                    .topic = "provider",
+                    .tone = .@"error",
+                    .body = "The gateway connection is unavailable. The current provider is unchanged.",
+                }, true);
+                return;
+            };
+            // `post_oauth`: a new key for the provider in use is a change too.
+            try startProviderSwitch(app, agent, target, true, .post_oauth, null, null);
         }
 
         pub fn openSetupHub(app: *App) !void {
@@ -2263,7 +2365,9 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "provider", .tone = .@"error", .body = body }, true);
                 return;
             };
-            const model = settings.models.get(target) orelse configured_provider.firstDeclaredModel(definition) orelse {
+            const model = settings.models.get(target) orelse configured_provider.firstDeclaredModel(definition) orelse
+                // fork(byok): the BYOK connection lists no models of its own.
+                (if (byok_binding.isProvider(target)) @as([]const u8, byok_binding.default_model) else null) orelse {
                 const body = try app.alloc.print(
                     "{s} declares no models; save one under \"models\" in {s}, or add models to the connection.",
                     .{ definition.id, profile_paths.displayText("~/.fx/settings.json") },
@@ -4478,7 +4582,12 @@ const TestRenderRequests = struct {
 const LogoutCommandArgs = struct {
     provider: ?model_provider.ProviderId = null,
     disconnect: bool = false,
+    /// fork(byok): `gateway` names the BYOK binding; `vercel` is AI Gateway.
+    byok: bool = false,
 };
+
+/// fork(byok): `/provider`'s arguments.
+pub const provider_command_usage = "Usage: /provider [gateway|codex|grok|google|vercel|<configured>] or /provider gateway <base-url> <api-key>";
 
 const LogoutCommandFlag = enum { disconnect };
 const logout_command_flag_ids = cli_flags.idTable(LogoutCommandFlag, builtin_commands.google_logout_options);
@@ -4507,9 +4616,13 @@ fn parseLogoutCommandArgs(alloc: std.mem.Allocator, raw: []const u8) !LogoutComm
         },
     };
     if (provider_arg) |name| {
-        parsed.provider = provider_catalog.parse(name) orelse return error.InvalidLogoutArgs;
+        if (std.ascii.eqlIgnoreCase(name, "gateway")) {
+            parsed.byok = true;
+        } else {
+            parsed.provider = provider_catalog.parse(name) orelse return error.InvalidLogoutArgs;
+        }
     }
-    if (parsed.disconnect and parsed.provider != null and parsed.provider.? != .google) {
+    if (parsed.disconnect and (parsed.byok or (parsed.provider != null and parsed.provider.? != .google))) {
         return error.DisconnectNeedsGoogle;
     }
     return parsed;
@@ -4675,7 +4788,7 @@ test "provider picker preserves type-ahead cursor undo and dismissal through inv
         if (login) {
             try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
         } else {
-            try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
+            try Runtime(TestApp).runProviderCommand(&app, (&app).agent(), "");
         }
         const prefix = if (login) picker_state.login_prefix else picker_state.provider_prefix;
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
@@ -4698,7 +4811,7 @@ test "provider inventory completion does not reclaim a changed composer" {
         var app: TestApp = .{};
         defer app.deinit();
         app.auth.inventory_refresh_fails = fails;
-        try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
+        try Runtime(TestApp).runProviderCommand(&app, (&app).agent(), "");
         try app.input_runtime.textReplacementState().replace(app.alloc, "/model other");
         _ = app.input_runtime.edit_state.setCursor(8);
 
@@ -4715,7 +4828,7 @@ test "provider picker preparation failure starts no inventory task" {
     var app: TestApp = .{ .alloc = failing.allocator() };
     defer app.deinit();
 
-    try std.testing.expectError(error.OutOfMemory, Runtime(TestApp).runProviderCommand(&app, (&app).agent()));
+    try std.testing.expectError(error.OutOfMemory, Runtime(TestApp).runProviderCommand(&app, (&app).agent(), ""));
     try std.testing.expectEqual(@as(usize, 0), app.auth.source_inventory_refresh_count);
     try std.testing.expect(app.auth.inventory_refresh_action == null);
 }
@@ -4723,7 +4836,7 @@ test "provider picker preparation failure starts no inventory task" {
 test "provider picker repeated opening preserves input while inventory is pending" {
     var app: TestApp = .{};
     defer app.deinit();
-    try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
+    try Runtime(TestApp).runProviderCommand(&app, (&app).agent(), "");
     try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
 
     try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
@@ -4738,7 +4851,7 @@ test "provider picker stays dismissed when work starts during inventory refresh"
     for ([_]bool{ false, true }) |active| {
         var app: TestApp = .{};
         defer app.deinit();
-        try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
+        try Runtime(TestApp).runProviderCommand(&app, (&app).agent(), "");
         try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
         app.agent().stream.active = active;
         app.agent().worker.queued_prompts = if (active) 0 else 1;
@@ -4767,7 +4880,7 @@ test "provider picker rejects active and queued work before refreshing inventory
             if (login) {
                 try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
             } else {
-                try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
+                try Runtime(TestApp).runProviderCommand(&app, (&app).agent(), "");
             }
             try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
@@ -4792,7 +4905,7 @@ test "provider picker rechecks work before publishing a completed refresh" {
             if (login) {
                 try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
             } else {
-                try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
+                try Runtime(TestApp).runProviderCommand(&app, (&app).agent(), "");
             }
             try std.testing.expectEqual(@as(usize, 1), app.auth.source_inventory_refresh_count);
             app.agent().stream.active = case.active;
@@ -4811,7 +4924,7 @@ test "provider picker rechecks work before publishing a completed refresh" {
             if (login) {
                 try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
             } else {
-                try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
+                try Runtime(TestApp).runProviderCommand(&app, (&app).agent(), "");
             }
             try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
             try std.testing.expectEqualStrings(
@@ -6151,6 +6264,19 @@ test "parseLogoutCommandArgs parses google --disconnect and rejects invalid flag
 
     try std.testing.expectError(error.DisconnectNeedsGoogle, parseLogoutCommandArgs(alloc, "codex --disconnect"));
     try std.testing.expectError(error.InvalidLogoutArgs, parseLogoutCommandArgs(alloc, "google --bogus"));
+}
+
+test "parseLogoutCommandArgs: gateway names the BYOK binding and vercel the AI Gateway login" {
+    const alloc = std.testing.allocator;
+    const byok = try parseLogoutCommandArgs(alloc, "gateway");
+    try std.testing.expect(byok.byok);
+    try std.testing.expect(byok.provider == null);
+
+    const vercel = try parseLogoutCommandArgs(alloc, "vercel");
+    try std.testing.expect(!vercel.byok);
+    try std.testing.expectEqual(@as(?model_provider.ProviderId, .gateway), vercel.provider);
+
+    try std.testing.expectError(error.DisconnectNeedsGoogle, parseLogoutCommandArgs(alloc, "gateway --disconnect"));
 }
 
 test "Google sign-in code entry warns on state mismatch and keeps entry open" {
