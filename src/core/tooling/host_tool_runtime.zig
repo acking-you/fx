@@ -8,7 +8,8 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const max_name_bytes: usize = 64;
+// fork(byok): infx host tools may use names up to 128 bytes.
+pub const max_name_bytes: usize = 128;
 pub const max_description_bytes: usize = 64 * 1024;
 pub const max_schema_bytes: usize = 64 * 1024;
 
@@ -34,6 +35,9 @@ pub const Runtime = struct {
     /// fork(byok): the native set with these host tools after it, when the
     /// full kernel is embedded (`combineWithNative`). Null otherwise.
     combined: ?tool_set.ToolSet = null,
+    /// fork(byok): the names of the tools that only read. A tool that
+    /// declares `"readOnly": false` is left out and needs approval.
+    read_only_names: []const []const u8 = &.{},
 
     pub fn init(backing: Allocator, value: ?std.json.Value) ParseError!Runtime {
         return initWithProviderRegistry(backing, value, .{});
@@ -66,6 +70,7 @@ pub const Runtime = struct {
 
         const tools = try alloc.alloc(tool_dispatch.Tool, tools_value.array.items.len);
         const order = try alloc.alloc([]const u8, tools.len);
+        var read_only_names: std.ArrayList([]const u8) = .empty;
         const dynamic_tools = try alloc.alloc(stream_provider.DynamicFunctionTool, dynamic_count);
         var dynamic_index: usize = 0;
 
@@ -88,6 +93,7 @@ pub const Runtime = struct {
                 }
                 order[index] = registered.name;
                 tools[index] = registered.*;
+                try read_only_names.append(alloc, registered.name);
                 continue;
             }
 
@@ -107,6 +113,13 @@ pub const Runtime = struct {
                 .bool => |declared| declared,
                 else => return error.InvalidHostTool,
             } else !idempotent;
+            // fork(byok): an embedding host (infx) says whether a tool only
+            // reads. One that does not runs only after approval. A tool that
+            // does not say keeps upstream's behavior: no approval.
+            const declared_read_only: ?bool = if (entry.object.get("readOnly")) |value_| switch (value_) {
+                .bool => |declared| declared,
+                else => return error.InvalidHostTool,
+            } else null;
             if (description_value != .string or schema_value != .object) return error.InvalidHostTool;
             if (description_value.string.len > max_description_bytes) {
                 return error.HostToolDescriptionTooLarge;
@@ -152,9 +165,11 @@ pub const Runtime = struct {
                 .completed_action_label = "Ran",
                 .decode = decode,
                 .call = call,
-                .reads_only_fn = readsOnly,
+                .reads_only_fn = if (declared_read_only orelse false) readsOnlyDeclared else readsOnly,
                 .irreversible_fn = irreversible,
+                .requires_approval = if (declared_read_only) |read_only| !read_only else false,
             };
+            if (declared_read_only orelse true) try read_only_names.append(alloc, name);
         }
 
         return .{
@@ -163,6 +178,7 @@ pub const Runtime = struct {
             .tools = tools,
             .order = order,
             .dynamic_tools = dynamic_tools,
+            .read_only_names = try read_only_names.toOwnedSlice(alloc),
         };
     }
 
@@ -190,9 +206,9 @@ pub const Runtime = struct {
         const order = try alloc.alloc([]const u8, native.order.len + self.order.len);
         @memcpy(order[0..native.order.len], native.order);
         @memcpy(order[native.order.len..], self.order);
-        const read_only = try alloc.alloc([]const u8, native.read_only_tool_names.len + self.order.len);
+        const read_only = try alloc.alloc([]const u8, native.read_only_tool_names.len + self.read_only_names.len);
         @memcpy(read_only[0..native.read_only_tool_names.len], native.read_only_tool_names);
-        @memcpy(read_only[native.read_only_tool_names.len..], self.order);
+        @memcpy(read_only[native.read_only_tool_names.len..], self.read_only_names);
         self.combined = .{
             .registry = .{ .tools = tools },
             .order = order,
@@ -205,7 +221,7 @@ pub const Runtime = struct {
         return .{
             .registry = .{ .tools = self.tools },
             .order = self.order,
-            .read_only_tool_names = self.order,
+            .read_only_tool_names = self.read_only_names,
         };
     }
 };
@@ -279,6 +295,10 @@ fn call(
 
 fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
+}
+
+fn readsOnlyDeclared(_: tool_dispatch.ToolInput) bool {
+    return true;
 }
 
 fn irreversible(_: tool_dispatch.ToolInput) bool {
@@ -460,6 +480,31 @@ test "host tools write unless they are idempotent or say they do not" {
         defer invalid.deinit();
         try std.testing.expectError(error.InvalidHostTool, Runtime.init(std.testing.allocator, invalid.value));
     }
+}
+
+test "fork(byok): a host tool that does not only read needs approval and leaves the read-only set" {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\[{"name":"lookup","description":"Read","inputSchema":{"type":"object"},"readOnly":true},
+        \\ {"name":"approve","description":"Act","inputSchema":{"type":"object"},"readOnly":false},
+        \\ {"name":"plain","description":"Upstream","inputSchema":{"type":"object"}}]
+    , .{});
+    defer parsed.deinit();
+    var runtime = try Runtime.init(alloc, parsed.value);
+    defer runtime.deinit();
+    const set = runtime.toolSet();
+    try std.testing.expect(!set.registry.lookup("lookup").?.requires_approval);
+    try std.testing.expect(set.registry.lookup("approve").?.requires_approval);
+    try std.testing.expect(!set.registry.lookup("plain").?.requires_approval);
+    try std.testing.expectEqual(@as(usize, 2), set.read_only_tool_names.len);
+    try std.testing.expectEqualStrings("lookup", set.read_only_tool_names[0]);
+    try std.testing.expectEqualStrings("plain", set.read_only_tool_names[1]);
+    const name_128: [128]u8 = @splat('n');
+    const long = try std.json.parseFromSlice(std.json.Value, alloc, "[{\"name\":\"" ++ name_128 ++ "\",\"description\":\"d\",\"inputSchema\":{}}]", .{});
+    defer long.deinit();
+    var long_runtime = try Runtime.init(alloc, long.value);
+    defer long_runtime.deinit();
+    try std.testing.expectEqual(@as(usize, 1), long_runtime.tools.len);
 }
 
 test "host tool runtime rejects duplicate and invalid names" {

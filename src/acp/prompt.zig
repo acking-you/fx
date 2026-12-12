@@ -1830,6 +1830,65 @@ test "FXC-2206: a host tool result whose parse runs out of memory returns OutOfM
     }
 }
 
+/// fork(byok): answers an `_infx/tool/call` request the way infx does, after
+/// checking the request's shape.
+const AnswerInfxToolCall = struct {
+    state: *server.ServerState,
+    result_json: ?[]const u8,
+    seen: bool = false,
+
+    fn onFrame(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        if (std.mem.find(u8, bytes, "_infx/tool/call") == null) return;
+        const self: *AnswerInfxToolCall = @ptrCast(@alignCast(raw.?));
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+        defer parsed.deinit();
+        const params = parsed.value.object.get("params").?.object;
+        try std.testing.expectEqualStrings("lookup_inventory", params.get("name").?.string);
+        try std.testing.expectEqualStrings("call_1", params.get("toolCallId").?.string);
+        try std.testing.expectEqualStrings("demo", params.get("arguments").?.object.get("sku").?.string);
+        try std.testing.expect(params.get("input") == null);
+        try std.testing.expect(params.get("sessionId") != null);
+        self.seen = true;
+        const state = self.state;
+        const io = io_mod.getIo();
+        state.outbound_mutex.lockUncancelable(io);
+        defer state.outbound_mutex.unlock(io);
+        const pending = state.pending_outbound.getPtr(state.next_outbound_request_id - 1) orelse return;
+        pending.response = if (self.result_json) |json|
+            .{ .result_json = try state.alloc.dupe(u8, json) }
+        else
+            .{ .error_json = try state.alloc.dupe(u8, "{\"code\":-32600,\"message\":\"ACP frame exceeds 1 MiB\"}") };
+        state.outbound_cond.broadcast(io);
+    }
+};
+
+test "fork(byok): infx host tools go out as _infx/tool/call and answer output and is_error" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const cases = [_]struct { reply: ?[]const u8, success: ?[]const u8, failure: ?[]const u8 }{
+        .{ .reply = "{\"output\":\"inventory=7\",\"is_error\":false}", .success = "inventory=7", .failure = null },
+        .{ .reply = "{\"output\":\"no such sku\",\"is_error\":true}", .success = null, .failure = "no such sku" },
+        .{ .reply = null, .success = null, .failure = "Host tool request failed" },
+        .{ .reply = "{\"content\":\"upstream shape\"}", .success = null, .failure = "Host tool request failed" },
+        .{ .reply = "{\"output\":\"0123456789abcdef\",\"is_error\":false}", .success = null, .failure = "Host tool result exceeded the configured limit" },
+    };
+    for (cases) |case| {
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.host_tool_wire = .infx;
+        var answer: AnswerInfxToolCall = .{ .state = &state, .result_json = case.reply };
+        state.writer = jsonrpc.Writer.initCallback(&answer, AnswerInfxToolCall.onFrame);
+        const result = try callHostTool(&state, alloc, "lookup_inventory", "call_1", "{\"sku\":\"demo\"}", 12, null);
+        try std.testing.expect(answer.seen);
+        switch (result) {
+            .success => |text| try std.testing.expectEqualStrings(case.success.?, text),
+            .failure => |text| try std.testing.expectEqualStrings(case.failure.?, text),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
 test "a permission request whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1940,13 +1999,15 @@ fn callHostTool(
     text_utils.writeJsonCompact(name, &params.writer) catch return error.OutOfMemory;
     params.writer.writeAll(",\"toolCallId\":") catch return error.OutOfMemory;
     text_utils.writeJsonCompact(call_id, &params.writer) catch return error.OutOfMemory;
-    params.writer.writeAll(",\"input\":") catch return error.OutOfMemory;
+    // fork(byok): infx reads the call's input as `arguments`.
+    const infx_wire = state.host_tool_wire == .infx;
+    params.writer.writeAll(if (infx_wire) ",\"arguments\":" else ",\"input\":") catch return error.OutOfMemory;
     params.writer.writeAll(arguments_json) catch return error.OutOfMemory;
     params.writer.writeByte('}') catch return error.OutOfMemory;
     state.writer.writeRequest(
         alloc,
         .{ .integer = @intCast(outbound_id) },
-        "libfx/tool_call",
+        if (infx_wire) "_infx/tool/call" else "libfx/tool_call",
         params.written(),
     ) catch {
         // The client never got the request, so no answer comes. Forget it
@@ -1967,6 +2028,7 @@ fn callHostTool(
         if (cancel_flag) |flag| flag.store(true, .seq_cst);
         return error.Cancelled;
     }
+    if (infx_wire) return infxHostToolResult(state, alloc, response.error_json != null, response.result_json, max_result_bytes);
     if (response.error_json != null) {
         return .{ .failure = try alloc.dupe(u8, "Host tool failed") };
     }
@@ -1998,6 +2060,36 @@ fn callHostTool(
         value == .bool and value.bool
     else
         false;
+    return if (is_error) .{ .failure = owned } else .{ .success = owned };
+}
+
+/// fork(byok): an infx host tool answers `{"output":"…","is_error":false}`.
+/// An error reply, or a result that is missing, malformed or over the limit,
+/// reads as `Host tool request failed` (infx replaces a reply too large for
+/// its frame with an error).
+fn infxHostToolResult(
+    state: *server.ServerState,
+    alloc: Allocator,
+    failed: bool,
+    result_json: ?[]const u8,
+    max_result_bytes: usize,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const request_failed = "Host tool request failed";
+    if (failed) return .{ .failure = try alloc.dupe(u8, request_failed) };
+    const raw = result_json orelse return .{ .failure = try alloc.dupe(u8, request_failed) };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try alloc.dupe(u8, request_failed) },
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{ .failure = try alloc.dupe(u8, request_failed) };
+    const output = parsed.value.object.get("output") orelse return .{ .failure = try alloc.dupe(u8, request_failed) };
+    if (output != .string) return .{ .failure = try alloc.dupe(u8, request_failed) };
+    if (output.string.len > @min(state.turn_settings.max_tool_result_bytes, max_result_bytes)) {
+        return .{ .failure = try alloc.dupe(u8, "Host tool result exceeded the configured limit") };
+    }
+    const is_error = if (parsed.value.object.get("is_error")) |value| value == .bool and value.bool else false;
+    const owned = try alloc.dupe(u8, output.string);
     return if (is_error) .{ .failure = owned } else .{ .success = owned };
 }
 

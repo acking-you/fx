@@ -1,8 +1,9 @@
 //! fork(byok): fx's full ACP kernel inside a native host process
 //! (libfx_core, `include/fx.h`). The host speaks ACP over two byte queues
 //! instead of stdin and stdout. Unlike the libfx Node addon, this runs the
-//! full kernel: fx's native tools, its own HTTP stack and the host's tools
-//! declared at initialize (`clientCapabilities.libfx.tools`).
+//! full kernel: fx's native tools, its own HTTP stack and the host's tools,
+//! declared in the runtime config (`tools`, called as `_infx/tool/call`) or
+//! at initialize (`clientCapabilities.libfx.tools`).
 const std = @import("std");
 const acp = @import("../../acp/server.zig");
 const jsonrpc = @import("../../acp/jsonrpc.zig");
@@ -22,10 +23,28 @@ const context_contract = @import("../workspace/context_contract.zig");
 const host = @import("../hosts/host.zig");
 const model_provider = @import("../config/model_provider.zig");
 const types = @import("../shared/types.zig");
+const builtin_tools = @import("../../builtins/tools.zig");
+const prompt_policy_contract = @import("../config/prompt_policy.zig");
 
 const queue_limit = 8 * 1024 * 1024;
 const max_config_bytes = 1024 * 1024;
 const max_environment_entries = 256;
+const max_host_tools = 128;
+const max_host_tool_name_bytes = 128;
+const max_host_tool_description_bytes = 4096;
+const max_host_tool_schema_bytes = 64 * 1024;
+const max_instructions_bytes = 256 * 1024;
+
+/// fork(byok): a tool the embedding host implements (infx `ToolSpec`).
+pub const HostToolSpec = struct {
+    name: []const u8,
+    description: []const u8,
+    /// The tool's JSON Schema; its `type` must be `object`.
+    parameters: std.json.Value,
+    /// Only a tool without side effects says so. Any other runs after
+    /// approval.
+    read_only: bool = false,
+};
 
 /// The same limits `fx acp` runs with (src/main.zig).
 const ignored_list_entries = [_][]const u8{ ".git", ".zig-cache", "zig-out", "target", "node_modules" };
@@ -56,11 +75,13 @@ pub const Config = struct {
     /// Keeps the host's `FX_*`, `OPENAI_*`, `GROK_*` and `CODEX_*` variables,
     /// which are left out by default so one runtime's settings stay its own.
     inherit_provider_environment: bool = false,
-    /// Accepted for SDK compatibility and ignored here: the host declares
-    /// its instructions and tools at `initialize`.
+    /// Replaces fx's own system prompt.
     instructions: ?[]const u8 = null,
-    native_tools: ?bool = null,
-    tools: ?std.json.Value = null,
+    /// False advertises only `tools`, none of fx's native tools.
+    native_tools: bool = true,
+    /// The host's tools, called as `_infx/tool/call`. None may take a
+    /// native tool's name, even with `native_tools` off.
+    tools: []const HostToolSpec = &.{},
     effort: ?[]const u8 = null,
     fast: ?bool = null,
     /// The mode every new session starts in, as `FX_PERMISSION_MODE` takes
@@ -80,6 +101,8 @@ pub const Runtime = struct {
     /// process's (`environment_scope`), so runtimes in one process keep
     /// their own keys and endpoints.
     environment: *environment_scope.Environment,
+    /// `tools` in `host_tool_runtime`'s JSON shape, or null when none.
+    tools_json: ?[]u8,
     input: byte_queue.Queue,
     output: byte_queue.Queue,
     thread: ?std.Thread = null,
@@ -106,6 +129,9 @@ pub const Runtime = struct {
             types.PermissionMode.parse(value) orelse return error.InvalidPermission
         else
             null;
+        if (config.instructions) |value| if (value.len > max_instructions_bytes or
+            std.mem.findScalar(u8, value, 0) != null) return error.InvalidInstructions;
+        try validateHostTools(config.tools);
         if (config.environment.len > max_environment_entries) return error.TooManyEnvironmentEntries;
         for (config.environment) |entry| {
             if (entry.key.len == 0 or entry.key.len > 256 or entry.value.len > 64 * 1024 or
@@ -113,6 +139,9 @@ pub const Runtime = struct {
                 std.mem.findScalar(u8, entry.key, 0) != null or std.mem.findScalar(u8, entry.value, 0) != null)
                 return error.InvalidEnvironmentEntry;
         }
+
+        const tools_json = try hostToolsJson(allocator, config.tools);
+        errdefer if (tools_json) |json| allocator.free(json);
 
         // Process-wide state changes only after the config proved valid.
         ensureIo();
@@ -134,6 +163,7 @@ pub const Runtime = struct {
             .provider = provider,
             .permission = permission,
             .environment = environment,
+            .tools_json = tools_json,
             .input = byte_queue.Queue.init(allocator, queue_limit),
             .output = byte_queue.Queue.init(allocator, queue_limit),
         };
@@ -159,6 +189,7 @@ pub const Runtime = struct {
         self.environment.release();
         self.input.deinit();
         self.output.deinit();
+        if (self.tools_json) |json| allocator.free(json);
         self.parsed.deinit();
         allocator.destroy(self);
     }
@@ -189,7 +220,11 @@ pub const Runtime = struct {
             .process_provider = shell_process_provider.provider,
             // The host owns sign-in storage; fx keeps no keychain entry here.
             .secret_store = host.unavailable_secret_store,
-            .prompt_policy = builtin_context.prompt_policy,
+            // The host's instructions replace fx's system prompt.
+            .prompt_policy = if (config.instructions) |instructions| prompt_policy_contract.Policy{
+                .system_prompt = instructions,
+                .model_prompt_overlay_fn = builtin_context.prompt_policy.model_prompt_overlay_fn,
+            } else builtin_context.prompt_policy,
             .ignored_list_entries = &ignored_list_entries,
             .max_list_entries = 100,
             .max_read_file_bytes = 50 * 1024,
@@ -208,6 +243,8 @@ pub const Runtime = struct {
             .home_override = config.home,
             .workspace_root_override = config.workspace_root,
             .embedded_host_tools = true,
+            .embedded_tools_json = self.tools_json,
+            .embedded_native_tools = config.native_tools,
             // A host signs in through `fx/provider/*` after it starts, so a
             // missing credential is no reason to refuse `initialize`, and a
             // host has no browser of its own to open.
@@ -289,6 +326,60 @@ fn putAlias(allocator: std.mem.Allocator, environment: *std.process.Environ.Map,
     };
 }
 
+/// byok's limits: at most 128 tools, names of 1 to 128 bytes from
+/// `[A-Za-z0-9_-]`, none a native tool's name or `run_command`, unique,
+/// descriptions up to 4 KiB, and an object schema of at most 64 KiB.
+fn validateHostTools(tools: []const HostToolSpec) !void {
+    if (tools.len > max_host_tools) return error.TooManyHostTools;
+    var schema_bytes: std.Io.Writer.Discarding = .init(&.{});
+    for (tools, 0..) |tool, index| {
+        if (tool.name.len == 0 or tool.name.len > max_host_tool_name_bytes) return error.InvalidHostTool;
+        for (tool.name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-')
+            return error.InvalidHostTool;
+        if (tool.description.len > max_host_tool_description_bytes or
+            std.mem.findScalar(u8, tool.description, 0) != null) return error.InvalidHostTool;
+        if (std.mem.eql(u8, tool.name, "run_command")) return error.ReservedToolName;
+        for (builtin_tools.registry.tools) |native| if (std.mem.eql(u8, native.name, tool.name))
+            return error.ReservedToolName;
+        for (tools[0..index]) |earlier| if (std.mem.eql(u8, earlier.name, tool.name))
+            return error.DuplicateToolName;
+        if (tool.parameters != .object) return error.InvalidToolSchema;
+        const kind = tool.parameters.object.get("type") orelse return error.InvalidToolSchema;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "object")) return error.InvalidToolSchema;
+        schema_bytes.count = 0;
+        std.json.Stringify.value(tool.parameters, .{}, &schema_bytes.writer) catch return error.InvalidToolSchema;
+        if (schema_bytes.count > max_host_tool_schema_bytes) return error.ToolSchemaTooLarge;
+    }
+}
+
+/// The tools as `host_tool_runtime` reads them. A tool that only reads is
+/// idempotent and runs beside others; any other writes and needs approval.
+fn hostToolsJson(allocator: std.mem.Allocator, tools: []const HostToolSpec) !?[]u8 {
+    if (tools.len == 0) return null;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    try json.beginArray();
+    for (tools) |tool| {
+        try json.beginObject();
+        try json.objectField("name");
+        try json.write(tool.name);
+        try json.objectField("description");
+        try json.write(tool.description);
+        try json.objectField("inputSchema");
+        try json.write(tool.parameters);
+        try json.objectField("writes");
+        try json.write(!tool.read_only);
+        try json.objectField("idempotent");
+        try json.write(tool.read_only);
+        try json.objectField("readOnly");
+        try json.write(tool.read_only);
+        try json.endObject();
+    }
+    try json.endArray();
+    return try out.toOwnedSlice();
+}
+
 fn validPath(path: []const u8) bool {
     return path.len > 0 and path.len <= 16 * 1024 and std.Io.Dir.path.isAbsolute(path) and
         std.mem.findScalar(u8, path, 0) == null;
@@ -328,6 +419,35 @@ test "embedded config refuses unknown fields and relative paths" {
     try std.testing.expectError(error.InvalidProvider, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"provider\":\"\"}"));
     try std.testing.expectError(error.InvalidEnvironmentEntry, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"environment\":[{\"key\":\"A=B\",\"value\":\"x\"}]}"));
     try std.testing.expectError(error.InvalidConfigSize, Runtime.create(alloc, ""));
+    try std.testing.expectError(error.ReservedToolName, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"native_tools\":false,\"tools\":[{\"name\":\"exec_command\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}}]}"));
+    try std.testing.expectError(error.ReservedToolName, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"run_command\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}}]}"));
+    try std.testing.expectError(error.InvalidToolSchema, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"a\",\"description\":\"x\",\"parameters\":{\"type\":\"string\"}}]}"));
+    try std.testing.expectError(error.DuplicateToolName, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"a\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}},{\"name\":\"a\",\"description\":\"y\",\"parameters\":{\"type\":\"object\"}}]}"));
+    try std.testing.expectError(error.InvalidHostTool, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"bad name\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}}]}"));
+}
+
+test "fork(byok): embedded host tools become host_tool_runtime entries that need approval unless read-only" {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(Config, alloc,
+        \\{"home":"/h","workspace_root":"/w","native_tools":false,"instructions":"Be brief.","tools":[
+        \\ {"name":"lookup_inventory","description":"Read inventory","parameters":{"type":"object","properties":{"sku":{"type":"string"}}},"read_only":true},
+        \\ {"name":"approved_action","description":"Act","parameters":{"type":"object"}}]}
+    , .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    try validateHostTools(parsed.value.tools);
+    const json = (try hostToolsJson(alloc, parsed.value.tools)).?;
+    defer alloc.free(json);
+    const value = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer value.deinit();
+    var host_runtime = try @import("../tooling/host_tool_runtime.zig").Runtime.init(alloc, value.value);
+    defer host_runtime.deinit();
+    const set = host_runtime.toolSet();
+    try std.testing.expectEqual(@as(usize, 2), set.registry.tools.len);
+    try std.testing.expect(!set.registry.lookup("lookup_inventory").?.requires_approval);
+    try std.testing.expect(set.registry.lookup("approved_action").?.requires_approval);
+    try std.testing.expectEqual(@as(usize, 1), set.read_only_tool_names.len);
+    try std.testing.expectEqualStrings("sku", host_runtime.dynamic_tools[0].input_schema.object.get("properties").?.object.keys()[0]);
+    try std.testing.expect(try hostToolsJson(alloc, &.{}) == null);
 }
 
 test "embedded environment keeps its own provider settings and maps fixture names" {

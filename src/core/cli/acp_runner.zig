@@ -79,6 +79,13 @@ pub const Config = struct {
     /// initialize. Its tools are added after fx's native tools; none may
     /// take a native tool's name. `fx acp` leaves this off.
     embedded_host_tools: bool = false,
+    /// fork(byok): the host tools an embedding host (infx) declared in its
+    /// runtime config, as a JSON array in `host_tool_runtime`'s shape. Used
+    /// at `initialize` when the client declares no `libfx` tools; their
+    /// calls go out as `_infx/tool/call`.
+    embedded_tools_json: ?[]const u8 = null,
+    /// fork(byok): false advertises only the host's tools, none of fx's.
+    embedded_native_tools: bool = true,
     /// fork(byok): the sign-in `fx/provider/login/start` uses when its params
     /// name none. Embedded hosts default to a device code.
     default_login_method: LoginMethod = .browser,

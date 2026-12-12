@@ -50,6 +50,18 @@
   `/bash-first [on|off|auto]`. Not ported: byok listed `bash-first` in ACP available commands, but
   upstream only advertises commands ACP handles natively, so it is not listed. Three upstream
   resume-projection tests that replayed `shell` records were deleted (they fail since 2b).
+- Stage 2d (2026-12-12): host tools for infx. `fx_runtime_create` config takes `instructions`
+  (≤256 KiB, replaces fx's system prompt as byok did), `native_tools` (bool, default true) and
+  `tools` (`{name,description,parameters,read_only}`; byok's limits: ≤128, names 1-128 bytes
+  `[A-Za-z0-9_-]`, never a native tool name or `run_command` even with native tools off, description
+  ≤4 KiB, object schema ≤64 KiB). At `initialize` (when the client sends no `libfx` capability) they
+  become `host_tool_runtime` tools (new optional `readOnly`: false → `requires_approval`, left out of
+  the read-only set; `max_name_bytes` 64 → 128), joined after the native tools unless `native_tools`
+  is false (then only host tools; `activeToolSet` honours `embedded_native_tools`). Calls go out as
+  `_infx/tool/call {sessionId,toolCallId,name,arguments}` and read `{output,is_error}`; an error
+  reply or bad/missing result is `Host tool request failed`. The `libfx` capability path and
+  `libfx/tool_call` are unchanged. Several runtimes per process and ABI 1 were already in place
+  from the provider port (`environment_scope`).
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

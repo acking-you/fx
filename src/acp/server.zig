@@ -525,6 +525,9 @@ pub const ServerState = struct {
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
+    /// fork(byok): how host tool calls go out. `infx` when the tools came
+    /// from the embedding runtime's config (`_infx/tool/call`).
+    host_tool_wire: HostToolWire = .libfx,
     outbound_mutex: std.Io.Mutex = .init,
     outbound_cond: std.Io.Condition = .init,
     outbound_closed: bool = false,
@@ -3260,6 +3263,10 @@ fn cloneMessage(alloc: Allocator, msg: *const jsonrpc.Message) !jsonrpc.Message 
     return copy;
 }
 
+/// fork(byok): `libfx/tool_call` with `{content,isError}` results, or infx's
+/// `_infx/tool/call` with `{output,is_error}` results.
+pub const HostToolWire = enum { libfx, infx };
+
 const InitializeRequest = struct {
     /// False when the client presents fx inside an application rather than a
     /// terminal, set through `_meta.fx.terminal`.
@@ -3272,6 +3279,8 @@ const InitializeRequest = struct {
     client_config_option_updates: bool = false,
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
+    /// The client named `clientCapabilities.libfx`.
+    libfx_capability: bool = false,
 
     fn deinit(self: *InitializeRequest, alloc: Allocator) void {
         self.host_tools.deinit();
@@ -3329,6 +3338,7 @@ fn parseInitializeRequest(
     if (allow_libfx) {
         if (capabilities.object.get("libfx")) |libfx| {
             if (libfx != .object) return error.InvalidInitializeParams;
+            request.libfx_capability = true;
             request.host_tools = try host_tool_runtime.Runtime.initWithProviderRegistry(
                 alloc,
                 libfx.object.get("tools"),
@@ -3975,6 +3985,76 @@ fn configureUltrafastStartup(state: *ServerState, startup: *const startup_state.
     state.turn_settings.ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode;
 }
 
+/// fork(byok): the host tools of a full kernel embedded in a native host.
+/// infx declares them in its runtime config (`embedded_tools_json`) and is
+/// called with `_infx/tool/call`; a client that names `libfx` keeps its own.
+/// fx's native tools come first unless the host turned them off.
+fn applyEmbeddedHostTools(cfg: *const Config, alloc: Allocator, request: *InitializeRequest) error{ OutOfMemory, InvalidHostTools, HostToolNameTaken }!HostToolWire {
+    var wire: HostToolWire = .libfx;
+    if (!request.libfx_capability) if (cfg.embedded_tools_json) |tools_json| {
+        const parsed_tools = std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidHostTools,
+        };
+        defer parsed_tools.deinit();
+        request.host_tools.deinit();
+        request.host_tools = host_tool_runtime.Runtime.init(alloc, parsed_tools.value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidHostTools,
+        };
+        wire = .infx;
+    };
+    if (cfg.allowsNativeTools() and cfg.embedded_native_tools) {
+        try request.host_tools.combineWithNative(builtin_tools.advertisement_set);
+    }
+    return wire;
+}
+
+test "fork(byok): an embedded host's config tools replace or join the native tools" {
+    const alloc = std.testing.allocator;
+    const tools_json =
+        \\[{"name":"lookup_inventory","description":"Read","inputSchema":{"type":"object"},"writes":false,"idempotent":true,"readOnly":true},
+        \\ {"name":"approved_action","description":"Act","inputSchema":{"type":"object"},"writes":true,"idempotent":false,"readOnly":false}]
+    ;
+    var cfg = prompt_handler.testServerConfig();
+    cfg.embedded_host_tools = true;
+    cfg.embedded_tools_json = tools_json;
+
+    cfg.embedded_native_tools = false;
+    var host_only: InitializeRequest = .{};
+    defer host_only.deinit(alloc);
+    try std.testing.expectEqual(HostToolWire.infx, try applyEmbeddedHostTools(&cfg, alloc, &host_only));
+    const host_set = host_only.host_tools.toolSet();
+    try std.testing.expectEqual(@as(usize, 2), host_set.registry.tools.len);
+    try std.testing.expect(host_set.registry.lookup("exec_command") == null);
+    try std.testing.expect(host_set.registry.lookup("approved_action").?.requires_approval);
+    try std.testing.expectEqual(@as(usize, 2), host_only.host_tools.dynamic_tools.len);
+
+    cfg.embedded_native_tools = true;
+    var combined: InitializeRequest = .{};
+    defer combined.deinit(alloc);
+    try std.testing.expectEqual(HostToolWire.infx, try applyEmbeddedHostTools(&cfg, alloc, &combined));
+    const combined_set = combined.host_tools.toolSet();
+    try std.testing.expect(combined_set.registry.lookup("exec_command") != null);
+    try std.testing.expect(combined_set.registry.lookup("lookup_inventory") != null);
+    try std.testing.expect(nameListed(combined_set.read_only_tool_names, "lookup_inventory"));
+    try std.testing.expect(!nameListed(combined_set.read_only_tool_names, "approved_action"));
+
+    // A client that declares libfx tools keeps the libfx wire and its own tools.
+    var libfx = try parseInitializeRequest(alloc,
+        \\{"protocolVersion":1,"clientCapabilities":{"libfx":{"tools":[{"name":"lookup","description":"Lookup","inputSchema":{"type":"object"}}]}}}
+    , true);
+    defer libfx.deinit(alloc);
+    try std.testing.expectEqual(HostToolWire.libfx, try applyEmbeddedHostTools(&cfg, alloc, &libfx));
+    try std.testing.expect(libfx.host_tools.toolSet().registry.lookup("lookup") != null);
+    try std.testing.expect(libfx.host_tools.toolSet().registry.lookup("lookup_inventory") == null);
+}
+
+fn nameListed(names: []const []const u8, name: []const u8) bool {
+    for (names) |listed| if (std.mem.eql(u8, listed, name)) return true;
+    return false;
+}
+
 fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     if (state.initialized) {
         return state.writer.writeError(alloc, msg.id, .{
@@ -3997,15 +4077,20 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         });
     };
     defer request.deinit(alloc);
-    if (embedded_host_tools and state.cfg.allowsNativeTools()) {
-        request.host_tools.combineWithNative(builtin_tools.advertisement_set) catch |err| switch (err) {
-            error.OutOfMemory => return err,
+    const host_tool_wire: HostToolWire = if (embedded_host_tools)
+        applyEmbeddedHostTools(&state.cfg, alloc, &request) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
             error.HostToolNameTaken => return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_params,
                 .message = "A host tool has the name of a native tool",
             }),
-        };
-    }
+            error.InvalidHostTools => return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Invalid host tools",
+            }),
+        }
+    else
+        .libfx;
 
     var startup = loadConfiguredStartupState(state, alloc) catch |err| {
         if (err == error.UnknownConfiguredProvider) if (state.cfg.provider_override) |override| {
@@ -4290,6 +4375,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.host_tools.deinit();
     state.host_tools = request.host_tools;
     request.host_tools = .{};
+    state.host_tool_wire = host_tool_wire;
     if (state.host_instructions.len > 0) alloc.free(state.host_instructions);
     state.host_instructions = request.host_instructions;
     request.host_instructions = &.{};
