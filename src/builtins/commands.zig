@@ -39,6 +39,10 @@ fn inCatalogOrder(comptime docs: []const command_specs.SubcommandDoc) [provider_
 
 pub const login_usage = "login [" ++ provider_catalog.slug_choices ++ "] [--api-key]";
 pub const logout_usage = "logout [" ++ provider_catalog.slug_choices ++ "] [--disconnect]";
+/// fork(byok): the TUI's `/logout` also names the BYOK binding, `gateway`.
+pub const tui_logout_usage = "logout [gateway|" ++ provider_catalog.slug_choices ++ "] [--disconnect]";
+/// fork(byok): `/provider`'s argument forms.
+pub const tui_provider_usage = "provider [gateway|codex|grok|google|vercel|<configured>] [base-url api-key]";
 
 const login_providers = inCatalogOrder(&.{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_option_docs },
@@ -868,8 +872,8 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename <title>", .completion_description = "rename the current session", .presentation_category = .session, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session before a prompt", .presentation_category = .session },
     .{ .kind = .login, .command = "/login", .help_entry = "/login", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
-    .{ .kind = .logout, .command = "/logout", .help_entry = "/" ++ logout_usage, .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
-    .{ .kind = .provider, .command = "/provider", .help_entry = "/provider", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
+    .{ .kind = .logout, .command = "/logout", .help_entry = "/" ++ tui_logout_usage, .completion_description = "sign out of a provider session", .presentation_category = .account, .has_args = true, .accepts_payload = true },
+    .{ .kind = .provider, .command = "/provider", .help_entry = "/" ++ tui_provider_usage, .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true, .accepts_payload = true },
     .{ .kind = .stats, .command = "/stats", .help_entry = "/stats", .completion_description = "show terminal rendering counters", .presentation_category = .account },
     .{ .kind = .usage, .command = "/usage", .aliases = &.{}, .help_entry = "/usage", .completion_description = "show your provider's usage and spend", .presentation_category = .account },
     .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show runtime configuration and the session ID", .presentation_category = .general, .show_in_welcome = true },

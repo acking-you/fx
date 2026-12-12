@@ -2278,7 +2278,7 @@ fn copyFileRace(alloc: Allocator, src_path: []const u8, dst_dir: []const u8) !vo
     }
     for (&racers, &threads, dst_paths) |*racer, *thread, dst_path| {
         racer.* = .{ .alloc = alloc, .src_path = src_path, .dst_path = dst_path, .go = &go };
-        thread.* = try std.Thread.spawn(.{}, CopyRacer.run, .{racer});
+        thread.* = try io_mod.spawn(.{}, CopyRacer.run, .{racer});
         started += 1;
     }
     go.store(true, .release);

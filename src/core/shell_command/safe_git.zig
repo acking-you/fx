@@ -2487,7 +2487,7 @@ test "safe git capture store ends a running git when its cancel flag is set" {
             flag.store(true, .release);
         }
     };
-    const setter = try std.Thread.spawn(.{}, Setter.run, .{&cancel});
+    const setter = try io_mod.spawn(.{}, Setter.run, .{&cancel});
     const started = io_mod.milliTimestamp();
     const outcome = try fixture.run(.{ .add_remove = &.{"a.txt"} }, .{ .safe = system }, .{ .timeout_ms = 10_000, .cancel = &cancel });
     setter.join();

@@ -482,7 +482,7 @@ const Acceptor = struct {
     thread: std.Thread = undefined,
 
     fn start(a: *Acceptor) !void {
-        a.thread = try std.Thread.spawn(.{}, run, .{a});
+        a.thread = try io_mod.spawn(.{}, run, .{a});
     }
 
     fn run(a: *Acceptor) void {
@@ -568,7 +568,7 @@ test "tunnels kept and taken from several threads at once each reach their own t
     var failures: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
     for (&threads, 0..) |*thread, i| {
-        thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+        thread.* = try io_mod.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
     }
     for (threads) |thread| thread.join();
     try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
@@ -642,7 +642,7 @@ test "a connect that SIGIO interrupts while it waits still connects" {
         }
     };
     var wait: Wait = .{ .fd = pair.fds[0] };
-    const thread = try std.Thread.spawn(.{}, Wait.run, .{&wait});
+    const thread = try io_mod.spawn(.{}, Wait.run, .{&wait});
     // Each signal reaches the waiting thread before the next one is sent.
     for (1..6) |sent| {
         if (wait.finished.load(.acquire)) break;
@@ -705,7 +705,7 @@ test "connects on worker threads all succeed while another thread sends SIGIO" {
         var started: usize = 0;
         defer for (threads[0..started]) |t| t.join();
         for (&threads) |*t| {
-            t.* = try std.Thread.spawn(.{}, Shared.work, .{&shared});
+            t.* = try io_mod.spawn(.{}, Shared.work, .{&shared});
             started += 1;
         }
         while (shared.connected.load(.monotonic) + shared.failed.load(.monotonic) < workers * connects_per_worker) {

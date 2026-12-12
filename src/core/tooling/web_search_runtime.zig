@@ -986,9 +986,9 @@ test "web_search input snapshots stay coherent during parallel reconfiguration" 
     };
     runtime.configure(inputs_a);
 
-    const thread_a = try std.Thread.spawn(.{}, SearchConfigStress.run, .{SearchConfigStress{ .runtime = &runtime, .inputs = inputs_a }});
+    const thread_a = try io_mod.spawn(.{}, SearchConfigStress.run, .{SearchConfigStress{ .runtime = &runtime, .inputs = inputs_a }});
     defer thread_a.join();
-    const thread_b = try std.Thread.spawn(.{}, SearchConfigStress.run, .{SearchConfigStress{ .runtime = &runtime, .inputs = inputs_b }});
+    const thread_b = try io_mod.spawn(.{}, SearchConfigStress.run, .{SearchConfigStress{ .runtime = &runtime, .inputs = inputs_b }});
     defer thread_b.join();
 
     for (0..2000) |_| {
@@ -1300,9 +1300,9 @@ test "a configure and a snapshot share the runtime's own copy" {
     // Both threads join once when this block ends, so a failing assertion
     // below cannot join one twice.
     {
-        const configurer = try std.Thread.spawn(.{}, Threads.configure, .{ &runtime, alloc, &configures });
+        const configurer = try io_mod.spawn(.{}, Threads.configure, .{ &runtime, alloc, &configures });
         defer configurer.join();
-        const snapshotter = try std.Thread.spawn(.{}, Threads.snapshot, .{ &runtime, alloc, &intact, &failures });
+        const snapshotter = try io_mod.spawn(.{}, Threads.snapshot, .{ &runtime, alloc, &intact, &failures });
         defer snapshotter.join();
     }
 

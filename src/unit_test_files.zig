@@ -12,6 +12,7 @@ test {
     _ = @import("acp/libfx_steering.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("acp/prompt_test_controls.zig");
+    _ = @import("acp/provider_control.zig");
     _ = @import("acp/server.zig");
     _ = @import("acp/session_pair.zig");
     _ = @import("acp/sessions.zig");
@@ -140,6 +141,7 @@ test {
     _ = @import("core/auth/auth_runtime.zig");
     _ = @import("core/auth/auth_transition.zig");
     _ = @import("core/auth/browser_callback.zig");
+    _ = @import("core/auth/byok_binding.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
     _ = @import("core/auth/chatgpt_session.zig");
     _ = @import("core/auth/command_auth.zig");
@@ -147,6 +149,7 @@ test {
     _ = @import("core/auth/command_token.zig");
     _ = @import("core/auth/credential_authority.zig");
     _ = @import("core/auth/credentials.zig");
+    _ = @import("core/auth/device_oauth.zig");
     _ = @import("core/auth/dpop.zig");
     _ = @import("core/auth/gemini_api_key.zig");
     _ = @import("core/auth/google_oauth.zig");
@@ -164,6 +167,7 @@ test {
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/auth/provider_catalog.zig");
     _ = @import("core/auth/provider_picker_catalog.zig");
+    _ = @import("core/auth/provider_setup.zig");
     _ = @import("core/auth/secret.zig");
     _ = @import("core/auth/session_presence.zig");
     _ = @import("core/auth/sign_in_trace.zig");
@@ -416,6 +420,7 @@ test {
     _ = @import("core/session/js_host_session_store.zig");
     _ = @import("core/session/libfx_journal.zig");
     _ = @import("core/session/prompt_history_store.zig");
+    _ = @import("core/session/provider_usage.zig");
     _ = @import("core/session/result_store.zig");
     _ = @import("core/session/resume_folder.zig");
     _ = @import("core/session/session.zig");
@@ -460,6 +465,7 @@ test {
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/entity_spans.zig");
+    _ = @import("core/shared/environment_scope.zig");
     _ = @import("core/shared/fmt_rt.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_base_url.zig");

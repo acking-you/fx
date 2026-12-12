@@ -501,6 +501,10 @@ fn appendConfiguredAuthCheck(
             const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses auth type bearer ({s})", .{ definition.id, env });
             try appendCheckOwned(checks, alloc, .auth, .ok, detail);
         },
+        .byok_profile => {
+            const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses the saved BYOK binding or OPENAI_API_KEY", .{definition.id});
+            try appendCheckOwned(checks, alloc, .auth, .ok, detail);
+        },
         .command => |argv| {
             const max_program_display_bytes: usize = 128;
             const max_resolved_display_bytes: usize = 256;

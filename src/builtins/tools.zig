@@ -987,7 +987,7 @@ test "built-in model-facing tool contract stays byte exact" {
         if (builtin.target.os.tag.isDarwin())
             "3ee2faf2f6635673d89f80caa5c7aead4a709f515cd1457ad82d20cfa51daae0"
         else
-            "fd2291e3bd854bd957df22cd18fa68a494acafe2833cfebb5f1d5a654c1fb21b",
+            "d295e4a1b8a0c78c73c474c4e75ef4ece2995a2578d2dc3652b30ff5c64cda39",
         &actual_hex,
     );
 }

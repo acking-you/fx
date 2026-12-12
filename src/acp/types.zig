@@ -324,6 +324,8 @@ pub const AgentCapabilities = struct {
     /// Sends a load's history in pages when the client asks
     /// (`src/acp/history_pages.zig`).
     history_pages: bool = false,
+    /// fork(byok): serves the `fx/provider/*` methods (`provider_control.zig`).
+    provider_control: bool = false,
 };
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
@@ -339,6 +341,7 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     try w.writeByte('}');
     try w.print(",\"_meta\":{{\"fx\":{{\"steering\":{s}", .{if (capabilities.steering) "true" else "false"});
     if (capabilities.history_pages) try w.writeAll(",\"historyPages\":true");
+    if (capabilities.provider_control) try w.writeAll(",\"providerControl\":{\"switch\":true,\"login\":true,\"loginMethods\":[\"device_code\",\"browser\"],\"setup\":true,\"configureByok\":true,\"usage\":true,\"status\":true,\"logout\":true,\"refresh\":true},\"providers\":[\"gateway\",\"codex\",\"grok\",\"google\",\"vercel\"]");
     try w.writeAll("}}");
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
     try writeJsonStr(build_options.app_version, w);

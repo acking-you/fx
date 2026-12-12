@@ -3550,7 +3550,7 @@ test "ask_user_question worker bridge preserves allocator ownership" {
         .worker = &worker,
         .entries = &entries,
     };
-    const thread = try std.Thread.spawn(.{}, runQuestionBridge, .{&state});
+    const thread = try io_mod.spawn(.{}, runQuestionBridge, .{&state});
     var thread_joined = false;
     defer if (!thread_joined) {
         worker.requestStop();
@@ -3627,7 +3627,7 @@ test "ask_user_question carries a full batch from model arguments through the wo
         .call = .{ .id = "ask-full-batch", .name = "ask_user_question", .arguments_json = args.written() },
         .max_tool_result_bytes = rt.max_tool_result_bytes,
     };
-    const thread = try std.Thread.spawn(.{}, FullQuestionBatchExecution.run, .{&execution});
+    const thread = try io_mod.spawn(.{}, FullQuestionBatchExecution.run, .{&execution});
     var thread_joined = false;
     defer if (!thread_joined) {
         rt.worker.requestStop();
@@ -4761,7 +4761,7 @@ test "main file mutation prompts project producer-backed workspace and external 
             .expected_grant_target = case.grant_target,
             .expected_workspace_offer = case.external_scope == null,
         };
-        const thread = try std.Thread.spawn(
+        const thread = try io_mod.spawn(
             .{},
             runFilePermissionOutcome,
             .{ &state, rt.context(), case.call, PermissionMode.ask },
@@ -6805,7 +6805,7 @@ test "configured ask rule prompts the worker" {
     defer rt.deinit(std.testing.allocator);
 
     var state = PermissionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, rt.context(), ToolCall{ .id = "1", .name = "glob_files", .arguments_json = "{\"pattern\":\"*\"}" }, PermissionMode.auto });
+    const thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &state, rt.context(), ToolCall{ .id = "1", .name = "glob_files", .arguments_json = "{\"pattern\":\"*\"}" }, PermissionMode.auto });
     var thread_joined = false;
     defer if (!thread_joined) {
         rt.worker.requestShutdown();

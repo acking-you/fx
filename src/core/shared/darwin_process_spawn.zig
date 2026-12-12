@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const signal_disposition = @import("signal_disposition.zig");
+const environment_scope = @import("environment_scope.zig");
 
 var wrapped_vtable: std.Io.VTable = undefined;
 var wrapped_original_vtable: ?*const std.Io.VTable = null;
@@ -69,7 +70,9 @@ fn process_spawn_inheriting_fd(
     }
 
     const progress_fileno: std.posix.fd_t = 3;
-    const child_environment = if (options.environ_map) |environment|
+    // This adapter replaces the spawn under environment_scope.wrapIo, so a
+    // child of an embedded runtime takes that runtime's environment here.
+    const child_environment = if (options.environ_map orelse environment_scope.current()) |environment|
         try environment.createPosixBlock(arena, .{
             .zig_progress_fd = if (progress_pipe == null) -1 else progress_fileno,
         })

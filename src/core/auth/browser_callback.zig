@@ -683,7 +683,7 @@ test "browser callback outruns an idle preconnect held open" {
         .port = listener.socket.address.getPort(),
         .request = "GET /callback?code=granted HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
     };
-    const thread = try std.Thread.spawn(.{}, HeldPreconnectProbe.run, .{&probe});
+    const thread = try io_mod.spawn(.{}, HeldPreconnectProbe.run, .{&probe});
     defer thread.join();
     defer probe.release.store(true, .release);
     try probe.waitUntilDelivered();
@@ -709,7 +709,7 @@ test "browser callback cancels while an idle preconnect is open" {
     defer listener.deinit(io_mod.getIo());
 
     var probe = HeldPreconnectProbe{ .port = listener.socket.address.getPort() };
-    const thread = try std.Thread.spawn(.{}, HeldPreconnectProbe.run, .{&probe});
+    const thread = try io_mod.spawn(.{}, HeldPreconnectProbe.run, .{&probe});
     defer thread.join();
     defer probe.release.store(true, .release);
     try probe.waitUntilDelivered();
@@ -721,7 +721,7 @@ test "browser callback cancels while an idle preconnect is open" {
             flag.store(true, .seq_cst);
         }
     };
-    const flip = try std.Thread.spawn(.{}, Flip.run, .{&cancel_flag});
+    const flip = try io_mod.spawn(.{}, Flip.run, .{&cancel_flag});
     defer flip.join();
 
     const started_ms = io_mod.milliTimestamp();
@@ -753,7 +753,7 @@ test "browser callback survives unrelated requests before the redirect" {
         "GET /callback?code=granted HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
     };
     const probe = CallbackProbe{ .port = port, .requests = &requests };
-    const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
+    const thread = try io_mod.spawn(.{}, CallbackProbe.run, .{probe});
     // A probe that connects after `await` gave up waits for an answer
     // forever. Closing the listener first refuses or resets that connection,
     // so the join ends.
@@ -787,7 +787,7 @@ fn expectResetPreconnectSurvives(hold_ms: u64) !void {
         .request = "GET /callback?code=granted HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         .hold_ms = hold_ms,
     };
-    const thread = try std.Thread.spawn(.{}, ResetPreconnectProbe.run, .{&probe});
+    const thread = try io_mod.spawn(.{}, ResetPreconnectProbe.run, .{&probe});
     defer thread.join();
     try probe.waitUntilConnected();
 
@@ -869,7 +869,7 @@ test "browser callback permits the xAI CORS private-network preflight" {
     // what it wrote only after it is gone, and an early return never leaves
     // it running with a pointer to `probe`.
     {
-        const thread = try std.Thread.spawn(.{}, CorsCallbackProbe.run, .{&probe});
+        const thread = try io_mod.spawn(.{}, CorsCallbackProbe.run, .{&probe});
         // A probe that connects after `await` gave up waits for an answer
         // forever. Closing the listener first refuses or resets that
         // connection, so the join ends.
@@ -941,7 +941,7 @@ test "a form callback gives back no block that still holds the authorization cod
         "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, origin, body.len, body });
     const requests = [_][]const u8{request};
     const probe = CallbackProbe{ .port = port, .requests = &requests };
-    const thread = try std.Thread.spawn(.{}, CallbackProbe.run, .{probe});
+    const thread = try io_mod.spawn(.{}, CallbackProbe.run, .{probe});
     // A probe that connects after `await_form` gave up waits for an answer
     // forever. Closing the listener first refuses or resets that connection,
     // so the join ends.

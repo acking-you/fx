@@ -578,6 +578,9 @@ pub const SignInSnapshot = struct {
     state: SignInState = .idle,
     /// The flow is polling but its device code is still being requested.
     preparing: bool = false,
+    /// fork(byok): seconds the device code stays valid, or 0 when the flow
+    /// shows no user code (a browser sign-in).
+    expires_in: i64 = 0,
     verification_uri: []const u8 = "",
     verification_uri_complete: ?[]const u8 = null,
     user_code: []const u8 = "",
@@ -692,6 +695,9 @@ pub const SaveSignInFn = *const fn (?*anyopaque, Allocator, SignInCompletion) an
 pub const FinishSignInFn = *const fn (?*anyopaque, Allocator, bool) void;
 pub const DeinitSignInContextFn = *const fn (?*anyopaque, Allocator) void;
 pub const SubmitManualCodeFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror!void;
+/// fork(byok): requests a sign-in's device code on the sign-in worker
+/// (`SignInRuntime.startPreparing`). `transport` stops at a cancel.
+pub const PrepareSignInFn = *const fn (?*anyopaque, Allocator, oauth_transport.Provider) anyerror!PreparedLogin;
 
 pub const SignInRuntimeDeps = struct {
     ctx: ?*anyopaque = null,
@@ -702,6 +708,9 @@ pub const SignInRuntimeDeps = struct {
     save: SaveSignInFn = saveSignIn,
     finish: ?FinishSignInFn = null,
     submit_manual_code: ?SubmitManualCodeFn = null,
+    /// fork(byok): prepares a flow started without one; null requests an fx
+    /// login device code (`prepareLogin`).
+    prepare: ?PrepareSignInFn = null,
     /// A Vercel team id the sign-in page asks for, so the page requires
     /// that team's sign-in, such as its SAML single sign-on. Borrowed from
     /// `ctx`, which outlives the flow.
@@ -992,7 +1001,7 @@ pub const SignInRuntime = struct {
         self.mutex.unlock(io_mod.getIo());
 
         if (cooperative) return true;
-        self.thread = std.Thread.spawn(.{}, workerMain, .{ self, alloc }) catch |err| {
+        self.thread = io_mod.spawn(.{}, workerMain, .{ self, alloc }) catch |err| {
             self.mutex.lockUncancelable(io_mod.getIo());
             self.state = .idle;
             self.mutex.unlock(io_mod.getIo());
@@ -1000,6 +1009,40 @@ pub const SignInRuntime = struct {
             return err;
         };
         return true;
+    }
+
+    /// fork(byok): starts a sign-in whose device code `deps.prepare`
+    /// requests on the sign-in worker, so the caller never waits on the
+    /// provider. `snapshot().preparing` holds until the code arrives.
+    pub fn startPreparing(self: *Self, alloc: Allocator, deps: SignInRuntimeDeps) !bool {
+        if (comptime host_target.is_wasm) {
+            if (deps.deinit_ctx) |deinit_ctx| deinit_ctx(deps.ctx, alloc);
+            return error.DeviceLoginUnavailable;
+        }
+        return self.startPreparedWithMode(alloc, null, deps, false);
+    }
+
+    /// fork(byok): asks a polling sign-in to stop without waiting for its
+    /// worker, which may be inside a provider request. The worker ends the
+    /// flow in `.cancelled`, and `pollTransition` reaps it. Returns whether
+    /// a sign-in was running.
+    pub fn requestCancel(self: *Self) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.state != .polling) return false;
+        self.cancel_requested.store(true, .seq_cst);
+        return true;
+    }
+
+    /// The worker's last step after `requestCancel`: a flow still polling
+    /// because a cancel suppressed its failure ends cancelled.
+    fn finishCancellation(self: *Self) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.state == .polling and self.cancel_requested.load(.seq_cst)) {
+            self.state = .cancelled;
+            self.state_changed.broadcast(io_mod.getIo());
+        }
     }
 
     pub fn cancel(self: *Self, alloc: Allocator) bool {
@@ -1109,6 +1152,7 @@ pub const SignInRuntime = struct {
             .verification_uri_complete = flow.device.verification_uri_complete,
             .user_code = flow.device.user_code,
             .accepts_manual_code = self.deps.submit_manual_code != null,
+            .expires_in = if (flow.device.user_code.len > 0) flow.device.expires_in else 0,
         };
     }
 
@@ -1199,7 +1243,11 @@ pub const SignInRuntime = struct {
     /// transport `cancel` can stop. Returns whether the flow can poll.
     fn prepareFlow(self: *Self, alloc: Allocator) bool {
         var transport: oauth_transport.Cancellable = .{ .inner = self.deps.oauth_transport, .cancel_flag = &self.cancel_requested };
-        var prepared = prepareLogin(alloc, transport.provider()) catch |err| {
+        const prepared_or_error = if (self.deps.prepare) |prepare|
+            prepare(self.deps.ctx, alloc, transport.provider())
+        else
+            prepareLogin(alloc, transport.provider());
+        var prepared = prepared_or_error catch |err| {
             self.publishFailure(err);
             return false;
         };
@@ -1224,6 +1272,7 @@ pub const SignInRuntime = struct {
 
     fn workerMain(self: *Self, alloc: Allocator) void {
         defer self.finishAttempt(alloc);
+        defer self.finishCancellation();
         if (self.flow == null and !self.prepareFlow(alloc)) return;
         const flow = if (self.flow) |*prepared| prepared else return;
         var prompt = BrowserOpenPrompt{ .url = flow.device.verification_uri };
@@ -4482,7 +4531,7 @@ const WithholdingTokenFixture = struct {
     }
 
     fn start(self: *@This()) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try io_mod.spawn(.{}, run, .{self});
     }
 
     fn deinit(self: *@This()) void {

@@ -1791,8 +1791,8 @@ const App = struct {
         return AuthAppRuntime.retryPendingPromptCredential(self, agent);
     }
 
-    pub fn runProviderCommand(self: *App, agent: *agents.Agent) !void {
-        try AuthAppRuntime.runProviderCommand(self, agent);
+    pub fn runProviderCommand(self: *App, agent: *agents.Agent, args: []const u8) !void {
+        try AuthAppRuntime.runProviderCommand(self, agent, args);
     }
 
     pub fn requestPromptRetryAfterAuth(_: *App, agent: *agents.Agent) void {

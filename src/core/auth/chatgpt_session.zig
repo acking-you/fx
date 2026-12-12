@@ -16,6 +16,7 @@ pub const requireSignInStorage = store.requireSignInStorage;
 pub const refreshDeadlineMs = subscription_session.refreshDeadlineMs;
 pub const load = store.load;
 pub const saveNewSession = store.saveNewSession;
+pub const saveImportedSessionIfAbsent = store.saveImportedSessionIfAbsent;
 pub const beginExistingMutation = store.beginExistingMutation;
 
 test "ChatGPT auth session rejects account identifiers unsafe for HTTP headers" {

@@ -76,7 +76,7 @@ pub const AnswerServer = struct {
         errdefer alloc.destroy(state);
         state.* = .{ .server = server, .answer = answer, .captured = captured };
         errdefer state.server.deinit(zio);
-        const thread = try std.Thread.spawn(.{}, State.run, .{state});
+        const thread = try io_mod.spawn(.{}, State.run, .{state});
         return .{ .alloc = alloc, .state = state, .thread = thread };
     }
 

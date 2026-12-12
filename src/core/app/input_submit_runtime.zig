@@ -1870,6 +1870,9 @@ pub fn SubmitRuntime(comptime App: type) type {
             max_prompt_history: usize,
             command: []const u8,
         ) void {
+            // fork(byok): provider configuration holds a secret, kept even
+            // when the command fails.
+            if (slashCommandHoldsSecret(command)) return;
             recordComposerHistory(
                 app,
                 max_prompt_history,
@@ -4027,4 +4030,23 @@ test "pending terminal cleanup deletes snapshots until a worker claims the turn"
     try Runtime.acceptPresentedPrompt(&claimed, (&claimed).agent(), 904);
     var retained = try std.Io.Dir.openFileAbsolute(std.testing.io, claimed_path, .{});
     retained.close(std.testing.io);
+}
+
+/// fork(byok): whether a slash command carries a secret that no history may
+/// keep: `/provider gateway <base-url> <api-key>`, or any `/provider` with
+/// three words or more, valid or not.
+pub fn slashCommandHoldsSecret(command: []const u8) bool {
+    var tokens = std.mem.tokenizeAny(u8, command, " \t\r\n");
+    const name = tokens.next() orelse return false;
+    if (!std.mem.eql(u8, name, "/provider")) return false;
+    _ = tokens.next() orelse return false;
+    return tokens.next() != null;
+}
+
+test "provider configuration never reaches the prompt history" {
+    try std.testing.expect(slashCommandHoldsSecret("/provider gateway https://api.example.test/v1 sk-secret"));
+    try std.testing.expect(slashCommandHoldsSecret("  /provider gateway bad sk-secret"));
+    try std.testing.expect(!slashCommandHoldsSecret("/provider gateway"));
+    try std.testing.expect(!slashCommandHoldsSecret("/provider"));
+    try std.testing.expect(!slashCommandHoldsSecret("/model gpt-5 extra words"));
 }

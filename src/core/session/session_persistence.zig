@@ -712,7 +712,7 @@ pub const SessionPickerLoad = struct {
             return err;
         };
         task.* = .{ .request = owned_request, .store = source.store };
-        task.thread = std.Thread.spawn(.{}, threadMain, .{task}) catch |err| {
+        task.thread = io_mod.spawn(.{}, threadMain, .{task}) catch |err| {
             task.request.deinit();
             alloc.destroy(task);
             return err;

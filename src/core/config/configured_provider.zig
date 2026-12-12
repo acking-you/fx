@@ -95,6 +95,10 @@ pub const Auth = union(enum) {
     bearer: []const u8,
     /// The helper program and its arguments, run without a shell, that prints the connection's token; it holds the argv, never a token.
     command: []const []const u8,
+    /// fork(byok): the built-in `byok` connection only, never parsed from
+    /// settings. The key is the saved BYOK binding's, else `OPENAI_API_KEY`
+    /// (`auth/byok_binding.zig`), read at the effectful edge like `bearer`.
+    byok_profile,
 };
 
 /// A request header whose value is read from the environment variable `env`
@@ -228,10 +232,16 @@ pub const Definition = struct {
         hash.update("fx-configured-provider-v1");
         hash_part(&hash, self.id);
         hash_part(&hash, @tagName(self.protocol));
+        // fork(byok): the BYOK binding may move to another URL; sessions on
+        // the built-in connection follow it.
+        if (self.auth == .byok_profile) {
+            hash_part(&hash, @tagName(self.auth));
+            return hash.finalResult();
+        }
         hash_part(&hash, self.base_url);
         hash_part(&hash, @tagName(self.auth));
         switch (self.auth) {
-            .none => {},
+            .none, .byok_profile => {},
             .bearer => |env| hash_part(&hash, env),
             .command => |argv| {
                 var count: [4]u8 = undefined;
@@ -843,7 +853,7 @@ fn required(value: std.json.Value, name: []const u8) ParseError!std.json.Value {
 
 /// Built-in provider names added after custom connections shipped; skipped
 /// with a non-fatal warning in saved `providers` so existing files stay usable.
-pub const late_reserved_ids = [_][]const u8{"google"};
+pub const late_reserved_ids = [_][]const u8{ "google", "byok" };
 
 pub fn late_reserved_name(id: []const u8) ?[]const u8 {
     for (late_reserved_ids) |reserved| {
@@ -876,6 +886,11 @@ pub fn validate_model_id(id: []const u8) error{ LimitExceeded, InvalidModelId }!
     for (id) |byte| {
         if (byte < 0x20 or byte == 0x7f) return error.InvalidModelId;
     }
+}
+
+/// fork(byok): `validate_url` for the BYOK binding's base URL.
+pub fn validateBaseUrl(url: []const u8) ParseError![]const u8 {
+    return validate_url(url);
 }
 
 /// Returns a borrow, removing only one optional trailing slash. No decoding,

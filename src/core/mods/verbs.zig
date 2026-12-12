@@ -1322,6 +1322,7 @@ fn providerSends(arena: Allocator, def: configured_provider.Definition) ![]const
     var sends: std.ArrayList(output_contracts.ModProviderSend) = .empty;
     switch (def.auth) {
         .bearer => |env| try sends.append(arena, .{ .env = env, .header = "Authorization" }),
+        .byok_profile => try sends.append(arena, .{ .env = "OPENAI_API_KEY", .header = "Authorization" }),
         .none, .command => {},
     }
     for (def.headers) |header| try sends.append(arena, .{ .env = header.env, .header = header.name });

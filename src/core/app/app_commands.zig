@@ -625,10 +625,10 @@ pub fn Handlers(comptime App: type) type {
             }
         }
 
-        fn commandProvider(ctx: *anyopaque) !void {
+        fn commandProvider(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime @hasDecl(App, "runProviderCommand")) {
-                try app.runProviderCommand(agents.screenAgentOf(app));
+                try app.runProviderCommand(agents.screenAgentOf(app), rest);
             } else {
                 try app.writeDomainNotice(.{
                     .topic = "provider",

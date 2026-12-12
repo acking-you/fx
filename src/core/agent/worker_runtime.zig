@@ -5821,7 +5821,7 @@ test "a reader never sees the summary's count fall while the worker writes it" {
             target.writtenCompactionActivity(operation, 100);
         }
     };
-    const thread = try std.Thread.spawn(.{}, Writer.run, .{ &runtime, id });
+    const thread = try io_mod.spawn(.{}, Writer.run, .{ &runtime, id });
     var last: u8 = 0;
     var reads: usize = 0;
     while (last < 99) : (reads += 1) {
@@ -6428,7 +6428,7 @@ test "context compaction callback waits for UI persistence" {
     var runtime: WorkerRuntime = .{};
     defer runtime.deinit(std.testing.allocator);
     var probe: Probe = .{};
-    const thread = try std.Thread.spawn(.{}, Probe.run, .{ &probe, &runtime });
+    const thread = try io_mod.spawn(.{}, Probe.run, .{ &probe, &runtime });
     defer {
         runtime.requestShutdown();
         thread.join();
@@ -6494,7 +6494,7 @@ test "context compaction acknowledgment commits or fails before worker continuat
         } }}, 0, 0);
         try runtime.enqueuePrompt(alloc, prompt);
         var probe: Probe = .{ .runtime = &runtime, .outcome = outcome };
-        const thread = try std.Thread.spawn(.{}, Probe.run, .{&probe});
+        const thread = try io_mod.spawn(.{}, Probe.run, .{&probe});
         var joined = false;
         defer if (!joined) {
             runtime.requestShutdown();
@@ -6558,7 +6558,7 @@ test "context compaction waiter exits on shutdown and rejects stale delivery, an
         var runtime: WorkerRuntime = .{};
         defer runtime.deinit(alloc);
         var probe: Probe = .{};
-        const thread = try std.Thread.spawn(.{}, Probe.run, .{ &probe, &runtime });
+        const thread = try io_mod.spawn(.{}, Probe.run, .{ &probe, &runtime });
         var joined = false;
         defer if (!joined) {
             runtime.requestShutdown();
@@ -9217,7 +9217,7 @@ test "a wait for mail to join a turn ends at once on the mail, a stop, a shutdow
         var waiter: Waiter = .{};
         // Five seconds is far past the test's own limit below, so only the cause can end the wait early.
         const bound = joinedMailBound(if (cause == .nothing) 50 else 5_000);
-        const thread = try std.Thread.spawn(.{}, Waiter.run, .{ &waiter, &runtime, bound });
+        const thread = try io_mod.spawn(.{}, Waiter.run, .{ &waiter, &runtime, bound });
         const started_at = io_mod.milliTimestamp();
         while (!waiter.started.load(.acquire)) std.atomic.spinLoopHint();
         switch (cause) {
@@ -9424,14 +9424,14 @@ test "a blocked wait for a post wakes when another thread nudges or posts" {
     runtime.active_turn_id = 9;
 
     var woke: WorkerRuntime.PostWake = .stopped;
-    var nudged = try std.Thread.spawn(.{}, Waiter.run, .{ &runtime, &woke });
+    var nudged = try io_mod.spawn(.{}, Waiter.run, .{ &runtime, &woke });
     io_mod.sleep(10 * std.time.ns_per_ms);
     runtime.nudgeWaiter();
     nudged.join();
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged, woke);
 
     woke = .stopped;
-    var posted = try std.Thread.spawn(.{}, Waiter.run, .{ &runtime, &woke });
+    var posted = try io_mod.spawn(.{}, Waiter.run, .{ &runtime, &woke });
     io_mod.sleep(10 * std.time.ns_per_ms);
     try runtime.postMail(alloc, try makePrompt(alloc, "posted", "model"));
     posted.join();
@@ -10083,7 +10083,7 @@ test "a permission request's observer runs without the worker's lock, so a close
             PermissionCapacityExceeded,
         }!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.thread = std.Thread.spawn(.{}, Close.run, .{self.close}) catch return error.PermissionRegistrationFailed;
+            self.thread = io_mod.spawn(.{}, Close.run, .{self.close}) catch return error.PermissionRegistrationFailed;
             self.close.holding.waitUncancelable(io_mod.getIo());
             // The note would take the host's lock here; the close holds it
             // until its cancel returns.
@@ -10477,7 +10477,7 @@ test "turn start hold rejects busy worker and blocks take while held" {
 
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "held blocked prompt", "model"));
     var state = PromptTakeThreadState{};
-    const thread = try std.Thread.spawn(.{}, runPromptTake, .{ &state, &runtime });
+    const thread = try io_mod.spawn(.{}, runPromptTake, .{ &state, &runtime });
     var joined = false;
     defer if (!joined) {
         runtime.releaseTurnStartHold();
@@ -10685,7 +10685,7 @@ test "enqueuePrompt snapshots settings under the same mutex as sync" {
 
     runtime.worker_mutex.lockUncancelable(io_mod.getIo());
     var state = EnqueueThreadState{};
-    const thread = try std.Thread.spawn(.{}, runEnqueuePrompt, .{ &state, &runtime, "blocked", "model" });
+    const thread = try io_mod.spawn(.{}, runEnqueuePrompt, .{ &state, &runtime, "blocked", "model" });
     try waitForEnqueueThreadStart(&state);
     io_mod.sleep(10 * std.time.ns_per_ms);
     runtime.agent_turn_settings.fast_mode = true;
@@ -11634,7 +11634,7 @@ test "permission blocking handles submit and stop" {
     runtime.worker_processing = true;
 
     var state = PermissionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
     const request_id = try waitForPermissionLabel(&runtime, "Allow?");
     try std.testing.expectEqual(
         PermissionSubmissionResult.accepted,
@@ -11648,7 +11648,7 @@ test "permission blocking handles submit and stop" {
     try std.testing.expect(snapshot.pending_permission_request == null);
 
     var deny_state = PermissionThreadState{};
-    const deny_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &deny_state, &runtime, "Deny?" });
+    const deny_thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &deny_state, &runtime, "Deny?" });
     const deny_request_id = try waitForPermissionLabel(&runtime, "Deny?");
     try std.testing.expectEqual(
         PermissionSubmissionResult.accepted,
@@ -11665,7 +11665,7 @@ test "permission blocking handles submit and stop" {
     defer stop_runtime.deinit(alloc);
     stop_runtime.worker_processing = true;
     var stop_state = PermissionThreadState{};
-    const stop_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &stop_state, &stop_runtime, "Stop?" });
+    const stop_thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &stop_state, &stop_runtime, "Stop?" });
     _ = try waitForPermissionLabel(&stop_runtime, "Stop?");
     stop_runtime.requestStop();
     stop_thread.join();
@@ -11679,7 +11679,7 @@ test "permission blocking handles submit and stop" {
     defer shutdown_runtime.deinit(alloc);
     shutdown_runtime.worker_processing = true;
     var shutdown_state = PermissionThreadState{};
-    const shutdown_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &shutdown_state, &shutdown_runtime, "Shutdown?" });
+    const shutdown_thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &shutdown_state, &shutdown_runtime, "Shutdown?" });
     _ = try waitForPermissionLabel(&shutdown_runtime, "Shutdown?");
     shutdown_runtime.requestShutdown();
     shutdown_thread.join();
@@ -11714,11 +11714,11 @@ test "a second permission request waits for the first one's answer, so each aske
     runtime.worker_processing = true;
 
     var first = PermissionThreadState{};
-    const first_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &first, &runtime, "first" });
+    const first_thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &first, &runtime, "first" });
     const first_id = try waitForPermissionLabel(&runtime, "first");
     // Another thread asks while the turn's own request is open.
     var second = PermissionThreadState{};
-    const second_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &second, &runtime, "second" });
+    const second_thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &second, &runtime, "second" });
     try waitForPermissionsInLine(&runtime, 1);
     try std.testing.expectEqual(first_id, try waitForPermissionLabel(&runtime, "first"));
 
@@ -11737,10 +11737,10 @@ test "a second permission request waits for the first one's answer, so each aske
     defer stop_runtime.deinit(alloc);
     stop_runtime.worker_processing = true;
     var asked = PermissionThreadState{};
-    const asked_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &asked, &stop_runtime, "asked" });
+    const asked_thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &asked, &stop_runtime, "asked" });
     _ = try waitForPermissionLabel(&stop_runtime, "asked");
     var waiting = PermissionThreadState{};
-    const waiting_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &waiting, &stop_runtime, "waiting" });
+    const waiting_thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &waiting, &stop_runtime, "waiting" });
     try waitForPermissionsInLine(&stop_runtime, 1);
     stop_runtime.requestStop();
     asked_thread.join();
@@ -11828,7 +11828,7 @@ test "stale A decisions cannot resolve a newer B request" {
     runtime.worker_processing = true;
 
     var a_state = PermissionThreadState{};
-    const a_thread = try std.Thread.spawn(
+    const a_thread = try io_mod.spawn(
         .{},
         runPermissionRequest,
         .{ &a_state, &runtime, "A" },
@@ -11842,7 +11842,7 @@ test "stale A decisions cannot resolve a newer B request" {
     try std.testing.expectEqual(types.ToolPermissionDecision.once, a_state.decision.?);
 
     var b_state = PermissionThreadState{};
-    const b_thread = try std.Thread.spawn(
+    const b_thread = try io_mod.spawn(
         .{},
         runPermissionRequest,
         .{ &b_state, &runtime, "B" },
@@ -11882,7 +11882,7 @@ test "permission request ids never wrap or reuse zero" {
     runtime.next_permission_request_id = std.math.maxInt(u64);
 
     var last_state = PermissionThreadState{};
-    const last_thread = try std.Thread.spawn(
+    const last_thread = try io_mod.spawn(
         .{},
         runPermissionRequest,
         .{ &last_state, &runtime, "last id" },
@@ -11897,7 +11897,7 @@ test "permission request ids never wrap or reuse zero" {
     try std.testing.expect(last_state.err == null);
 
     var exhausted_state = PermissionThreadState{};
-    const exhausted_thread = try std.Thread.spawn(
+    const exhausted_thread = try io_mod.spawn(
         .{},
         runPermissionRequest,
         .{ &exhausted_state, &runtime, "exhausted" },
@@ -12060,7 +12060,7 @@ test "question batch snapshot answer and cancellation" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
     var state = QuestionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &state, &runtime, &entries });
+    const thread = try io_mod.spawn(.{}, runQuestionRequest, .{ &state, &runtime, &entries });
     var snapshot = try waitForQuestionSnapshot(&runtime);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqualStrings("Continue?", snapshot.entries[0].question);
@@ -12077,7 +12077,7 @@ test "question batch snapshot answer and cancellation" {
     var cancel_runtime = WorkerRuntime{};
     defer cancel_runtime.deinit(alloc);
     var cancel_state = QuestionThreadState{};
-    const cancel_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &cancel_state, &cancel_runtime, &entries });
+    const cancel_thread = try io_mod.spawn(.{}, runQuestionRequest, .{ &cancel_state, &cancel_runtime, &entries });
     var cancel_snapshot = try waitForQuestionSnapshot(&cancel_runtime);
     cancel_snapshot.deinit(alloc);
     try cancel_runtime.submitQuestionBatchAnswer(alloc, null, null);
@@ -12126,8 +12126,8 @@ const QuestionAsker = enum { agent, failed_request };
 /// Starts the thread that puts `entries` to the user the way `asker` does.
 fn startQuestionAsker(asker: QuestionAsker, state: *QuestionThreadState, runtime: *WorkerRuntime, entries: []const types.QuestionBatchEntry) !std.Thread {
     return switch (asker) {
-        .agent => std.Thread.spawn(.{}, runQuestionRequest, .{ state, runtime, entries }),
-        .failed_request => std.Thread.spawn(.{}, runRouteRecoveryRequest, .{ state, runtime, entries }),
+        .agent => io_mod.spawn(.{}, runQuestionRequest, .{ state, runtime, entries }),
+        .failed_request => io_mod.spawn(.{}, runRouteRecoveryRequest, .{ state, runtime, entries }),
     };
 }
 
@@ -12141,7 +12141,7 @@ test "a turn that waits for a permission answer says so until the wait ends, how
         try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, null), runtime.userWait());
 
         var state = PermissionThreadState{};
-        const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+        const thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
         const request_id = try waitForPermissionLabel(&runtime, "Allow?");
         try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, .approval), runtime.userWait());
         switch (how) {
@@ -12166,7 +12166,7 @@ test "a turn that waits for a question's answer says so until the wait ends, how
         try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, null), runtime.userWait());
 
         var state = QuestionThreadState{};
-        const thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &state, &runtime, &entries });
+        const thread = try io_mod.spawn(.{}, runQuestionRequest, .{ &state, &runtime, &entries });
         var snapshot = try waitForQuestionSnapshot(&runtime);
         snapshot.deinit(alloc);
         try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, .question), runtime.userWait());
@@ -12207,11 +12207,11 @@ test "a permission request and a question that wait together are both counted" {
     runtime.worker_processing = true;
 
     var question = QuestionThreadState{};
-    const question_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &question, &runtime, &entries });
+    const question_thread = try io_mod.spawn(.{}, runQuestionRequest, .{ &question, &runtime, &entries });
     var snapshot = try waitForQuestionSnapshot(&runtime);
     snapshot.deinit(alloc);
     var permission = PermissionThreadState{};
-    const permission_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &permission, &runtime, "Allow?" });
+    const permission_thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &permission, &runtime, "Allow?" });
     const request_id = try waitForPermissionLabel(&runtime, "Allow?");
     // An approval wins in what it reports, and answering it leaves the question.
     try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, .approval), runtime.userWait());
@@ -12250,7 +12250,7 @@ test "cancelling a turn declines the permission request it waits on" {
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     var state = PermissionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
     _ = try waitForPermissionLabel(&runtime, "Allow?");
     runtime.requestTurnCancel();
     const ended = testing_event.setInTime(&state.returned);
@@ -12269,7 +12269,7 @@ test "cancelling a turn declines a permission request that waits on a file revie
     var review = try diff_mod.FileReview.init(alloc, "", "line 1\n");
     defer review.deinit(alloc);
     var state = PermissionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runPermissionRequestWithReview, .{ &state, &runtime, "file_mutation", &review });
+    const thread = try io_mod.spawn(.{}, runPermissionRequestWithReview, .{ &state, &runtime, "file_mutation", &review });
     _ = try waitForPermissionLabel(&runtime, "file_mutation");
     runtime.requestTurnCancel();
     const ended = testing_event.setInTime(&state.returned);
@@ -12342,7 +12342,7 @@ test "a turn's start, an accepted answer or approval, and a continued request ma
     try std.testing.expect(runtime.takeBeganWork());
 
     var state = PermissionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
     const request_id = try waitForPermissionLabel(&runtime, "Allow?");
     try std.testing.expectEqual(
         PermissionSubmissionResult.accepted,
@@ -12391,7 +12391,7 @@ test "question batch source distinguishes route recovery from agent questions" {
     var route_runtime = WorkerRuntime{};
     defer route_runtime.deinit(alloc);
     var route_state = QuestionThreadState{};
-    const route_thread = try std.Thread.spawn(.{}, runRouteRecoveryRequest, .{ &route_state, &route_runtime, &entries });
+    const route_thread = try io_mod.spawn(.{}, runRouteRecoveryRequest, .{ &route_state, &route_runtime, &entries });
     var route_snapshot = try waitForQuestionSnapshot(&route_runtime);
     defer route_snapshot.deinit(alloc);
     try std.testing.expectEqual(QuestionPromptSource.route_recovery, route_snapshot.source);
@@ -12405,7 +12405,7 @@ test "question batch source distinguishes route recovery from agent questions" {
     var agent_runtime = WorkerRuntime{};
     defer agent_runtime.deinit(alloc);
     var agent_state = QuestionThreadState{};
-    const agent_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &agent_state, &agent_runtime, &entries });
+    const agent_thread = try io_mod.spawn(.{}, runQuestionRequest, .{ &agent_state, &agent_runtime, &entries });
     var agent_snapshot = try waitForQuestionSnapshot(&agent_runtime);
     defer agent_snapshot.deinit(alloc);
     try std.testing.expectEqual(QuestionPromptSource.agent_question, agent_snapshot.source);
@@ -12428,7 +12428,7 @@ test "question request queues an ordered boundary after prior assistant text" {
     } });
 
     var state = QuestionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &state, &runtime, &entries });
+    const thread = try io_mod.spawn(.{}, runQuestionRequest, .{ &state, &runtime, &entries });
     var snapshot = try waitForQuestionSnapshot(&runtime);
     defer snapshot.deinit(alloc);
 
@@ -12622,7 +12622,7 @@ test "a held turn wakes when the restart is cancelled" {
     var result: WorkerRuntime.RestartHoldEnd = .stop;
     askRestartForTest(&runtime, &phase);
     runtime.worker_processing = true;
-    const thread = try std.Thread.spawn(.{}, Holder.run, .{ &runtime, &result });
+    const thread = try io_mod.spawn(.{}, Holder.run, .{ &runtime, &result });
 
     // Wait for the hold to start, then cancel the restart while it holds.
     runtime.worker_mutex.lockUncancelable(io);
@@ -13879,7 +13879,7 @@ test "a worker held by the commit gate wakes on the acknowledgement" {
     runtime.enableCommitGate();
     try finishedTurnWithMissedMail(alloc, &runtime);
     var waiter: GateWaiter = .{ .runtime = &runtime };
-    const thread = try std.Thread.spawn(.{}, GateWaiter.run, .{&waiter});
+    const thread = try io_mod.spawn(.{}, GateWaiter.run, .{&waiter});
     GateWaiter.settle();
     try std.testing.expect(!waiter.done.load(.acquire));
     runtime.acknowledgeFinishCommitted();
@@ -13894,7 +13894,7 @@ test "a worker held by the commit gate ends when it is stopped, and the mail sta
     runtime.enableCommitGate();
     try finishedTurnWithMissedMail(alloc, &runtime);
     var waiter: GateWaiter = .{ .runtime = &runtime };
-    const thread = try std.Thread.spawn(.{}, GateWaiter.run, .{&waiter});
+    const thread = try io_mod.spawn(.{}, GateWaiter.run, .{&waiter});
     GateWaiter.settle();
     try std.testing.expect(!waiter.done.load(.acquire));
     runtime.requestShutdown();
@@ -13914,7 +13914,7 @@ test "a worker held by the commit gate goes on at its limit when the commit neve
     runtime.commit_gate_since_ms -= WorkerRuntime.commit_gate_limit_ms - 150;
     var waiter: GateWaiter = .{ .runtime = &runtime };
     const started = io_mod.milliTimestamp();
-    const thread = try std.Thread.spawn(.{}, GateWaiter.run, .{&waiter});
+    const thread = try io_mod.spawn(.{}, GateWaiter.run, .{&waiter});
     thread.join();
     // It went on at the limit: not at once, and not a whole limit later.
     const waited = io_mod.milliTimestamp() - started;
@@ -14438,9 +14438,9 @@ test "crash snapshot of the worker returns null at once while another thread hol
     var runtime: WorkerRuntime = .{};
     defer runtime.deinit(std.testing.allocator);
     var probe: Probe = .{ .runtime = &runtime };
-    const holder = try std.Thread.spawn(.{}, Probe.hold, .{&probe});
+    const holder = try io_mod.spawn(.{}, Probe.hold, .{&probe});
     const held = testing_event.setInTime(&probe.held);
-    const snapshotter = try std.Thread.spawn(.{}, Probe.snapshot, .{&probe});
+    const snapshotter = try io_mod.spawn(.{}, Probe.snapshot, .{&probe});
     const returned = testing_event.setWithin(&probe.done, busy_wait_ms);
     probe.release.set(io_mod.getIo());
     holder.join();

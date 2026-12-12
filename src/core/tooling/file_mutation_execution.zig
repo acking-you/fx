@@ -856,7 +856,7 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
             };
         }
     };
-    const helper = try std.Thread.spawn(.{}, Helper.releaseAfterDeadline, .{
+    const helper = try io_mod.spawn(.{}, Helper.releaseAfterDeadline, .{
         &done_event,
         &released_by_helper,
         target_z.ptr,

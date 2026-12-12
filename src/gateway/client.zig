@@ -1565,7 +1565,7 @@ const OpenJob = struct {
         // from here to its last touch in `run`, the pool's or
         // `own_client_open_jobs`, and `HttpPool.deinit` waits for the pool's
         // before freeing the client.
-        const thread = try std.Thread.spawn(.{}, run, .{job});
+        const thread = try io_mod.spawn(.{}, run, .{job});
         thread.detach();
         return job;
     }
@@ -3534,7 +3534,7 @@ const SilentBodyServer = struct {
     fn start(self: *SilentBodyServer) !void {
         var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
         self.server = try address.listen(self.io_backend.io(), .{ .reuse_address = true });
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try io_mod.spawn(.{}, run, .{self});
     }
 
     fn stop(self: *SilentBodyServer) void {
@@ -3585,7 +3585,7 @@ fn readWatchedBody(server: *SilentBodyServer, cancel_after_ms: ?u64) !WatchedBod
     try watch.start(&cancel, null, stream);
     if (watch.armHead()) |err| return err;
     if (watch.commitHead()) |err| return err;
-    const canceller = if (cancel_after_ms) |ms| try std.Thread.spawn(.{}, cancelAfterMs, .{ &cancel, ms }) else null;
+    const canceller = if (cancel_after_ms) |ms| try io_mod.spawn(.{}, cancelAfterMs, .{ &cancel, ms }) else null;
     defer if (canceller) |thread| thread.join();
     var socket_buffer: [64]u8 = undefined;
     var socket_reader = stream.reader(zio, &socket_buffer);
@@ -3713,7 +3713,7 @@ test "a request whose local address leaves the machine fails at once as a lost c
     if (watch.armHead()) |err| return err;
     // If the watch ever misses the address, Esc ends the read instead of
     // hanging the test.
-    const canceller = try std.Thread.spawn(.{}, cancelAfterMs, .{ &cancel, 4_000 });
+    const canceller = try io_mod.spawn(.{}, cancelAfterMs, .{ &cancel, 4_000 });
     defer canceller.join();
     const started = std.Io.Clock.Timestamp.now(zio, .awake);
     var socket_buffer: [64]u8 = undefined;
@@ -10421,7 +10421,7 @@ const LoopbackGatewayFixture = struct {
 
     fn start(self: *@This()) !void {
         std.debug.assert(self.thread == null);
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try io_mod.spawn(.{}, run, .{self});
     }
 
     fn deinit(self: *@This()) void {
@@ -10986,7 +10986,7 @@ test "direct gateway request-open cancellation interrupts real TLS setup" {
             if (!done.load(.seq_cst)) flag.store(true, .seq_cst);
         }
     };
-    const cancel_thread = try std.Thread.spawn(.{}, Cancel.run, .{
+    const cancel_thread = try io_mod.spawn(.{}, Cancel.run, .{
         &harness.fixture,
         &cancel_flag,
         &request_done,
@@ -12014,7 +12014,7 @@ fn expectCancellableGatewayJsonCancellation(
             if (!done.load(.seq_cst)) flag.store(true, .seq_cst);
         }
     };
-    const cancel_thread = try std.Thread.spawn(.{}, Cancel.run, .{
+    const cancel_thread = try io_mod.spawn(.{}, Cancel.run, .{
         &fixture,
         &cancel_flag,
         &request_done,
@@ -12083,7 +12083,7 @@ test "a gateway JSON request reports no connection while its TLS handshake stall
             flag.store(true, .seq_cst);
         }
     };
-    const cancel_thread = try std.Thread.spawn(.{}, Cancel.run, .{ &fixture, &cancel_flag, &request_done });
+    const cancel_thread = try io_mod.spawn(.{}, Cancel.run, .{ &fixture, &cancel_flag, &request_done });
     defer {
         request_done.store(true, .seq_cst);
         cancel_thread.join();
@@ -12204,7 +12204,7 @@ test "gateway JSON fetch requests compression and decodes gzip responses" {
     };
 
     var state = ServerState{ .server = &server, .gzip_body = gzip_body };
-    const thread = try std.Thread.spawn(.{}, ServerState.run, .{&state});
+    const thread = try io_mod.spawn(.{}, ServerState.run, .{&state});
     var joined = false;
     defer if (!joined) thread.join();
 
@@ -12780,7 +12780,7 @@ fn expectBoundedLoopbackCancellation(
             flag.store(true, .seq_cst);
         }
     };
-    const cancel_thread = try std.Thread.spawn(
+    const cancel_thread = try io_mod.spawn(
         .{},
         Cancel.run,
         .{ &fixture, &cancel_flag, &request_done, cancel_after_stage_ms },
@@ -12900,7 +12900,7 @@ test "bounded stream deadline does not depend on async capacity" {
             flag.store(true, .seq_cst);
         }
     };
-    const watchdog = try std.Thread.spawn(.{}, Watchdog.run, .{ &cancel_flag, &done });
+    const watchdog = try io_mod.spawn(.{}, Watchdog.run, .{ &cancel_flag, &done });
     defer {
         done.store(true, .seq_cst);
         watchdog.join();
@@ -12960,7 +12960,7 @@ test "bounded stream cancellation cancels and joins every blocked request stage"
     inline for (std.meta.tags(BoundedProbeStage)) |stage| {
         errdefer std.debug.print("failed case: {t}\n", .{stage});
         var cancel_flag = std.atomic.Value(bool).init(false);
-        const thread = try std.Thread.spawn(.{}, Flip.run, .{&cancel_flag});
+        const thread = try io_mod.spawn(.{}, Flip.run, .{&cancel_flag});
 
         var probe = BoundedProbe{
             .alloc = std.testing.allocator,
@@ -13163,7 +13163,7 @@ test "usage GET cancellation interrupts TLS setup" {
             if (!done.load(.seq_cst)) flag.store(true, .seq_cst);
         }
     };
-    const cancel_thread = try std.Thread.spawn(
+    const cancel_thread = try io_mod.spawn(
         .{},
         Cancel.run,
         .{ &fixture, &cancel_flag, &request_done },
@@ -13227,7 +13227,7 @@ fn expectDirectLoopbackCancellation(
             if (!done.load(.seq_cst)) flag.store(true, .seq_cst);
         }
     };
-    const cancel_thread = try std.Thread.spawn(.{}, Cancel.run, .{
+    const cancel_thread = try io_mod.spawn(.{}, Cancel.run, .{
         &fixture,
         &cancel_flag,
         &request_done,
@@ -13798,7 +13798,7 @@ fn escFromStuckPooledOpen(pool: *http_pool.HttpPool, url: []const u8, stuck: *St
             flag.store(true, .seq_cst);
         }
     };
-    const esc = try std.Thread.spawn(.{}, Esc.run, .{ stuck, &cancel_flag });
+    const esc = try io_mod.spawn(.{}, Esc.run, .{ stuck, &cancel_flag });
     var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
     var reused = false;
     const started = std.Io.Clock.Timestamp.now(zio, .awake);
@@ -13903,7 +13903,7 @@ test "shutting the pool down waits for a connect job that finishes in time" {
             lookup.release.store(true, .seq_cst);
         }
     };
-    const release = try std.Thread.spawn(.{}, Release.run, .{&stuck});
+    const release = try io_mod.spawn(.{}, Release.run, .{&stuck});
     defer release.join();
     // The job returns its late connection to the pool and leaves before the
     // wait runs out, so the pool frees everything; the testing allocator
@@ -13992,7 +13992,7 @@ test "waitForOpen returns when the open finishes, not at the next poll" {
             lookup.release.store(true, .seq_cst);
         }
     };
-    const release = try std.Thread.spawn(.{}, Release.run, .{&stuck});
+    const release = try io_mod.spawn(.{}, Release.run, .{&stuck});
     defer release.join();
     var cancel_flag = std.atomic.Value(bool).init(false);
     var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
@@ -14040,7 +14040,7 @@ test "waitForOpen in a cancelled task walks away at once, and the job's thread f
     const pool = &fixture.pool;
     var stuck: StuckLookupOpen = .{};
     var cancel_returned: std.Io.Event = .unset;
-    const guard = try std.Thread.spawn(.{}, Guard.run, .{ &stuck, &cancel_returned });
+    const guard = try io_mod.spawn(.{}, Guard.run, .{ &stuck, &cancel_returned });
     defer {
         cancel_returned.set(zio);
         guard.join();
@@ -14088,7 +14088,7 @@ test "two hundred Esc presses during stuck lookups leave no job or connection be
     for (0..200) |_| {
         var stuck: StuckLookupOpen = .{};
         var cancel_flag = std.atomic.Value(bool).init(false);
-        const esc = try std.Thread.spawn(.{}, Esc.run, .{ &stuck, &cancel_flag });
+        const esc = try io_mod.spawn(.{}, Esc.run, .{ &stuck, &cancel_flag });
         var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
         var reused = false;
         const result = openGatewayRequestBounded(&pool, try std.Uri.parse(url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
@@ -14196,7 +14196,7 @@ fn elapsedMsSince(started: std.Io.Clock.Timestamp) i64 {
 /// the lookup stuck with its job still running.
 fn escFromStuckUnpooledOpen(fixture: *UnpooledOpenFixture, stuck: *StuckLookupOpen) !void {
     var cancel_flag = std.atomic.Value(bool).init(false);
-    const esc = try std.Thread.spawn(.{}, EscDuringLookup.run, .{ stuck, &cancel_flag });
+    const esc = try io_mod.spawn(.{}, EscDuringLookup.run, .{ stuck, &cancel_flag });
     var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
     var reused = false;
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
@@ -14307,7 +14307,7 @@ test "Esc during a stuck lookup ends an unpooled gateway request at once" {
     defer releaseOwnClientJob(&stuck);
 
     var cancel_flag = std.atomic.Value(bool).init(false);
-    const esc = try std.Thread.spawn(.{}, EscDuringLookup.run, .{ &stuck, &cancel_flag });
+    const esc = try io_mod.spawn(.{}, EscDuringLookup.run, .{ &stuck, &cancel_flag });
     var callback_ctx: u8 = 0;
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     const result = streamGatewayCompletionCoreWithOptions(
@@ -14382,7 +14382,7 @@ test "Esc walks away from a provider POST stuck in its lookup" {
     defer releaseOwnClientJob(&stuck);
 
     var cancel_flag = std.atomic.Value(bool).init(false);
-    const esc = try std.Thread.spawn(.{}, EscDuringLookup.run, .{ &stuck, &cancel_flag });
+    const esc = try io_mod.spawn(.{}, EscDuringLookup.run, .{ &stuck, &cancel_flag });
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     const result = openBoundedPostWith(&cancel_flag, testAwakeDeadlineAfter(30_000), .{
         .uri = try std.Uri.parse(fixture.url),
@@ -14486,7 +14486,7 @@ fn expectWalkAwayStopsStalledTlsSetup(pool: ?*http_pool.HttpPool) !void {
             if (server.waitForStageOrDone(done)) flag.store(true, .seq_cst);
         }
     };
-    const esc = try std.Thread.spawn(.{}, Esc.run, .{ &fixture, &cancel_flag, &request_done });
+    const esc = try io_mod.spawn(.{}, Esc.run, .{ &fixture, &cancel_flag, &request_done });
     var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
     var reused = false;
     const result = openGatewayRequestBounded(pool, try std.Uri.parse(url), .{}, null, &epoch, &cancel_flag, &reused);
@@ -14528,7 +14528,7 @@ test "two hundred Esc presses during stuck unpooled lookups leave no job, client
         var stuck: StuckLookupOpen = .{};
         defer releaseOwnClientJob(&stuck);
         var cancel_flag = std.atomic.Value(bool).init(false);
-        const esc = try std.Thread.spawn(.{}, Esc.run, .{ &stuck, &cancel_flag });
+        const esc = try io_mod.spawn(.{}, Esc.run, .{ &stuck, &cancel_flag });
         var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
         var reused = false;
         const result = openGatewayRequestBounded(null, try std.Uri.parse(fixture.url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);

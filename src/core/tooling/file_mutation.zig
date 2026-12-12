@@ -3109,7 +3109,7 @@ test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat f
             };
         }
     };
-    const helper = try std.Thread.spawn(.{}, Helper.releaseAfterDeadline, .{
+    const helper = try io_mod.spawn(.{}, Helper.releaseAfterDeadline, .{
         &done_event,
         &released_by_helper,
         target_z.ptr,

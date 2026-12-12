@@ -665,9 +665,9 @@ test "two concurrent token calls run helper once and both receive t1" {
     {
         // Both threads are joined when this block ends, on every path, so no
         // assertion reads a result a thread has not finished writing.
-        const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+        const t1 = try io_mod.spawn(.{}, Worker.run, .{&w1});
         defer t1.join();
-        const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
+        const t2 = try io_mod.spawn(.{}, Worker.run, .{&w2});
         defer t2.join();
     }
 
@@ -807,7 +807,7 @@ test "cancelling single waiter stops slow helper within two seconds" {
 
     var cancel = std.atomic.Value(bool).init(false);
     var canceller: Canceller = .{ .flag = &cancel };
-    const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    const thread = try io_mod.spawn(.{}, Canceller.run, .{&canceller});
     defer thread.join();
 
     const conn: Connection = .{
@@ -858,12 +858,12 @@ test "cancelling one of two waiters returns Cancelled to it while second receive
     {
         // Both threads are joined when this block ends, on every path. A failed
         // step releases t1 first, so its wait cannot outlive the test.
-        const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+        const t1 = try io_mod.spawn(.{}, Worker.run, .{&w1});
         defer {
             cancel1.store(true, .release);
             t1.join();
         }
-        const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
+        const t2 = try io_mod.spawn(.{}, Worker.run, .{&w2});
         defer t2.join();
 
         const wait_start = io_mod.milliTimestamp();
@@ -929,7 +929,7 @@ test "shutdown during slow run returns within two seconds" {
     var running_before_shutdown = false;
     var shutdown_ms: i64 = 0;
     {
-        const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        const thread = try io_mod.spawn(.{}, Worker.run, .{&worker});
         // Shutdown ends the run, so the thread finishes on every path. It is
         // joined when this block ends, before any assertion reads its result.
         defer {
@@ -1021,7 +1021,7 @@ test "a waiter woken after another request's refusal runs the helper again inste
     defer if (r2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_before_wake: u16 = 0;
     {
-        const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
+        const thread = try io_mod.spawn(.{}, Worker.run, .{&r2});
         // R2 waits until the wake-up below. A failed step before that releases
         // R2 through its cancel flag, so the join cannot wait for ever.
         var woke = false;
@@ -1157,7 +1157,7 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     defer if (r2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_before_wake: u16 = 0;
     {
-        const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
+        const thread = try io_mod.spawn(.{}, Worker.run, .{&r2});
         // R2 waits until the wake-up below. A failed step before that releases
         // R2 through its cancel flag, so the join cannot wait for ever.
         var woke = false;
@@ -1272,7 +1272,7 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
             if (worker_thread) |t| t.join();
         }
 
-        worker_thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        worker_thread = try io_mod.spawn(.{}, Worker.run, .{&worker});
 
         // Wait until the request is awaiting the old task: it has taken entry.task and set running.
         const await_start = io_mod.milliTimestamp();
@@ -1288,7 +1288,7 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
             if (!awaiting) io_mod.sleep(5 * std.time.ns_per_ms);
         }
 
-        closer_thread = try std.Thread.spawn(.{}, Closer.run, .{&closer});
+        closer_thread = try io_mod.spawn(.{}, Closer.run, .{&closer});
 
         // Wait until shutdown has begun. If it returns without waiting for the await,
         // it does so within this window.

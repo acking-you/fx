@@ -782,7 +782,7 @@ pub fn listActionableCatalog(
     }
     if (start_helpers) {
         for (&threads, workers[1..]) |*handle, *worker| {
-            handle.* = try std.Thread.spawn(.{}, CatalogWorker.run, .{worker});
+            handle.* = try io_mod.spawn(.{}, CatalogWorker.run, .{worker});
         }
     }
     workers[0].run();

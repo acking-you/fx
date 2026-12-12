@@ -293,7 +293,7 @@ pub fn runParallelCalls(
 
     var started: usize = 0;
     for (calls, 0..) |call, index| {
-        slots[index].thread = std.Thread.spawn(.{}, parallelWorkerMain, .{ &completion_state, &slots[index], options, call, index }) catch |err| {
+        slots[index].thread = io_mod.spawn(.{}, parallelWorkerMain, .{ &completion_state, &slots[index], options, call, index }) catch |err| {
             for (slots[0..started]) |*slot| {
                 if (slot.thread) |thread| thread.join();
                 slot.thread = null;
@@ -905,7 +905,7 @@ test "parallel completion observer runs before slower siblings finish while resu
         .fixture = &fixture,
         .capture = &capture,
     };
-    var thread = try std.Thread.spawn(.{}, ParallelObserverRun.run, .{&run});
+    var thread = try io_mod.spawn(.{}, ParallelObserverRun.run, .{&run});
     var joined = false;
     defer if (!joined) {
         release_slow.set(io_mod.getIo());

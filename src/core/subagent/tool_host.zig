@@ -5170,7 +5170,7 @@ const TestThread = struct {
     };
 
     fn start(release: Release, comptime function: anytype, args: anytype) std.Thread.SpawnError!TestThread {
-        return .{ .thread = try std.Thread.spawn(.{}, function, args), .release = release };
+        return .{ .thread = try io_mod.spawn(.{}, function, args), .release = release };
     }
 
     fn join(self: *TestThread) void {
@@ -7678,7 +7678,7 @@ test "a message to a subagent whose close is not written yet is refused with chi
     defer closing.deinit();
 
     var message = MessageToClosing{ .runtime = closing.runtime };
-    const thread = try std.Thread.spawn(.{}, MessageToClosing.run, .{&message});
+    const thread = try io_mod.spawn(.{}, MessageToClosing.run, .{&message});
     if (!testing_event.setInTime(&message.returned)) {
         // The call holds the host's admission lock and waits for the slot,
         // which waits for that lock: neither goes on, so the host is left.
@@ -10222,7 +10222,7 @@ const GapWait = struct {
     }
 
     fn start(self: *GapWait) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try io_mod.spawn(.{}, run, .{self});
     }
 
     /// Starts the wait, and returns once it is about to block: the host has

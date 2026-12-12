@@ -175,6 +175,28 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             try mutation.save(alloc, session);
         }
 
+        /// fork(byok): what `saveImportedSessionIfAbsent` did.
+        pub const ImportOutcome = enum { saved, already_configured, existing_invalid };
+
+        /// fork(byok): saves a session imported from another tool only when
+        /// no sign-in is saved, under the sign-in lock.
+        pub fn saveImportedSessionIfAbsent(alloc: Allocator, session: Session) !ImportOutcome {
+            if (comptime host_target.is_wasm) return unavailable;
+            var mutation = try beginMutation();
+            defer mutation.deinit();
+            const existing = mutation.load(alloc) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return .existing_invalid,
+            };
+            if (existing) |found| {
+                var owned = found;
+                owned.deinit(alloc);
+                return .already_configured;
+            }
+            try mutation.save(alloc, session);
+            return .saved;
+        }
+
         pub fn beginExistingMutation() !?Mutation {
             if (comptime host_target.is_wasm) return null;
             const home = io_mod.homeDir() orelse return error.HomeNotSet;

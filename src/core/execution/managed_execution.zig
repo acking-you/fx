@@ -344,7 +344,7 @@ test "detachOutputContext lets a call in progress finish and sends no later call
 
     try probe.entered.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } });
     errdefer probe.gate.set(zio);
-    const detacher = try std.Thread.spawn(.{}, DetachProbe.detach, .{ &runtime, &probe });
+    const detacher = try io_mod.spawn(.{}, DetachProbe.detach, .{ &runtime, &probe });
     probe.gate.set(zio);
     detacher.join();
     try std.testing.expectEqual(probe.calls.load(.seq_cst), probe.finished.load(.seq_cst));
@@ -1983,7 +1983,7 @@ pub const Runtime = struct {
             entry.deinit();
             return error.ManagedExecutionUnavailable;
         } else {
-            entry.thread = std.Thread.spawn(.{}, Entry.workerMain, .{entry}) catch |err| {
+            entry.thread = io_mod.spawn(.{}, Entry.workerMain, .{entry}) catch |err| {
                 self.entries[slot] = null;
                 entry.deinit();
                 return err;
@@ -2727,7 +2727,7 @@ test "process-exit termination joins a command a cancelled foreground wait is al
             prepared.deinit(std.testing.allocator);
         }
     };
-    const foreground = try std.Thread.spawn(.{}, Foreground.run, .{ &runtime, input });
+    const foreground = try io_mod.spawn(.{}, Foreground.run, .{ &runtime, input });
 
     const admitted_deadline_ms = io_mod.milliTimestamp() + 2_000;
     while (true) {
@@ -2839,7 +2839,7 @@ test "captured stop returns lost when its worker cannot settle" {
             finished.store(true, .seq_cst);
         }
     };
-    const stop_thread = try std.Thread.spawn(
+    const stop_thread = try io_mod.spawn(
         .{},
         StopTask.run,
         .{ &runtime, &stop_finished, &stop_lost, &stop_failed },
@@ -3267,7 +3267,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
     var run_cancel = std.atomic.Value(bool).init(false);
     var run_helper_stop = std.atomic.Value(bool).init(false);
     var run_timed_out = std.atomic.Value(bool).init(false);
-    const run_thread = try std.Thread.spawn(
+    const run_thread = try io_mod.spawn(
         .{},
         WaitUntilQuiet.cancel,
         .{ &runtime, "managed-cancel-run-quiet", false, &run_cancel, &run_helper_stop, &run_timed_out },
@@ -3315,7 +3315,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
     var wait_helper_stop = std.atomic.Value(bool).init(false);
     var wait_timed_out = std.atomic.Value(bool).init(false);
     {
-        const wait_thread = try std.Thread.spawn(
+        const wait_thread = try io_mod.spawn(
             .{},
             WaitUntilQuiet.cancel,
             .{ &runtime, wait_execution_id, true, &wait_cancel, &wait_helper_stop, &wait_timed_out },
@@ -3349,7 +3349,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
     var preempt_helper_stop = std.atomic.Value(bool).init(false);
     var preempt_timed_out = std.atomic.Value(bool).init(false);
     {
-        const preempt_thread = try std.Thread.spawn(
+        const preempt_thread = try io_mod.spawn(
             .{},
             WaitUntilQuiet.preempt,
             .{ &runtime, preempt_execution_id, &preempt_helper_stop, &preempt_timed_out },

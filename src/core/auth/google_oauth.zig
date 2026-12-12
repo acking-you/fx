@@ -2612,12 +2612,12 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
     // block; the workers are let go before each join.
     {
         var waiter_busy: std.Io.Event = .unset;
-        const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+        const t1 = try io_mod.spawn(.{}, Worker.run, .{&w1});
         defer t1.join();
         defer Release.workers(&probe);
         try testing.expect(testing_event.setInTime(&probe.entered));
         leased_lock.test_busy_event.store(&waiter_busy, .release);
-        const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
+        const t2 = try io_mod.spawn(.{}, Worker.run, .{&w2});
         defer t2.join();
         defer Release.workers(&probe);
         try testing.expect(testing_event.setInTime(&waiter_busy));
@@ -2973,7 +2973,7 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
             w.interface.flush() catch return;
         }
     };
-    const sender = try std.Thread.spawn(.{}, CallbackSender.send, .{CallbackSender{ .port = port, .state = browser.context.state }});
+    const sender = try io_mod.spawn(.{}, CallbackSender.send, .{CallbackSender{ .port = port, .state = browser.context.state }});
     defer sender.join();
 
     var second_poll: oauth.PollResult = .pending;
@@ -3077,7 +3077,7 @@ test "Google browser callback classifier ignores state mismatch as unrelated" {
     };
 
     var sender = ClientSender{ .port = port };
-    const thread = try std.Thread.spawn(.{}, ClientSender.send, .{&sender});
+    const thread = try io_mod.spawn(.{}, ClientSender.send, .{&sender});
     var thread_joined = false;
     defer if (!thread_joined) thread.join();
 

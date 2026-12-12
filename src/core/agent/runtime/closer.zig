@@ -361,7 +361,7 @@ pub fn start(finish: Finish) bool {
     if (started) return true;
     // Close-on-exec, so the commands and servers fx starts do not inherit it.
     const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
-    const thread = std.Thread.spawn(.{}, closerMain, .{ wake[0], finish }) catch |err| {
+    const thread = io_mod.spawn(.{}, closerMain, .{ wake[0], finish }) catch |err| {
         debug_trace.logf("app", "closer unavailable err={s}", .{@errorName(err)});
         _ = std.c.close(wake[0]);
         _ = std.c.close(wake[1]);
@@ -602,7 +602,7 @@ test "a close signal on a thread that never synchronized with the start reaches 
             handler(.TERM);
         }
     };
-    const signaller = try std.Thread.spawn(.{}, Signaller.run, .{});
+    const signaller = try io_mod.spawn(.{}, Signaller.run, .{});
     try std.testing.expect(start(TestFinish.finish));
     signaller.join();
     try std.testing.expectEqual(@as(i32, @backingInt(std.posix.SIG.TERM)), TestFinish.waitForSignal());
@@ -645,7 +645,7 @@ test "claimExit and claimClose hold once a close signal was taken, before the cl
         // closer thread runs.
         handler(.HUP);
         var claimer = Claimer{ .claim = claim };
-        const thread = try std.Thread.spawn(.{}, Claimer.run, .{&claimer});
+        const thread = try io_mod.spawn(.{}, Claimer.run, .{&claimer});
         const held = claimer.holds();
         resetForTest();
         thread.join();
@@ -729,7 +729,7 @@ test "a close signal during the host's exit cuts it: the closer saves, runs the 
     try std.testing.expect(close_latch.isClosing());
     // The exit's own end then waits for the closer.
     var claimer = Claimer{ .claim = .exit };
-    const thread = try std.Thread.spawn(.{}, Claimer.run, .{&claimer});
+    const thread = try io_mod.spawn(.{}, Claimer.run, .{&claimer});
     const held = claimer.holds();
     resetForTest();
     thread.join();
@@ -746,7 +746,7 @@ test "the closer cuts a host's exit at its deadline: it saves, then ends fx as a
     try std.testing.expect(close_latch.isClosing());
     try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
     var claimer = Claimer{ .claim = .exit };
-    const thread = try std.Thread.spawn(.{}, Claimer.run, .{&claimer});
+    const thread = try io_mod.spawn(.{}, Claimer.run, .{&claimer});
     const held = claimer.holds();
     resetForTest();
     thread.join();
@@ -765,7 +765,7 @@ test "a host's exit whose wait ran out is cut at once, and the closer ends fx as
             self.returned.store(true, .seq_cst);
         }
     }{};
-    const thread = try std.Thread.spawn(.{}, @TypeOf(cutter).run, .{&cutter});
+    const thread = try io_mod.spawn(.{}, @TypeOf(cutter).run, .{&cutter});
     waitForCount(&TestExitFinish.calls, 1);
     const returned_before_reset = cutter.returned.load(.seq_cst);
     resetForTest();

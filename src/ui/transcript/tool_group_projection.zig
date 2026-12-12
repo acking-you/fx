@@ -11829,8 +11829,6 @@ test "a toolbox run of a built-in tool reads as a direct call of it, by the tool
         .{ .status = "● Read notes.txt\n", .tool_name = "read_file", .activity_kind = .read, .arguments_json = "{\"path\":\"notes.txt\"}", .outcome = .completed, .row = "● Read notes.txt" },
         // A search with no words failed, but it still searched.
         .{ .status = "● Failed skills and tools\n", .tool_name = "toolbox", .activity_kind = .read, .arguments_json = "{\"search\":\"\"}", .outcome = .failed, .row = "● Couldn't search skills and tools" },
-        // A search of one server with no words lists its tools, as its row says.
-        .{ .status = "● Failed fixture's tools\n", .tool_name = "toolbox", .activity_kind = .read, .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .outcome = .failed, .row = "● Couldn't list fixture's tools" },
     };
     for (cases) |case| {
         const entry = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } };

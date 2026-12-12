@@ -394,7 +394,7 @@ pub fn runForegroundSessionBootstrap(args: []const [:0]const u8) !void {
             .flags = 0,
         };
         std.posix.sigaction(std.posix.SIG.PIPE, &ignore_action, null);
-        script_writer = std.Thread.spawn(
+        script_writer = io_mod.spawn(
             .{},
             writeForegroundTargetScript,
             .{ target_input, script },
@@ -5961,7 +5961,7 @@ test "zero-output cancellation remains a bare error" {
             flag.store(true, .seq_cst);
         }
     };
-    const thread = try std.Thread.spawn(
+    const thread = try io_mod.spawn(
         .{},
         Watcher.run,
         .{ ready_path, &cancel, &ready_seen },
@@ -6034,7 +6034,7 @@ test "artifact write failure after cancellation remains a bare error" {
         }
     };
     var ready_seen = std.atomic.Value(bool).init(false);
-    const watcher = try std.Thread.spawn(.{}, Watcher.run, .{ ready_path, &cancel, &ready_seen });
+    const watcher = try io_mod.spawn(.{}, Watcher.run, .{ ready_path, &cancel, &ready_seen });
     defer watcher.join();
 
     const process_group_id = child.id;
@@ -7590,7 +7590,7 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
             }
         };
         const request_at_ms = started_ms + @as(i64, @intCast(timeout_ms)) - 25;
-        const thread = try std.Thread.spawn(
+        const thread = try io_mod.spawn(
             .{},
             CancelNearDeadline.run,
             .{ &cancel, request_at_ms },
@@ -7687,7 +7687,7 @@ test "supervisor fallback force remains timeout dominant" {
             flag.store(true, .seq_cst);
         }
     };
-    const thread = try std.Thread.spawn(
+    const thread = try io_mod.spawn(
         .{},
         CancelNearDeadline.run,
         .{ &cancel, started_ms + @as(i64, @intCast(timeout_ms)) - 25 },

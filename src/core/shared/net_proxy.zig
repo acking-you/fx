@@ -1009,7 +1009,7 @@ test "once a close saved, a request holds before it connects, and connects only 
         .uri = .{ .scheme = "http", .host = .{ .raw = "127.0.0.1" }, .port = server.socket.address.getPort(), .path = .{ .raw = "/" } },
     };
     close_latch.close();
-    const thread = try std.Thread.spawn(.{}, Opener.run, .{&opener});
+    const thread = try io_mod.spawn(.{}, Opener.run, .{&opener});
     while (close_latch.heldForTest() == 0) {
         // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};

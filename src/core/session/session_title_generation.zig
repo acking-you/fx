@@ -442,7 +442,7 @@ pub const Task = struct {
 
     pub fn spawn(self: *Task) !void {
         self.started_at_ms = io_mod.milliTimestamp();
-        self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
+        self.thread = try io_mod.spawn(.{}, threadMain, .{self});
     }
 
     pub fn isDone(self: *const Task) bool {

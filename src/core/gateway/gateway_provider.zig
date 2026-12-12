@@ -711,7 +711,7 @@ const CatalogLoad = struct {
             .started_ms = model_catalog.clockMs(),
             .ended_fd = ended_fd,
         };
-        load.thread = try std.Thread.spawn(.{}, run, .{ load, alloc });
+        load.thread = try io_mod.spawn(.{}, run, .{ load, alloc });
         return load;
     }
 
@@ -1241,7 +1241,7 @@ const GatedCatalog = struct {
                 gated.released.store(true, .seq_cst);
             }
         };
-        return std.Thread.spawn(.{}, Release.run, .{ self, delay_ms });
+        return io_mod.spawn(.{}, Release.run, .{ self, delay_ms });
     }
 };
 
@@ -1672,7 +1672,7 @@ test "loadWithin in a cancelled task sleeps one poll, then adopts the load" {
     };
     // Spawned before the task, so a failed spawn cannot free the resolver
     // while the task still uses it.
-    const releaser = try std.Thread.spawn(.{}, Releaser.run, .{&gated});
+    const releaser = try io_mod.spawn(.{}, Releaser.run, .{&gated});
     defer releaser.join();
     var task = try zio.concurrent(Task.run, .{ &resolver, alloc, &gated });
     const wait_began = loadWaitBeganForTest();

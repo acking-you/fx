@@ -679,7 +679,7 @@ const FakeJevServer = struct {
 
     fn start(self: *FakeJevServer) !void {
         std.debug.assert(self.serving.thread == null);
-        self.serving.thread = try std.Thread.spawn(.{}, serveOne, .{self});
+        self.serving.thread = try io_mod.spawn(.{}, serveOne, .{self});
     }
 
     fn stop(self: *FakeJevServer, limit_ms: u32) !void {

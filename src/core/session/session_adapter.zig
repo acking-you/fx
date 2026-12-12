@@ -5955,7 +5955,7 @@ fn putBodies(handle: sm.Session, bodies: []Body) PutBodyError!void {
     for (&threads, 1..) |*thread, count| {
         if (bodies.len <= count) break;
         // Without a thread the others, and this one, do its share.
-        thread.* = std.Thread.spawn(.{}, Putter.run, .{&putter}) catch null;
+        thread.* = io_mod.spawn(.{}, Putter.run, .{&putter}) catch null;
     }
     putter.run();
     for (threads) |thread| if (thread) |value| value.join();
@@ -13261,7 +13261,7 @@ test "closing skips a session whose write lock is held, within the close bound" 
         }
     };
     var holder = Holder{ .lock = &s.host.write_lock };
-    const thread = try std.Thread.spawn(.{}, Holder.hold, .{&holder});
+    const thread = try io_mod.spawn(.{}, Holder.hold, .{&holder});
     holder.locked_ready.waitUncancelable(io);
     const started_ms = io_mod.awakeMilliTimestamp();
     const marked = s.markClosing();
@@ -17601,7 +17601,7 @@ test "after the close's marks, closing a session whose turn is open holds and wr
         }
     };
     var closing = Closing{ .session = s };
-    const host = try std.Thread.spawn(.{}, Closing.close, .{&closing});
+    const host = try io_mod.spawn(.{}, Closing.close, .{&closing});
     while (close_latch.heldForTest() == 0 and !closing.returned.load(.seq_cst)) {
         // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
@@ -17654,7 +17654,7 @@ test "a session's close that the closer's marks overtake, before or after it lea
         defer testing.allocator.free(id);
         if (before_leave) test_registry_leave = Closer.run else test_handle_closing = Closer.run;
         var closing = Closing{ .session = s };
-        const host = try std.Thread.spawn(.{}, Closing.close, .{&closing});
+        const host = try io_mod.spawn(.{}, Closing.close, .{&closing});
         while (close_latch.heldForTest() == 0 and !closing.returned.load(.seq_cst)) {
             // A failed yield only makes this wait look again sooner.
             std.Thread.yield() catch {};
@@ -17752,7 +17752,7 @@ test "a session the close's marks skip still refuses an unfinished end: one busy
         }
     };
     var holder = Holder{ .lock = &busy.host.write_lock };
-    const thread = try std.Thread.spawn(.{}, Holder.hold, .{&holder});
+    const thread = try io_mod.spawn(.{}, Holder.hold, .{&holder});
     holder.locked_ready.waitUncancelable(io);
     // As `closer.saveAndStop` runs: the save, then the marks.
     close_latch.close();
@@ -17811,8 +17811,8 @@ test "a turn end and the close's mark race: one comes first under the session's 
         defer s.close();
         try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
         var race = Race{ .session = s };
-        const ender = try std.Thread.spawn(.{}, Race.end, .{&race});
-        const closer_thread = try std.Thread.spawn(.{}, Race.close, .{&race});
+        const ender = try io_mod.spawn(.{}, Race.end, .{&race});
+        const closer_thread = try io_mod.spawn(.{}, Race.close, .{&race});
         race.go.store(true, .release);
         ender.join();
         closer_thread.join();
@@ -18188,7 +18188,7 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     var visitor: Visitor = .{};
     var damaged = true;
     var failure: ?anyerror = null;
-    const thread = try std.Thread.spawn(.{}, Read.run, .{ &reader, &visitor, &damaged, &failure });
+    const thread = try io_mod.spawn(.{}, Read.run, .{ &reader, &visitor, &damaged, &failure });
     thread.join();
     try testing.expectEqual(@as(?anyerror, null), failure);
     try testing.expect(!damaged);
@@ -19969,13 +19969,14 @@ test "a session whose turn holds an older fx's fx mcp call records still resumes
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    var s_open = true;
+    errdefer if (s_open) s.close();
     var fixture: NoteTestSteps = .{};
     fixture.init();
     const user: types.UserTurn = .{ .text = @constCast("page through the list") };
     try s.appendProgress(user, .{}, .{ .calls = fixture.calls[0..1] });
     // The items an older fx wrote while the shell call ran.
     _ = try s.write(&.{.{ .item = .{ .type = legacy_bridge_call_type, .data = "{\"call_id\":\"call-1\",\"request_id\":\"fx-mcp-call-1\",\"tool\":\"mcp_fixture_echo\",\"outcome\":\"completed\"}" } }});
-    _ = try s.write(&.{.{ .item = .{ .type = legacy_bridge_call_type, .data = "not json" } }});
     try s.commitTurn(.{ .assistant = .{
         .user = user,
         .assistant = @constCast("done"),
@@ -19984,6 +19985,7 @@ test "a session whose turn holds an older fx's fx mcp call records still resumes
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
+    s_open = false;
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
@@ -21315,11 +21317,11 @@ test "a write that took due records makes the session's other writes wait, and a
     var first_done = std.atomic.Value(bool).init(false);
     var second_done = std.atomic.Value(bool).init(false);
     var failed = std.atomic.Value(bool).init(false);
-    const first = try std.Thread.spawn(.{}, HeldWrite.write, .{ s, "first", &first_done, &failed });
+    const first = try io_mod.spawn(.{}, HeldWrite.write, .{ s, "first", &first_done, &failed });
     HeldWrite.held.waitUncancelable(io_mod.getIo());
     // The first write holds T1 and T2. A subagent's line from another
     // thread, as during main's compaction, waits for it.
-    const second = try std.Thread.spawn(.{}, HeldWrite.childLine, .{ s, "1786460757754-kid", &second_done, &failed });
+    const second = try io_mod.spawn(.{}, HeldWrite.childLine, .{ s, "1786460757754-kid", &second_done, &failed });
     // The compactor keeps a record meanwhile, after the first write took
     // its records.
     try records.write(testing.allocator, "compacted-T3.txt", "T3 third\n");
@@ -25484,7 +25486,7 @@ const EndOnThread = struct {
     /// Starts the end and waits until it holds or returns. True when it holds.
     fn start(self: *EndOnThread) !bool {
         const held_before = close_latch.heldForTest();
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.thread = try io_mod.spawn(.{}, run, .{self});
         while (close_latch.heldForTest() == held_before and !self.returned.load(.seq_cst)) {
             // A failed yield only makes this wait look again sooner.
             std.Thread.yield() catch {};

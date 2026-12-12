@@ -19,7 +19,8 @@ pub const ParsedCommand = union(enum) {
     help,
     login,
     logout: []const u8,
-    provider,
+    /// fork(byok): `/provider [<id>]` or `/provider gateway <base-url> <api-key>`.
+    provider: []const u8,
     status,
     image: []const u8,
     images: []const u8,
@@ -106,7 +107,7 @@ test "sensitive and unknown commands cannot run or become a draft from a shortcu
         .{ .permissions = "ask" }, .{ .allowlist = "view" },   .{ .settings = "" },
         .{ .shell = "" },          .{ .launch_instance = "" }, .{ .workspace = "" },
         .{ .mods = "" },           .{ .skills = "" },          .login,
-        .provider,                 .quit,                      .reset_session,
+        .{ .provider = "" },       .quit,                      .reset_session,
         .unknown,
     };
     for (refused) |parsed| try std.testing.expectEqual(ChordCommandRoute.refuse, chordCommandRoute(parsed));
@@ -127,7 +128,7 @@ pub const CommandHandlers = struct {
     show_help: *const fn (ctx: *anyopaque) anyerror!void,
     login: *const fn (ctx: *anyopaque) anyerror!void,
     logout: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
-    provider: *const fn (ctx: *anyopaque) anyerror!void,
+    provider: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     show_status: *const fn (ctx: *anyopaque) anyerror!void,
     attach_image: *const fn (ctx: *anyopaque, path: []const u8) anyerror!void,
     manage_images: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -186,7 +187,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .help => .help,
         .login => .login,
         .logout => .{ .logout = payload },
-        .provider => .provider,
+        .provider => .{ .provider = payload },
         .status => .status,
         .images => .{ .images = payload },
         .image => .{ .image = payload },
@@ -254,7 +255,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .help => try handlers.show_help(handlers.ctx),
         .login => try handlers.login(handlers.ctx),
         .logout => |rest| try handlers.logout(handlers.ctx, rest),
-        .provider => try handlers.provider(handlers.ctx),
+        .provider => |rest| try handlers.provider(handlers.ctx, rest),
         .status => try handlers.show_status(handlers.ctx),
         .image => |path| try handlers.attach_image(handlers.ctx, path),
         .images => |rest| try handlers.manage_images(handlers.ctx, rest),
@@ -311,8 +312,18 @@ test "parse rejects removed plural model command" {
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/models"));
 }
 
-test "provider arguments belong to the inline picker, not the router" {
-    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/provider codex"));
+// fork(byok): the inline picker takes Enter on a row it shows; any other
+// `/provider` text reaches the router with its arguments, so `/provider
+// gateway <base-url> <api-key>` and wire names the picker does not list work.
+test "provider arguments the picker leaves reach the router" {
+    switch (parse(testSlashRegistry(), "/provider gateway https://api.example.test/v1 sk-key")) {
+        .provider => |rest| try std.testing.expectEqualStrings("gateway https://api.example.test/v1 sk-key", rest),
+        else => return error.TestExpectedProviderCommand,
+    }
+    switch (parse(testSlashRegistry(), "/provider")) {
+        .provider => |rest| try std.testing.expectEqualStrings("", rest),
+        else => return error.TestExpectedProviderCommand,
+    }
 }
 
 test "parse extracts allowlist command payload" {
@@ -624,7 +635,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .show_help = unexpectedNoPayload,
         .login = unexpectedNoPayload,
         .logout = unexpectedPayload,
-        .provider = unexpectedNoPayload,
+        .provider = unexpectedPayload,
         .show_status = unexpectedNoPayload,
         .attach_image = unexpectedPayload,
         .manage_images = unexpectedPayload,

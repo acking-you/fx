@@ -1256,7 +1256,7 @@ test "responding from two threads at once delivers one responding" {
         _ = try request.failed(.{ .kind = .dropped });
         _ = (try request.waitForSend()).?;
         const clears = fake.route_recovery_clear_count;
-        const racer = try std.Thread.spawn(.{}, RequestRecovery.responding, .{&request});
+        const racer = try io_mod.spawn(.{}, RequestRecovery.responding, .{&request});
         request.responding();
         racer.join();
         // The retrying status clears exactly once per send.
@@ -2282,7 +2282,7 @@ const HeldReopen = struct {
     /// within the deadline, and the request was still closed. Ends the close and joins the thread before it
     /// returns.
     fn heldWhileClosing(self: *HeldReopen) !bool {
-        const thread = try std.Thread.spawn(.{}, HeldReopen.run, .{self});
+        const thread = try io_mod.spawn(.{}, HeldReopen.run, .{self});
         return self.endHold(thread);
     }
 
@@ -2295,7 +2295,7 @@ const HeldReopen = struct {
         // An earlier reopen's thread can count once more after the last reset, so this reopen waits for a count
         // above the one it starts from.
         const locks_before = RequestRecovery.reopenLocksForTest();
-        const thread = std.Thread.spawn(.{}, HeldReopen.run, .{self}) catch |err| {
+        const thread = io_mod.spawn(.{}, HeldReopen.run, .{self}) catch |err| {
             self.request.mutex.unlock(io);
             return err;
         };
