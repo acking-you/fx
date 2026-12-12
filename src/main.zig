@@ -153,6 +153,7 @@ const compiled_update_channel = update_target.Channel.parse(build_options.update
 const shell_process_provider = @import("tools/shell/process_provider.zig");
 const process_provider = @import("core/execution/process_provider.zig");
 const terminal_client_runtime = @import("core/terminal/client.zig");
+const unified_exec_runtime = @import("core/execution/unified_exec.zig");
 const terminal_native_session = @import("core/terminal/native_session.zig");
 const session_runtime = @import("core/session/session.zig");
 const session_codec = @import("core/session/session_codec.zig");
@@ -806,6 +807,8 @@ const App = struct {
     pacer: assistant_pacer.AssistantPacer = .{},
 
     terminal_client: terminal_client_runtime.Runtime = .{},
+    /// fork(byok): the model's `exec_command`/`write_stdin` processes.
+    unified_exec: unified_exec_runtime.Manager = unified_exec_runtime.Manager.init(std.heap.c_allocator),
 
     upgrader: auto_upgrade.AutoUpgrade = .{},
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
@@ -1588,6 +1591,7 @@ const App = struct {
         };
         shutdown_trace.begin("background_runtimes_end");
         self.terminal_client.deinit();
+        self.unified_exec.deinit();
         main_agent.managed_executions.deinit();
         main_agent.monitors.deinit();
         self.clipboard_read.deinit(self.alloc);

@@ -886,31 +886,19 @@ pub fn deferCapturedCommandLifecycleForAutoPermissionNotice(
         );
 }
 
-test "auto permission lifecycle deferral applies only to shell run" {
+test "auto permission lifecycle deferral applies to exec command" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const exec = ToolCall{
         .id = "exec",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    };
-    const start = ToolCall{
-        .id = "start",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"list\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"pwd\"}",
     };
     try std.testing.expect(try deferCapturedCommandLifecycleForAutoPermissionNotice(
         test_builtin_tools.registry,
         arena,
         exec,
-        .auto,
-        true,
-    ));
-    try std.testing.expect(!try deferCapturedCommandLifecycleForAutoPermissionNotice(
-        test_builtin_tools.registry,
-        arena,
-        start,
         .auto,
         true,
     ));

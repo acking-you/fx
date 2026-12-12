@@ -16,6 +16,8 @@ const session_layout = @import("../session/session_layout.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const shared_theme = @import("../shared/theme.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
+const unified_exec_runtime = @import("../execution/unified_exec.zig");
+const exec_mode = @import("../execution/exec_mode.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
@@ -203,6 +205,9 @@ pub const Context = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     terminal_client: ?*terminal_client_runtime.Runtime = null,
     managed_executions: ?*managed_execution.Runtime = null,
+    /// fork(byok): the owner's Unified Exec process table.
+    unified_exec: ?*unified_exec_runtime.Manager = null,
+    exec_mode: exec_mode.Mode = .codex,
     monitors: ?*monitor.Registry = null,
     command_timeout_ms: ?usize = null,
     command_timeout_started_ms: ?i64 = null,
@@ -1274,6 +1279,8 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .ephemeral_command_replay = ctx.ephemeral_command_replay,
         .terminal_client = ctx.terminal_client,
         .managed_executions = ctx.managed_executions,
+        .unified_exec = ctx.unified_exec,
+        .exec_mode = ctx.exec_mode,
         .monitors = ctx.monitors,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
@@ -3326,9 +3333,11 @@ test "read-only local runtime tools are registered in built-in registry" {
         const found = registry.lookup(case.name) orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(case.kind, found.executor_kind);
     }
-    const terminal_tool = test_builtin_tools.registry.lookup("shell") orelse
+    // fork(byok): Unified Exec is the model's command tool.
+    const exec_tool = test_builtin_tools.registry.lookup("exec_command") orelse
         return error.TestExpectedEqual;
-    try std.testing.expectEqual(tool_specs.ExecutorKind.terminal, terminal_tool.executor_kind);
+    try std.testing.expectEqual(tool_specs.ExecutorKind.exec_command, exec_tool.executor_kind);
+    try std.testing.expect(test_builtin_tools.registry.lookup("shell") == null);
     try std.testing.expect(registry.lookup("run_command") == null);
 }
 
@@ -4107,102 +4116,6 @@ test "parent web_fetch tool-call metric omits URL and fetched result content" {
     try std.testing.expectEqual(@as(u32, 0), buf[0].args_total_bytes);
     try std.testing.expectEqual(@as(u32, 0), buf[0].result_total_bytes);
     try expectNotContains(buf[0].result(), "FETCHED_PAGE_SECRET_RAW");
-}
-
-test "a call reads the startup files only when admission resolves it to a user-profile run" {
-    const builtin_tools = @import("../../builtins/tools.zig");
-    var rt = TestRuntime{ .tool_registry = builtin_tools.registry };
-    defer rt.deinit(std.testing.allocator);
-    const cases = [_]struct { arguments_json: []const u8, reads: bool }{
-        .{ .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\"}", .reads = true },
-        .{ .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\",\"profile\":\"user\"}", .reads = true },
-        .{ .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\",\"profile\":\"clean\"}", .reads = false },
-        // A clean start skips the startup files of any shell.
-        .{
-            .arguments_json = "{\"action\":\"run\",\"tty\":true,\"command\":\"ls\",\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/sh\",\"clean_start\":true}}",
-            .reads = false,
-        },
-        // `interact` types into a session, here one that does not exist, and
-        // `stop` ends one; neither starts a command.
-        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"missing\",\"chars\":\"ls -d /missing; exit 3\\n\"}", .reads = false },
-        .{ .arguments_json = "{\"action\":\"stop\",\"session_id\":\"missing\",\"force\":true}", .reads = false },
-        // The orchestrator adds the action a call leaves out before the call
-        // is stored, so a stored call without one never ran.
-        .{ .arguments_json = "{\"command\":\"ls\"}", .reads = false },
-        .{ .arguments_json = "not json", .reads = false },
-    };
-    for (cases) |case| {
-        const call: ToolCall = .{ .id = "case", .name = "shell", .arguments_json = case.arguments_json };
-        std.testing.expectEqual(case.reads, callReadsStartupFiles(rt.context(), std.testing.allocator, call)) catch |err| {
-            std.debug.print("arguments: {s}\n", .{case.arguments_json});
-            return err;
-        };
-    }
-    const read: ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"missing.txt\"}" };
-    try std.testing.expect(!callReadsStartupFiles(rt.context(), std.testing.allocator, read));
-
-    // A tty run reads the snapshot's startup files only in the login shell
-    // the snapshot captured; another shell reads its own.
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var login_buffer: [4096]u8 = undefined;
-    const login = switch (try shell_resolver.environment(arena, shell_resolver.configuredLoginShellInto(&login_buffer), null)) {
-        .user => |path| path,
-        else => return error.TestUnexpectedResult,
-    };
-    const other: []const u8 = if (std.mem.endsWith(u8, login, "/zsh")) "/bin/bash" else "/bin/zsh";
-    const tty_cases = [_]struct { shell: ?[]const u8, reads: bool }{
-        .{ .shell = null, .reads = true },
-        .{ .shell = login, .reads = true },
-        .{ .shell = other, .reads = false },
-    };
-    for (tty_cases) |case| {
-        const shell_field = if (case.shell) |path|
-            try arena.print(",\"shell\":{{\"kind\":\"executable\",\"path\":\"{s}\"}}", .{path})
-        else
-            "";
-        const arguments_json = try arena.print("{{\"action\":\"run\",\"tty\":true,\"command\":\"ls -d missing .\"{s}}}", .{shell_field});
-        const call: ToolCall = .{ .id = "tty", .name = "shell", .arguments_json = arguments_json };
-        std.testing.expectEqual(case.reads, callReadsStartupFiles(rt.context(), std.testing.allocator, call)) catch |err| {
-            std.debug.print("login {s}, arguments: {s}\n", .{ login, arguments_json });
-            return err;
-        };
-    }
-    // Two spellings of one file name one shell; a path that does not resolve
-    // matches only itself.
-    try std.testing.expect(sameShellPath(arena, "/bin/../bin/sh", "/bin/sh"));
-    try std.testing.expect(sameShellPath(arena, "/missing/zsh", "/missing/zsh"));
-    try std.testing.expect(!sameShellPath(arena, "/missing/zsh", "/missing/../missing/zsh"));
-}
-
-test "trace keeps a user-profile run cancelled before it starts as reading no startup files" {
-    diagnostics.resetForTest();
-    defer diagnostics.resetForTest();
-    // Set before the call, so the runner stops before it starts a shell.
-    var cancel = std.atomic.Value(bool).init(true);
-    const builtin_tools = @import("../../builtins/tools.zig");
-    var rt = TestRuntime{ .tool_registry = builtin_tools.registry, .cancel_flag = &cancel };
-    defer rt.deinit(std.testing.allocator);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    // The shell tool reports the cancel as a failed result with no command
-    // result; a cancel the runner raises instead ends as an error.
-    if (executeTestRunCommand(rt.context(), arena_state.allocator(), .{
-        .id = "cancelled_run",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\"}",
-    })) |result| {
-        try std.testing.expect(result.cancelled);
-        try std.testing.expect(result.command_result_json == null);
-    } else |err| try std.testing.expectEqual(error.Cancelled, err);
-    var kept: [1]diagnostics.FailedToolCall = undefined;
-    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotFailedToolCalls(&kept));
-    try std.testing.expectEqualStrings("cancelled_run", kept[0].callId());
-    try std.testing.expect(kept[0].outcome != .succeeded and kept[0].outcome != .command_failed);
-    // The trace writes `redefined` only for a call marked as reading them.
-    try std.testing.expect(!kept[0].reads_startup_files);
 }
 
 test "the startup-file check of a failed run leaves nothing in the call's allocator" {
@@ -6607,24 +6520,6 @@ test "run_command huge output exposes truncation and artifact paths without stdo
     try expectCommandResultStringPrefix(structured, "stdout_file", artifact_dir);
     try expectCommandResultStringPrefix(structured, "stderr_file", artifact_dir);
     try std.testing.expect(std.mem.find(u8, structured, "00000000000000000000000000") == null);
-}
-
-test "shell run rejects legacy background input without creating state" {
-    var rt = TestRuntime{ .tool_registry = test_builtin_tools.registry };
-    defer rt.deinit(std.testing.allocator);
-
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
-        .id = "cmd",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"printf row07-headless-bg\",\"background\":true}",
-    });
-
-    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
-    try expectContains(result.model_output, "\"code\":\"invalid_shell_request\"");
-    try expectContains(result.model_output, "\"background is not accepted for run.\"");
-    try std.testing.expect(std.mem.find(u8, result.model_output, "retry_with") == null);
 }
 
 const PermissionThreadState = struct {

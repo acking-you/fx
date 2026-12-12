@@ -3242,11 +3242,11 @@ test "execution replay titles reads with the call whose saved output they read" 
 
     const replay = "fx-command-replay-0123.bin";
     var run_calls = [_]types.ToolCall{
-        .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build test\"}" },
+        .{ .id = "run", .name = "exec_command", .arguments_json = "{\"cmd\":\"zig build test\"}" },
     };
     var run_results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("run"),
-        .tool_name = @constCast("shell"),
+        .tool_name = @constCast("exec_command"),
         .status = .success,
         .output = @constCast("{\"exit_code\":0}"),
         .output_bytes = 15,
@@ -3302,11 +3302,11 @@ test "ACP load titles a read with the call from an earlier turn" {
 
     const replay = "fx-command-replay-0123.bin";
     var run_calls = [_]types.ToolCall{
-        .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build test\"}" },
+        .{ .id = "run", .name = "exec_command", .arguments_json = "{\"cmd\":\"zig build test\"}" },
     };
     var run_results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("run"),
-        .tool_name = @constCast("shell"),
+        .tool_name = @constCast("exec_command"),
         .status = .success,
         .output = @constCast("{\"exit_code\":0}"),
         .output_bytes = 15,

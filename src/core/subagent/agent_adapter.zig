@@ -177,6 +177,9 @@ pub fn run(
     routed_config.tool_context.agent_stream_provider = provider.agent_stream_or_unavailable();
     routed_config.tool_context.permission_reviewer_provider = provider.permission_reviewer;
     routed_config.tool_context.auto_classifier = auto_classifier.Classifier.disabled();
+    // fork(byok): a child shares its parent's Unified Exec processes and runs
+    // in codex mode, which never queues lifecycle continuations.
+    routed_config.tool_context.exec_mode = config.tool_context.exec_mode.forPersistentChild();
     // The child's cancel ends its refresh before the refresh sends.
     var transport: oauth_transport.Cancellable = .{
         .inner = config.tool_context.oauth_transport,

@@ -53,7 +53,8 @@ pub const replaced = [_][]const u8{ "capability_search", "skill" };
 
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
-pub const default_behind = [_][]const u8{ "install_skill", "monitor" };
+// fork(byok): `monitor` is no longer a model tool, so only install_skill waits behind the toolbox.
+pub const default_behind = [_][]const u8{"install_skill"};
 
 /// What a search looks through, as its row says it.
 pub const all_searched = "skills and tools";

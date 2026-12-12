@@ -250,6 +250,7 @@ pub fn streamedRunLabelValue(kind: tool_dispatch.LabelArgKind, json: []const u8)
 fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
     return switch (kind) {
         .none, .action, .command, .session_id, .open, .run, .search => null,
+        .cmd => "cmd",
         .name, .path, .pattern, .url, .description, .source, .resource, .query, .selector => @tagName(kind),
     };
 }
@@ -1550,6 +1551,29 @@ fn isPathTokenByte(byte: u8) bool {
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
+/// fork(byok): the argument a command call names its command in:
+/// `exec_command`'s `cmd`, else `command`.
+fn commandArgName(call: ToolCall) []const u8 {
+    return if (std.mem.eql(u8, call.name, "exec_command")) "cmd" else "command";
+}
+
+/// fork(byok): `exec_command`'s approval label, as byok words it.
+pub fn formatExecCommandPermissionLabel(
+    alloc: Allocator,
+    command: []const u8,
+) ![]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+    const encoded = try text_utils.encodeTerminalSafe(
+        scratch,
+        command,
+        max_run_command_activity_bytes,
+    );
+    const suffix = try commandApprovalLabelSuffix(scratch, "exec_command", command);
+    return alloc.print("exec_command {s}{s}", .{ encoded.bytes, suffix });
+}
+
 pub fn formatRunCommandPermissionLabel(
     alloc: Allocator,
     command: []const u8,
@@ -1635,7 +1659,7 @@ fn capturedCommandRow(
     call: ToolCall,
     args: std.json.ObjectMap,
 ) StartedCommandRow {
-    const command = tool_args.optionalStringArg(args, "command") orelse {
+    const command = tool_args.optionalStringArg(args, commandArgName(call)) orelse {
         debug_trace.logf("ui_activity", "command missing call={s}", .{call.id});
         return .unnamed;
     };
@@ -1695,7 +1719,7 @@ pub fn formatRunCommandActivity(
 
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = tool_args.optionalStringArg(args, commandArgName(call)) orelse return null;
     const detail = (try formatRunCommandDetailBounded(
         alloc,
         command,
@@ -1941,6 +1965,9 @@ pub fn shownLabelValue(alloc: Allocator, kind: tool_dispatch.LabelArgKind, value
 pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap) Allocator.Error!?[]const u8 {
     switch (presentation.label_arg_kind) {
         .search => return try toolbox.searchTarget(alloc, args),
+        // fork(byok): Unified Exec session ids are integers.
+        .session_id => if (args.get("session_id")) |value| if (value == .integer)
+            return try alloc.print("{d}", .{value.integer}),
         else => {},
     }
     const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
@@ -2139,8 +2166,9 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
         return try alloc.dupe(u8, call.name);
     };
     if (isCapturedCommandCall(registry, call, args)) {
-        const command = tool_args.optionalStringArg(args, "command") orelse
+        const command = tool_args.optionalStringArg(args, commandArgName(call)) orelse
             return try alloc.dupe(u8, call.name);
+        if (std.mem.eql(u8, call.name, "exec_command")) return formatExecCommandPermissionLabel(alloc, command);
         return formatRunCommandPermissionLabel(alloc, command);
     }
     const spec = registry.lookup(call.name) orelse return try alloc.dupe(u8, call.name);
@@ -2152,9 +2180,10 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
     }
     const value = tool_dispatch.toolLabelValue(spec.*, args) orelse return try alloc.dupe(u8, call.name);
 
-    if (spec.label_arg_kind == .command) {
+    if (spec.label_arg_kind == .command or spec.label_arg_kind == .cmd) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
-        if (tool_args.optionalStringArg(args, "cwd")) |cwd| {
+        const cwd_key: []const u8 = if (spec.label_arg_kind == .cmd) "workdir" else "cwd";
+        if (tool_args.optionalStringArg(args, cwd_key)) |cwd| {
             return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
         }
         return alloc.print("{s} {s}{s}", .{ call.name, value, suffix });
@@ -2226,7 +2255,8 @@ fn appendWebSearchDomains(writer: *std.Io.Writer, label: []const u8, value: ?std
 fn commandApprovalLabelSuffix(alloc: Allocator, tool_name: []const u8, command: []const u8) ![]const u8 {
     if (!std.mem.eql(u8, tool_name, "run_command") and
         !std.mem.eql(u8, tool_name, "terminal") and
-        !std.mem.eql(u8, tool_name, "shell")) return "";
+        !std.mem.eql(u8, tool_name, "shell") and
+        !std.mem.eql(u8, tool_name, "exec_command")) return "";
     const risk = command_policy.command_risk_note_for(command);
     const safer = command_policy.command_safer_alternative_for(command);
     if (risk == null and safer == null) return "";
@@ -2261,7 +2291,7 @@ fn runCommandCompatibilitySource(
 ) !?RunCommandCompatibilitySource {
     const args = tool_args.parseToolArgsObject(alloc, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = tool_args.optionalStringArg(args, commandArgName(call)) orelse return null;
     const matched = (try tool_dispatch.matchRunCommandCompatibility(registry, command)) orelse return null;
     return .{ .tool = matched.tool, .command = command };
 }
@@ -2280,6 +2310,7 @@ pub fn isCapturedCommandCall(
     if (std.mem.eql(u8, call.name, "run_command")) return true;
     const tool = registry.lookup(call.name) orelse return false;
     if (tool.executor_kind == .run_command) return true;
+    if (tool.executor_kind == .exec_command) return true; // fork(byok)
     const expected = tool.captured_command_action orelse return false;
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     return std.mem.eql(u8, action, expected);

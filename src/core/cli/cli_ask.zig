@@ -19,6 +19,7 @@ const secret = @import("../auth/secret.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
+const unified_exec_runtime = @import("../execution/unified_exec.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const workspace_diagnostics = @import("../workspace/diagnostics.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -815,6 +816,8 @@ const AskContext = struct {
     use_process_interrupt_flag: bool = false,
     terminal_client: terminal_client_runtime.Runtime = .{},
     managed_executions: managed_execution.Runtime,
+    /// fork(byok): the model's `exec_command`/`write_stdin` processes.
+    unified_exec: unified_exec_runtime.Manager = unified_exec_runtime.Manager.init(std.heap.c_allocator),
     ephemeral_command_replay: command_replay_store.EphemeralStore,
     subagent_host: ?*subagent_tool_host.Runtime = null,
     loaded_skills: skill_loading.LoadedSkills = .{},
@@ -962,6 +965,7 @@ const AskContext = struct {
             self.alloc.destroy(children);
         }
         self.v2_children = null;
+        self.unified_exec.deinit();
         self.managed_executions.deinit();
         self.terminal_client.deinit();
         self.workspace_access.deinit(self.alloc);
@@ -1294,6 +1298,7 @@ const AskContext = struct {
             .ephemeral_command_replay = self.managed_executions.replayStore(),
             .terminal_client = &self.terminal_client,
             .managed_executions = &self.managed_executions,
+            .unified_exec = &self.unified_exec,
             .command_timeout_ms = self.command_timeout_ms,
             .web_fetch_runtime = &self.web_fetch_runtime,
             .web_fetch_artifact_store = self.session.webFetchArtifactStore(),
@@ -5937,34 +5942,26 @@ fn testProcessQueuedPromptChecksExecOnlyTerminal(_: *agent_runtime.Agent, deps: 
     try std.testing.expect(ctx.toolContext().ephemeral_command_replay != null);
     try std.testing.expectEqualStrings("inspect", ctx.mode_id);
     try std.testing.expect(tool_projection_mod.containsName(cfg.advertised_tool_names, "read_file"));
-    try std.testing.expect(tool_projection_mod.containsName(cfg.advertised_tool_names, "shell"));
+    // fork(byok): Unified Exec is the model's command surface in every setup.
+    try std.testing.expect(tool_projection_mod.containsName(cfg.advertised_tool_names, "exec_command"));
+    try std.testing.expect(tool_projection_mod.containsName(cfg.advertised_tool_names, "write_stdin"));
+    try std.testing.expect(!tool_projection_mod.containsName(cfg.advertised_tool_names, "shell"));
     try std.testing.expect(!tool_projection_mod.containsName(cfg.advertised_tool_names, "run_command"));
     try std.testing.expect(tool_projection_mod.containsName(cfg.advertised_tool_names, "web_search"));
-    const advertised_shell = for (cfg.advertised_functions) |function| {
-        if (std.mem.eql(u8, function.name, "shell")) break function;
-    } else return error.TestExpectedEqual;
-    // The process-only shell is flat and leaves out the terminal fields.
-    try std.testing.expectEqualStrings("action", advertised_shell.input_schema.propertyName(0));
-    try std.testing.expect(!advertised_shell.input_schema.hasProperty("tty"));
-    try std.testing.expect(std.mem.find(u8, advertised_shell.description, "action=interact") != null);
-    try std.testing.expect(std.mem.find(u8, advertised_shell.description, "tty") == null);
-    try std.testing.expectEqualStrings(builtin_tools.web_search.description, cfg.custom_tool_guidance);
+    try std.testing.expect(std.mem.startsWith(u8, cfg.custom_tool_guidance, builtin_tools.web_search.description));
     try std.testing.expectEqualStrings("test model overlay", cfg.model_prompt_overlay.?);
-    const runtime_shell = deps.tool_registry.lookup("shell") orelse
-        return error.TestExpectedEqual;
-    try std.testing.expect(std.mem.find(u8, runtime_shell.description, "action=interact") != null);
+    try std.testing.expect(deps.tool_registry.lookup("exec_command") != null);
+    try std.testing.expect(deps.tool_registry.lookup("shell") == null);
     try testPushAssistantText(deps, "assistant text");
 }
 
 fn testProcessQueuedPromptChecksFullTerminal(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, cfg: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
     try std.testing.expect(cfg.session_child_capability != null);
-    try std.testing.expect(tool_projection_mod.containsName(cfg.advertised_tool_names, "shell"));
-    const advertised_shell = for (cfg.advertised_functions) |function| {
-        if (std.mem.eql(u8, function.name, "shell")) break function;
+    const advertised_exec = for (cfg.advertised_functions) |function| {
+        if (std.mem.eql(u8, function.name, "exec_command")) break function;
     } else return error.TestExpectedEqual;
-    try std.testing.expect(std.mem.find(u8, advertised_shell.description, "action=interact") != null);
-    try std.testing.expect(std.mem.find(u8, advertised_shell.description, "tty=true") != null);
+    try std.testing.expect(advertised_exec.input_schema.hasProperty("tty"));
     try testPushAssistantText(deps, "assistant text");
 }
 

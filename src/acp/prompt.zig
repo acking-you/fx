@@ -80,6 +80,7 @@ const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const tool_runtime = @import("../core/tooling/tool_runtime.zig");
+const unified_exec_runtime = @import("../core/execution/unified_exec.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const shell_projection = @import("../builtins/shell_projection.zig");
@@ -264,6 +265,113 @@ const PublishedToolCall = struct {
     card: ToolCallCard,
     state: enum { announcing, published, failed } = .announcing,
     err: anyerror = error.Unexpected,
+    /// fork(byok): an `exec_command`/`write_stdin` card, whose output
+    /// streams as an aggregated preview and whose final update merges the
+    /// lifecycle title with the result (`AcpToolTerminal`).
+    exec_presentation: bool = false,
+};
+
+// fork(byok): Unified Exec card presentation.
+const max_acp_command_preview_bytes: usize = 64 * 1024;
+
+const AcpCommandOutputSink = struct {
+    alloc: Allocator,
+    bytes: *std.ArrayList(u8),
+
+    pub fn appendText(self: *AcpCommandOutputSink, text: []const u8) !void {
+        try self.bytes.appendSlice(self.alloc, text);
+    }
+
+    pub fn finishLine(self: *AcpCommandOutputSink) !void {
+        try self.bytes.append(self.alloc, '\n');
+    }
+
+    pub fn replaceLine(self: *AcpCommandOutputSink) !void {
+        try self.bytes.append(self.alloc, '\r');
+    }
+};
+
+const AcpCommandOutputPreview = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    decoders: [2]command_output_content.Decoder = .{ .{}, .{} },
+    truncated: bool = false,
+
+    fn deinit(self: *AcpCommandOutputPreview, alloc: Allocator) void {
+        self.bytes.deinit(alloc);
+        self.* = undefined;
+    }
+
+    fn decode(
+        self: *AcpCommandOutputPreview,
+        alloc: Allocator,
+        stream: command_output_content.Stream,
+        raw: []const u8,
+    ) ![]u8 {
+        var visible: std.ArrayList(u8) = .empty;
+        errdefer visible.deinit(alloc);
+        var sink = AcpCommandOutputSink{ .alloc = alloc, .bytes = &visible };
+        try self.decoders[@backingInt(stream)].append(raw, &sink);
+        return visible.toOwnedSlice(alloc);
+    }
+
+    fn finishDecoder(
+        self: *AcpCommandOutputPreview,
+        alloc: Allocator,
+        stream: command_output_content.Stream,
+    ) ![]u8 {
+        var visible: std.ArrayList(u8) = .empty;
+        errdefer visible.deinit(alloc);
+        var sink = AcpCommandOutputSink{ .alloc = alloc, .bytes = &visible };
+        try self.decoders[@backingInt(stream)].finish(&sink);
+        return visible.toOwnedSlice(alloc);
+    }
+
+    fn appendVisible(self: *AcpCommandOutputPreview, alloc: Allocator, chunk: []const u8) !void {
+        if (chunk.len >= max_acp_command_preview_bytes) {
+            self.bytes.clearRetainingCapacity();
+            var start = chunk.len - max_acp_command_preview_bytes;
+            while (start < chunk.len and isUtf8Continuation(chunk[start])) : (start += 1) {}
+            try self.bytes.appendSlice(
+                alloc,
+                chunk[start..],
+            );
+            self.truncated = true;
+            return;
+        }
+        const overflow = self.bytes.items.len +| chunk.len -| max_acp_command_preview_bytes;
+        if (overflow > 0) {
+            var drop = overflow;
+            while (drop < self.bytes.items.len and isUtf8Continuation(self.bytes.items[drop])) : (drop += 1) {}
+            std.mem.copyForwards(
+                u8,
+                self.bytes.items[0 .. self.bytes.items.len - drop],
+                self.bytes.items[drop..],
+            );
+            self.bytes.items.len -= drop;
+            self.truncated = true;
+        }
+        try self.bytes.appendSlice(alloc, chunk);
+    }
+};
+
+fn isUtf8Continuation(byte: u8) bool {
+    return byte & 0xc0 == 0x80;
+}
+
+const AcpToolTerminal = struct {
+    title: ?[]const u8 = null,
+    lifecycle_status: ?acp_types.ToolCallStatus = null,
+    result_status: ?acp_types.ToolCallStatus = null,
+    content_text: ?[]const u8 = null,
+    command_result_json: ?[]const u8 = null,
+    emitted: bool = false,
+
+    fn deinit(self: *AcpToolTerminal, alloc: Allocator) void {
+        if (self.title) |value| alloc.free(@constCast(value));
+        if (self.content_text) |value| alloc.free(@constCast(value));
+        if (self.command_result_json) |value| alloc.free(@constCast(value));
+        self.* = .{};
+    }
 };
 
 /// Pure final admission for every ACP model request. A persisted or
@@ -540,6 +648,16 @@ const AcpContext = struct {
     /// `published_tool_calls_mutex`; no code holds one while it takes the other.
     command_output_tails: std.ArrayList(CommandOutputTail) = .empty,
     command_output_mutex: std.Io.Mutex = .init,
+    /// fork(byok): bounded accumulated output of Unified Exec cards for
+    /// ACP's replace-semantics `content`. Keys borrow `published_tool_calls`
+    /// keys. Guarded by `command_output_mutex`.
+    command_output_previews: std.StringHashMapUnmanaged(AcpCommandOutputPreview) = .empty,
+    /// fork(byok): one terminal update per Unified Exec card, merged from
+    /// the lifecycle's final title and the transport's result, either of
+    /// which may arrive first. Keys borrow `published_tool_calls` keys.
+    /// Its lock nests no other ACP lock.
+    tool_terminals: std.StringHashMapUnmanaged(AcpToolTerminal) = .empty,
+    tool_terminals_mutex: std.Io.Mutex = .init,
     published_tool_calls_cond: std.Io.Condition = .init,
     on_pending_wait: if (std_builtin.is_test) ?*const fn (?*anyopaque) void else void = if (std_builtin.is_test) null else {},
     on_pending_wait_ctx: if (std_builtin.is_test) ?*anyopaque else void = if (std_builtin.is_test) null else {},
@@ -609,6 +727,25 @@ const AcpContext = struct {
         // Before any ACP lock: a forwarded call holds its entry's output lock
         // while it waits for `command_output_mutex`.
         self.state.managed_executions.detachOutputContext(@ptrCast(self));
+        self.flushToolTerminals() catch |err| {
+            debug_trace.logf("acp", "exec terminal updates not sent at turn end err={s}", .{@errorName(err)});
+        };
+        {
+            self.tool_terminals_mutex.lockUncancelable(io);
+            defer self.tool_terminals_mutex.unlock(io);
+            var terminals = self.tool_terminals.valueIterator();
+            while (terminals.next()) |terminal| terminal.deinit(self.alloc);
+            self.tool_terminals.deinit(self.alloc);
+            self.tool_terminals = .empty;
+        }
+        {
+            self.command_output_mutex.lockUncancelable(io);
+            defer self.command_output_mutex.unlock(io);
+            var previews = self.command_output_previews.valueIterator();
+            while (previews.next()) |preview| preview.deinit(self.alloc);
+            self.command_output_previews.deinit(self.alloc);
+            self.command_output_previews = .empty;
+        }
         {
             self.published_tool_calls_mutex.lockUncancelable(io);
             defer self.published_tool_calls_mutex.unlock(io);
@@ -843,7 +980,11 @@ const AcpContext = struct {
             if (try self.awaitPublishedToolCallLocked(call.id)) |published| return published;
             try self.published_tool_calls.ensureUnusedCapacity(self.alloc, 1);
             const id_copy = try self.alloc.dupe(u8, call.id);
-            self.published_tool_calls.putAssumeCapacity(id_copy, .{ .card = card_state, .state = .announcing });
+            self.published_tool_calls.putAssumeCapacity(id_copy, .{
+                .card = card_state,
+                .state = .announcing,
+                .exec_presentation = isUnifiedExecToolName(shown.name),
+            });
             break :blk id_copy;
         };
 
@@ -909,6 +1050,10 @@ const AcpContext = struct {
     /// failed or paused turn can end with a provider search still announced,
     /// so the turn's end is the last point where the client can learn that.
     fn finishOpenToolCalls(self: *AcpContext, text: []const u8) void {
+        // An exec card whose result or title arrived sends what it has.
+        self.flushToolTerminals() catch |err| {
+            debug_trace.logf("acp", "exec terminal updates not sent err={s}", .{@errorName(err)});
+        };
         var open_ids: std.ArrayList([]const u8) = .empty;
         defer open_ids.deinit(self.alloc);
         {
@@ -1023,7 +1168,205 @@ const AcpContext = struct {
         return null;
     }
 
+    /// fork(byok): the stable id of a published Unified Exec card.
+    fn execCardId(self: *AcpContext, tool_call_id: []const u8) ?[]const u8 {
+        self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer self.published_tool_calls_mutex.unlock(io_mod.getIo());
+        const entry = self.published_tool_calls.getEntry(tool_call_id) orelse return null;
+        if (entry.value_ptr.state != .published or !entry.value_ptr.exec_presentation) return null;
+        return entry.key_ptr.*;
+    }
+
+    fn sendCommandOutputDelta(
+        self: *AcpContext,
+        stable_id: []const u8,
+        stream: command_output_content.Stream,
+        chunk: []const u8,
+    ) !void {
+        const io = io_mod.getIo();
+        self.command_output_mutex.lockUncancelable(io);
+        defer self.command_output_mutex.unlock(io);
+        const entry = try self.command_output_previews.getOrPut(self.alloc, stable_id);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const visible = try entry.value_ptr.decode(self.alloc, stream, chunk);
+        defer self.alloc.free(visible);
+        if (visible.len == 0) return;
+        try self.sendVisibleCommandOutputDelta(stable_id, stream, visible, entry.value_ptr);
+    }
+
+    /// Caller holds `command_output_mutex`.
+    fn sendVisibleCommandOutputDelta(
+        self: *AcpContext,
+        stable_id: []const u8,
+        stream: command_output_content.Stream,
+        visible: []const u8,
+        preview: *AcpCommandOutputPreview,
+    ) !void {
+        try preview.appendVisible(self.alloc, visible);
+
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        try acp_types.writeCommandOutputUpdate(
+            &out.writer,
+            stable_id,
+            @tagName(stream),
+            visible,
+            preview.bytes.items,
+            preview.truncated,
+        );
+        try self.sendUpdate(out.writer.buffered());
+    }
+
+    /// Sends what the decoders held back and drops the card's preview.
+    fn finishCommandOutputPreview(self: *AcpContext, stable_id: []const u8) !void {
+        const io = io_mod.getIo();
+        self.command_output_mutex.lockUncancelable(io);
+        defer self.command_output_mutex.unlock(io);
+        const preview = self.command_output_previews.getPtr(stable_id) orelse return;
+        defer {
+            if (self.command_output_previews.fetchRemove(stable_id)) |removed| {
+                var owned = removed.value;
+                owned.deinit(self.alloc);
+            }
+        }
+        for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
+            const visible = try preview.finishDecoder(self.alloc, stream);
+            defer self.alloc.free(visible);
+            if (visible.len == 0) continue;
+            try self.sendVisibleCommandOutputDelta(stable_id, stream, visible, preview);
+        }
+    }
+
+    fn sendToolCallTerminalPresentation(
+        self: *AcpContext,
+        stable_id: []const u8,
+        outcome: types.ToolOutcome,
+    ) !void {
+        const plain = try stripAnsiAlloc(self.alloc, outcome.summary);
+        defer if (plain.ptr != outcome.summary.ptr) self.alloc.free(plain);
+        const owned_title = try self.alloc.dupe(u8, plain);
+        const status: acp_types.ToolCallStatus = switch (outcome.kind) {
+            .completed, .deferred => .completed,
+            .denied, .cancelled, .failed => .failed,
+        };
+        const io = io_mod.getIo();
+        var emitted = false;
+        {
+            self.tool_terminals_mutex.lockUncancelable(io);
+            defer self.tool_terminals_mutex.unlock(io);
+            const entry = self.tool_terminals.getOrPut(self.alloc, stable_id) catch |err| {
+                self.alloc.free(owned_title);
+                return err;
+            };
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            if (entry.value_ptr.emitted) {
+                self.alloc.free(owned_title);
+                return;
+            }
+            if (entry.value_ptr.title) |old| self.alloc.free(@constCast(old));
+            entry.value_ptr.title = owned_title;
+            entry.value_ptr.lifecycle_status = status;
+            emitted = try self.publishToolTerminal(stable_id, entry.value_ptr, false);
+        }
+        if (emitted) self.markCardFinished(stable_id);
+    }
+
+    fn stageToolTerminalResult(
+        self: *AcpContext,
+        stable_id: []const u8,
+        status: acp_types.ToolCallStatus,
+        content_text: ?[]const u8,
+        command_result_json: ?[]const u8,
+    ) !void {
+        const owned_content = if (content_text) |value| try self.alloc.dupe(u8, value) else null;
+        const owned_command_result = if (command_result_json) |value|
+            self.alloc.dupe(u8, value) catch |err| {
+                if (owned_content) |owned| self.alloc.free(owned);
+                return err;
+            }
+        else
+            null;
+
+        const io = io_mod.getIo();
+        var emitted = false;
+        {
+            self.tool_terminals_mutex.lockUncancelable(io);
+            defer self.tool_terminals_mutex.unlock(io);
+            const entry = self.tool_terminals.getOrPut(self.alloc, stable_id) catch |err| {
+                if (owned_content) |value| self.alloc.free(value);
+                if (owned_command_result) |value| self.alloc.free(value);
+                return err;
+            };
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            if (entry.value_ptr.emitted) {
+                if (owned_content) |value| self.alloc.free(value);
+                if (owned_command_result) |value| self.alloc.free(value);
+                return;
+            }
+            if (entry.value_ptr.content_text) |old| self.alloc.free(@constCast(old));
+            if (entry.value_ptr.command_result_json) |old| self.alloc.free(@constCast(old));
+            entry.value_ptr.content_text = owned_content;
+            entry.value_ptr.command_result_json = owned_command_result;
+            entry.value_ptr.result_status = status;
+            emitted = try self.publishToolTerminal(stable_id, entry.value_ptr, false);
+        }
+        if (emitted) self.markCardFinished(stable_id);
+    }
+
+    /// Caller holds `tool_terminals_mutex`. Whether this call sent it.
+    fn publishToolTerminal(
+        self: *AcpContext,
+        stable_id: []const u8,
+        terminal: *AcpToolTerminal,
+        force: bool,
+    ) !bool {
+        if (terminal.emitted) return false;
+        if (terminal.lifecycle_status == null and terminal.result_status == null) return false;
+        if (!force and (terminal.lifecycle_status == null or terminal.result_status == null)) return false;
+        const status: acp_types.ToolCallStatus = if (terminal.lifecycle_status == .failed or
+            terminal.result_status == .failed)
+            .failed
+        else
+            terminal.lifecycle_status orelse terminal.result_status.?;
+        const content = if (terminal.content_text) |text| try stripAnsiAlloc(self.alloc, text) else null;
+        defer if (content) |value| if (value.ptr != terminal.content_text.?.ptr) self.alloc.free(value);
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        try acp_types.writeToolCallTerminalUpdate(
+            &out.writer,
+            stable_id,
+            status,
+            terminal.title,
+            content,
+            terminal.command_result_json,
+        );
+        try self.sendUpdate(out.writer.buffered());
+        terminal.emitted = true;
+        return true;
+    }
+
+    fn flushToolTerminals(self: *AcpContext) !void {
+        var finished: std.ArrayList([]const u8) = .empty;
+        defer finished.deinit(self.alloc);
+        {
+            const io = io_mod.getIo();
+            self.tool_terminals_mutex.lockUncancelable(io);
+            defer self.tool_terminals_mutex.unlock(io);
+            var entries = self.tool_terminals.iterator();
+            while (entries.next()) |entry| {
+                if (try self.publishToolTerminal(entry.key_ptr.*, entry.value_ptr, true)) {
+                    try finished.append(self.alloc, entry.key_ptr.*);
+                }
+            }
+        }
+        for (finished.items) |id| self.markCardFinished(id);
+    }
+
     fn sendToolCallCompletedWithCommandResult(self: *AcpContext, tool_call_id: []const u8, result_text: ?[]const u8, command_result_json: ?[]const u8) !void {
+        if (self.execCardId(tool_call_id)) |stable_id| {
+            try self.finishCommandOutputPreview(stable_id);
+            return self.stageToolTerminalResult(stable_id, .completed, result_text, command_result_json);
+        }
         try self.finishCommandOutput(tool_call_id);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -1037,6 +1380,10 @@ const AcpContext = struct {
     }
 
     fn sendToolCallErrorWithCommandResult(self: *AcpContext, tool_call_id: []const u8, err_text: []const u8, command_result_json: ?[]const u8) !void {
+        if (self.execCardId(tool_call_id)) |stable_id| {
+            try self.finishCommandOutputPreview(stable_id);
+            return self.stageToolTerminalResult(stable_id, .failed, err_text, command_result_json);
+        }
         try self.finishCommandOutput(tool_call_id);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -1182,6 +1529,7 @@ const AcpContext = struct {
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
+            .unified_exec = &self.state.unified_exec,
             .ephemeral_command_replay = self.state.managed_executions.replayStore(),
             .web_fetch_runtime = &self.state.web_fetch_runtime,
             .web_fetch_artifact_store = session.session_rt.webFetchArtifactStore(),
@@ -1773,6 +2121,346 @@ const TurnSignIn = struct {
 /// `usage_total` gets the usage of every turn the prompt runs, its own and
 /// each report turn after it, as each ends: the response reports the whole
 /// prompt's usage (`publishPromptOutcome` in `server.zig`).
+// fork(byok): Unified Exec process control outside the model
+// (`fx/unifiedExec/*`, `fx/backgroundTerminals/list`, `/ps`).
+
+const UnifiedExecWriteInput = struct {
+    session_id: []u8,
+    process_id: u64,
+    chars: []u8,
+    max_output_tokens: ?u64 = null,
+
+    fn deinit(self: *UnifiedExecWriteInput, alloc: Allocator) void {
+        alloc.free(self.session_id);
+        alloc.free(self.chars);
+        self.* = undefined;
+    }
+};
+
+fn parseUnifiedExecWriteInput(
+    alloc: Allocator,
+    state: *server.ServerState,
+    raw: ?[]const u8,
+) !UnifiedExecWriteInput {
+    const params_raw = raw orelse return error.MissingParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_raw, .{}) catch
+        return error.InvalidParams;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidParams;
+
+    const session_value = parsed.value.object.get("sessionId") orelse return error.MissingSessionId;
+    if (session_value != .string) return error.InvalidSessionId;
+    const active = state.active_session orelse return error.NoActiveSession;
+    if (!std.mem.eql(u8, active.session_id, session_value.string)) return error.SessionMismatch;
+
+    const process_value = parsed.value.object.get("processId") orelse return error.MissingProcessId;
+    if (process_value != .integer or process_value.integer < 1) return error.InvalidProcessId;
+    const process_id = std.math.cast(u64, process_value.integer) orelse return error.InvalidProcessId;
+
+    if (parsed.value.object.get("chars")) |value| {
+        if (value != .string) return error.InvalidChars;
+    }
+    const chars = if (parsed.value.object.get("chars")) |value| value.string else "";
+
+    // Keep validating the legacy field for protocol compatibility, but never
+    // honor it on the ACP read loop. Direct process control is intentionally
+    // nonblocking regardless of the requested poll duration.
+    if (parsed.value.object.get("yieldTimeMs")) |value| {
+        if (value != .integer or value.integer < 0) return error.InvalidYieldTime;
+        _ = std.math.cast(u64, value.integer) orelse return error.InvalidYieldTime;
+    }
+
+    var max_output_tokens: ?u64 = null;
+    if (parsed.value.object.get("maxOutputTokens")) |value| {
+        if (value != .integer or value.integer < 0) return error.InvalidMaxOutputTokens;
+        max_output_tokens = std.math.cast(u64, value.integer) orelse return error.InvalidMaxOutputTokens;
+    }
+
+    const owned_session_id = try alloc.dupe(u8, session_value.string);
+    errdefer alloc.free(owned_session_id);
+    const owned_chars = try alloc.dupe(u8, chars);
+    errdefer alloc.free(owned_chars);
+    return .{
+        .session_id = owned_session_id,
+        .process_id = process_id,
+        .chars = owned_chars,
+        .max_output_tokens = max_output_tokens,
+    };
+}
+
+fn unifiedExecRpcError(err: anyerror) jsonrpc.RpcError {
+    const code = switch (err) {
+        error.NoActiveSession,
+        error.SessionMismatch,
+        error.UnknownProcessId,
+        error.ProcessExited,
+        error.ProcessStdinClosed,
+        error.WriteWouldBlock,
+        => ErrorCode.invalid_request,
+        else => ErrorCode.invalid_params,
+    };
+    const message = switch (err) {
+        error.NoActiveSession => "No active session",
+        error.SessionMismatch => "Session does not match the active session",
+        error.UnknownProcessId => "Unknown Unified Exec process id",
+        error.ProcessExited => "Unified Exec process has already exited",
+        error.ProcessStdinClosed => "Unified Exec process stdin is closed",
+        error.WriteWouldBlock => "Unified Exec process stdin is not ready",
+        error.MissingParams => "Missing params",
+        error.MissingSessionId => "Missing sessionId",
+        error.InvalidSessionId => "sessionId must be a string",
+        error.MissingProcessId => "Missing processId",
+        error.InvalidProcessId => "processId must be a positive integer",
+        error.InvalidChars => "chars must be a string",
+        error.InvalidYieldTime => "yieldTimeMs must be a non-negative integer",
+        error.InvalidMaxOutputTokens => "maxOutputTokens must be a non-negative integer",
+        error.InvalidParams => "Invalid params",
+        else => @errorName(err),
+    };
+    return .{ .code = code, .message = message };
+}
+
+fn writeUnifiedExecError(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    err: anyerror,
+) !void {
+    try state.writer.writeError(alloc, msg.id, unifiedExecRpcError(err));
+}
+
+fn writeUnifiedExecOptionalInt(writer: *std.Io.Writer, value: anytype) !void {
+    if (value) |number| {
+        try writer.print("{d}", .{number});
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeUnifiedExecResult(
+    writer: *std.Io.Writer,
+    alloc: Allocator,
+    session_id: []const u8,
+    requested_process_id: u64,
+    result: unified_exec_runtime.Manager.Result,
+) !void {
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(alloc);
+    try output.appendSlice(alloc, result.stdout);
+    if (result.stderr.len > 0) {
+        if (output.items.len > 0) try output.append(alloc, '\n');
+        try output.appendSlice(alloc, result.stderr);
+    }
+
+    try writer.writeAll("{\"sessionId\":");
+    try jsonrpc.writeJsonStr(session_id, writer);
+    try writer.print(",\"processId\":{d},\"status\":\"{s}\",\"output\":", .{
+        requested_process_id,
+        @tagName(result.status),
+    });
+    try jsonrpc.writeJsonStr(output.items, writer);
+    try writer.writeAll(",\"wallTimeSeconds\":");
+    try writer.print("{d:.3}", .{result.wall_time_seconds});
+    try writer.writeAll(",\"exitCode\":");
+    try writeUnifiedExecOptionalInt(writer, result.exit_code);
+    try writer.writeAll(",\"signal\":");
+    try writeUnifiedExecOptionalInt(writer, result.signal);
+    try writer.print(",\"stdoutBytes\":{d},\"stderrBytes\":{d},\"truncated\":{s}", .{
+        result.stdout_bytes,
+        result.stderr_bytes,
+        if (result.stdout_truncated or result.stderr_truncated) "true" else "false",
+    });
+    if (result.command) |command| {
+        try writer.writeAll(",\"command\":");
+        try jsonrpc.writeJsonStr(command, writer);
+    }
+    if (result.cwd) |cwd| {
+        try writer.writeAll(",\"cwd\":");
+        try jsonrpc.writeJsonStr(cwd, writer);
+    }
+    try writer.writeByte('}');
+}
+
+/// Writes to or polls an existing Unified Exec process without routing the
+/// request through the model. This is intentionally an fx extension: the
+/// native manager owns numeric process IDs and plain pipes, not Codex's
+/// connection-scoped PTY handles.
+pub fn handleUnifiedExecWriteStdin(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+) !void {
+    var input = parseUnifiedExecWriteInput(alloc, state, msg.params_raw) catch |err| {
+        return writeUnifiedExecError(state, alloc, msg, err);
+    };
+    defer input.deinit(alloc);
+    var result = state.unified_exec.writeStdinNonblocking(alloc, .{
+        .process_id = input.process_id,
+        .chars = input.chars,
+        .max_output_tokens = input.max_output_tokens,
+    }) catch |err| {
+        return writeUnifiedExecError(state, alloc, msg, err);
+    };
+    defer result.deinit(alloc);
+
+    var response: std.Io.Writer.Allocating = .init(alloc);
+    defer response.deinit();
+    try writeUnifiedExecResult(&response.writer, alloc, input.session_id, input.process_id, result);
+    try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+}
+
+pub fn handleUnifiedExecKill(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+) !void {
+    var input = parseUnifiedExecWriteInput(alloc, state, msg.params_raw) catch |err| {
+        return writeUnifiedExecError(state, alloc, msg, err);
+    };
+    defer input.deinit(alloc);
+    if (!state.unified_exec.terminate(input.process_id)) {
+        return writeUnifiedExecError(state, alloc, msg, error.UnknownProcessId);
+    }
+
+    var response: std.Io.Writer.Allocating = .init(alloc);
+    defer response.deinit();
+    try response.writer.writeAll("{\"sessionId\":");
+    try jsonrpc.writeJsonStr(input.session_id, &response.writer);
+    try response.writer.print(",\"processId\":{d},\"terminated\":true}}", .{input.process_id});
+    try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+}
+
+fn writeBackgroundProcessesJson(
+    writer: *std.Io.Writer,
+    state: *server.ServerState,
+    alloc: Allocator,
+) !void {
+    const commands = try state.unified_exec.snapshotProcesses(alloc);
+    defer unified_exec_runtime.Manager.freeProcessSnapshots(
+        alloc,
+        commands,
+    );
+
+    try writer.writeAll("{\"data\":[");
+    var first = true;
+    for (commands) |command| {
+        if (!first) try writer.writeByte(',');
+        first = false;
+        try writer.print("{{\"kind\":\"unifiedExec\",\"id\":{d},\"command\":", .{command.process_id});
+        try jsonrpc.writeJsonStr(command.command, writer);
+        try writer.writeAll(",\"state\":");
+        try jsonrpc.writeJsonStr(@tagName(command.status), writer);
+        try writer.writeAll(",\"cwd\":");
+        try jsonrpc.writeJsonStr(command.cwd, writer);
+        try writer.print(",\"pid\":{d},\"mode\":", .{command.pid});
+        try jsonrpc.writeJsonStr(command.mode.label(), writer);
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("],\"nextCursor\":null}");
+}
+
+/// Whether `params_raw` names the active session.
+fn rawParamsMatchActiveSession(
+    state: *server.ServerState,
+    alloc: Allocator,
+    params_raw: ?[]const u8,
+) bool {
+    const active = state.active_session orelse return false;
+    const raw = params_raw orelse return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const value = parsed.value.object.get("sessionId") orelse return false;
+    return value == .string and std.mem.eql(u8, value.string, active.session_id);
+}
+
+pub fn handleBackgroundTerminalsList(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+) !void {
+    if (state.active_session == null) {
+        return state.writer.writeError(alloc, msg.id, no_active_session_rpc_error);
+    }
+    if (!rawParamsMatchActiveSession(state, alloc, msg.params_raw)) {
+        return state.writer.writeError(
+            alloc,
+            msg.id,
+            .{ .code = ErrorCode.invalid_request, .message = "Session does not match the active session" },
+        );
+    }
+    var response: std.Io.Writer.Allocating = .init(alloc);
+    defer response.deinit();
+    try writeBackgroundProcessesJson(&response.writer, state, alloc);
+    try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+}
+
+pub fn isProcessStatusPrompt(
+    alloc: Allocator,
+    params_raw: ?[]const u8,
+) !bool {
+    const params = params_raw orelse return false;
+    var input = parsePromptInput(alloc, params) catch return false;
+    defer input.deinit(alloc);
+    return std.mem.eql(u8, std.mem.trim(u8, input.text, " \t\r\n"), "/ps");
+}
+
+/// The `/ps` text: whether a turn runs and every live Unified Exec process.
+fn writeProcessStatusText(
+    writer: *std.Io.Writer,
+    turn_running: bool,
+    commands: []const unified_exec_runtime.Manager.ProcessSnapshot,
+) !void {
+    // fx/turn/* (stage 3) adds the turn id and its pending steers.
+    try writer.writeAll(if (turn_running) "Turn: running\n" else "Turn: idle\n");
+    if (commands.len == 0) {
+        try writer.writeAll("Background processes: none");
+        return;
+    }
+    try writer.print("Background processes: {d}\n", .{commands.len});
+    for (commands) |command| {
+        try writer.print(
+            "- [#{d}] {s} ({s}, pid {d}, {s})\n",
+            .{
+                command.process_id,
+                command.command,
+                @tagName(command.status),
+                command.pid,
+                command.mode.label(),
+            },
+        );
+    }
+}
+
+pub fn handleProcessStatusPrompt(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+) !void {
+    const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, no_active_session_rpc_error);
+    const commands = try state.unified_exec.snapshotProcesses(alloc);
+    defer unified_exec_runtime.Manager.freeProcessSnapshots(
+        alloc,
+        commands,
+    );
+
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    try writeProcessStatusText(&text.writer, state.active_prompt != null, commands);
+
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = state,
+        .session_id = session.session_id,
+    };
+    defer ctx.deinitPublishedToolCalls();
+    try ctx.sendAgentText(ctx.operationalMessageId(), text.writer.buffered());
+    var response: std.Io.Writer.Allocating = .init(alloc);
+    defer response.deinit();
+    try acp_types.writePromptResponse(&response.writer, .end_turn, .of(state.cfg.minimalKernel()));
+    try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+}
+
 pub fn handlePrompt(
     state: *server.ServerState,
     alloc: Allocator,
@@ -5057,9 +5745,14 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
         },
         .terminal => |terminal| {
             if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, terminal.id.call_id, false);
+            // fork(byok): the lifecycle's final title replaces an exec card's.
+            if (ctx.execCardId(terminal.id.call_id)) |stable_id| {
+                try ctx.sendToolCallTerminalPresentation(stable_id, terminal.outcome);
+            }
             try ctx.sendProviderTerminal(terminal.id.call_id, terminal.outcome, terminal.result);
         },
-        .progress, .turn_finished => {},
+        .turn_finished => try ctx.flushToolTerminals(),
+        .progress => {},
     }
 }
 
@@ -5225,10 +5918,15 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
 fn onCommandOutputChunk(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, chunk: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const id = lifecycle_id orelse return;
+    if (ctx.execCardId(id.call_id)) |stable_id| return ctx.sendCommandOutputDelta(stable_id, stream, chunk);
     try ctx.sendCommandOutput(id.call_id, stream, chunk);
 }
 
 pub const mapToolKind = tool_call_presentation.mapToolKind;
+
+fn isUnifiedExecToolName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "exec_command") or std.mem.eql(u8, name, "write_stdin");
+}
 
 const acpToolName = tool_call_presentation.acpToolName;
 
@@ -5254,17 +5952,6 @@ test "ACP subagent titles and terminal descriptions share request projection" {
     const interrupted = (try tool_presentation.formatSubagentPlainAction(alloc, call, .{ .stopped = "Interrupted" })).?;
     defer alloc.free(interrupted);
     try std.testing.expectEqualStrings("reviewer interrupted · Check replay", interrupted);
-}
-
-test "ACP shell title uses the call-aware action label" {
-    const alloc = std.testing.allocator;
-    const title = try describeToolTitle(builtin_tools.registry, alloc, .{
-        .id = "close",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"stop\",\"session_id\":\"terminal-a\"}",
-    });
-    defer alloc.free(title);
-    try std.testing.expectEqualStrings("Stopping", title);
 }
 
 test "a native resume keeps a saved record that sends at once and drops one that would wait for the user" {
@@ -8315,16 +9002,16 @@ test "ACP default user commands require configured authority or review" {
 
     const direct = (try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "direct",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"pwd\"}",
     }, .ask, &.{}, &.{}));
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, direct.decision);
     try std.testing.expect(direct.execution_authority == null);
 
     const blocked = (try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "blocked",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch blocked.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch blocked.txt\"}",
     }, .ask, &.{}, &.{}));
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, blocked.decision);
     try std.testing.expect(blocked.execution_authority == null);
@@ -8332,8 +9019,8 @@ test "ACP default user commands require configured authority or review" {
     state.active_session.?.permission_rules = try testPermissionRuleSet(alloc, "bash", "touch *", .allow);
     const configured = (try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "configured",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch configured.txt\"}",
     }, .ask, &.{}, &.{}));
     switch ((configured.execution_authority orelse return error.TestExpectedEqual).run_command) {
         .direct_only => return error.TestExpectedShellAllowed,
@@ -8344,8 +9031,8 @@ test "ACP default user commands require configured authority or review" {
     state.active_session.?.permission_rules = .{};
     const automatic = (try requestToolPermissionOutcome(&ctx, arena, .{
         .id = "automatic",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch automatic.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch automatic.txt\"}",
     }, .auto, &.{}, &.{}));
     try std.testing.expectEqual(ToolPermissionDecision.deny, automatic.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, automatic.denial_reason.?);
@@ -8393,8 +9080,8 @@ test "ACP auto mode uses automatic review clear and caution without prompting" {
 
     const direct_call: ToolCall = .{
         .id = "direct",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"pwd\"}",
     };
     var direct_review = TestReviewTurn.init("Inspect the workspace.", direct_call);
     const direct = try requestToolPermissionOutcomeWithRequest(&ctx, arena, direct_call, direct_review.context(), .auto, &.{}, null, null, &.{});
@@ -8406,8 +9093,8 @@ test "ACP auto mode uses automatic review clear and caution without prompting" {
 
     const accepted_call: ToolCall = .{
         .id = "accepted",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch accepted.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch accepted.txt\"}",
     };
     var accepted_review = TestReviewTurn.init("Create accepted.txt.", accepted_call);
     const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, accepted_call, accepted_review.context(), .auto, &.{}, null, null, &.{});
@@ -8427,8 +9114,8 @@ test "ACP auto mode uses automatic review clear and caution without prompting" {
     fake.decision = .caution;
     const blocked_call: ToolCall = .{
         .id = "check",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"touch check.txt\"}",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch check.txt\"}",
     };
     var blocked_review = TestReviewTurn.init("Check whether this is allowed.", blocked_call);
     const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, blocked_call, blocked_review.context(), .auto, &.{}, null, null, &.{});
@@ -9122,7 +9809,7 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
 
     var toolbox_shell_buf: std.Io.Writer.Allocating = .init(alloc);
     defer toolbox_shell_buf.deinit();
-    try toolbox_shell_buf.writer.writeAll("{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"printf ok\"}}");
+    try toolbox_shell_buf.writer.writeAll("{\"run\":\"exec_command\",\"arguments\":{\"cmd\":\"printf ok\"}}");
     var toolbox_write_buf: std.Io.Writer.Allocating = .init(alloc);
     defer toolbox_write_buf.deinit();
     try toolbox_write_buf.writer.print("{{\"run\":\"write_file\",\"arguments\":{s}}}", .{write_args_buf.written()});
@@ -9132,8 +9819,8 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
 
     const cases = [_]Case{
         .{
-            .label = "shell",
-            .call = .{ .id = "c_shell", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\"}" },
+            .label = "exec_command",
+            .call = .{ .id = "c_shell", .name = "exec_command", .arguments_json = "{\"cmd\":\"printf ok\"}" },
             .toolbox_args_json = toolbox_shell_buf.written(),
         },
         .{
@@ -9209,13 +9896,13 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                     deps.resolve_model_capabilities = StubExec.resolveCapabilities;
 
                     const advertised_names = [_][]const u8{
-                        "shell",
+                        "exec_command",
                         "write_file",
                         "web_fetch",
                         "toolbox",
                     };
                     const advertised_functions = [_]model_tool_schema.FunctionSchema{
-                        builtin_tools.shell.model_schema,
+                        builtin_tools.exec_command.model_schema,
                         builtin_tools.write_file.model_schema,
                         builtin_tools.web_fetch.model_schema,
                         builtin_tools.toolbox.model_schema,
@@ -10008,4 +10695,198 @@ test "FXC-2262: grantsForAdmission matches inline session-grant merge for null a
     try std.testing.expectEqual(@as(usize, 1), kept_live.len);
     try std.testing.expectEqualStrings("read", kept_live[0].tool_name);
     try std.testing.expectEqualStrings("/tmp/local.txt", kept_live[0].target_path);
+}
+
+test "ACP recognizes the exact local process status command" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try isProcessStatusPrompt(
+        alloc,
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\" /ps \"}]}",
+    ));
+    try std.testing.expect(!(try isProcessStatusPrompt(
+        alloc,
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"/ps now\"}]}",
+    )));
+}
+
+test "ACP command output preview repairs split and invalid UTF-8" {
+    const alloc = std.testing.allocator;
+    var preview = AcpCommandOutputPreview{};
+    defer preview.deinit(alloc);
+
+    const partial = try preview.decode(alloc, .stdout, "\xe4\xb8");
+    defer alloc.free(partial);
+    try std.testing.expectEqual(@as(usize, 0), partial.len);
+
+    const completed = try preview.decode(alloc, .stdout, "\xad\xff");
+    defer alloc.free(completed);
+    try std.testing.expectEqualStrings("中\\xff", completed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(completed));
+    try preview.appendVisible(alloc, completed);
+    var notification: std.Io.Writer.Allocating = .init(alloc);
+    defer notification.deinit();
+    try acp_types.writeCommandOutputUpdate(
+        &notification.writer,
+        "call_utf8",
+        "stdout",
+        completed,
+        preview.bytes.items,
+        preview.truncated,
+    );
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        notification.written(),
+        .{},
+    );
+    defer parsed.deinit();
+
+    const trailing = try preview.decode(alloc, .stderr, "\xe4");
+    defer alloc.free(trailing);
+    try std.testing.expectEqual(@as(usize, 0), trailing.len);
+    const flushed = try preview.finishDecoder(alloc, .stderr);
+    defer alloc.free(flushed);
+    try std.testing.expectEqualStrings("\\xe4", flushed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(flushed));
+}
+
+test "ACP command output preview truncates only at UTF-8 boundaries" {
+    const alloc = std.testing.allocator;
+    var preview = AcpCommandOutputPreview{};
+    defer preview.deinit(alloc);
+    const repeated_len = ((max_acp_command_preview_bytes / 3) + 2) * 3;
+    const repeated = try alloc.alloc(u8, repeated_len);
+    defer alloc.free(repeated);
+    var index: usize = 0;
+    while (index < repeated.len) : (index += 3) {
+        @memcpy(repeated[index .. index + 3], "中");
+    }
+    try preview.appendVisible(alloc, repeated);
+    try std.testing.expect(preview.truncated);
+    try std.testing.expect(preview.bytes.items.len <= max_acp_command_preview_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(preview.bytes.items));
+}
+
+
+test "ACP Unified Exec card streams an aggregate and sends one merged terminal update" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_exec" };
+    _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
+        .id = id.call_id,
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"npm test\"}",
+    });
+    try onCommandOutputChunk(&ctx, id, .stdout, "one\n");
+    try onCommandOutputChunk(&ctx, id, .stderr, "two\xe4");
+    // The result arrives before the lifecycle's title: nothing final yet.
+    try ctx.sendToolCallCompletedWithCommandResult(id.call_id, "done", "{\"kind\":\"command\"}");
+    try pushToolLifecycle(&ctx, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran npm test" },
+    } });
+    // A second final from the turn's end sends nothing more.
+    ctx.finishOpenToolCalls("Cancelled");
+
+    var frames = std.mem.splitScalar(u8, capture.out.items, '\n');
+    var started = false;
+    var last_aggregate: []const u8 = "";
+    var aggregate_buf: std.ArrayList(u8) = .empty;
+    defer aggregate_buf.deinit(alloc);
+    var terminals: usize = 0;
+    while (frames.next()) |frame| {
+        if (frame.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+        defer parsed.deinit();
+        const update = parsed.value.object.get("params").?.object.get("update").?.object;
+        const kind = update.get("sessionUpdate").?.string;
+        if (std.mem.eql(u8, kind, "tool_call")) {
+            started = true;
+            try std.testing.expectEqualStrings("execute", update.get("kind").?.string);
+            try std.testing.expectEqualStrings("Running npm test", update.get("title").?.string);
+            continue;
+        }
+        const status = update.get("status").?.string;
+        if (std.mem.eql(u8, status, "in_progress")) {
+            const raw = update.get("rawOutput").?.object;
+            aggregate_buf.clearRetainingCapacity();
+            try aggregate_buf.appendSlice(alloc, raw.get("aggregatedOutput").?.string);
+            last_aggregate = aggregate_buf.items;
+            continue;
+        }
+        terminals += 1;
+        try std.testing.expectEqualStrings("completed", status);
+        try std.testing.expectEqualStrings("Ran npm test", update.get("title").?.string);
+        try std.testing.expectEqualStrings("done", update.get("rawOutput").?.object.get("output").?.string);
+        try std.testing.expectEqualStrings("command", update.get("rawOutput").?.object.get("commandResult").?.object.get("kind").?.string);
+    }
+    try std.testing.expect(started);
+    try std.testing.expectEqual(@as(usize, 1), terminals);
+    // The decoder escapes the cut character when the card ends.
+    try std.testing.expectEqualStrings("one\ntwo\\xe4", last_aggregate);
+}
+
+test "ACP Unified Exec process control rejects malformed params with fork error codes" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    const cases = [_]struct { params: ?[]const u8, code: i64, message: []const u8 }{
+        .{ .params = null, .code = ErrorCode.invalid_params, .message = "Missing params" },
+        .{ .params = "{}", .code = ErrorCode.invalid_params, .message = "Missing sessionId" },
+        .{ .params = "{\"sessionId\":1}", .code = ErrorCode.invalid_params, .message = "sessionId must be a string" },
+        .{ .params = "{\"sessionId\":\"other\",\"processId\":1}", .code = ErrorCode.invalid_request, .message = "Session does not match the active session" },
+        .{ .params = "{\"sessionId\":\"session_1\"}", .code = ErrorCode.invalid_params, .message = "Missing processId" },
+        .{ .params = "{\"sessionId\":\"session_1\",\"processId\":0}", .code = ErrorCode.invalid_params, .message = "processId must be a positive integer" },
+        .{ .params = "{\"sessionId\":\"session_1\",\"processId\":1,\"chars\":1}", .code = ErrorCode.invalid_params, .message = "chars must be a string" },
+        .{ .params = "{\"sessionId\":\"session_1\",\"processId\":1,\"yieldTimeMs\":-1}", .code = ErrorCode.invalid_params, .message = "yieldTimeMs must be a non-negative integer" },
+        .{ .params = "{\"sessionId\":\"session_1\",\"processId\":1,\"maxOutputTokens\":\"x\"}", .code = ErrorCode.invalid_params, .message = "maxOutputTokens must be a non-negative integer" },
+    };
+    for (cases) |case| {
+        const rpc = if (parseUnifiedExecWriteInput(alloc, &state, case.params)) |parsed| {
+            var owned = parsed;
+            owned.deinit(alloc);
+            return error.TestUnexpectedResult;
+        } else |err| unifiedExecRpcError(err);
+        try std.testing.expectEqual(case.code, rpc.code);
+        try std.testing.expectEqualStrings(case.message, rpc.message);
+    }
+    var ok = try parseUnifiedExecWriteInput(alloc, &state, "{\"sessionId\":\"session_1\",\"processId\":7,\"yieldTimeMs\":60000}");
+    defer ok.deinit(alloc);
+    try std.testing.expectEqual(@as(u64, 7), ok.process_id);
+    try std.testing.expectEqualStrings("", ok.chars);
+    const unknown = unifiedExecRpcError(error.UnknownProcessId);
+    try std.testing.expectEqual(ErrorCode.invalid_request, unknown.code);
+    try std.testing.expectEqualStrings("Unknown Unified Exec process id", unknown.message);
+}
+
+test "ACP process status text lists each live Unified Exec process" {
+    const alloc = std.testing.allocator;
+    var command = "sleep 60".*;
+    var cwd = "/w".*;
+    const commands = [_]unified_exec_runtime.Manager.ProcessSnapshot{.{
+        .process_id = 3,
+        .pid = 4242,
+        .status = .running,
+        .command = &command,
+        .cwd = &cwd,
+        .started_at_ms = 0,
+        .mode = .codex,
+    }};
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeProcessStatusText(&out.writer, true, &commands);
+    try std.testing.expectEqualStrings("Turn: running\nBackground processes: 1\n- [#3] sleep 60 (running, pid 4242, codex)\n", out.written());
+    var idle: std.Io.Writer.Allocating = .init(alloc);
+    defer idle.deinit();
+    try writeProcessStatusText(&idle.writer, false, &.{});
+    try std.testing.expectEqualStrings("Turn: idle\nBackground processes: none", idle.written());
 }

@@ -29,6 +29,7 @@ const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
+const exec_shell = @import("../execution/exec_shell.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_presentation = @import("tool_presentation.zig");
@@ -194,6 +195,7 @@ pub fn callUsesCommandAuthority(
     if (!builtin_tools_built) return false;
     const tool = registry.lookup(call.name) orelse return false;
     if (tool.executor_kind == .run_command) return true;
+    if (tool.executor_kind == .exec_command) return true; // fork(byok)
     const expected_action = tool.captured_command_action orelse return false;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
@@ -1864,8 +1866,20 @@ fn requestPermissionOutcomeResolved(
     }
     const permission_name = try permissionNameForCall(input, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
-    var targets = permissionTargetsForCall(input, arena, call) catch |err|
+    var targets = permissionTargetsForCall(input, arena, call) catch |err| {
+        // fork(byok): a missing workdir names the default the model can use.
+        if (command_call and (err == error.FileNotFound or err == error.NotDir) and isExecCommandCall(input, call)) {
+            const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+            const workdir = tool_args.nullablePlaceholderStringArg(args, "workdir") orelse ".";
+            return .{ .tool_failure = try arena.print(
+                "Invalid workdir for {s}: {s} ({s}). Relative paths are resolved from the default working directory: {s}. " ++
+                    "The command was not run. Retry with an existing directory, or omit workdir to use the default working directory. " ++
+                    "The retry is subject to normal permission checks.",
+                .{ call.name, workdir, @errorName(err), input.workspace_root },
+            ) };
+        }
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
+    };
     defer targets.deinit(arena);
     const vision_path_authority = visionPathExecutionAuthority(
         arena,
@@ -3124,6 +3138,8 @@ pub fn runCommandContext(
 ) !command_admission.CommandContext {
     if (!builtin_tools_built or !try isRunCommandCall(input, arena, call)) return error.NotRunCommand;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    if (registeredTool(input, call.name)) |exec_tool| if (exec_tool.executor_kind == .exec_command)
+        return execCommandContext(input, arena, args);
     const command = try tool_args.requiredStringArg(args, "command");
     const execution_mode: command_admission.CommandExecutionMode =
         if (tool_args.optionalBoolArg(args, "tty") orelse false) .tty else .captured;
@@ -3162,6 +3178,38 @@ pub fn runCommandContext(
         .placement_profile = placed.profile,
         .sandbox = placed.launch,
     };
+}
+
+/// fork(byok): what `exec_command` runs, exactly as `unified_exec.callExec`
+/// builds it, so the admitted fingerprint matches at run time. Unified Exec
+/// always runs on this machine.
+fn execCommandContext(
+    input: Input,
+    arena: Allocator,
+    args: std.json.ObjectMap,
+) !command_admission.CommandContext {
+    const command = try tool_args.requiredStringArg(args, "cmd");
+    const cwd_arg = tool_args.nullablePlaceholderStringArg(args, "workdir") orelse ".";
+    const cwd = if (std.mem.eql(u8, cwd_arg, "."))
+        try arena.dupe(u8, input.workspace_root)
+    else
+        try pathing.resolveWorkspaceOrExternalPath(arena, input.workspace_root, cwd_arg);
+    var login_shell_buffer: [4096]u8 = undefined;
+    const configured = exec_shell.configuredOrDefaultLoginShellInto(&login_shell_buffer);
+    const requested = tool_args.nullablePlaceholderStringArg(args, "shell") orelse configured;
+    return .{
+        .command = command,
+        .resolved_cwd = cwd,
+        .target_os = builtin.target.os.tag,
+        .environment = .{ .user = try arena.dupe(u8, requested) },
+        .execution_mode = if (tool_args.optionalBoolArg(args, "tty") orelse false) .tty else .captured,
+        .placement = .local,
+    };
+}
+
+fn isExecCommandCall(input: Input, call: ToolCall) bool {
+    const tool = registeredTool(input, call.name) orelse return false;
+    return tool.executor_kind == .exec_command;
 }
 
 pub const PlaceError = sandbox_policy.PlaceError;
@@ -3358,6 +3406,8 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
     if (comptime host_target.is_wasm) return null;
     const active = input.sandbox_policy orelse return null;
     const tool = registeredTool(input, call.name) orelse return null;
+    // fork(byok): Unified Exec always runs here; no placement can refuse it.
+    if (tool.executor_kind == .exec_command) return null;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const command = try tool_args.requiredStringArg(args, "command");
     const fields: RunFields = .{
@@ -5721,6 +5771,9 @@ const test_admission_registry = tool_dispatch.Registry{ .tools = &.{
     test_builtin_tools.monitor,
     test_builtin_tools.write_file,
     test_builtin_tools.edit_file,
+    // fork(byok): Unified Exec.
+    test_builtin_tools.exec_command,
+    test_builtin_tools.write_stdin,
 } };
 
 fn testInputWithClassifier(
@@ -13023,4 +13076,76 @@ test "canonical Vision path call keeps the parsed request out of the turn arena"
         ),
     );
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+test "command admission reports invalid workdir with default cwd recovery" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "not-a-directory", .{});
+    file.close(std.testing.io);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const absolute_missing = try std.Io.Dir.path.join(arena, &.{ workspace, "missing-absolute" });
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+
+    for ([_][]const u8{ "missing-relative", absolute_missing, "not-a-directory/child" }) |workdir| {
+        const call: ToolCall = .{
+            .id = "invalid-workdir",
+            .name = "exec_command",
+            .arguments_json = try std.json.Stringify.valueAlloc(arena, .{
+                .cmd = "touch should-not-run.txt",
+                .workdir = workdir,
+            }, .{}),
+        };
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+            const failure = outcome.tool_failure orelse return error.TestExpectedWorkdirFailure;
+            try std.testing.expect(std.mem.find(u8, failure, "Invalid workdir for exec_command") != null);
+            try std.testing.expect(std.mem.find(u8, failure, workdir) != null);
+            try std.testing.expect(std.mem.find(u8, failure, workspace) != null);
+            try std.testing.expect(std.mem.find(u8, failure, "The command was not run") != null);
+            try std.testing.expect(std.mem.find(u8, failure, "omit workdir") != null);
+            try std.testing.expect(std.mem.find(u8, failure, "normal permission checks") != null);
+            try std.testing.expect(outcome.execution_authority == null);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+}
+
+test "command admission default cwd recovery still requires permission" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const call: ToolCall = .{
+        .id = "default-cwd-retry",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"touch generated.txt\"}",
+    };
+    const context = try runCommandContext(input, arena, call);
+    try std.testing.expectEqualStrings(input.workspace_root, context.resolved_cwd);
+    const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+    try std.testing.expect(outcome.tool_failure == null);
+    try std.testing.expect(outcome.execution_authority == null);
+
+    var recording = RecordingPrompter{ .decision = .deny };
+    input.permission_prompter = recording.prompter();
+    const denied = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
+    try std.testing.expect(denied.execution_authority == null);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
 }

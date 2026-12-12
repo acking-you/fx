@@ -23,6 +23,8 @@ const session_child_store = @import("../session/session_child_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
+const unified_exec_runtime = @import("../execution/unified_exec.zig");
+const exec_mode = @import("../execution/exec_mode.zig");
 const monitor = @import("../monitor/monitor.zig");
 const subagent_tool_provider = @import("../subagent/tool_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -307,6 +309,10 @@ pub const DispatchContext = struct {
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
     command_artifact_dir: ?[]const u8 = null,
     managed_executions: ?*managed_execution.Runtime = null,
+    /// fork(byok): the owner's Unified Exec process table (`exec_command`,
+    /// `write_stdin`). Null where no process may start.
+    unified_exec: ?*unified_exec_runtime.Manager = null,
+    exec_mode: exec_mode.Mode = .codex,
     /// The agent's monitors. Set only where monitors run, the terminal UI's
     /// main agent; a `monitor` call without it says so.
     monitors: ?*monitor.Registry = null,
@@ -427,6 +433,8 @@ pub const LabelArgKind = enum {
     pattern,
     url,
     command,
+    /// fork(byok): `exec_command`'s `cmd`.
+    cmd,
     description,
     source,
     resource,
@@ -452,6 +460,9 @@ pub const ExecutorKind = enum {
     web_search,
     run_command,
     terminal,
+    /// fork(byok): Unified Exec.
+    exec_command,
+    write_stdin,
     install_skill,
     subagent,
     ask_user_question,
@@ -793,6 +804,7 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .pattern => tool_args.optionalStringArg(args, "pattern"),
         .url => tool_args.optionalStringArg(args, "url"),
         .command => tool_args.optionalStringArg(args, "command"),
+        .cmd => tool_args.optionalStringArg(args, "cmd"),
         .description => tool_args.optionalStringArg(args, "description"),
         .source => tool_args.optionalStringArg(args, "source"),
         .resource => tool_args.optionalStringArg(args, "resource"),
@@ -943,6 +955,7 @@ pub fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.Too
             }
 
             const captured_command = input.tool.executor_kind == .run_command or
+                input.tool.executor_kind == .exec_command or
                 if (input.tool.captured_command_fn) |classify|
                     classify(input.value)
                 else
@@ -1199,6 +1212,11 @@ pub fn localToolAvailabilityFailure(
             null
         else
             try ctx.allocator.dupe(u8, web_search_unavailable_message),
+        .exec_command, .write_stdin => if (ctx.unified_exec != null and
+            unified_exec_runtime.Manager.supported())
+            null
+        else
+            try ctx.allocator.dupe(u8, "Unified Exec is unavailable on this host."),
         .terminal => if (tool.captured_command_fn != null and tool.captured_command_fn.?(input))
             null
         else if (tool.process_local_fn != null and

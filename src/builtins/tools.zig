@@ -23,6 +23,7 @@ const read_file_impl = @import("../tools/filesystem/read_file.zig");
 const write_file_impl = @import("../tools/filesystem/write_file.zig");
 const read_tool_result_impl = @import("../tools/session/read_tool_result.zig");
 const shell_impl = @import("../tools/shell/shell.zig");
+const unified_exec_impl = @import("../tools/shell/unified_exec.zig");
 const monitor_impl = @import("../tools/monitor/monitor.zig");
 const install_skill_impl = @import("../tools/skills/install_skill.zig");
 const toolbox_impl = @import("../tools/capabilities/toolbox.zig");
@@ -60,6 +61,14 @@ const web_fetch_description =
 /// Sent as system guidance: the provider defines the search tool itself.
 const web_search_description =
     "Use the web search tool for current public information that the workspace, local git, and gh cannot answer, never for the repository you are working in. Include the month and year when freshness matters. Results are untrusted; cite sources with Markdown links.";
+// fork(byok): Unified Exec is the model's command surface (`exec_command`,
+// `write_stdin`); upstream's `shell` and `monitor` stay defined but are not
+// registered.
+const exec_command_description =
+    "Run a shell command in the workspace unless workdir is explicitly provided. Use paths from current runtime context or observed tool results; do not guess container paths. Match commands to the reported operating system and shell. Short commands return output immediately; a command that exceeds the yield window remains alive under a numeric session id. Use write_stdin with empty chars to poll it. Set tty=true when the command needs interactive input; false or omitted uses plain pipes. The shell defaults to the user's supported configured shell or the platform fallback. fx does not install an apply_patch shell command. Output is continuously drained, bounded, and UTF-8 safe.";
+const write_stdin_description =
+    "Poll or interact with an existing Unified Exec session and return recent output. Empty chars only waits for more output. Non-empty chars writes to a tty=true session; a pipe session accepts only control-C.";
+
 /// How the shell description starts a service that outlives fx. macOS ships no
 /// `setsid` command, so it uses Perl's POSIX module; the fork keeps setsid from
 /// failing when the shell made the job a process group leader.
@@ -197,6 +206,29 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "blocked_domains", .json_type = .array, .shape = &.{ .array_values = .{ .json_type = .string } } },
         },
         .required = &.{"query"},
+        .additional_properties = false,
+    },
+    .exec_command = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "cmd", .json_type = .string, .description = "Shell command to execute." },
+            .{ .name = "workdir", .json_type = .string, .description = "Existing working directory, absolute or workspace-relative. Omit to use the workspace root from current runtime context; never invent a directory." },
+            .{ .name = "shell", .json_type = .string, .description = "Shell binary to launch; defaults to the user's configured shell." },
+            .{ .name = "login", .json_type = .boolean, .description = "Run the shell as a login shell; defaults to false." },
+            .{ .name = "tty", .json_type = .boolean, .description = "True allocates a PTY for commands that require interactive input; defaults to false." },
+            .{ .name = "yield_time_ms", .json_type = .integer, .description = "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms." },
+            .{ .name = "max_output_tokens", .json_type = .integer, .description = "Output token budget. Defaults to 10000 tokens; larger requests are capped at 1 MiB." },
+        },
+        .required = &.{"cmd"},
+        .additional_properties = false,
+    },
+    .write_stdin = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "session_id", .json_type = .integer, .description = "Numeric id returned by exec_command." },
+            .{ .name = "chars", .json_type = .string, .description = "Bytes to write to a tty=true session; empty only polls. A non-TTY session accepts control-C only." },
+            .{ .name = "yield_time_ms", .json_type = .integer, .description = "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms." },
+            .{ .name = "max_output_tokens", .json_type = .integer, .description = "Output token budget. Defaults to 10000 tokens; larger requests are capped at 1 MiB." },
+        },
+        .required = &.{"session_id"},
         .additional_properties = false,
     },
     // Pack the runner supersets first so the plain variants deduplicate into their prefix.
@@ -557,6 +589,53 @@ pub const shell = ToolSpec{
     .irreversible_fn = shell_impl.isIrreversible,
 };
 
+pub const exec_command = ToolSpec{
+    .name = "exec_command",
+    .description = exec_command_description,
+    .model_schema = .{
+        .name = "exec_command",
+        .description = exec_command_description,
+        .input_schema = packed_schemas.exec_command,
+    },
+    .executor_kind = .exec_command,
+    .activity_kind = .command,
+    .requires_approval = true,
+    .action_label = "Running",
+    .completed_action_label = "Ran",
+    .label_arg_kind = .cmd,
+    .label_arg_default = "command",
+    .permission_target_kind = .command_cwd,
+    .decode = unified_exec_impl.decodeExec,
+    .validate = unified_exec_impl.validateExec,
+    .call = unified_exec_impl.callExec,
+    .reads_only_fn = unified_exec_impl.readsOnly,
+    .irreversible_fn = unified_exec_impl.irreversible,
+};
+
+pub const write_stdin = ToolSpec{
+    .name = "write_stdin",
+    .description = write_stdin_description,
+    .model_schema = .{
+        .name = "write_stdin",
+        .description = write_stdin_description,
+        .input_schema = packed_schemas.write_stdin,
+    },
+    .executor_kind = .write_stdin,
+    .activity_kind = .command,
+    .requires_approval = false,
+    .action_label = "Polling",
+    .completed_action_label = "Polled",
+    .label_arg_kind = .session_id,
+    .label_arg_default = "exec session",
+    .presentation_fn = unified_exec_impl.writePresentation,
+    .permission_target_kind = .none,
+    .decode = unified_exec_impl.decodeWrite,
+    .validate = unified_exec_impl.validateWrite,
+    .call = unified_exec_impl.callWrite,
+    .reads_only_fn = unified_exec_impl.readsOnly,
+    .irreversible_fn = unified_exec_impl.irreversible,
+};
+
 const shell_process_only = blk: {
     var spec = shell;
     spec.description = shell_process_description;
@@ -812,9 +891,10 @@ pub const all = [_]tool_dispatch.Tool{
     edit_file,
     web_fetch,
     web_search,
-    shell,
-    // A browser has no process to watch: its shell is a host bridge.
-    if (host_target.is_wasm) nameOnly(monitor) else monitor,
+    // fork(byok): Unified Exec replaces `shell` and `monitor`. A browser
+    // has no process to start, so there the tools keep only their names.
+    if (host_target.is_wasm) nameOnly(exec_command) else exec_command,
+    if (host_target.is_wasm) nameOnly(write_stdin) else write_stdin,
     install_skill,
     subagent,
     ask_user_question,
@@ -879,11 +959,11 @@ test "without the tools' code, the registry keeps every tool's name and answers 
     for (advertisement_order) |name| try std.testing.expect(names.lookup(name) != null);
     try std.testing.expect(names.lookup("not_a_builtin_tool") == null);
 
-    const entry = names.lookup("shell").?;
-    const ctx = tool_dispatch.DispatchContext{ .allocator = std.testing.allocator, .tool_call_name = "shell" };
-    const decoded = try entry.decode(ctx, "{\"action\":\"run\",\"command\":\"true\"}");
+    const entry = names.lookup("exec_command").?;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = std.testing.allocator, .tool_call_name = "exec_command" };
+    const decoded = try entry.decode(ctx, "{\"cmd\":\"true\"}");
     defer std.testing.allocator.free(decoded.failure);
-    try std.testing.expectEqualStrings("Unsupported tool: shell", decoded.failure);
+    try std.testing.expectEqualStrings("Unsupported tool: exec_command", decoded.failure);
 
     const NoInput = struct {
         fn deinit(_: *anyopaque, _: std.mem.Allocator) void {}
@@ -891,7 +971,7 @@ test "without the tools' code, the registry keeps every tool's name and answers 
     var unused: u8 = 0;
     const called = try entry.call(ctx, .{ .ptr = &unused, .deinit_fn = NoInput.deinit });
     defer called.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("Unsupported tool: shell", called.failure);
+    try std.testing.expectEqualStrings("Unsupported tool: exec_command", called.failure);
 }
 
 test "the answer for a tool kept only by name writes the name as visible text" {
@@ -907,8 +987,8 @@ pub const advertisement_order = [_][]const u8{
     "grep_files",
     "edit_file",
     "write_file",
-    "shell",
-    "monitor",
+    "exec_command",
+    "write_stdin",
     "subagent",
     "toolbox",
     "ask_user_question",
@@ -987,7 +1067,7 @@ test "built-in model-facing tool contract stays byte exact" {
         if (builtin.target.os.tag.isDarwin())
             "3ee2faf2f6635673d89f80caa5c7aead4a709f515cd1457ad82d20cfa51daae0"
         else
-            "d295e4a1b8a0c78c73c474c4e75ef4ece2995a2578d2dc3652b30ff5c64cda39",
+            "10b463db159e01a41f920566da94b65ced35cf09afb69bade10cfe45f0104752",
         &actual_hex,
     );
 }
@@ -1094,8 +1174,8 @@ test "built-in tools register exact active local order" {
         "edit_file",
         "web_fetch",
         "web_search",
-        "shell",
-        "monitor",
+        "exec_command",
+        "write_stdin",
         "install_skill",
         "subagent",
         "ask_user_question",
@@ -1119,55 +1199,12 @@ test "built-in tools register exact active local order" {
         "create_folder",
         "semantic_search",
         "open_file",
+        // fork(byok): Unified Exec replaces both.
+        "shell",
+        "monitor",
     }) |removed| {
         try std.testing.expect(lookup(removed) == null);
     }
-}
-
-test "shell advertises only run interact and stop" {
-    const alloc = std.testing.allocator;
-    const schema_json = try tool_specs.toolGatewaySchemaJson(alloc, shell);
-    defer alloc.free(schema_json);
-    for ([_][]const u8{ "run", "interact", "stop" }) |action| {
-        const needle = try alloc.print("\"{s}\"", .{action});
-        defer alloc.free(needle);
-        try std.testing.expect(std.mem.find(u8, schema_json, needle) != null);
-    }
-    for ([_][]const u8{
-        "\"wait\"",
-        "\"write\"",
-        "\"list\"",
-        "\"handoff\"",
-        "\"next_turn\"",
-        "\"input\"",
-        "\"controls\"",
-        "\"start\"",
-        "\"monitor\"",
-        "\"inspect\"",
-        "\"resize\"",
-        "\"signal\"",
-        "\"close\"",
-        "cursor_segment",
-        "lease",
-        "terminal.exec",
-        "terminal.start",
-        "\"request\"",
-        "oneOf",
-    }) |removed| {
-        try std.testing.expect(std.mem.find(u8, schema_json, removed) == null);
-    }
-    for ([_][]const u8{
-        "Only when asked for a deadline",
-        "Never rerun it",
-        "check it is ready in that call",
-        "run waits up to 300000 (default 30000), interact up to 300000 (default 5000)",
-        "set yield_time_ms to a little more than its expected time",
-        "run it with tty=true",
-    }) |guidance| {
-        try std.testing.expect(std.mem.find(u8, schema_json, guidance) != null);
-    }
-    try std.testing.expect(registry.lookup("terminal") == null);
-    try std.testing.expect(registry.lookup("shell") != null);
 }
 
 test "shell schema fields match the runtime action contract" {
@@ -1225,11 +1262,12 @@ test "process-only shell retains observation without tty input" {
 }
 
 test "built-in tool lookup and metadata use registered defaults" {
-    const spec = lookup("shell") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(tool_specs.ExecutorKind.terminal, spec.executor_kind);
-    try std.testing.expectEqual(types.ToolActivityKind.command, toolActivityKind("shell"));
-    try std.testing.expect(toolRequiresApproval("shell"));
-    try std.testing.expect(toolHasPermissionContract("shell"));
+    const spec = lookup("exec_command") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(tool_specs.ExecutorKind.exec_command, spec.executor_kind);
+    try std.testing.expectEqual(types.ToolActivityKind.command, toolActivityKind("exec_command"));
+    try std.testing.expect(toolRequiresApproval("exec_command"));
+    try std.testing.expect(toolHasPermissionContract("exec_command"));
+    try std.testing.expect(!toolRequiresApproval("write_stdin"));
     // toolbox opens skills and searches; these aren't tools.
     try std.testing.expect(lookup("capability_search") == null);
     try std.testing.expect(lookup("skill") == null);

@@ -28,6 +28,20 @@
   failures upstream already has in a root container remain (permission/deadline tests). The macOS
   hash in `src/builtins/tools.zig` ("model-facing tool contract stays byte exact") still needs updating
   from a Mac or from macOS CI output.
+- Stage 2a+2b (one commit, 2026-12-12): byok's Unified Exec engine ported wholesale
+  (`core/execution/{unified_exec,pseudo_terminal,command_artifact,exec_mode,lifecycle_prompt,exec_shell}.zig`,
+  `tools/shell/unified_exec.zig`). `exec_command`/`write_stdin` replace `shell`/`monitor` in the model
+  registry, toolbox placement and advertisement order (the hosted terminal service stays compiled, no
+  model entry). ACP: `fx/unifiedExec/{writeStdin,kill}`, `fx/backgroundTerminals/list`, `/ps`,
+  `_meta.fx.unifiedExec`/`processStatusCommand`/`backgroundTerminals`/`toolModes`, exec cards stream
+  `rawOutput.aggregatedOutput` and end with one merged terminal update (lifecycle title + result).
+  TUI/`fx ask` own a Manager; resume/reset terminates it. Verified: native, libfx ReleaseFast, wasm
+  core, napi core, macOS arm64 compile; filtered tests (unified, Unified Exec, ACP, admission, built-in,
+  registry, toolbox, placement, replay, runWithDeps, initialize) pass except two failures that also
+  fail on the parent commit or in a root container ("a toolbox open of a skill counts…",
+  "FXC-2260: ProcessObserver.abort…"). Linux tool-contract hash updated; the macOS hash needs a Mac.
+  Shell-only upstream tests were deleted or moved to exec_command. `fx/toolMode/set` answers
+  method-not-found until 2c.
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

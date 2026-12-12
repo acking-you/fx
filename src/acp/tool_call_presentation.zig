@@ -34,6 +34,9 @@ pub fn mapToolKind(tool_name: []const u8) acp_types.ToolCallKind {
     if (std.mem.eql(u8, tool_name, "shell")) return .execute;
     if (std.mem.eql(u8, tool_name, "terminal")) return .execute;
     if (std.mem.eql(u8, tool_name, "run_command")) return .execute;
+    // fork(byok): Unified Exec.
+    if (std.mem.eql(u8, tool_name, "exec_command")) return .execute;
+    if (std.mem.eql(u8, tool_name, "write_stdin")) return .execute;
     if (std.mem.eql(u8, tool_name, "install_skill")) return .other;
     return .other;
 }
@@ -44,7 +47,10 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
         // A read's input is an opaque handle, and a toolbox open or search
         // shows no input an editor reads, so the verb alone says nothing
         // about what they do.
-        if (tool.executor_kind == .read_tool_result or tool.executor_kind == .toolbox) {
+        if (tool.executor_kind == .read_tool_result or tool.executor_kind == .toolbox or
+            // fork(byok): Unified Exec cards title as `Running `cmd``.
+            tool.executor_kind == .exec_command or tool.executor_kind == .write_stdin)
+        {
             return tool_presentation.formatPlainAction(arena, .{ .tool_registry = registry, .call = call });
         }
     }

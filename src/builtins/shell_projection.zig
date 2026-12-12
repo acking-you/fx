@@ -87,32 +87,26 @@ fn hasProperty(function: model_tool_schema.FunctionSchema, name: []const u8) boo
     return function.input_schema.hasProperty(name);
 }
 
-test "the default variant is the plain projection, and each runner variant adds only its shell schema" {
+test "the default variant is the plain projection, and the shell variants change nothing without shell" {
+    // fork(byok): the model's command tools are exec_command and write_stdin,
+    // so no variant finds a shell to swap.
     const alloc = std.testing.allocator;
     const tool_set = builtin_tools.advertisement_set;
 
     var direct = try modes.registry.buildModelToolProjection(alloc, tool_set, "auto", .{});
     defer direct.deinit(alloc);
-    var plain = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, .{});
-    defer plain.deinit(alloc);
-    try std.testing.expectEqual(direct.advertised_functions.len, plain.advertised_functions.len);
-    for (direct.advertised_functions, plain.advertised_functions) |want, got| {
-        const want_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, want);
-        defer alloc.free(want_json);
-        const got_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, got);
-        defer alloc.free(got_json);
-        try std.testing.expectEqualStrings(want_json, got_json);
+    inline for (.{ ShellVariant{}, ShellVariant{ .runner = true }, ShellVariant{ .process_only = true, .runner = true } }) |variant| {
+        var plain = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, variant);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqual(direct.advertised_functions.len, plain.advertised_functions.len);
+        for (direct.advertised_functions, plain.advertised_functions) |want, got| {
+            const want_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, want);
+            defer alloc.free(want_json);
+            const got_json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, got);
+            defer alloc.free(got_json);
+            try std.testing.expectEqualStrings(want_json, got_json);
+        }
+        try std.testing.expect(functionNamed(plain, "shell") == null);
+        try std.testing.expect(functionNamed(plain, "exec_command") != null);
     }
-
-    var runner = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, .{ .runner = true });
-    defer runner.deinit(alloc);
-    const runner_shell = functionNamed(runner, "shell") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(hasProperty(runner_shell, "runner"));
-    try std.testing.expect(hasProperty(runner_shell, "tty"));
-
-    var process_only = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, .{ .process_only = true, .runner = true });
-    defer process_only.deinit(alloc);
-    const process_shell = functionNamed(process_only, "shell") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(hasProperty(process_shell, "runner"));
-    try std.testing.expect(!hasProperty(process_shell, "tty"));
 }

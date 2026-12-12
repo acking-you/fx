@@ -453,6 +453,11 @@ pub fn Runtime(comptime App: type) type {
                     &agent.managed_executions
                 else
                     null,
+                // fork(byok): every agent of the app shares its process table.
+                .unified_exec = if (comptime @hasField(App, "unified_exec"))
+                    &app.unified_exec
+                else
+                    null,
                 .ephemeral_command_replay = if (comptime agents.hasAgentField(App, "managed_executions"))
                     agent.managed_executions.replayStore()
                 else
@@ -2951,7 +2956,7 @@ test "a toolbox run of a built-in tool reads as a direct call of it in every sta
         .{ .name = "web_search", .arguments = "{\"query\":\"zig release notes\"}", .active = "Searching", .completed = "Searched", .value = "zig release notes" },
         .{ .name = "read_file", .arguments = "{\"path\":\"notes.txt\"}", .active = "Reading", .completed = "Read", .value = "notes.txt" },
         .{ .name = "glob_files", .arguments = "{\"pattern\":\"*.md\"}", .active = "Matching", .completed = "Matched", .value = "*.md" },
-        .{ .name = "shell", .arguments = "{\"action\":\"run\",\"command\":\"zig build\"}", .active = "Running", .completed = "Ran", .value = "build" },
+        .{ .name = "exec_command", .arguments = "{\"cmd\":\"zig build\"}", .active = "Running", .completed = "Ran", .value = "build" },
     };
     for (cases) |case| {
         const direct: ToolCall = .{ .id = "direct", .name = case.name, .arguments_json = case.arguments };

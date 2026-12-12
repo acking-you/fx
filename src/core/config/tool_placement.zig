@@ -31,8 +31,9 @@ pub const Tool = enum {
     edit_file,
     web_fetch,
     web_search,
-    shell,
-    monitor,
+    // fork(byok): Unified Exec replaces `shell` and `monitor`.
+    exec_command,
+    write_stdin,
     install_skill,
     subagent,
     ask_user_question,
@@ -162,21 +163,20 @@ pub fn behindToolbox(settings: Overrides, command_line: []const Override) Behind
     return behind;
 }
 
-test "the defaults put monitor and install_skill behind toolbox and leave the rest direct" {
+test "the defaults put install_skill behind toolbox and leave the rest direct" {
     const behind = behindToolbox(.{}, &.{});
-    try std.testing.expectEqual(@as(usize, 2), behind.len);
-    try std.testing.expectEqualStrings("monitor", behind.slice()[0]);
-    try std.testing.expectEqualStrings("install_skill", behind.slice()[1]);
-    try std.testing.expectEqual(Placement.toolbox, placementOf(.{}, .monitor));
+    try std.testing.expectEqual(@as(usize, 1), behind.len);
+    try std.testing.expectEqualStrings("install_skill", behind.slice()[0]);
+    try std.testing.expectEqual(Placement.toolbox, placementOf(.{}, .install_skill));
     var direct: Overrides = .{};
-    direct.set(.monitor, .direct);
-    try std.testing.expectEqual(Placement.direct, placementOf(direct, .monitor));
+    direct.set(.install_skill, .direct);
+    try std.testing.expectEqual(Placement.direct, placementOf(direct, .install_skill));
 }
 
 test "settings move tools either way, and the command line wins over them" {
     var settings: Overrides = .{};
     settings.set(.web_search, .toolbox);
-    settings.set(.monitor, .direct);
+    settings.set(.write_stdin, .direct);
     settings.set(.install_skill, .direct);
     var behind = behindToolbox(settings, &.{});
     try std.testing.expectEqual(@as(usize, 1), behind.len);
@@ -184,8 +184,8 @@ test "settings move tools either way, and the command line wins over them" {
 
     behind = behindToolbox(settings, &.{
         .{ .tool = .web_search, .placement = .direct },
-        .{ .tool = .shell, .placement = .toolbox },
-        .{ .tool = .shell, .placement = .direct },
+        .{ .tool = .exec_command, .placement = .toolbox },
+        .{ .tool = .exec_command, .placement = .direct },
         .{ .tool = .glob_files, .placement = .toolbox },
     });
     try std.testing.expectEqual(@as(usize, 1), behind.len);
@@ -199,7 +199,7 @@ test "setting keys name each movable tool" {
     try std.testing.expectEqualStrings("tool_placement.glob_files", setting_keys[0]);
     try std.testing.expect(std.mem.startsWith(u8, movable_list, "glob_files, grep_files, "));
     try std.testing.expectEqual(Placement.toolbox, placementOf(.{}, .install_skill));
-    try std.testing.expectEqual(Placement.direct, placementOf(.{}, .shell));
+    try std.testing.expectEqual(Placement.direct, placementOf(.{}, .exec_command));
 }
 
 test "a folder's entry wins over the profile for the tools it names" {
@@ -221,21 +221,21 @@ test "overrides and settings name a movable tool and a placement" {
     try std.testing.expectError(error.UnknownToolPlacementTool, parseOverride("toolbox=direct"));
     try std.testing.expectError(error.UnknownToolPlacementTool, parseOverride("vision=toolbox"));
     try std.testing.expectError(error.UnknownToolPlacementTool, parseOverride("capability_search=toolbox"));
-    try std.testing.expectError(error.InvalidToolPlacementValue, parseOverride("shell=hidden"));
+    try std.testing.expectError(error.InvalidToolPlacementValue, parseOverride("exec_command=hidden"));
 
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"web_fetch\":\"toolbox\",\"install_skill\":\"DIRECT\"}", .{});
     defer parsed.deinit();
     const overrides = try parseJsonObject(parsed.value);
     try std.testing.expectEqual(Placement.toolbox, overrides.get(.web_fetch).?);
     try std.testing.expectEqual(Placement.direct, overrides.get(.install_skill).?);
-    try std.testing.expectEqual(@as(?Placement, null), overrides.get(.shell));
+    try std.testing.expectEqual(@as(?Placement, null), overrides.get(.exec_command));
 
-    const wrong = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"shell\":true}", .{});
+    const wrong = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"exec_command\":true}", .{});
     defer wrong.deinit();
     try std.testing.expectError(error.InvalidToolPlacementValue, parseJsonObject(wrong.value));
 }
 
-const fuzz_names = [_][]const u8{ "shell", "install_skill", "read_tool_result", " web_search\t", "Shell", "toolbox", "skill", "vision", "host_x", "" };
+const fuzz_names = [_][]const u8{ "exec_command", "install_skill", "read_tool_result", " web_search\t", "Shell", "toolbox", "skill", "vision", "host_x", "" };
 const fuzz_values = [_][]const u8{ "toolbox", "direct", "DIRECT", " Toolbox\n", "toolboxx", "", "\"direct\"", "true" };
 const fuzz_separators = [_][]const u8{ "=", " = ", "==", "" };
 
@@ -296,7 +296,7 @@ test "tool placement parsing reads a placement or an error from any text" {
         .corpus = &(@import("fuzz_seed").slices(.{
             "\x00\x00\x00",
             "\x01\x01\x01\x02\x00\x03",
-            "\xff{\"shell\":\"toolbox\",\"shell\":\"direct\"}",
+            "\xff{\"exec_command\":\"toolbox\",\"exec_command\":\"direct\"}",
         }) ++ @import("fuzz_corpus").tool_placement_parse.*),
     });
 }

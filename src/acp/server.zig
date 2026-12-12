@@ -3,6 +3,7 @@ const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const managed_execution = @import("../core/execution/managed_execution.zig");
+const unified_exec_runtime = @import("../core/execution/unified_exec.zig");
 const acp_runner = @import("../core/cli/acp_runner.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -102,6 +103,12 @@ const AcpMethod = enum {
     fx_session_history,
     /// fork(byok): `fx/provider/*` (`provider_control.Method`).
     fx_provider,
+    /// fork(byok): Unified Exec process control outside the model.
+    fx_background_terminals_list,
+    fx_unified_exec_write_stdin,
+    fx_unified_exec_kill,
+    /// fork(byok): bash-first tool mode for this connection.
+    fx_tool_mode_set,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -130,7 +137,24 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
         if (provider_control.Method.parse(method) != null) return .fx_provider;
+        if (std.mem.eql(u8, method, "fx/backgroundTerminals/list")) return .fx_background_terminals_list;
+        if (std.mem.eql(u8, method, "fx/unifiedExec/writeStdin")) return .fx_unified_exec_write_stdin;
+        if (std.mem.eql(u8, method, "fx/unifiedExec/kill")) return .fx_unified_exec_kill;
+        if (std.mem.eql(u8, method, "fx/toolMode/set")) return .fx_tool_mode_set;
         return .unknown;
+    }
+
+    /// fork(byok): Unified Exec process control and the tool mode, which
+    /// never touch the provider, so a provider job leaves them answered.
+    fn isProcessControl(self: AcpMethod) bool {
+        return switch (self) {
+            .fx_background_terminals_list,
+            .fx_unified_exec_write_stdin,
+            .fx_unified_exec_kill,
+            .fx_tool_mode_set,
+            => true,
+            else => false,
+        };
     }
 
     fn waitsForActivePrompt(self: AcpMethod) bool {
@@ -153,6 +177,13 @@ const AcpMethod = enum {
             .fx_session_history,
             // Provider control refuses its own changes while a turn runs.
             .fx_provider,
+            // fork(byok): process control and the tool mode are answered on
+            // the read loop while a turn runs; a running turn keeps the
+            // tool mode it started with.
+            .fx_background_terminals_list,
+            .fx_unified_exec_write_stdin,
+            .fx_unified_exec_kill,
+            .fx_tool_mode_set,
             => false,
             .session_list,
             .session_remove,
@@ -464,6 +495,9 @@ pub const ServerState = struct {
     report_mutex: std.Io.Mutex = .init,
     terminal_client: terminal_client_runtime.Runtime = .{},
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
+    /// fork(byok): the connection's Unified Exec processes. Ids are scoped
+    /// to the active session: a session change ends every process.
+    unified_exec: unified_exec_runtime.Manager = unified_exec_runtime.Manager.init(std.heap.c_allocator),
     /// A v2 session's children (D22), borrowed by `subagent_host`.
     subagent_v2_children: ?*subagent_child_state.V2Children = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
@@ -531,6 +565,9 @@ pub const ServerState = struct {
                 .{@errorName(err)},
             );
         };
+        // fork(byok): after the prompt and subagents, which may poll one, and
+        // after closing the session, which terminates its processes.
+        self.unified_exec.deinit();
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -1122,6 +1159,10 @@ fn loadSandboxPolicyOnce(state: *ServerState) void {
 fn destroyActiveSession(state: *ServerState) void {
     if (state.active_session == null) return;
     const active = if (state.active_session) |*session| session else return;
+    // fork(byok): Unified Exec ids are scoped to the active ACP session.
+    // Stop any yielded process before releasing the session so an old
+    // client handle cannot reach a process after a session switch.
+    state.unified_exec.terminateAll();
     if (active.title_task) |task| {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
         task.destroy();
@@ -1799,7 +1840,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         const allowed = switch (method) {
             .session_cancel, .request_cancel, .fx_session_history => true,
             .fx_provider => provider_control.Method.parse(msg.method).?.allowedDuringJob(),
-            else => false,
+            else => method.isProcessControl(),
         };
         if (!allowed) return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
@@ -1824,6 +1865,13 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
             .code = ErrorCode.method_not_found,
             .message = "Method not found",
         });
+    }
+
+    // fork(byok): `/ps` reports the turn and its processes without a turn.
+    if (method == .session_prompt and !state.cfg.minimalKernel() and
+        try prompt_handler.isProcessStatusPrompt(alloc, msg.params_raw))
+    {
+        return prompt_handler.handleProcessStatusPrompt(state, alloc, msg);
     }
 
     if (method == .session_prompt and state.active_prompt != null) {
@@ -1883,6 +1931,13 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
         .fx_session_history => history_pages.handleHistory(state, alloc, msg),
+        .fx_background_terminals_list => prompt_handler.handleBackgroundTerminalsList(state, alloc, msg),
+        .fx_unified_exec_write_stdin => prompt_handler.handleUnifiedExecWriteStdin(state, alloc, msg),
+        .fx_unified_exec_kill => prompt_handler.handleUnifiedExecKill(state, alloc, msg),
+        .fx_tool_mode_set => state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.method_not_found,
+            .message = "Method not found",
+        }),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -4246,6 +4301,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .system_prompt = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .history_pages = session_sink.hostReadsHistoryPages(),
         .provider_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
+        .unified_exec = !host_target.is_wasm and !state.cfg.minimalKernel() and unified_exec_runtime.Manager.supported(),
+        .process_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
@@ -6143,6 +6200,19 @@ test "ACP method parser classifies request dispatch methods" {
     try std.testing.expect(AcpMethod.libfx_yield.isLibfx());
     try std.testing.expect(!AcpMethod.libfx_yield.waitsForActivePrompt());
     try std.testing.expect(!AcpMethod.session_new.isLibfx());
+}
+
+test "ACP method parser classifies Unified Exec and tool mode methods" {
+    try std.testing.expectEqual(AcpMethod.fx_background_terminals_list, AcpMethod.parse("fx/backgroundTerminals/list"));
+    try std.testing.expectEqual(AcpMethod.fx_unified_exec_write_stdin, AcpMethod.parse("fx/unifiedExec/writeStdin"));
+    try std.testing.expectEqual(AcpMethod.fx_unified_exec_kill, AcpMethod.parse("fx/unifiedExec/kill"));
+    try std.testing.expectEqual(AcpMethod.fx_tool_mode_set, AcpMethod.parse("fx/toolMode/set"));
+    for ([_]AcpMethod{ .fx_background_terminals_list, .fx_unified_exec_write_stdin, .fx_unified_exec_kill, .fx_tool_mode_set }) |method| {
+        try std.testing.expect(!method.waitsForActivePrompt());
+        try std.testing.expect(method.isProcessControl());
+    }
+    try std.testing.expect(!AcpMethod.session_prompt.isProcessControl());
+    try std.testing.expect(!AcpMethod.fx_provider.isProcessControl());
 }
 
 test "ACP prompt gate policy keeps lifecycle interruption responsive" {

@@ -296,6 +296,78 @@ pub fn writeToolCallUpdateWithCommandResult(
     try w.writeAll("}");
 }
 
+/// fork(byok): a Unified Exec call's final update. The title replaces the
+/// active one ("Running x" becomes "Ran x"), and `rawOutput` carries the
+/// result and its command result.
+pub fn writeToolCallTerminalUpdate(
+    w: *std.Io.Writer,
+    tool_call_id: []const u8,
+    status: ToolCallStatus,
+    title: ?[]const u8,
+    content_text: ?[]const u8,
+    command_result_json: ?[]const u8,
+) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    if (title) |value| {
+        try w.writeAll(",\"title\":");
+        try writeJsonStr(value, w);
+    }
+    try w.writeAll(",\"status\":");
+    try writeJsonStr(status.jsonString(), w);
+    if (content_text) |text| {
+        try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
+        try writeJsonStr(text, w);
+        try w.writeAll("}}]");
+    }
+    if (command_result_json) |json| {
+        try w.writeAll(",\"command_result\":");
+        try w.writeAll(json);
+    }
+    if (content_text != null or command_result_json != null) {
+        try w.writeAll(",\"rawOutput\":");
+        if (command_result_json) |json| {
+            try w.writeAll("{\"output\":");
+            if (content_text) |text| {
+                try writeJsonStr(text, w);
+            } else {
+                try w.writeAll("null");
+            }
+            try w.writeAll(",\"commandResult\":");
+            try w.writeAll(json);
+            try w.writeByte('}');
+        } else {
+            try writeJsonStr(content_text.?, w);
+        }
+    }
+    try w.writeAll("}");
+}
+
+/// fork(byok): one chunk of a Unified Exec call's output, with the
+/// aggregated preview so far.
+pub fn writeCommandOutputUpdate(
+    w: *std.Io.Writer,
+    tool_call_id: []const u8,
+    stream: []const u8,
+    chunk: []const u8,
+    aggregated_output: []const u8,
+    truncated: bool,
+) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"status\":\"in_progress\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(aggregated_output, w);
+    try w.writeAll("}}],\"rawOutput\":{\"stream\":");
+    try writeJsonStr(stream, w);
+    try w.writeAll(",\"chunk\":");
+    try writeJsonStr(chunk, w);
+    try w.writeAll(",\"aggregatedOutput\":");
+    try writeJsonStr(aggregated_output, w);
+    try w.writeAll(",\"truncated\":");
+    try w.writeAll(if (truncated) "true" else "false");
+    try w.writeAll("}}");
+}
+
 /// Title only: renames the call's row, as a history page does once it finds
 /// the call that saved the output a read row reads.
 pub fn writeToolCallTitleUpdate(w: *std.Io.Writer, tool_call_id: []const u8, title: []const u8) !void {
@@ -326,6 +398,11 @@ pub const AgentCapabilities = struct {
     history_pages: bool = false,
     /// fork(byok): serves the `fx/provider/*` methods (`provider_control.zig`).
     provider_control: bool = false,
+    /// fork(byok): serves `fx/unifiedExec/*` (this host can start processes).
+    unified_exec: bool = false,
+    /// fork(byok): serves `fx/backgroundTerminals/list`, `fx/toolMode/set`
+    /// and the `/ps` prompt.
+    process_control: bool = false,
 };
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
@@ -341,6 +418,8 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     try w.writeByte('}');
     try w.print(",\"_meta\":{{\"fx\":{{\"steering\":{s}", .{if (capabilities.steering) "true" else "false"});
     if (capabilities.history_pages) try w.writeAll(",\"historyPages\":true");
+    if (capabilities.process_control) try w.writeAll(",\"backgroundTerminals\":true,\"processStatusCommand\":\"/ps\",\"toolModes\":{\"bashFirst\":true}");
+    if (capabilities.unified_exec) try w.writeAll(",\"unifiedExec\":{\"writeStdin\":true,\"kill\":true}");
     if (capabilities.provider_control) try w.writeAll(",\"providerControl\":{\"switch\":true,\"login\":true,\"loginMethods\":[\"device_code\",\"browser\"],\"setup\":true,\"configureByok\":true,\"usage\":true,\"status\":true,\"logout\":true,\"refresh\":true},\"providers\":[\"gateway\",\"codex\",\"grok\",\"google\",\"vercel\"]");
     try w.writeAll("}}");
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
@@ -741,4 +820,76 @@ test "model recovery info update wraps the shared report and is clearable" {
     out.writer.end = 0;
     try writeModelRecoveryInfoUpdate(&out.writer, null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"modelResponseRecovery\":null") != null);
+}
+
+test "writeCommandOutputUpdate preserves stream and accumulated preview" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeCommandOutputUpdate(
+        &out.writer,
+        "call_exec",
+        "stderr",
+        "warning\n",
+        "ready\nwarning\n",
+        false,
+    );
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+    const raw_output = parsed.value.object.get("rawOutput").?.object;
+    try std.testing.expectEqualStrings("stderr", raw_output.get("stream").?.string);
+    try std.testing.expectEqualStrings("warning\n", raw_output.get("chunk").?.string);
+    try std.testing.expectEqualStrings("ready\nwarning\n", raw_output.get("aggregatedOutput").?.string);
+    try std.testing.expectEqualStrings(
+        "ready\nwarning\n",
+        parsed.value.object.get("content").?.array.items[0].object.get("content").?.object.get("text").?.string,
+    );
+}
+
+test "writeToolCallTerminalUpdate combines presentation and result" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeToolCallTerminalUpdate(
+        &out.writer,
+        "call_exec",
+        .completed,
+        "Ran zig build",
+        "build succeeded",
+        "{\"kind\":\"command\",\"exit_code\":0}",
+    );
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("tool_call_update", parsed.value.object.get("sessionUpdate").?.string);
+    try std.testing.expectEqualStrings("call_exec", parsed.value.object.get("toolCallId").?.string);
+    try std.testing.expectEqualStrings("completed", parsed.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("Ran zig build", parsed.value.object.get("title").?.string);
+    try std.testing.expectEqualStrings(
+        "build succeeded",
+        parsed.value.object.get("content").?.array.items[0].object.get("content").?.object.get("text").?.string,
+    );
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("command_result").?.object.get("exit_code").?.integer);
+    try std.testing.expectEqualStrings("build succeeded", parsed.value.object.get("rawOutput").?.object.get("output").?.string);
+}
+
+test "initialize advertises unifiedExec and process control" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .unified_exec = true, .process_control = true });
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+    defer parsed.deinit();
+    const fx_meta = parsed.value.object.get("agentCapabilities").?.object.get("_meta").?.object.get("fx").?.object;
+    try std.testing.expect(fx_meta.get("backgroundTerminals").?.bool);
+    try std.testing.expectEqualStrings("/ps", fx_meta.get("processStatusCommand").?.string);
+    try std.testing.expect(fx_meta.get("toolModes").?.object.get("bashFirst").?.bool);
+    const unified_exec = fx_meta.get("unifiedExec").?.object;
+    try std.testing.expect(unified_exec.get("writeStdin").?.bool);
+    try std.testing.expect(unified_exec.get("kill").?.bool);
+
+    var plain: std.Io.Writer.Allocating = .init(alloc);
+    defer plain.deinit();
+    try writeInitializeResponse(&plain.writer, .{ .image_prompts = true });
+    try std.testing.expect(std.mem.find(u8, plain.writer.buffered(), "unifiedExec") == null);
 }

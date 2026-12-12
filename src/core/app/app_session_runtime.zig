@@ -1966,6 +1966,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics, keep_terminal_background);
                 beginLiveSessionCancellation(app, agent);
             }
+            // fork(byok): a resume or reset ends the old chat's Unified Exec
+            // processes; `/new` and `/clear` carry them forward.
+            if (background_policy == .stop_forget) {
+                if (comptime @hasField(App, "unified_exec")) app.unified_exec.terminateAll();
+            }
             // The switch goes ahead now: a `/model <name>` still waiting for
             // the catalog was for the chat that closes, and the facts loop
             // drops it with a notice. A deferred or cancelled handoff above
@@ -2013,7 +2018,6 @@ pub fn Runtime(comptime App: type) type {
             app.clearPendingImages(agent);
             agent.change_tracker.clear(std.heap.c_allocator);
             diagnostics.resetSession();
-            _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
             // The closed session's close keeps the cancel (`Session.close`),
             // and its "Cancelling…" line went with its transcript.
@@ -10451,246 +10455,6 @@ test "execution replay draws a parent's steer as its own words, without the labe
     }
 }
 
-test "execution replay labels shell session interactions with their launch command" {
-    const alloc = std.testing.allocator;
-    var app = try TestApp.init(alloc, "/workspace");
-    defer app.deinit();
-
-    const run_output = "{\"session_id\":\"shell-1\",\"state\":\"running\",\"backend\":\"captured\"}";
-    var run_calls = [_]types.ToolCall{.{
-        .id = "call_run",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"python3 -u - <<'PY'\\nimport time\\nPY\"}",
-    }};
-    var run_results = [_]types.PersistedToolResult{.{
-        .tool_call_id = @constCast("call_run"),
-        .tool_name = @constCast("shell"),
-        .status = .success,
-        .output = @constCast(run_output),
-        .output_bytes = run_output.len,
-        .stored_output_bytes = run_output.len,
-    }};
-    var observe_calls = [_]types.ToolCall{
-        .{
-            .id = "call_observe",
-            .name = "shell",
-            .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"\"}",
-        },
-        .{
-            .id = "call_observe_unknown",
-            .name = "shell",
-            .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-9\",\"chars\":\"\"}",
-        },
-    };
-    var observe_results = [_]types.PersistedToolResult{
-        .{
-            .tool_call_id = @constCast("call_observe"),
-            .tool_name = @constCast("shell"),
-            .status = .success,
-            .output = @constCast(run_output),
-            .output_bytes = run_output.len,
-            .stored_output_bytes = run_output.len,
-        },
-        .{
-            .tool_call_id = @constCast("call_observe_unknown"),
-            .tool_name = @constCast("shell"),
-            .status = .success,
-            .output = @constCast("{\"session_id\":\"shell-9\",\"state\":\"running\"}"),
-            .output_bytes = 44,
-            .stored_output_bytes = 44,
-        },
-    };
-    var steps = [_]types.ToolExecutionStep{
-        .{ .tool_calls = run_calls[0..], .tool_results = run_results[0..] },
-        .{ .tool_calls = observe_calls[0..], .tool_results = observe_results[0..] },
-    };
-
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
-
-    try std.testing.expectEqual(@as(usize, 3), app.completed_tool_statuses.items.len);
-    try std.testing.expectEqualStrings(
-        "● Completed shell python3 -u - <<'PY' import time PY\n",
-        app.completed_tool_statuses.items[1],
-    );
-    // A session with no recorded launch command keeps the raw-id presentation.
-    try std.testing.expectEqualStrings(
-        "● Completed shell\n",
-        app.completed_tool_statuses.items[2],
-    );
-}
-
-test "execution replay recovers session labels from truncated status previews" {
-    const alloc = std.testing.allocator;
-    var app = try TestApp.init(alloc, "/workspace");
-    defer app.deinit();
-
-    var run_calls = [_]types.ToolCall{.{
-        .id = "call_run",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 60\"}",
-    }};
-    var run_results = [_]types.PersistedToolResult{.{
-        .tool_call_id = @constCast("call_run"),
-        .tool_name = @constCast("shell"),
-        .status = .success,
-        .output = @constCast("{\"session_id\":\"shell-3\",\"state\":\"run"),
-        .output_bytes = 34,
-        .stored_output_bytes = 34,
-        .truncated = true,
-    }};
-    var observe_calls = [_]types.ToolCall{.{
-        .id = "call_stop",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-3\"}",
-    }};
-    var observe_results = [_]types.PersistedToolResult{.{
-        .tool_call_id = @constCast("call_stop"),
-        .tool_name = @constCast("shell"),
-        .status = .success,
-        .output = @constCast("{\"session_id\":\"shell-3\",\"state\":\"stopped\"}"),
-        .output_bytes = 44,
-        .stored_output_bytes = 44,
-    }};
-    var steps = [_]types.ToolExecutionStep{
-        .{ .tool_calls = run_calls[0..], .tool_results = run_results[0..] },
-        .{ .tool_calls = observe_calls[0..], .tool_results = observe_results[0..] },
-    };
-
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..] });
-
-    try std.testing.expectEqual(@as(usize, 2), app.completed_tool_statuses.items.len);
-    try std.testing.expectEqualStrings(
-        "● Completed shell sleep 60\n",
-        app.completed_tool_statuses.items[1],
-    );
-}
-
-test "history replay carries shell session labels across turns" {
-    const alloc = std.testing.allocator;
-    var app = try TestApp.init(alloc, "/workspace");
-    defer app.deinit();
-
-    const run_output = "{\"session_id\":\"shell-2\",\"state\":\"running\"}";
-    var run_calls = [_]types.ToolCall{.{
-        .id = "call_run",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"tail -f app.log\"}",
-    }};
-    var run_results = [_]types.PersistedToolResult{.{
-        .tool_call_id = @constCast("call_run"),
-        .tool_name = @constCast("shell"),
-        .status = .success,
-        .output = @constCast(run_output),
-        .output_bytes = run_output.len,
-        .stored_output_bytes = run_output.len,
-    }};
-    var first_steps = [_]types.ToolExecutionStep{.{
-        .tool_calls = run_calls[0..],
-        .tool_results = run_results[0..],
-    }};
-    var observe_calls = [_]types.ToolCall{.{
-        .id = "call_observe",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-2\",\"chars\":\"\"}",
-    }};
-    var observe_results = [_]types.PersistedToolResult{.{
-        .tool_call_id = @constCast("call_observe"),
-        .tool_name = @constCast("shell"),
-        .status = .success,
-        .output = @constCast(run_output),
-        .output_bytes = run_output.len,
-        .stored_output_bytes = run_output.len,
-    }};
-    var second_steps = [_]types.ToolExecutionStep{.{
-        .tool_calls = observe_calls[0..],
-        .tool_results = observe_results[0..],
-    }};
-    const history = [_]types.HistoryTurn{
-        .{ .assistant = .{
-            .user = .{ .text = @constCast("watch the log") },
-            .assistant = @constCast(""),
-            .execution = .{ .tool_steps = first_steps[0..] },
-        } },
-        .{ .assistant = .{
-            .user = .{ .text = @constCast("check it") },
-            .assistant = @constCast(""),
-            .execution = .{ .tool_steps = second_steps[0..] },
-        } },
-    };
-
-    try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
-
-    try std.testing.expectEqual(@as(usize, 2), app.completed_tool_statuses.items.len);
-    try std.testing.expectEqualStrings(
-        "● Completed shell tail -f app.log\n",
-        app.completed_tool_statuses.items[1],
-    );
-}
-
-test "execution replay records session labels for tty-launched sessions" {
-    const alloc = std.testing.allocator;
-    var app = try TestApp.init(alloc, "/workspace");
-    defer app.deinit();
-
-    const run_output = "{\"session_id\":\"shell-3\",\"state\":\"running\",\"backend\":\"tty\"}";
-    var run_calls = [_]types.ToolCall{.{
-        .id = "call_run",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"npm run dev\",\"tty\":true}",
-    }};
-    var run_results = [_]types.PersistedToolResult{.{
-        .tool_call_id = @constCast("call_run"),
-        .tool_name = @constCast("shell"),
-        .status = .success,
-        .output = @constCast(run_output),
-        .output_bytes = run_output.len,
-        .stored_output_bytes = run_output.len,
-    }};
-    var first_steps = [_]types.ToolExecutionStep{.{
-        .tool_calls = run_calls[0..],
-        .tool_results = run_results[0..],
-    }};
-    var observe_calls = [_]types.ToolCall{.{
-        .id = "call_observe",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-3\",\"chars\":\"\"}",
-    }};
-    var observe_results = [_]types.PersistedToolResult{.{
-        .tool_call_id = @constCast("call_observe"),
-        .tool_name = @constCast("shell"),
-        .status = .success,
-        .output = @constCast(run_output),
-        .output_bytes = run_output.len,
-        .stored_output_bytes = run_output.len,
-    }};
-    var second_steps = [_]types.ToolExecutionStep{.{
-        .tool_calls = observe_calls[0..],
-        .tool_results = observe_results[0..],
-    }};
-    const history = [_]types.HistoryTurn{
-        .{ .assistant = .{
-            .user = .{ .text = @constCast("start the server") },
-            .assistant = @constCast(""),
-            .execution = .{ .tool_steps = first_steps[0..] },
-        } },
-        .{ .assistant = .{
-            .user = .{ .text = @constCast("check it") },
-            .assistant = @constCast(""),
-            .execution = .{ .tool_steps = second_steps[0..] },
-        } },
-    };
-
-    try Runtime(TestApp).replayHistory(&app, (&app).agent(), &history);
-
-    // A tty-launched session is recorded the same way, so the observe row
-    // renders the launch command instead of the raw session id.
-    try std.testing.expectEqual(@as(usize, 2), app.completed_tool_statuses.items.len);
-    try std.testing.expectEqualStrings(
-        "● Completed shell npm run dev\n",
-        app.completed_tool_statuses.items[1],
-    );
-}
-
 test "execution replay names the call whose saved output a later read opens" {
     const alloc = std.testing.allocator;
     var app = try TestApp.init(alloc, "/workspace");
@@ -10700,13 +10464,13 @@ test "execution replay names the call whose saved output a later read opens" {
     const run_output = "{\"exit_code\":0,\"full_output_handle\":\"" ++ replay ++ "\"}";
     const file_output = "<path>src/main.zig</path>";
     var source_calls = [_]types.ToolCall{
-        .{ .id = "call_run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build test\"}" },
+        .{ .id = "call_run", .name = "exec_command", .arguments_json = "{\"cmd\":\"zig build test\"}" },
         .{ .id = "call_file", .name = "read_file", .arguments_json = "{\"path\":\"src/main.zig\"}" },
     };
     var source_results = [_]types.PersistedToolResult{
         .{
             .tool_call_id = @constCast("call_run"),
-            .tool_name = @constCast("shell"),
+            .tool_name = @constCast("exec_command"),
             .status = .success,
             .output = @constCast(run_output),
             .output_bytes = run_output.len,
@@ -13264,10 +13028,10 @@ test "a cancelled call that is no command keeps its row on replay, in place of t
     };
     const read: types.ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" };
     const wait: types.ToolCall = .{ .id = "wait", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" };
-    const command: types.ToolCall = .{ .id = "cmd", .name = "shell", .arguments_json = "{\"command\":\"sleep 20\"}" };
+    const command: types.ToolCall = .{ .id = "cmd", .name = "exec_command", .arguments_json = "{\"cmd\":\"sleep 20\"}" };
     const question: types.ToolCall = .{ .id = "ask", .name = "ask_user_question", .arguments_json = "{\"questions\":[{\"question\":\"Which one?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}" };
     const toolbox_question: types.ToolCall = .{ .id = "ask", .name = "toolbox", .arguments_json = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[{\"question\":\"Which one?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}}" };
-    const toolbox_command: types.ToolCall = .{ .id = "cmd", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"command\":\"sleep 20\"}}" };
+    const toolbox_command: types.ToolCall = .{ .id = "cmd", .name = "toolbox", .arguments_json = "{\"run\":\"exec_command\",\"arguments\":{\"cmd\":\"sleep 20\"}}" };
     const cases = [_]Case{
         .{ .name = "read", .turn = .{ .user = .{ .text = @constCast("read") }, .tool_call = read }, .row = true },
         .{ .name = "wait with names (D102)", .turn = .{ .user = .{ .text = @constCast("wait") }, .tool_call = wait, .cancelled_wait = .{ .waited_for = "lander" } }, .row = true, .target = "lander" },
