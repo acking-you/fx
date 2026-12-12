@@ -260,8 +260,9 @@ fn runtimeEnvironment(allocator: std.mem.Allocator, config: Config) !std.process
             };
         }
         // `swapRemove` frees the key, so the names are copied first.
-        for (names.items, 0..) |name, index| names.items[index] = try allocator.dupe(u8, name);
-        defer for (names.items) |name| allocator.free(name);
+        var copied: usize = 0;
+        defer for (names.items[0..copied]) |name| allocator.free(name);
+        while (copied < names.items.len) : (copied += 1) names.items[copied] = try allocator.dupe(u8, names.items[copied]);
         for (names.items) |name| _ = environment.swapRemove(name);
     }
     for (config.environment) |entry| try environment.put(entry.key, entry.value);
