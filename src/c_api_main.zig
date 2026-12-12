@@ -5,7 +5,7 @@ const std = @import("std");
 const runtime = @import("core/embedding/runtime.zig");
 const build_options = @import("build_options");
 
-pub const abi_version: u32 = 2;
+pub const abi_version: u32 = 1;
 
 pub const Handle = opaque {};
 threadlocal var error_buffer: [256]u8 = @splat(0);
