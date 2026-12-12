@@ -403,6 +403,10 @@ THREAD_START_NEXT = "FXC-3245"
 # The rule read only the code above each file's first test until FXC-3695,
 # which listed the starts below it too; some are helpers that only tests call.
 THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
+    # Provider jobs, setup imports and embedded runtimes run on threads that
+    # carry their instance's environment scope, which std.Io tasks on a
+    # shared pool do not inherit.
+    ("src/acp/provider_control.zig", "startJob"),
     ("src/acp/server.zig", "startPromptWithInputId"),
     ("src/builtins/gateway/typesafe_permission_reviewer.zig", "start"),
     ("src/builtins/skills.zig", "copyFileRace"),
@@ -426,7 +430,9 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/auth/google_oauth.zig", "concurrentRefreshCase"),
     ("src/core/auth/login_flow.zig", "start"),
     ("src/core/auth/login_flow.zig", "startPreparedWithMode"),
+    ("src/core/auth/provider_setup.zig", "start"),
     ("src/core/cli/doctor_probes.zig", "arm"),
+    ("src/core/embedding/runtime.zig", "create"),
     ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
     ("src/core/execution/managed_execution.zig", "admitCaptured"),
     ("src/core/flight_recorder/flight_recorder.zig", "expectHostileSummaryReplaced"),
@@ -459,6 +465,8 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/shared/bounded_process.zig", "runLateOutputAfterCancel"),
     ("src/core/shared/cond_wait.zig", "spawnRun"),
     ("src/core/shared/debug_trace.zig", "ensureParentDirRace"),
+    # The one raw start behind io.spawn.
+    ("src/core/shared/environment_scope.zig", "spawn"),
     ("src/core/shared/http_pool.zig", "warmAsync"),
     ("src/core/shared/io.zig", "makeDirRecursiveRace"),
     ("src/core/shared/net_connect.zig", "start"),
@@ -567,8 +575,16 @@ def waits_on_worker_condition(call: zig_facts.Call) -> bool:
 
 def starts_thread(call: zig_facts.Call) -> bool:
     """A raw thread start or detach: std.Thread.spawn, under any name that ends
-    in Thread, or a handle's detach."""
+    in Thread, fx's io.spawn, which starts the same thread inside the caller's
+    embedded environment scope, or a handle's detach."""
+    parts = call.callee.split(".")
+    if len(parts) > 1 and parts[-1] == "spawn" and parts[-2] in IO_SPAWN_NAMES:
+        return True
     return call.callee.endswith("Thread.spawn") or call.callee.endswith(".detach")
+
+
+# The names src/ gives src/core/shared/io.zig, and the module behind its spawn.
+IO_SPAWN_NAMES = frozenset(("io", "io_mod", "shared_io", "environment_scope"))
 
 
 # What a module that decides and never acts may not hold in its production
