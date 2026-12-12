@@ -11,6 +11,7 @@ const text_utils = @import("../core/shared/text_utils.zig");
 const served_model = @import("../core/config/served_model.zig");
 const secret = @import("../core/auth/secret.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
+const web_search_projection = @import("../core/gateway/web_search_projection.zig");
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
     const source = replay orelse return null;
@@ -31,7 +32,7 @@ pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay
     for (parsed.value.array.items) |item| {
         if (item != .object) return error.InvalidProviderState;
         const kind = stringField(item.object, "type") orelse return error.InvalidProviderState;
-        const keep = if (std.mem.eql(u8, kind, "reasoning")) reasoning else if (std.mem.eql(u8, kind, "message")) text else return error.InvalidProviderState;
+        const keep = if (std.mem.eql(u8, kind, "reasoning") or std.mem.eql(u8, kind, hosted_search_item)) reasoning else if (std.mem.eql(u8, kind, "message")) text else return error.InvalidProviderState;
         if (!keep) continue;
         if (count > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
         text_utils.writeJsonCompact(item, &out.writer) catch return error.OutOfMemory;
@@ -48,7 +49,15 @@ pub const ReplayLimits = struct {
     tool_identity_bytes: usize,
     tool_arguments_bytes: usize,
     provider_state_bytes: usize,
+    /// fork(byok): the request declares Codex's `web.run` namespace in place
+    /// of the `web_search` function, so `web_search` calls and their outputs
+    /// replay under that provider identity (`web_search_projection`).
+    replay_web_namespace: bool = false,
 };
+
+/// fork(byok): a hosted Responses web search item, kept in provider replay
+/// beside the reasoning that leads to it.
+const hosted_search_item = "web_search_call";
 
 /// Verifies captured image files and releases replay/image scratch before returning.
 /// Scratch must be independent of the writer's request-body arena.
@@ -138,7 +147,8 @@ pub fn writeInput(
                             }
                             continue;
                         }
-                        if (!std.mem.eql(u8, kind.string, "reasoning")) return error.InvalidProviderState;
+                        if (!std.mem.eql(u8, kind.string, "reasoning") and
+                            !std.mem.eql(u8, kind.string, hosted_search_item)) return error.InvalidProviderState;
                         try writeComma(writer, &first);
                         try text_utils.writeJsonCompact(item, writer);
                     }
@@ -152,8 +162,12 @@ pub fn writeInput(
                     try writeComma(writer, &first);
                     try writer.writeAll("{\"type\":\"function_call\",\"call_id\":");
                     try text_utils.writeJsonCompact(ids.resolve(call.id), writer);
-                    try writer.writeAll(",\"name\":");
-                    try text_utils.writeJsonCompact(call.name, writer);
+                    if (limits.replay_web_namespace and std.mem.eql(u8, call.name, "web_search")) {
+                        try writer.writeAll(",\"namespace\":\"web\",\"name\":\"run\"");
+                    } else {
+                        try writer.writeAll(",\"name\":");
+                        try text_utils.writeJsonCompact(call.name, writer);
+                    }
                     try writer.writeAll(",\"arguments\":");
                     try text_utils.writeJsonCompact(call.arguments_json, writer);
                     try writer.writeByte('}');
@@ -163,6 +177,9 @@ pub fn writeInput(
                 try writeComma(writer, &first);
                 try writer.writeAll("{\"type\":\"function_call_output\",\"call_id\":");
                 try text_utils.writeJsonCompact(ids.resolve(message.tool_call_id orelse ""), writer);
+                if (limits.replay_web_namespace and std.mem.eql(u8, message.tool_name orelse "", "web_search")) {
+                    try writer.writeAll(",\"namespace\":\"web\",\"name\":\"run\"");
+                }
                 try writer.writeAll(",\"output\":");
                 const tool_images = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
                 if (tool_images.len == 0) {
@@ -193,6 +210,16 @@ pub fn writeInput(
             },
         }
     }
+}
+
+/// fork(byok): the fx tool a Responses function call names. Codex's reserved
+/// `web.run` namespace call is fx's `web_search`; any other namespace is a
+/// tool fx never declared.
+fn localToolName(fields: std.json.ObjectMap) error{UnsupportedResponsesNamespaceTool}!?[]const u8 {
+    const name = stringField(fields, "name");
+    const namespace = stringField(fields, "namespace") orelse return name;
+    if (std.mem.eql(u8, namespace, "web") and std.mem.eql(u8, name orelse "", "run")) return "web_search";
+    return error.UnsupportedResponsesNamespaceTool;
 }
 
 fn replay_index(fields: std.json.ObjectMap, name: []const u8) ?usize {
@@ -634,12 +661,19 @@ fn writeComma(writer: *std.Io.Writer, first: *bool) !void {
     first.* = false;
 }
 
+pub const WriteToolsOptions = struct {
+    /// fork(byok): how this route sends the provider-neutral `web_search`
+    /// function (`web_search_projection.Kind`).
+    web_search: web_search_projection.Kind = .function,
+};
+
 /// Serializes the provider-neutral function tool selection into the Responses
 /// API shape. Provider-executed tools remain owned by their concrete provider.
 pub fn writeTools(
     writer: *std.Io.Writer,
     alloc: std.mem.Allocator,
     tools: stream_provider.ToolSelection,
+    options: WriteToolsOptions,
 ) !usize {
     var count: usize = 0;
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -649,6 +683,13 @@ pub fn writeTools(
     for (tools.advertised_names) |name| {
         const tool = tools.advertisedFunction(name) orelse continue;
         if (count > 0) try out.writer.writeByte(',');
+        // fork(byok): the one `web_search` function, projected at this
+        // provider boundary (Codex `web.run`, hosted Responses search).
+        if (options.web_search != .function and std.mem.eql(u8, tool.name, "web_search")) {
+            try web_search_projection.writeProjectedSearch(&out.writer, options.web_search);
+            count += 1;
+            continue;
+        }
         try writeFunctionTool(
             &out.writer,
             alloc,
@@ -734,7 +775,7 @@ const ToolAccumulator = struct {
         limits: StreamLimits,
     ) !void {
         if (self.source_id) |source_id| try checkOptionalIdentity(fields, "call_id", source_id);
-        try checkOptionalIdentity(fields, "name", self.name);
+        try checkToolName(fields, self.name);
         if (fields.get(item_id_key)) |value| {
             if (value != .string or value.string.len == 0) return error.InvalidEvent;
             if (value.string.len > limits.tool_identity_bytes) return error.ToolCallLimitExceeded;
@@ -771,6 +812,19 @@ const ToolAccumulator = struct {
         self.arguments_finalized = true;
     }
 };
+
+/// fork(byok): a later event names a call's tool as the server does: Codex's
+/// `web.run` for fx's `web_search`, with or without its namespace.
+fn checkToolName(fields: std.json.ObjectMap, local_name: []const u8) !void {
+    const value = fields.get("name") orelse return;
+    if (value != .string) return error.InvalidEvent;
+    if (fields.get("namespace") != null) {
+        if (!std.mem.eql(u8, (try localToolName(fields)) orelse "", local_name)) return error.ResponsesToolCallConflict;
+        return;
+    }
+    if (std.mem.eql(u8, local_name, "web_search") and std.mem.eql(u8, value.string, "run")) return;
+    try checkOptionalIdentity(fields, "name", local_name);
+}
 
 fn checkOptionalIdentity(fields: std.json.ObjectMap, key: []const u8, expected: []const u8) !void {
     if (fields.get(key)) |value| {
@@ -970,7 +1024,7 @@ pub const Reducer = struct {
                     .null => null,
                     else => return false,
                 } else null;
-                const name = stringField(item.object, "name") orelse return false;
+                const name = try localToolName(item.object) orelse return false;
                 if (findTool(self.tools.items, output_index) == null) {
                     // An empty or oversized id is no id, and the call gets an fx id.
                     const source_id = if (call_id) |id| if (id.len == 0 or id.len > limits.tool_identity_bytes) null else id else null;
@@ -1058,6 +1112,8 @@ pub const Reducer = struct {
                 try self.reconcile_reasoning(alloc, output_index, item.object, .completed, limits);
             } else if (std.mem.eql(u8, item_type, "message")) {
                 try self.finalize_text_message(alloc, output_index, item.object, callbacks, cancel_flag, content_capture_limit, limits);
+            } else if (std.mem.eql(u8, item_type, hosted_search_item)) {
+                try self.reconcile_hosted_search(alloc, output_index, item.object, limits);
             } else {
                 try self.check_output_kind(output_index, .unknown);
             }
@@ -1086,6 +1142,8 @@ pub const Reducer = struct {
                         try self.reconcile_reasoning(alloc, index, item.object, .completed, limits);
                     } else if (std.mem.eql(u8, item_type, "message")) {
                         try self.finalize_text_message(alloc, index, item.object, callbacks, cancel_flag, content_capture_limit, limits);
+                    } else if (std.mem.eql(u8, item_type, hosted_search_item)) {
+                        try self.reconcile_hosted_search(alloc, index, item.object, limits);
                     } else {
                         try self.check_output_kind(index, .unknown);
                     }
@@ -1177,6 +1235,29 @@ pub const Reducer = struct {
             if (self.reasoning_items.items.len >= limits.events) return error.ResourceLimitExceeded;
             try self.reasoning_items.insert(alloc, low, .{ .output_index = output_index, .id_hash = id_hash, .json = json });
         }
+        self.reasoning_bytes = total;
+    }
+
+    /// fork(byok): keeps a finished hosted `web_search_call` item for
+    /// replay, in output order with the reasoning items: a reasoning item
+    /// replays only beside the item that followed it. Kept once; a later
+    /// copy of the same output (the terminal event's list) adds nothing.
+    fn reconcile_hosted_search(self: *Reducer, alloc: std.mem.Allocator, output_index: i64, fields: std.json.ObjectMap, limits: StreamLimits) !void {
+        try self.check_output_kind(output_index, .reasoning);
+        var low: usize = 0;
+        var high = self.reasoning_items.items.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.reasoning_items.items[middle].output_index < output_index) low = middle + 1 else high = middle;
+        }
+        if (low < self.reasoning_items.items.len and self.reasoning_items.items[low].output_index == output_index) return;
+        const json = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = fields }, .{});
+        errdefer alloc.free(json);
+        const overhead: usize = if (self.reasoning_bytes == 0) 2 else 1;
+        const size = try checkedAccumulatedSize(json.len, overhead, limits.provider_state_bytes);
+        const total = try checkedAccumulatedSize(self.reasoning_bytes, size, limits.provider_state_bytes);
+        if (self.reasoning_items.items.len >= limits.events) return error.ResourceLimitExceeded;
+        try self.reasoning_items.insert(alloc, low, .{ .output_index = output_index, .id_hash = null, .json = json });
         self.reasoning_bytes = total;
     }
 
@@ -2886,9 +2967,122 @@ test "Responses tools serialize typed static and dynamic functions once" {
                 .input_schema = dynamic_schema.value,
             }},
         },
+        .{},
     ));
     try std.testing.expect(std.mem.find(u8, out.written(), "\"name\":\"read_file\"") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"name\":\"host_search\"") != null);
+}
+
+test "fork(byok): Responses tools project web_search at the provider boundary" {
+    const functions = [_]model_tool_schema.FunctionSchema{
+        .{ .name = "read_file", .description = "Read." },
+        .{ .name = "web_search", .description = "Search." },
+    };
+    const names = [_][]const u8{ "read_file", "web_search" };
+    const selection: stream_provider.ToolSelection = .{
+        .advertised_names = &names,
+        .advertised_functions = &functions,
+    };
+    inline for (.{
+        .{ .kind = web_search_projection.Kind.function, .needle = "\"name\":\"web_search\"", .absent = "\"type\":\"namespace\"" },
+        .{ .kind = web_search_projection.Kind.codex_namespace, .needle = "\"type\":\"namespace\",\"name\":\"web\"", .absent = "\"name\":\"web_search\"" },
+        .{ .kind = web_search_projection.Kind.hosted, .needle = "{\"type\":\"web_search\"}", .absent = "\"name\":\"web_search\"" },
+    }) |case| {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try std.testing.expectEqual(@as(usize, 2), try writeTools(&out.writer, std.testing.allocator, selection, .{ .web_search = case.kind }));
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"name\":\"read_file\"") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), case.needle) != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), case.absent) == null);
+        // The whole body stays one JSON array after the leading comma.
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written()[",\"tools\":".len..], .{});
+        parsed.deinit();
+    }
+}
+
+test "fork(byok): Codex replays web_search calls and outputs under the web.run namespace" {
+    const alloc = std.testing.allocator;
+    const calls = [_]types.ToolCall{.{ .id = "call_web", .name = "web_search", .arguments_json = "{\"query\":\"zig\"}" }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "search" },
+        .{ .role = .assistant, .tool_calls = &calls },
+        .{ .role = .tool, .tool_call_id = "call_web", .tool_name = "web_search", .content = "results" },
+    };
+    const limits = ReplayLimits{ .tool_calls = 8, .tool_identity_bytes = 256, .tool_arguments_bytes = 4096, .provider_state_bytes = 4096 };
+    inline for (.{ false, true }) |namespace| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeByte('[');
+        var replay_limits = limits;
+        replay_limits.replay_web_namespace = namespace;
+        try writeInput(&out.writer, alloc, &messages, null, replay_limits, .{});
+        try out.writer.writeByte(']');
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+        defer parsed.deinit();
+        const call = parsed.value.array.items[1].object;
+        const output = parsed.value.array.items[2].object;
+        if (namespace) {
+            try std.testing.expectEqualStrings("web", call.get("namespace").?.string);
+            try std.testing.expectEqualStrings("run", call.get("name").?.string);
+            try std.testing.expectEqualStrings("web", output.get("namespace").?.string);
+            try std.testing.expectEqualStrings("run", output.get("name").?.string);
+        } else {
+            try std.testing.expect(call.get("namespace") == null);
+            try std.testing.expectEqualStrings("web_search", call.get("name").?.string);
+            try std.testing.expect(output.get("namespace") == null);
+        }
+    }
+}
+
+test "fork(byok): a web.run namespace call reduces to web_search and other namespaces fail" {
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    try stream.apply("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_web\",\"call_id\":\"call_web\",\"namespace\":\"web\",\"name\":\"run\",\"arguments\":\"\"}}");
+    try stream.apply("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_web\",\"call_id\":\"call_web\",\"namespace\":\"web\",\"name\":\"run\",\"arguments\":\"{\\\"search_query\\\":[{\\\"q\\\":\\\"zig\\\"}]}\"}}");
+    try stream.apply("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expectEqual(@as(usize, 1), completion.tool_calls.len);
+    try std.testing.expectEqualStrings("web_search", completion.tool_calls[0].name);
+
+    var other = ToolRecordTest.init(std.testing.allocator);
+    defer other.deinit();
+    try std.testing.expectError(error.UnsupportedResponsesNamespaceTool, other.apply("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"namespace\":\"future\",\"name\":\"run\",\"arguments\":\"\"}}"));
+}
+
+test "fork(byok): hosted web_search_call items replay beside their reasoning" {
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    try stream.apply("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"cipher\",\"summary\":[]}}");
+    try stream.apply("{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"zig\"}}}");
+    try stream.apply("{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}");
+    try stream.apply("{\"type\":\"response.output_text.delta\",\"output_index\":2,\"content_index\":0,\"item_id\":\"msg_1\",\"delta\":\"Zig 0.17\"}");
+    // The terminal list repeats the search item; it is kept once.
+    try stream.apply("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"cipher\",\"summary\":[]},{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"zig\"}}]}}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    const state = completion.provider_state_json.?;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, state, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+    try std.testing.expectEqualStrings("reasoning", parsed.value.array.items[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("web_search_call", parsed.value.array.items[1].object.get("type").?.string);
+
+    // The next request sends both items back, in order.
+    const messages = [_]types.ChatMessage{.{
+        .role = .assistant,
+        .content = completion.content,
+        .provider_replay = .{ .source = .{ .provider = .grok, .model = "fixture-model" }, .parts_json = state },
+    }};
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeInput(&out.writer, std.testing.allocator, &messages, null, .{ .tool_calls = 8, .tool_identity_bytes = 256, .tool_arguments_bytes = 4096, .provider_state_bytes = 4096 }, .{});
+    const reasoning_at = std.mem.find(u8, out.written(), "\"type\":\"reasoning\"").?;
+    const search_at = std.mem.find(u8, out.written(), "\"type\":\"web_search_call\"").?;
+    try std.testing.expect(reasoning_at < search_at);
+    const kept = (try selectReplayParts(std.testing.allocator, messages[0].provider_replay, &.{}, false, true)).?;
+    defer if (kept.parts_json.ptr != state.ptr) std.testing.allocator.free(kept.parts_json);
+    try std.testing.expect(std.mem.find(u8, kept.parts_json, "web_search_call") != null);
 }
 
 test "Responses usage projection retains optional cached and reasoning detail" {

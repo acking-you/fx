@@ -43,6 +43,10 @@ pub const ResolvedProviderOptions = struct {
     /// `reasoning` holds the session's first effort, and the request writer
     /// prints each turn's saved update before its message (D106).
     effort_updates: ?EffortUpdates = null,
+    /// fork(byok): the model runs the provider's hosted web search, so a
+    /// Responses route projects `web_search` as its hosted tool
+    /// (`web_search_projection.Kind.hosted`) instead of a local function.
+    native_web_search: bool = false,
 };
 
 /// A session's AI Gateway provider routing: the `provider_order` and
@@ -638,6 +642,7 @@ pub fn resolveProviderOptionsForCapabilities(
     const runs_at = effectiveEffort(capabilities, effort);
     if (!runs_at.isDefault()) resolved.reasoning = runs_at;
     resolved.fast = fast_mode and capabilities.supports_fast_mode;
+    resolved.native_web_search = capabilities.supports_web_search;
     return resolved;
 }
 

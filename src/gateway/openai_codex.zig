@@ -104,12 +104,14 @@ pub fn buildRequest(
     const developer_end = out.written().len;
     try writer.writeByte(',');
     const items_start = out.written().len;
-    try writeResponsesInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, budget);
+    try writeResponsesInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, budget, request.tools.advertisedFunction("web_search") != null);
     // No message wrote an item, so drop the separator: JSON has no trailing comma.
     if (out.written().len == items_start) out.shrinkRetainingCapacity(developer_end);
     try writer.writeByte(']');
 
-    _ = try responses_protocol.writeTools(writer, alloc, request.tools);
+    // fork(byok): Codex calls `web_search` through its reserved `web.run`
+    // namespace, which fx runs through `/alpha/search`.
+    _ = try responses_protocol.writeTools(writer, alloc, request.tools, .{ .web_search = .codex_namespace });
     try writer.writeAll(",\"tool_choice\":");
     try text_utils.writeJsonCompact(request.tool_choice.label(), writer);
     try writer.writeAll(",\"parallel_tool_calls\":true,\"include\":[\"reasoning.encrypted_content\"]");
@@ -156,12 +158,14 @@ fn writeResponsesInput(
     messages: []const types.ChatMessage,
     images: ?[]const image_attachments.VerifiedSnapshot,
     budget: image_attachments.CaptureBudget,
+    replay_web_namespace: bool,
 ) !void {
     return responses_protocol.writeInput(writer, alloc, messages, images, .{
         .tool_calls = max_tool_calls,
         .tool_identity_bytes = max_tool_identity_bytes,
         .tool_arguments_bytes = max_tool_arguments_bytes,
         .provider_state_bytes = max_provider_state_bytes,
+        .replay_web_namespace = replay_web_namespace,
     }, budget) catch |err| switch (err) {
         error.ProviderStateTooLarge => error.OpenAICodexProviderStateTooLarge,
         error.InvalidProviderState => error.InvalidOpenAICodexProviderState,
@@ -758,6 +762,34 @@ test "OpenAI Codex replay tool arguments accept the limit and reject one byte be
         const messages = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &calls }};
         try expectOpenAICodexReplayError(error.OpenAICodexToolArgumentsTooLarge, &messages);
     }
+}
+
+test "fork(byok): OpenAI Codex sends web_search as its web.run namespace and replays it there" {
+    const schemas = [_]model_tool_schema.FunctionSchema{
+        .{ .name = "web_search", .description = "Search", .input_schema = .{} },
+        .{ .name = "read_file", .description = "Read", .input_schema = .{} },
+    };
+    const names = [_][]const u8{ "web_search", "read_file" };
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "Find current Zig news." },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "call_web", .name = "web_search", .arguments_json = "{\"query\":\"zig\"}" }} },
+        .{ .role = .tool, .tool_call_id = "call_web", .tool_name = "web_search", .content = "results" },
+    };
+    const body = try buildRequest(std.testing.allocator, .{
+        .model = "gpt-5.6-sol",
+        .messages = &messages,
+        .tools = .{ .advertised_names = &names, .advertised_functions = &schemas },
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "{\"type\":\"namespace\",\"name\":\"web\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"name\":\"web_search\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"name\":\"read_file\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"type\":\"function_call\",\"call_id\":\"call_web\",\"namespace\":\"web\",\"name\":\"run\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"type\":\"function_call_output\",\"call_id\":\"call_web\",\"namespace\":\"web\",\"name\":\"run\"") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    parsed.deinit();
 }
 
 test "OpenAI Codex standard requests omit the priority service tier" {

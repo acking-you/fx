@@ -1443,7 +1443,7 @@ fn serve(
         .writer = writer_value,
         .owns_process = owns_process,
         .web_search_runtime = web_search_runtime.Runtime.init(.{
-            .provider = cfg.provider_set.gateway.fx_search,
+            .provider = cfg.provider_set.gateway.web_search.executor,
         }),
         .terminal_client = terminal_client_runtime.Runtime.init(
             cfg.process_provider,

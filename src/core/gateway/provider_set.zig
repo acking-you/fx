@@ -8,6 +8,7 @@ const web_search_provider = @import("../tooling/web_search_provider.zig");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const model_catalog = @import("model_catalog.zig");
 const http_pool = @import("../shared/http_pool.zig");
+const web_search_projection = @import("web_search_projection.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,7 +20,6 @@ pub const Bundle = struct {
     };
     pub const Capabilities = struct {
         gateway_prompt_caching: bool = false,
-        fx_search: bool = false,
         vision_fallback: bool = false,
         /// The model the image fallback asks, borrowed from the provider's
         /// definition. Null: fx's own vision model, which the gateway serves.
@@ -31,6 +31,56 @@ pub const Bundle = struct {
         /// Only then is a subagent model override checked against the catalog
         /// before the child starts; otherwise the override passes through.
         authoritative_model_catalog: bool = false,
+    };
+
+    /// fork(byok): how this provider runs the one `web_search` tool.
+    pub const WebSearchRoute = struct {
+        /// The provider boundary's projection of the `web_search` function
+        /// once the model's capabilities are known.
+        projection: web_search_projection.Kind = .function,
+        /// Local execution. For a hosted route this is the fallback used
+        /// only when the model cannot run the provider's native search.
+        executor: ?web_search_provider.Provider = null,
+        /// The Vercel gateway: the provider runs search from the tool's own
+        /// provider advertisement (`builtins/tools.zig` `web_search`), so fx
+        /// neither projects the function nor runs it locally.
+        gateway_advertisement: bool = false,
+
+        pub fn nativeAvailable(self: WebSearchRoute, capabilities: model_capabilities.Capabilities) bool {
+            if (self.gateway_advertisement) return true;
+            return self.projection == .hosted and capabilities.supports_web_search;
+        }
+
+        /// Whether the route sends `web_search` as the provider-neutral
+        /// function (`tool_projection.Options.web_search_function`).
+        pub fn sendsFunction(self: WebSearchRoute) bool {
+            return !self.gateway_advertisement;
+        }
+
+        pub fn available(self: WebSearchRoute, capabilities: model_capabilities.Capabilities) bool {
+            if (self.gateway_advertisement) return true;
+            const local_available = if (self.executor) |provider| provider.isAvailable() else false;
+            return switch (self.projection) {
+                .function, .codex_namespace => local_available,
+                .hosted => self.nativeAvailable(capabilities) or local_available,
+            };
+        }
+
+        /// The executor a local `web_search` call runs through, or null when
+        /// the provider runs the search itself or none can run now.
+        pub fn executionProvider(self: WebSearchRoute, capabilities: model_capabilities.Capabilities) ?web_search_provider.Provider {
+            if (self.nativeAvailable(capabilities)) return null;
+            const provider = self.executor orelse return null;
+            return if (provider.isAvailable()) provider else null;
+        }
+
+        pub fn effectiveProjection(self: WebSearchRoute, capabilities: model_capabilities.Capabilities) web_search_projection.Kind {
+            if (self.nativeAvailable(capabilities)) return .hosted;
+            return switch (self.projection) {
+                .hosted => .function,
+                else => self.projection,
+            };
+        }
     };
 
     capabilities: Capabilities = .{},
@@ -45,7 +95,9 @@ pub const Bundle = struct {
     model_catalog: ?model_catalog.Provider = null,
     permission_reviewer: ?auto_classifier.Provider = null,
     credits: ?gateway_provider.CreditsProvider = null,
-    fx_search: ?web_search_provider.Provider = null,
+    /// fork(byok): replaces upstream's `fx_search` (the Vercel gateway's
+    /// local search worker), which is now the gateway's route executor.
+    web_search: WebSearchRoute = .{},
 
     pub fn agent_stream_or_unavailable(self: Bundle) stream_provider.Provider {
         return self.agent_stream orelse stream_provider.unavailable_provider;
@@ -53,6 +105,10 @@ pub const Bundle = struct {
 
     pub fn fallbackModelCapabilities(self: Bundle, model: []const u8) model_capabilities.Capabilities {
         return self.fallback_model_capabilities_fn(model);
+    }
+
+    pub fn webSearchAvailable(self: Bundle, capabilities: model_capabilities.Capabilities) bool {
+        return self.web_search.available(capabilities);
     }
 };
 
@@ -150,7 +206,7 @@ test "provider set selects each provider's complete route" {
     };
 
     const gateway = Bundle{
-        .capabilities = .{ .fx_search = true, .vision_fallback = true },
+        .capabilities = .{ .vision_fallback = true },
         .presentation = provider_catalog.find(.gateway),
         .auth_strategy = .vercel,
         .agent_stream = stream_provider.Provider{
@@ -192,11 +248,10 @@ test "provider set selects each provider's complete route" {
     var providers = Set{ .gateway = gateway, .codex = codex, .grok = grok, .google = google };
 
     try std.testing.expect(providers.select(.gateway).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&gateway_tag)));
-    try std.testing.expect(providers.select(.gateway).capabilities.fx_search);
     try std.testing.expect(providers.select(.gateway).capabilities.vision_fallback);
     try std.testing.expectEqualStrings("vercel", providers.select(.gateway).presentation.?.slug);
     try std.testing.expectEqual(Bundle.AuthStrategy.vercel, providers.select(.gateway).auth_strategy.?);
-    try std.testing.expect(!providers.select(.codex).capabilities.fx_search);
+    try std.testing.expect(!providers.select(.codex).webSearchAvailable(.{}));
     try std.testing.expect(providers.select(.gateway).cli_model_catalog.?.context.? == @as(*anyopaque, @ptrCast(&gateway_tag)));
     try std.testing.expect(providers.select(.codex).model_catalog.?.context.? == @as(*anyopaque, @ptrCast(&codex_tag)));
     try std.testing.expect(providers.select(.grok).permission_reviewer.?.context.? == @as(*anyopaque, @ptrCast(&grok_tag)));
@@ -257,4 +312,55 @@ test "a custom connection's stream carries its id for the trace" {
     try std.testing.expectEqualStrings("local-llama", selected.agent_stream.?.trace_name);
     // The name borrows the definition, not the caller's provider value.
     try std.testing.expect(selected.agent_stream.?.trace_name.ptr == definitions[0].id.ptr);
+}
+
+test "fork(byok): hosted web search prefers native capability and falls back locally" {
+    const web_search_contract = @import("../tooling/web_search_contract.zig");
+    const hosted = Bundle.WebSearchRoute{ .projection = .hosted };
+    try std.testing.expect(!hosted.available(.{}));
+    try std.testing.expect(hosted.available(.{ .supports_web_search = true }));
+    try std.testing.expectEqual(web_search_projection.Kind.hosted, hosted.effectiveProjection(.{ .supports_web_search = true }));
+
+    const Fake = struct {
+        fn unavailable(_: ?*anyopaque) bool {
+            return false;
+        }
+
+        fn backends(_: ?*anyopaque) anyerror!?[]const web_search_contract.SearchBackendId {
+            return null;
+        }
+
+        fn search(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: web_search_provider.Inputs,
+            _: web_search_contract.ProviderRequest,
+            _: ?web_search_contract.ProgressFn,
+            _: ?*anyopaque,
+        ) anyerror!web_search_contract.ProviderResponse {
+            return error.TestSearchUnavailable;
+        }
+    };
+    const fallback = Bundle.WebSearchRoute{
+        .projection = .hosted,
+        .executor = .{ .policy = .{}, .preferred_backends_fn = Fake.backends, .execute_fn = Fake.search },
+    };
+    try std.testing.expect(fallback.available(.{}));
+    try std.testing.expect(fallback.executionProvider(.{}) != null);
+    try std.testing.expect(fallback.executionProvider(.{ .supports_web_search = true }) == null);
+    try std.testing.expectEqual(web_search_projection.Kind.function, fallback.effectiveProjection(.{}));
+
+    var unavailable_fallback = fallback;
+    unavailable_fallback.executor.?.available_fn = Fake.unavailable;
+    try std.testing.expect(!unavailable_fallback.available(.{}));
+    try std.testing.expect(unavailable_fallback.executionProvider(.{}) == null);
+
+    const codex = Bundle.WebSearchRoute{ .projection = .codex_namespace, .executor = fallback.executor };
+    try std.testing.expect(codex.available(.{}));
+    try std.testing.expectEqual(web_search_projection.Kind.codex_namespace, codex.effectiveProjection(.{ .supports_web_search = true }));
+
+    const gateway = Bundle.WebSearchRoute{ .executor = fallback.executor, .gateway_advertisement = true };
+    try std.testing.expect(gateway.available(.{}));
+    try std.testing.expect(!gateway.sendsFunction());
+    try std.testing.expect(gateway.executionProvider(.{}) == null);
 }

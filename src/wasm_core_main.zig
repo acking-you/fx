@@ -121,6 +121,8 @@ const js_host_provider_set = set: {
         .cli_model_catalog = .{ .fetch_fn = fetchCliModelCatalog },
         .model_catalog = js_host_model_catalog.provider,
         .credits = .{ .fetch_fn = fetchCredits },
+        // fork(byok): the gateway runs `web_search` from its advertisement.
+        .web_search = .{ .gateway_advertisement = true },
     });
     providers.codex = .{
         .capabilities = openai_codex.bundle_capabilities,

@@ -85,27 +85,32 @@
   `gpt-5.4-mini` and `gpt-5.6-sol`. Now a catalog without the reviewer model loads (the reviewer still
   asks for `gpt-5.6-luna`; if the account cannot use it, that review is unavailable and holds only the
   action). Regression test "fork(byok): a Codex catalog without the reviewer model still loads".
-- STOPPED HERE (2026-12-12): stage 2e-2, the single `web_search` (spec `docs/fork-port/exec-tools.md`
-  §6), is not started; nothing of it is in the tree. Still upstream: `builtins/tools.zig` `web_search`
-  is `provider_executed` with `writeWebSearchGatewayAdvertisement` (Vercel gateway provider tools),
-  labels `Searching`/`Searched`, upstream description; `Bundle.fx_search`/`capabilities.fx_search`
-  feed `ctx.web_search_backend`. To do, in order: (1) port byok's `core/gateway/web_search_projection.zig`
-  + `codex_web_run_tool.json`, `core/gateway/responses_search.zig`, `gateway/openai_codex_search.zig`,
-  `gateway/configured_responses_search.zig` (FX_WEB_SEARCH_API_KEY/MODEL/BASE_URL), and byok's
-  changes to `core/tooling/web_search_{contract,provider,runtime}.zig`, `tools/web/search{,_args}.zig`;
-  (2) `provider_set.Bundle.WebSearchRoute{projection, executor}` with
-  nativeAvailable/available/executionProvider/effectiveProjection, set in `builtins/providers.zig`
-  (codex → codex_namespace + openai_codex_search; configured Responses → hosted when the catalog's
-  `supports_backend_search` allows, else configured_responses_search) and grok (hosted only for
-  catalog-confirmed search models); decide what the Vercel gateway route keeps (spec: keep
-  `isProviderSearchAlias` harmless); (3) call `projectToolsAlloc` in `gateway/openai_codex.zig`,
-  `gateway/configured_responses.zig`, `gateway/xai_grok.zig` request builders (upstream
-  `responses_protocol.writeTools` currently drops provider-executed tools, so these routes send no
-  search today) and parse/replay hosted `web_search_call` items as provider_tool_started/completed;
-  (4) `tool_projection.Options.web_search_available` from the selected route (acp/prompt.zig,
-  cli_ask.zig, main.zig, modes.zig as byok); (5) byok ToolSpec (function, not provider-executed, no
-  advertisement, `Searching web`/`Searched web`, byok description), Linux contract hash, byok tests,
-  `docs/web-search.md`.
+- Stage 2e-2 (2026-12-12): one `web_search` function on the Codex, Responses (incl. built-in
+  `byok`) and Grok routes, as byok. Ported byok's `core/gateway/web_search_projection.zig`
+  (+ `codex_web_run_tool.json`), `core/gateway/responses_search.zig`, `gateway/openai_codex_search.zig`
+  (`/backend-api/codex/alpha/search`, `chatgpt-account-id`, loopback-only override
+  `FX_TEST_OPENAI_CODEX_SEARCH_URL`) and `gateway/configured_responses_search.zig`
+  (`FX_WEB_SEARCH_API_KEY`/`_MODEL`/`_BASE_URL`); both POST through new `gateway/search_http.zig`
+  (bounded `gateway_client` operation) instead of byok's `fetchOpenAIJsonBounded`. byok's
+  `web_search_{contract,provider,runtime}` and `tools/web/search{,_args}` changes ported
+  (`commands_json`, `request_id`, `account_id`, `available_fn`, `configureForProvider`).
+  `provider_set.Bundle.web_search: WebSearchRoute{projection, executor, gateway_advertisement}`
+  replaces `fx_search`: codex → `codex_namespace` + Codex search; grok → `hosted` + configured search
+  (hosted only when the catalog's `supports_backend_search` says so, fallback caps say yes); configured
+  `openai-responses` → configured search, hosted for `byok` (fallback caps) or catalog-confirmed models;
+  chat-completions connections → no web_search. `responses_protocol.writeTools` projects per kind,
+  replays web_search calls/outputs as `namespace web / run` on Codex, maps a `web`/`run` stream call to
+  `web_search` (other namespaces fail), and keeps completed `web_search_call` items for replay beside
+  reasoning. Vercel gateway kept upstream: `web_search` stays `provider_executed` with
+  `writeWebSearchGatewayAdvertisement` there (`gateway_advertisement = true`); `tool_projection`
+  `web_search_function` sends the function schema (new `model_schema.description`, byok's text) on the
+  other routes, `web_search_available` hides it where the route has none. Hosts (ACP prompt/server,
+  `fx ask`, app runtime + child agents, `main.zig` snapshot) configure the shared runtime per route.
+  Linux tool-contract hash updated. Deviations: labels stay upstream `Searching`/`Searched` (upstream
+  labels every tool that way); `input_json` not ported; hosted `web_search_call` items are replayed
+  but not published as provider-tool start/complete events (upstream StreamCallbacks has none);
+  napi/wasm hosts give Codex/Grok no web_search route (hidden there); Darwin contract hash not
+  recomputed; byok's `docs/web-search.md` not ported (it describes byok's gateway handling).
 - infx after 2e-1 (`/tmp/libfx-s2` from this tree, `cargo test --offline --no-fail-fast --workspace
   --no-default-features --exclude 'infx-native-*'`): tools 3/3, native 2/2, cancellation 1/1 pass;
   acp 3/5 (`sdk_and_two_acp_peers_share_session_and_disconnect_independently` and

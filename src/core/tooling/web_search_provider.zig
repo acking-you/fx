@@ -9,10 +9,16 @@ pub const Inputs = struct {
     api_key: []const u8,
     credential_source: ?types.CredentialSource = null,
     gateway_team: ?[]const u8 = null,
+    /// fork(byok): the ChatGPT account a Codex search is bound to.
+    account_id: ?[]const u8 = null,
     worker_model: []const u8,
     gateway_retry_count: usize,
     gateway_chat_url: []const u8,
 };
+
+/// fork(byok): whether an executor can run now (for example, its
+/// environment configuration is present).
+pub const AvailableFn = *const fn (?*anyopaque) bool;
 
 pub const PreferredBackendsFn = *const fn (?*anyopaque) anyerror!?[]const web_search_contract.SearchBackendId;
 
@@ -29,8 +35,13 @@ pub const Provider = struct {
     context: ?*anyopaque = null,
     policy: web_search_policy.WebSearchPolicy,
     input_overhead_bytes: usize = 0,
+    available_fn: ?AvailableFn = null,
     preferred_backends_fn: PreferredBackendsFn,
     execute_fn: ExecuteFn,
+
+    pub fn isAvailable(self: Provider) bool {
+        return if (self.available_fn) |available| available(self.context) else true;
+    }
 
     pub fn preferredBackends(self: Provider) !?[]const web_search_contract.SearchBackendId {
         return self.preferred_backends_fn(self.context);

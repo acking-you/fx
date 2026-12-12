@@ -105,6 +105,7 @@ const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../tooling/web_search_runtime.zig");
+const web_search_provider = @import("../tooling/web_search_provider.zig");
 const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -318,6 +319,10 @@ fn runAskChild(
             .permission_rules = admission.rules,
             .subagent_available = true,
             .behind_toolbox = ctx.toolbox_behind.slice(),
+            .web_search_available = ctx.cfg.provider_set.select(admission.provider).web_search.available(
+                ctx.cfg.provider_set.select(admission.provider).fallbackModelCapabilities(admission.model),
+            ),
+            .web_search_function = ctx.cfg.provider_set.select(admission.provider).web_search.sendsFunction(),
         },
         .{ .runner = ctx.sandbox_policy != null },
     ) catch return error.OutOfMemory;
@@ -931,7 +936,7 @@ const AskContext = struct {
             .mode_id = cfg.mode_registry.default_mode_id,
             .session = session_runtime.SessionRuntime.init(cfg.max_history_turns),
             .web_search_runtime = web_search_runtime.Runtime.init(.{
-                .provider = cfg.provider_set.gateway.fx_search.?,
+                .provider = cfg.provider_set.gateway.web_search.executor.?,
             }),
             .terminal_client = terminal_client_runtime.Runtime.init(
                 cfg.process_provider,
@@ -1242,15 +1247,23 @@ const AskContext = struct {
 
     fn toolContext(self: *AskContext) tool_runtime.Context {
         const provider_capabilities = self.cfg.provider_set.select(self.provider).capabilities;
-        if (provider_capabilities.fx_search) {
-            self.web_search_runtime.configure(.{
-                .api_key = self.api_key,
-                .credential_source = self.credential_source,
-                .gateway_team = self.gateway_team,
-                .worker_model = self.model,
-                .gateway_retry_count = self.cfg.gateway_retry_count,
-                .gateway_chat_url = self.cfg.gateway_chat_url,
-            });
+        const search_route = self.cfg.provider_set.select(self.provider).web_search;
+        const search_inputs: web_search_provider.Inputs = .{
+            .api_key = self.api_key,
+            .credential_source = self.credential_source,
+            .gateway_team = self.gateway_team,
+            .account_id = self.account_id,
+            .worker_model = self.model,
+            .gateway_retry_count = self.cfg.gateway_retry_count,
+            .gateway_chat_url = self.cfg.gateway_chat_url,
+        };
+        // fork(byok): a route that runs `web_search` locally rebinds the
+        // runtime to its own executor; the gateway keeps its search worker.
+        const search_provider = search_route.executionProvider(availableModelCapabilities(@ptrCast(self), self.model));
+        if (search_provider) |provider| {
+            self.web_search_runtime.configureForProvider(provider, search_inputs);
+        } else if (search_route.gateway_advertisement) {
+            self.web_search_runtime.configure(search_inputs);
         }
         const tc: tool_runtime.Context = .{
             .workspace_root = self.workspace_root,
@@ -1305,8 +1318,11 @@ const AskContext = struct {
             .web_fetch_artifact_error = self.session.webFetchArtifactError(),
             .web_fetch_progress_ctx = @ptrCast(self),
             .on_web_fetch_progress = onWebFetchProgress,
-            .web_search_runtime_ready = false,
-            .web_search_backend = if (provider_capabilities.fx_search) self.web_search_runtime.dispatchBackend() else null,
+            .web_search_runtime_ready = search_provider != null,
+            .web_search_backend = if (search_provider != null or search_route.gateway_advertisement)
+                self.web_search_runtime.dispatchBackend()
+            else
+                null,
             .web_search_progress_ctx = @ptrCast(self),
             .on_web_search_progress = onWebSearchProgress,
             .model_capability_resolver = .{
@@ -2540,6 +2556,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_rules = ctx.permission_rules,
         .subagent_available = ctx.subagent_host != null,
         .behind_toolbox = ctx.toolbox_behind.slice(),
+        .web_search_available = ctx.cfg.provider_set.select(ctx.provider).web_search.available(availableModelCapabilities(@ptrCast(&ctx), ctx.model)),
+        .web_search_function = ctx.cfg.provider_set.select(ctx.provider).web_search.sendsFunction(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
     scope.tool_projection = &tool_projection;
 
@@ -5929,7 +5947,7 @@ fn testProcessQueuedPromptChecksTimeout(_: *agent_runtime.Agent, deps: *const ag
         try std.testing.expectEqual(ctx.cfg.gateway_retry_count, live.gateway_retry_count);
         try std.testing.expectEqualStrings(ctx.cfg.gateway_chat_url, live.gateway_chat_url);
     }
-    try std.testing.expect(ctx.web_search_runtime.provider.?.execute_fn == ctx.cfg.provider_set.gateway.fx_search.?.execute_fn);
+    try std.testing.expect(ctx.web_search_runtime.provider.?.execute_fn == ctx.cfg.provider_set.gateway.web_search.executor.?.execute_fn);
     try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
     try testPushAssistantText(deps, "assistant text");
 }

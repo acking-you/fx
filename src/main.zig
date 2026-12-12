@@ -712,7 +712,7 @@ const App = struct {
     agent_step_limit: usize = default_max_agent_steps,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{
-        .provider = if (host_profile.web_search) builtin_providers.native.gateway.fx_search else null,
+        .provider = if (host_profile.web_search) builtin_providers.native.gateway.web_search.executor else null,
     }),
     web_search_models_path: []const u8 = builtin_gateway.models_path,
     lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
@@ -2741,6 +2741,9 @@ const App = struct {
             const roots = try profiles.Roots.init(profile_arena.allocator(), io_mod.homeDir(), workspace_root);
             break :listed try profiles.list(profile_arena.allocator(), roots);
         } else &.{};
+        // fork(byok): the agent's route decides whether and how `web_search` is offered.
+        const search_route = self.providerSet().select(provider_runtime.providerOf(self, agent)).web_search;
+        const search_model = provider_runtime.modelOf(self, agent);
         return shell_projection.buildModelToolProjectionForSet(alloc, self.toolAdvertisementSet(agent), .{
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
@@ -2749,6 +2752,8 @@ const App = struct {
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
             .bash_first = self.bash_first,
+            .web_search_available = search_route.available(self.resolvedModelCapabilitiesOf(agent, search_model)),
+            .web_search_function = search_route.sendsFunction(),
         }, .{ .runner = self.sandbox_policy != null });
     }
 
@@ -2952,6 +2957,8 @@ const App = struct {
                     builtin_gateway.permission_reviewer.provider
                 else
                     null,
+                // fork(byok): the gateway runs `web_search` from its advertisement.
+                .web_search = .{ .gateway_advertisement = true },
             });
         }
         var providers = builtin_providers.native;

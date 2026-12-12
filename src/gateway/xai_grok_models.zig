@@ -343,6 +343,9 @@ fn parseCatalog(
             try stringArrayContains(metadata, "input_modalities", "image")
         else
             false;
+        // fork(byok): whether the model runs xAI's hosted `web_search`
+        // inside its own request (`supports_backend_search`).
+        const has_web_search = (try optionalBoolAliases(object, &.{ "supports_backend_search", "supportsBackendSearch" })) orelse false;
 
         try catalog.append(alloc, .{
             .id = id,
@@ -355,6 +358,7 @@ fn parseCatalog(
             .supports_fast_mode = true,
             .has_vision = has_vision,
             .has_file_input = has_vision,
+            .has_web_search = has_web_search,
             .has_implicit_caching = true,
             .context_window = context_window,
             .max_tokens = max_output_tokens,
@@ -436,6 +440,16 @@ fn requiredBool(object: std.json.ObjectMap, key: []const u8) !bool {
     return value.bool;
 }
 
+/// fork(byok): the first of `keys` present, which must be a bool.
+fn optionalBoolAliases(object: std.json.ObjectMap, keys: []const []const u8) !?bool {
+    for (keys) |key| {
+        const value = object.get(key) orelse continue;
+        if (value != .bool) return error.InvalidGrokModelCatalog;
+        return value.bool;
+    }
+    return null;
+}
+
 fn requiredPositiveU32(object: std.json.ObjectMap, key: []const u8) !u32 {
     const value = object.get(key) orelse return error.InvalidGrokModelCatalog;
     if (value != .integer or value.integer <= 0) return error.InvalidGrokModelCatalog;
@@ -503,6 +517,30 @@ test "Grok catalog parser joins provider-owned subscription capabilities and mod
     try std.testing.expectEqualStrings("provider-next", second.reasoning_efforts.items[0].label());
     try std.testing.expectEqualStrings("low", second.reasoning_efforts.items[1].label());
     try std.testing.expect(!second.has_vision);
+}
+
+test "fork(byok): Grok catalog reads which models run hosted web search" {
+    const alloc = std.testing.allocator;
+    const subscription_json =
+        \\{"data":[
+        \\  {"model":"search-a","api_backend":"responses","context_window":1000,"supports_reasoning_effort":false,"reasoning_efforts":[],"supports_backend_search":true},
+        \\  {"model":"search-b","api_backend":"responses","context_window":1000,"supports_reasoning_effort":false,"reasoning_efforts":[],"supportsBackendSearch":false},
+        \\  {"model":"search-c","api_backend":"responses","context_window":1000,"supports_reasoning_effort":false,"reasoning_efforts":[]}
+        \\]}
+    ;
+    var catalog = try parseCatalog(alloc, subscription_json, null);
+    defer model_catalog.freeModelCatalog(alloc, &catalog);
+    try std.testing.expectEqual(@as(usize, 3), catalog.items.len);
+    try std.testing.expect(catalog.items[0].has_web_search);
+    try std.testing.expect(!catalog.items[1].has_web_search);
+    try std.testing.expect(!catalog.items[2].has_web_search);
+
+    try std.testing.expectError(error.InvalidGrokModelCatalog, parseCatalog(
+        alloc,
+        \\{"data":[{"model":"bad","api_backend":"responses","context_window":1000,"supports_reasoning_effort":false,"reasoning_efforts":[],"supports_backend_search":"yes"}]}
+    ,
+        null,
+    ));
 }
 
 test "Grok catalog retains subscription models without losing provider capabilities" {

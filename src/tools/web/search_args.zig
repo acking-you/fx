@@ -11,11 +11,15 @@ pub const Input = struct {
     query: []u8,
     allowed_domains: ?[][]u8 = null,
     blocked_domains: ?[][]u8 = null,
+    /// fork(byok): the exact latest Codex `web.run` command object, when the
+    /// call used that shape instead of `query`.
+    commands_json: ?[]u8 = null,
 
     pub fn deinit(self: *Input, alloc: Allocator) void {
         alloc.free(self.query);
         freeOptionalStrings(alloc, self.allowed_domains);
         freeOptionalStrings(alloc, self.blocked_domains);
+        if (self.commands_json) |commands| alloc.free(commands);
         self.* = .{ .query = &.{} };
     }
 };
@@ -30,10 +34,14 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     if (parsed.value != .object) {
         return .{ .failure = try ctx.allocator.dupe(u8, "web_search arguments must be an object") };
     }
-    if (unknownField(parsed.value.object)) |field| {
+    // fork(byok): Codex's reserved `web.run` sends command objects
+    // (`search_query`, `open`, ...) instead of `query`.
+    const is_legacy = parsed.value.object.get("query") != null;
+    if ((if (is_legacy) unknownField(parsed.value.object) else unknownCommandField(parsed.value.object))) |field| {
         const failure = try tool_dispatch.failureWithScalar(ctx, "web_search field \"{f}\" is not supported", .{model_context_encoding.scalar(field)});
         return .{ .failure = failure.failure };
     }
+    if (!is_legacy) return decodeCommands(ctx, parsed.value.object, args_json);
 
     const query_value = parsed.value.object.get("query") orelse {
         return .{ .failure = try ctx.allocator.dupe(u8, "web_search field \"query\" is required") };
@@ -172,6 +180,75 @@ fn unknownField(object: std.json.ObjectMap) ?[]const u8 {
     return null;
 }
 
+fn unknownCommandField(object: std.json.ObjectMap) ?[]const u8 {
+    var fields = object.iterator();
+    while (fields.next()) |entry| {
+        for ([_][]const u8{
+            "search_query",
+            "image_query",
+            "open",
+            "click",
+            "find",
+            "screenshot",
+            "finance",
+            "weather",
+            "sports",
+            "time",
+            "response_length",
+        }) |name| {
+            if (std.mem.eql(u8, entry.key_ptr.*, name)) break;
+        } else return entry.key_ptr.*;
+    }
+    return null;
+}
+
+fn decodeCommands(
+    ctx: tool_dispatch.DispatchContext,
+    object: std.json.ObjectMap,
+    args_json: []const u8,
+) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
+    const owned_query = try commandLabel(ctx.allocator, object);
+    errdefer ctx.allocator.free(owned_query);
+    const commands = try ctx.allocator.dupe(u8, args_json);
+    errdefer ctx.allocator.free(commands);
+    const input = try ctx.allocator.create(Input);
+    input.* = .{
+        .query = owned_query,
+        .commands_json = commands,
+    };
+    return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
+}
+
+/// The label a command call shows: its first query, page or detail, else
+/// "web".
+fn commandLabel(alloc: Allocator, object: std.json.ObjectMap) ![]u8 {
+    for ([_][]const u8{ "search_query", "image_query" }) |field| {
+        const values = object.get(field) orelse continue;
+        if (values != .array or values.array.items.len == 0) continue;
+        const first = values.array.items[0];
+        if (first != .object) continue;
+        const query = first.object.get("q") orelse continue;
+        if (query == .string and query.string.len > 0) return alloc.dupe(u8, query.string);
+    }
+    for ([_][]const u8{ "open", "click", "find", "screenshot" }) |field| {
+        const values = object.get(field) orelse continue;
+        if (values != .array or values.array.items.len == 0) continue;
+        const first = values.array.items[0];
+        if (first != .object) continue;
+        const ref_id = first.object.get("ref_id") orelse continue;
+        if (ref_id == .string and ref_id.string.len > 0) return alloc.dupe(u8, ref_id.string);
+    }
+    for ([_][]const u8{ "ticker", "location", "utc_offset" }, [_][]const u8{ "finance", "weather", "time" }) |detail, field| {
+        const values = object.get(field) orelse continue;
+        if (values != .array or values.array.items.len == 0) continue;
+        const first = values.array.items[0];
+        if (first != .object) continue;
+        const value = first.object.get(detail) orelse continue;
+        if (value == .string and value.string.len > 0) return alloc.dupe(u8, value.string);
+    }
+    return alloc.dupe(u8, "web");
+}
+
 fn hasValues(strings: ?[][]u8) bool {
     return if (strings) |values| values.len > 0 else false;
 }
@@ -211,7 +288,6 @@ test "web_search decode rejects invalid argument shapes" {
     try expectDecodeFailure("{", "web_search arguments must be valid JSON");
     try expectDecodeFailure("[]", "web_search arguments must be an object");
     try expectDecodeFailure("{\"query\":\"ok\",\"extra\":true}", "web_search field \"extra\" is not supported");
-    try expectDecodeFailure("{}", "web_search field \"query\" is required");
     try expectDecodeFailure("{\"query\":1}", "web_search field \"query\" must be a string");
     try expectDecodeFailure("{\"query\":\"a\"}", "web_search field \"query\" must contain at least two characters");
     try expectDecodeFailure(
@@ -221,6 +297,34 @@ test "web_search decode rejects invalid argument shapes" {
     try expectDecodeFailure(
         "{\"query\":\"zig\",\"blocked_domains\":[\"example.com\",1]}",
         "web_search field \"blocked_domains\" item 1 must be a string",
+    );
+}
+
+test "fork(byok): web_search accepts an empty latest command object for provider defaults" {
+    const alloc = std.testing.allocator;
+    const input = try expectDecodeInput("{}", "web");
+    defer input.deinit(alloc);
+    try std.testing.expectEqualStrings("{}", input.as(Input).commands_json.?);
+}
+
+test "fork(byok): web_search decode preserves latest Codex command objects" {
+    const alloc = std.testing.allocator;
+    const raw = "{\"search_query\":[{\"q\":\"latest Codex release\",\"recency\":7}],\"open\":[{\"ref_id\":\"turn0search0\",\"lineno\":12}],\"response_length\":\"short\"}";
+    const input = try expectDecodeInput(raw, "latest Codex release");
+    defer input.deinit(alloc);
+    const decoded = input.as(Input);
+    try std.testing.expectEqualStrings(raw, decoded.commands_json.?);
+    try std.testing.expect(decoded.allowed_domains == null);
+    try std.testing.expect(decoded.blocked_domains == null);
+}
+
+test "fork(byok): web_search command decode derives a fallback label and rejects unknown commands" {
+    const alloc = std.testing.allocator;
+    const input = try expectDecodeInput("{\"sports\":[{\"fn\":\"schedule\",\"league\":\"nba\"}]}", "web");
+    input.deinit(alloc);
+    try expectDecodeFailure(
+        "{\"search_query\":[{\"q\":\"zig\"}],\"future_command\":[]}",
+        "web_search field \"future_command\" is not supported",
     );
 }
 

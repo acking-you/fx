@@ -18,6 +18,7 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
+const web_search_runtime = @import("../tooling/web_search_runtime.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
@@ -255,10 +256,28 @@ pub fn run(
             admission.effort.label(),
         },
     );
-    if (!routed_config.tool_context.provider_capabilities.fx_search) {
-        routed_config.tool_context.web_search_backend = null;
-        routed_config.tool_context.web_search_runtime_ready = false;
-    }
+    // fork(byok): a child's local search runs on its own route (executor,
+    // sign-in, account and model), never on a parent runtime another turn can
+    // reconfigure for another provider.
+    const child_provider = config.provider_set.select(admission.provider);
+    const child_search_capabilities = if (child_provider.model_catalog) |catalog|
+        catalog.lookupCapabilities(admission.model) orelse child_provider.fallbackModelCapabilities(admission.model)
+    else
+        child_provider.fallbackModelCapabilities(admission.model);
+    const search_provider = child_provider.web_search.executionProvider(child_search_capabilities);
+    var child_search = web_search_runtime.Runtime.init(.{
+        .provider = search_provider,
+        .api_key = routed_config.tool_context.api_key,
+        .credential_source = routed_config.tool_context.credential_source,
+        .gateway_team = routed_config.tool_context.gateway_team,
+        .account_id = routed_config.tool_context.account_id,
+        .worker_model = admission.model,
+        .gateway_retry_count = routed_config.tool_context.gateway_retry_count,
+        .gateway_chat_url = routed_config.tool_context.gateway_chat_url,
+    });
+    defer child_search.deinit();
+    routed_config.tool_context.web_search_backend = if (search_provider != null) child_search.dispatchBackend() else null;
+    routed_config.tool_context.web_search_runtime_ready = search_provider != null;
     const trace_context = debug_trace.TraceContext{
         .turn_id = debug_trace.nextTurnId(),
         .subagent_id = debug_trace.nextSubagentId(),

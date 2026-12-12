@@ -39,6 +39,8 @@ pub const Config = struct {
     api_key: []const u8 = "",
     credential_source: ?types.CredentialSource = null,
     gateway_team: ?[]const u8 = null,
+    /// fork(byok): the ChatGPT account a Codex search is bound to.
+    account_id: ?[]const u8 = null,
     worker_model: []const u8 = "",
     gateway_retry_count: usize = 3,
     gateway_chat_url: []const u8 = "https://ai-gateway.vercel.sh/v4/ai/language-model",
@@ -58,11 +60,14 @@ pub const Caps = struct {
     pub const gateway_team: usize = 128;
     pub const worker_model: usize = durable_model.max_bytes;
     pub const gateway_chat_url: usize = 512;
+    /// fork(byok): a ChatGPT account id.
+    pub const account_id: usize = 256;
 };
 const max_api_key_bytes = Caps.api_key;
 const max_gateway_team_bytes = Caps.gateway_team;
 const max_worker_model_bytes = Caps.worker_model;
 const max_gateway_chat_url_bytes = Caps.gateway_chat_url;
+const max_account_id_bytes = Caps.account_id;
 
 /// The configured value a `configure` refused because it is over its cap.
 pub const Rejected = enum {
@@ -70,6 +75,7 @@ pub const Rejected = enum {
     gateway_team,
     worker_model,
     gateway_chat_url,
+    account_id,
 
     fn name(self: Rejected) []const u8 {
         return @tagName(self);
@@ -116,7 +122,13 @@ fn OwnedText(comptime capacity: usize) type {
 /// What one snapshot of the runtime's texts copies: the sign-in, the team, the
 /// model and the URL. The caller frees it with `deinit`.
 pub const OwnedInputs = struct {
+    /// fork(byok): the executor and policy the snapshot was taken with, so a
+    /// `configureForProvider` on another thread cannot split one search
+    /// between two routes.
+    provider: ?web_search_provider.Provider = null,
+    policy: web_search_policy.WebSearchPolicy = .{},
     api_key: []u8,
+    account_id: ?[]u8 = null,
     credential_source: ?types.CredentialSource = null,
     gateway_team: ?[]u8 = null,
     worker_model: []u8,
@@ -127,6 +139,7 @@ pub const OwnedInputs = struct {
     pub fn deinit(self: *OwnedInputs, alloc: Allocator) void {
         alloc.free(self.api_key);
         if (self.gateway_team) |team| alloc.free(team);
+        if (self.account_id) |account_id| alloc.free(account_id);
         alloc.free(self.worker_model);
         alloc.free(self.gateway_chat_url);
         self.* = undefined;
@@ -137,6 +150,7 @@ pub const OwnedInputs = struct {
             .api_key = self.api_key,
             .credential_source = self.credential_source,
             .gateway_team = self.gateway_team,
+            .account_id = self.account_id,
             .worker_model = self.worker_model,
             .gateway_retry_count = self.gateway_retry_count,
             .gateway_chat_url = self.gateway_chat_url,
@@ -158,6 +172,7 @@ pub const Runtime = struct {
     gateway_team_text: OwnedText(max_gateway_team_bytes) = .{},
     worker_model_text: OwnedText(max_worker_model_bytes) = .{},
     gateway_chat_url_text: OwnedText(max_gateway_chat_url_bytes) = .{},
+    account_id_text: OwnedText(max_account_id_bytes) = .{},
     /// What the last `configure` refused, if any: a snapshot reports it as an
     /// error instead of handing the provider no sign-in or no model.
     rejected: ?Rejected = null,
@@ -178,6 +193,9 @@ pub const Runtime = struct {
         }
         if (runtime.worker_model_text.set(config.worker_model, .worker_model)) |which| rejected = which;
         if (runtime.gateway_chat_url_text.set(config.gateway_chat_url, .gateway_chat_url)) |which| rejected = which;
+        if (config.account_id) |account_id| {
+            if (runtime.account_id_text.set(account_id, .account_id)) |which| rejected = which;
+        }
         runtime.rejected = rejected;
         return runtime;
     }
@@ -188,6 +206,7 @@ pub const Runtime = struct {
         self.gateway_team_text.clear();
         self.worker_model_text.clear();
         self.gateway_chat_url_text.clear();
+        self.account_id_text.clear();
     }
 
     /// Copies what the requests that follow send, under the lock a snapshot
@@ -195,6 +214,20 @@ pub const Runtime = struct {
     pub fn configure(self: *Runtime, inputs: Inputs) void {
         self.config_mutex.lockUncancelable(io_mod.getIo());
         defer self.config_mutex.unlock(io_mod.getIo());
+        self.configureUnlocked(inputs);
+    }
+
+    /// fork(byok): rebinds the executor, its policy and the inputs as one
+    /// snapshot when the active provider route changes between turns.
+    pub fn configureForProvider(self: *Runtime, provider: web_search_provider.Provider, inputs: Inputs) void {
+        self.config_mutex.lockUncancelable(io_mod.getIo());
+        defer self.config_mutex.unlock(io_mod.getIo());
+        self.provider = provider;
+        self.policy = provider.policy;
+        self.configureUnlocked(inputs);
+    }
+
+    fn configureUnlocked(self: *Runtime, inputs: Inputs) void {
         var rejected: ?Rejected = null;
         if (self.api_key_text.set(inputs.api_key, .api_key)) |which| rejected = which;
         self.credential_source = inputs.credential_source;
@@ -204,6 +237,9 @@ pub const Runtime = struct {
         if (self.worker_model_text.set(inputs.worker_model, .worker_model)) |which| rejected = which;
         self.gateway_retry_count = inputs.gateway_retry_count;
         if (self.gateway_chat_url_text.set(inputs.gateway_chat_url, .gateway_chat_url)) |which| rejected = which;
+        if (inputs.account_id) |account_id| {
+            if (self.account_id_text.set(account_id, .account_id)) |which| rejected = which;
+        } else self.account_id_text.clear();
         self.rejected = rejected;
     }
 
@@ -234,8 +270,8 @@ pub const Runtime = struct {
         defer inputs.deinit(alloc);
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
-        var policy = self.policy;
-        if (self.provider) |provider| {
+        var policy = inputs.policy;
+        if (inputs.provider) |provider| {
             if (try provider.preferredBackends()) |preferred_backends| {
                 policy.preferred_backends = preferred_backends;
             }
@@ -245,11 +281,11 @@ pub const Runtime = struct {
             .has_blocked_domains = hasValues(input.blocked_domains),
         }) orelse return error.UnsupportedWebSearchFeatures;
         if (!model_request_budget.searchWorkerInputFitsLimit(
-            if (self.provider) |provider| provider.input_overhead_bytes else 0,
+            if (inputs.provider) |provider| provider.input_overhead_bytes else 0,
             input.query,
             input.allowed_domains,
             input.blocked_domains,
-            self.policy.max_input_bytes,
+            policy.max_input_bytes,
         )) return error.WebSearchRequestTooLarge;
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -258,17 +294,20 @@ pub const Runtime = struct {
             .query = input.query,
             .allowed_domains = input.allowed_domains,
             .blocked_domains = input.blocked_domains,
-            .max_uses = self.policy.max_uses,
-            .max_results = self.policy.max_results,
-            .max_output_tokens = self.policy.max_output_tokens,
-            .max_output_chars = self.policy.max_output_chars,
-            .timeout_ms = self.policy.timeout_ms,
+            .commands_json = input.commands_json,
+            .input_json = input.input_json,
+            .request_id = input.request_id,
+            .max_uses = policy.max_uses,
+            .max_results = policy.max_results,
+            .max_output_tokens = policy.max_output_tokens,
+            .max_output_chars = policy.max_output_chars,
+            .timeout_ms = policy.timeout_ms,
             .cancel_flag = cancel_flag,
             .gateway_routing = gateway_routing,
         };
 
         const transport_started_at_ms = self.clock.now();
-        var response = self.executeProvider(alloc, inputs.borrowed(), request, on_progress, progress_ctx) catch |err| {
+        var response = executeProvider(inputs.provider, alloc, inputs.borrowed(), request, on_progress, progress_ctx) catch |err| {
             if (shouldRecordFailedNetworkCall(err)) {
                 recordNetworkCall(inputs.worker_model, transport_started_at_ms, self.clock.now(), 0, null, null, @errorName(err));
             }
@@ -312,6 +351,7 @@ pub const Runtime = struct {
             .gateway_team => error.WebSearchTeamTooLong,
             .worker_model => error.WebSearchModelTooLong,
             .gateway_chat_url => error.WebSearchChatUrlTooLong,
+            .account_id => error.WebSearchAccountTooLong,
         };
         const api_key = try alloc.dupe(u8, self.api_key_text.slice());
         errdefer alloc.free(api_key);
@@ -319,8 +359,13 @@ pub const Runtime = struct {
         errdefer if (gateway_team) |team| alloc.free(team);
         const worker_model = try alloc.dupe(u8, self.worker_model_text.slice());
         errdefer alloc.free(worker_model);
+        const account_id = if (self.account_id_text.len == 0) null else try alloc.dupe(u8, self.account_id_text.slice());
+        errdefer if (account_id) |value| alloc.free(value);
         const gateway_chat_url = try alloc.dupe(u8, self.gateway_chat_url_text.slice());
         return .{
+            .provider = self.provider,
+            .policy = self.policy,
+            .account_id = account_id,
             .api_key = api_key,
             .credential_source = self.credential_source,
             .gateway_team = gateway_team,
@@ -331,14 +376,14 @@ pub const Runtime = struct {
     }
 
     fn executeProvider(
-        self: *Runtime,
+        selected: ?web_search_provider.Provider,
         alloc: Allocator,
         inputs: Inputs,
         request: web_search_contract.ProviderRequest,
         on_progress: ?web_search_contract.ProgressFn,
         progress_ctx: ?*anyopaque,
     ) !web_search_contract.ProviderResponse {
-        const provider = self.provider orelse return error.MissingWebSearchProvider;
+        const provider = selected orelse return error.MissingWebSearchProvider;
         return provider.execute(alloc, inputs, request, on_progress, progress_ctx);
     }
 };

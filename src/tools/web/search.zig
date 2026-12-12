@@ -27,10 +27,23 @@ pub const Output = web_search_contract.Output;
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const backend = ctx.web_search_backend orelse return unavailableBackend(ctx.allocator);
     const input = erased.as(Input);
+    // fork(byok): one search identity per session (or per unsaved turn), so a
+    // Codex `web.run` open/click/find follows up on the same server state.
+    const turn_search_id = if (ctx.terminal_owner_session_id == null)
+        if (ctx.output_chunk_lifecycle_id) |lifecycle|
+            ctx.allocator.print("fx-turn-{d}", .{lifecycle.turn_id}) catch return error.OutOfMemory
+        else
+            null
+    else
+        null;
+    defer if (turn_search_id) |owned| ctx.allocator.free(owned);
     var execution = backend.execute(ctx, .{
         .query = input.query,
         .allowed_domains = optionalConstStrings(input.allowed_domains),
         .blocked_domains = optionalConstStrings(input.blocked_domains),
+        .commands_json = input.commands_json,
+        .request_id = ctx.terminal_owner_session_id orelse turn_search_id orelse
+            if (ctx.tool_call_id.len > 0) ctx.tool_call_id else null,
     }) catch |err| return backendFailure(ctx.allocator, err);
     defer execution.deinit(ctx.allocator);
     const output = try formatOutput(ctx.allocator, execution.output);
@@ -65,6 +78,7 @@ fn configuredValueMessage(alloc: Allocator, err: anyerror) !?[]u8 {
         error.WebSearchTeamTooLong => .{ .what = "team", .cap = web_search_runtime.Caps.gateway_team },
         error.WebSearchModelTooLong => .{ .what = "worker model", .cap = web_search_runtime.Caps.worker_model },
         error.WebSearchChatUrlTooLong => .{ .what = "gateway chat URL", .cap = web_search_runtime.Caps.gateway_chat_url },
+        error.WebSearchAccountTooLong => .{ .what = "account", .cap = web_search_runtime.Caps.account_id },
         else => return null,
     };
     return try fmt_rt.allocPrint(alloc, "web_search cannot run: its {s} is longer than {d} bytes", .{ refused.what, refused.cap });

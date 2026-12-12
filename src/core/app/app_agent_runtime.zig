@@ -60,6 +60,7 @@ else
     struct {};
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
+const web_search_provider = @import("../tooling/web_search_provider.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
@@ -126,6 +127,36 @@ pub fn Runtime(comptime App: type) type {
             var child_context = root_context;
             child_context.tracker = null;
             return child_context;
+        }
+
+        /// fork(byok): how `provider` runs `web_search`. A host without a
+        /// provider set (a test app) keeps upstream's gateway search.
+        pub fn webSearchRoute(app: *App, provider: model_provider.ProviderId) provider_set.Bundle.WebSearchRoute {
+            if (comptime @hasDecl(App, "providerSet")) return app.providerSet().select(provider).web_search;
+            if (provider != .gateway) return .{};
+            return .{
+                .executor = if (comptime @hasField(App, "web_search_runtime")) app.web_search_runtime.provider else null,
+                .gateway_advertisement = true,
+            };
+        }
+
+        /// fork(byok): the capabilities `model` has now under `agent`'s
+        /// provider, without waiting for a catalog.
+        pub fn webSearchCapabilities(app: *App, agent: *AppAgent, provider: model_provider.ProviderId, model: []const u8) model_capabilities.Capabilities {
+            if (comptime @hasDecl(App, "resolvedModelCapabilitiesOf") and @hasField(App, "main_agent")) {
+                if (comptime @TypeOf(App.resolvedModelCapabilitiesOf) == fn (*App, *AppAgent, []const u8) model_capabilities.Capabilities) {
+                    return app.resolvedModelCapabilitiesOf(agent, model);
+                }
+            }
+            if (comptime @hasDecl(App, "providerSet")) return app.providerSet().select(provider).fallbackModelCapabilities(model);
+            return model_capabilities.capabilitiesForModel(model);
+        }
+
+        /// fork(byok): the executor a local `web_search` runs through for
+        /// `agent`'s route, or null (gateway advertisement, hosted search, or
+        /// no executor that can run now).
+        fn webSearchExecutor(app: *App, agent: *AppAgent, provider: model_provider.ProviderId, model: []const u8) ?web_search_provider.Provider {
+            return webSearchRoute(app, provider).executionProvider(webSearchCapabilities(app, agent, provider, model));
         }
 
         pub fn toolContext(
@@ -235,7 +266,7 @@ pub fn Runtime(comptime App: type) type {
         /// carries, never on main's messages to it. Hiding a tool from the model does
         /// not stop a call to it; `childLiveToolAuthority` refuses any tool
         /// outside the admission.
-        fn applyChildToolContext(app: *App, ctx: *tool_runtime.Context, run: *agents.ChildRun) void {
+        fn applyChildToolContext(app: *App, agent: *AppAgent, ctx: *tool_runtime.Context, run: *agents.ChildRun) void {
             ctx.remote_setup_allowed = false;
             ctx.session_grants = run.admission.grants;
             ctx.permission_state_override = &run.admission.permission_state;
@@ -269,10 +300,12 @@ pub fn Runtime(comptime App: type) type {
                 ctx.credential_source = credential.source;
                 ctx.account_id = credential.accountId();
             }
-            if (!ctx.provider_capabilities.fx_search) {
+            // fork(byok): the child's own route decides its search.
+            const local_search = webSearchExecutor(app, agent, run.admission.provider, run.admission.model) != null;
+            if (!local_search and !webSearchRoute(app, run.admission.provider).gateway_advertisement) {
                 ctx.web_search_backend = null;
-                ctx.web_search_runtime_ready = false;
             }
+            ctx.web_search_runtime_ready = local_search and ctx.web_search_backend != null;
         }
 
         /// A subagent turn's live tool authority: every tool call is decided
@@ -390,7 +423,7 @@ pub fn Runtime(comptime App: type) type {
             const provider_capabilities = if (comptime @hasDecl(App, "providerSet"))
                 app.providerSet().select(selected_provider).capabilities
             else if (selected_provider == .gateway)
-                provider_set.Bundle.Capabilities{ .fx_search = true, .vision_fallback = true }
+                provider_set.Bundle.Capabilities{ .vision_fallback = true }
             else
                 provider_set.Bundle.Capabilities{};
             var ctx: tool_runtime.Context = .{
@@ -498,16 +531,19 @@ pub fn Runtime(comptime App: type) type {
                 ctx.on_web_fetch_progress = app_callbacks.Bindings(App).onWebFetchProgress;
             }
             if (comptime @hasField(App, "web_search_runtime")) {
-                if (provider_capabilities.fx_search) {
+                // fork(byok): the route's executor runs `web_search` locally;
+                // the gateway keeps upstream's backend for its advertisement.
+                const local_search = webSearchExecutor(app, agent, selected_provider, provider_runtime.modelOf(app, agent)) != null;
+                if (local_search or webSearchRoute(app, selected_provider).gateway_advertisement) {
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
                 }
-                ctx.web_search_runtime_ready = false;
+                ctx.web_search_runtime_ready = local_search;
                 ctx.web_search_progress_ctx = @ptrCast(agent);
                 ctx.on_web_search_progress = app_callbacks.Bindings(App).onWebSearchProgress;
             }
             ctx.model_capability_resolver = app_callbacks.Bindings(App).modelCapabilityResolver(agent);
             ctx.model_override_resolver = app_callbacks.Bindings(App).modelOverrideResolver(agent);
-            if (childRun(agent)) |run| applyChildToolContext(app, &ctx, run);
+            if (childRun(agent)) |run| applyChildToolContext(app, agent, &ctx, run);
             return ctx;
         }
 
@@ -909,15 +945,23 @@ pub fn Runtime(comptime App: type) type {
             ctx.account_id = credential.accountId();
             ctx.gateway_team = credential.tenant();
             if (comptime @hasField(App, "web_search_runtime") and agents.hasAgentField(App, "session")) {
-                if (ctx.provider_capabilities.fx_search) {
-                    app.web_search_runtime.configure(.{
-                        .api_key = credential_secret,
-                        .credential_source = credential_source,
-                        .gateway_team = credential.tenant(),
-                        .worker_model = provider_runtime.modelOf(app, agent),
-                        .gateway_retry_count = gateway_retry_count,
-                        .gateway_chat_url = gateway_chat_url,
-                    });
+                const search_inputs: web_search_provider.Inputs = .{
+                    .api_key = credential_secret,
+                    .credential_source = credential_source,
+                    .gateway_team = credential.tenant(),
+                    .account_id = credential.accountId(),
+                    .worker_model = ctx.model,
+                    .gateway_retry_count = gateway_retry_count,
+                    .gateway_chat_url = gateway_chat_url,
+                };
+                // fork(byok): a route that runs `web_search` locally rebinds
+                // the runtime to its own executor (Codex `/alpha/search`, the
+                // Responses fallback); the gateway keeps its search worker.
+                if (webSearchExecutor(app, agent, ctx.provider, ctx.model)) |search_provider| {
+                    app.web_search_runtime.configureForProvider(search_provider, search_inputs);
+                    ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
+                } else if (webSearchRoute(app, ctx.provider).gateway_advertisement) {
+                    app.web_search_runtime.configure(search_inputs);
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
                 }
             }
@@ -1680,7 +1724,7 @@ pub fn Runtime(comptime App: type) type {
                 .provider_capabilities = if (comptime @hasDecl(App, "providerSet"))
                     app.providerSet().select(job.provider).capabilities
                 else if (job.provider == .gateway)
-                    .{ .fx_search = true, .vision_fallback = true }
+                    .{ .vision_fallback = true }
                 else
                     .{},
                 .custom_tool_guidance = tool_projection.custom_guidance,

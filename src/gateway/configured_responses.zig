@@ -115,7 +115,11 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     // No message wrote an item, so drop the separator: JSON has no trailing comma.
     if (has_system and out.written().len == items_start) out.shrinkRetainingCapacity(system_end);
     try writer.writeByte(']');
-    const tool_count = if (request.tool_choice == .none) 0 else try responses_protocol.writeTools(writer, alloc, tools.selection);
+    // fork(byok): a model that runs the hosted Responses search gets it in
+    // place of the `web_search` function; otherwise fx runs the function.
+    const tool_count = if (request.tool_choice == .none) 0 else try responses_protocol.writeTools(writer, alloc, tools.selection, .{
+        .web_search = if (provider_options.native_web_search) .hosted else .function,
+    });
     if (tool_count > 0) {
         if (options.tool_choice_mode == .send) {
             const choice: types.ToolChoice = if (request.vision_mode == .required) .required else request.tool_choice;

@@ -1156,7 +1156,6 @@ test "Google Gemini constants match Google docs and 3600s stall budget" {
     try std.testing.expectEqual(@as(i64, 3_600), stream_stall_timeout_seconds);
     try std.testing.expectEqual(@as(i64, 3_600_000), bodyStallTimeoutMs(null));
     try std.testing.expect(!bundle_capabilities.sends_output_limit);
-    try std.testing.expect(!bundle_capabilities.fx_search);
     try std.testing.expect(!bundle_capabilities.gateway_prompt_caching);
     try std.testing.expect(!bundle_capabilities.vision_fallback);
     try std.testing.expect(agent_stream_provider.project_replay_fn == gemini_interactions_protocol.project_replay);

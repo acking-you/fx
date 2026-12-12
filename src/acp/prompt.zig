@@ -63,6 +63,7 @@ const skill_invocation = @import("../core/skills/skill_invocation.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
+const web_search_provider = @import("../core/tooling/web_search_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -1444,20 +1445,29 @@ const AcpContext = struct {
         const session = if (self.state.active_session) |*active| active else unreachable;
         const grants_copy = try types.dupePermissionGrantSlice(alloc, session.session_grants);
         const route = self.routeView(session);
-        const provider_capabilities = self.state.cfg.provider_set.select(route.provider).capabilities;
+        const search_route = self.state.cfg.provider_set.select(route.provider).web_search;
         // The runtime copies what it is configured with, so a lease, an
         // adoption or a switch of the model can free the slices afterwards
         // (`src/core/tooling/web_search_runtime.zig` "web search keeps its own
         // copy of what it is configured with").
-        if (provider_capabilities.fx_search and self.route == null) {
-            self.state.web_search_runtime.configure(.{
+        if (self.route == null) {
+            const inputs: web_search_provider.Inputs = .{
                 .api_key = sign_in.api_key,
                 .credential_source = sign_in.credential_source,
                 .gateway_team = sign_in.gateway_team,
+                .account_id = sign_in.account_id,
                 .worker_model = route.model,
                 .gateway_retry_count = self.state.cfg.gateway_retry_count,
                 .gateway_chat_url = self.state.cfg.gateway_chat_url,
-            });
+            };
+            // fork(byok): a route that runs `web_search` locally rebinds the
+            // shared runtime to its own executor (Codex `/alpha/search`, the
+            // Responses fallback); the gateway keeps its search worker.
+            if (search_route.executionProvider(sessionModelCapabilities(self.state, route.provider, route.model))) |provider| {
+                self.state.web_search_runtime.configureForProvider(provider, inputs);
+            } else if (search_route.gateway_advertisement) {
+                self.state.web_search_runtime.configure(inputs);
+            }
         }
         return self.toolContextWithSignIn(sign_in, grants_copy);
     }
@@ -1475,6 +1485,11 @@ const AcpContext = struct {
         const session = if (self.state.active_session) |*active| active else unreachable;
         const route = self.routeView(session);
         const provider_capabilities = self.state.cfg.provider_set.select(route.provider).capabilities;
+        const search_route = self.state.cfg.provider_set.select(route.provider).web_search;
+        // fork(byok): a subagent's route (`self.route`) never borrows the
+        // session's runtime, which is bound to the session's route.
+        const local_search = self.route == null and
+            search_route.executionProvider(sessionModelCapabilities(self.state, route.provider, route.model)) != null;
         const tc: tool_runtime.Context = .{
             .observer = self.observer,
             .workspace_root = self.state.workspace_root,
@@ -1537,8 +1552,11 @@ const AcpContext = struct {
             .web_fetch_runtime = &self.state.web_fetch_runtime,
             .web_fetch_artifact_store = session.session_rt.webFetchArtifactStore(),
             .web_fetch_artifact_error = session.session_rt.webFetchArtifactError(),
-            .web_search_runtime_ready = false,
-            .web_search_backend = if (provider_capabilities.fx_search) self.state.web_search_runtime.dispatchBackend() else null,
+            .web_search_runtime_ready = local_search,
+            .web_search_backend = if (local_search or search_route.gateway_advertisement)
+                self.state.web_search_runtime.dispatchBackend()
+            else
+                null,
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
@@ -3161,12 +3179,15 @@ pub fn handlePromptWithInputId(
         try session.sink.openTurn();
     }
 
+    const web_search_options = webSearchProjectionOptions(state, session.provider, session.model);
     var tool_projection = try shell_projection.buildModelToolProjection(alloc, state.cfg.mode_registry, activeToolSet(state), captured_mode, .{
         .permission_mode = captured_permission_mode,
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
         .behind_toolbox = state.toolbox_behind.slice(),
         .bash_first = captured_bash_first,
+        .web_search_available = web_search_options.available,
+        .web_search_function = web_search_options.function,
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
 
@@ -3492,6 +3513,7 @@ pub fn runSubagentChild(
         child_bridge.work_id = child_bridge.turn_id;
         if (child_bridge.enabled) ctx.observer = &child_bridge.observer;
     }
+    const child_web_search = webSearchProjectionOptions(state, admission.provider, admission.model);
     var child_projection = shell_projection.buildModelToolProjection(
         alloc,
         state.cfg.mode_registry,
@@ -3503,6 +3525,8 @@ pub fn runSubagentChild(
             .subagent_available = true,
             .behind_toolbox = state.toolbox_behind.slice(),
             .bash_first = bash_first,
+            .web_search_available = child_web_search.available,
+            .web_search_function = child_web_search.function,
         },
         .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },
     ) catch return error.OutOfMemory;
@@ -4409,6 +4433,30 @@ fn reportUsage(raw_ctx: *anyopaque, usage: types.Usage) void {
 fn modelCatalogFailure(raw_ctx: *anyopaque) ?gateway_model_catalog.FailureCategory {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     return ctx.capabilityResolver().downFailure();
+}
+
+/// fork(byok): the capabilities a session's model has now: the loaded
+/// catalog's answer, else the provider's fallback.
+fn sessionModelCapabilities(
+    state: *server.ServerState,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+) model_capabilities.Capabilities {
+    const bundle = state.cfg.provider_set.select(provider);
+    return state.capability_resolver.available(model, bundle.fallbackModelCapabilities(model));
+}
+
+/// fork(byok): the `web_search` options of a projection for this route.
+fn webSearchProjectionOptions(
+    state: *server.ServerState,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+) struct { available: bool, function: bool } {
+    const route = state.cfg.provider_set.select(provider).web_search;
+    return .{
+        .available = route.available(sessionModelCapabilities(state, provider, model)),
+        .function = route.sendsFunction(),
+    };
 }
 
 fn resolveModelCapabilities(
@@ -7910,7 +7958,7 @@ fn initTestAcpState(alloc: Allocator, workspace_root: []const u8, mode: Permissi
         .api_key = api_key,
         .credential_source = .ai_gateway_api_key,
         .web_search_runtime = @import("../core/tooling/web_search_runtime.zig").Runtime.init(.{
-            .provider = cfg.provider_set.gateway.fx_search.?,
+            .provider = cfg.provider_set.gateway.web_search.executor.?,
         }),
         .active_session = .{
             .session_id = session_id,
@@ -9590,8 +9638,8 @@ test "ACP prompt agent config carries request options from active session" {
     const tool_ctx = try ctx.toolContext(arena);
     try std.testing.expect(!tool_ctx.web_search_runtime_ready);
     try std.testing.expect(tool_ctx.web_search_backend != null);
-    try std.testing.expect(state.web_search_runtime.provider.?.execute_fn == state.cfg.provider_set.gateway.fx_search.?.execute_fn);
-    try std.testing.expect(state.web_search_runtime.provider.?.preferred_backends_fn == state.cfg.provider_set.gateway.fx_search.?.preferred_backends_fn);
+    try std.testing.expect(state.web_search_runtime.provider.?.execute_fn == state.cfg.provider_set.gateway.web_search.executor.?.execute_fn);
+    try std.testing.expect(state.web_search_runtime.provider.?.preferred_backends_fn == state.cfg.provider_set.gateway.web_search.executor.?.preferred_backends_fn);
     try std.testing.expect(tool_ctx.web_fetch_runtime.? == &state.web_fetch_runtime);
     try std.testing.expectEqualStrings("team_123", tool_ctx.gateway_team.?);
     {

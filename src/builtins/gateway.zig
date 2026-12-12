@@ -160,7 +160,7 @@ pub const agent_stream_provider = agent_stream_provider_contract.Provider{
 };
 
 pub const provider_bundle = provider_set.Bundle{
-    .capabilities = .{ .gateway_prompt_caching = true, .fx_search = true, .vision_fallback = true, .authoritative_model_catalog = true },
+    .capabilities = .{ .gateway_prompt_caching = true, .vision_fallback = true, .authoritative_model_catalog = true },
     .presentation = provider_catalog.find(.gateway),
     .auth_strategy = .vercel,
     .title_model = title_model,
@@ -170,7 +170,10 @@ pub const provider_bundle = provider_set.Bundle{
     .model_catalog = model_catalog_provider,
     .permission_reviewer = permission_reviewer.provider,
     .credits = credits_provider,
-    .fx_search = default_web_search_provider,
+    // fork(byok): the gateway runs `web_search` from its provider
+    // advertisement; the executor is its search worker, kept for the
+    // runtimes the hosts start with.
+    .web_search = .{ .executor = default_web_search_provider, .gateway_advertisement = true },
 };
 
 pub const provider = gateway_provider.Provider{

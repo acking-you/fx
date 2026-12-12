@@ -21,6 +21,7 @@ const transport = @import("configured_transport.zig");
 const responses = @import("configured_responses.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const anthropic_messages = @import("anthropic_messages_protocol.zig");
+const configured_responses_search = @import("configured_responses_search.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
 const Allocator = std.mem.Allocator;
 
@@ -38,7 +39,33 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
         .permission_reviewer = .{ .context = context, .review_fn = review },
+        .fallback_model_capabilities_fn = if (hosted_web_search(definition)) byok_fallback_capabilities else empty_capabilities,
+        .web_search = web_search_route(definition),
     };
+}
+
+/// fork(byok): an OpenAI Responses connection projects `web_search` as the
+/// hosted Responses tool when the model runs it, else runs it through the
+/// configured local search (`FX_WEB_SEARCH_*`). Other protocols have none.
+fn web_search_route(definition: *const definitions.Definition) provider_set.Bundle.WebSearchRoute {
+    return switch (definition.protocol) {
+        .@"openai-responses" => .{ .projection = .hosted, .executor = configured_responses_search.provider },
+        else => .{},
+    };
+}
+
+/// fork(byok): the built-in `byok` connection is OpenAI's own Responses API,
+/// whose models run the hosted `web_search` tool.
+fn hosted_web_search(definition: *const definitions.Definition) bool {
+    return definition.protocol == .@"openai-responses" and definition.auth == .byok_profile;
+}
+
+fn byok_fallback_capabilities(_: []const u8) model_capabilities.Capabilities {
+    return .{ .supports_web_search = true };
+}
+
+fn empty_capabilities(_: []const u8) model_capabilities.Capabilities {
+    return .{};
 }
 
 /// The models the definition declares, and the server's own when its
@@ -223,9 +250,10 @@ fn consume_messages(alloc: Allocator, reader: *std.Io.Reader, request: streams.M
 
 /// The returned entry borrows its strings and lists no effort levels;
 /// fetch_catalog replaces the strings with owned copies and adds the levels.
-fn metadata_entry(metadata: definitions.ModelMetadata) catalog.ModelCatalogEntry {
+fn metadata_entry(definition: *const definitions.Definition, metadata: definitions.ModelMetadata) catalog.ModelCatalogEntry {
     const vision = metadata.supports_vision orelse false;
     return .{
+        .has_web_search = hosted_web_search(definition),
         .id = @constCast(metadata.id),
         .model_type = @constCast("language"),
         .has_reasoning = if (metadata.reasoning_efforts) |levels| levels.len > 0 else false,
@@ -251,8 +279,9 @@ fn effort_options(metadata: definitions.ModelMetadata) model_capabilities.Reason
 }
 
 fn lookup_capabilities(raw: ?*anyopaque, model: []const u8) model_capabilities.Capabilities {
-    const metadata = definition_at(raw).metadata_for(model) orelse return .{};
-    var listed = model_catalog_metadata.fromCatalogEntry(metadata_entry(metadata));
+    const metadata = definition_at(raw).metadata_for(model) orelse
+        return if (hosted_web_search(definition_at(raw))) byok_fallback_capabilities(model) else .{};
+    var listed = model_catalog_metadata.fromCatalogEntry(metadata_entry(definition_at(raw), metadata));
     listed.reasoning_efforts = effort_options(metadata);
     return model_capabilities.mergeCapabilities(.{}, listed);
 }
@@ -284,7 +313,7 @@ fn declared_entries(definition: *const definitions.Definition, alloc: Allocator)
     var entries: std.ArrayList(catalog.ModelCatalogEntry) = .empty;
     errdefer catalog.freeModelCatalog(alloc, &entries);
     for (definition.model_metadata) |declared| {
-        try append_entry(alloc, &entries, definition.metadata_for(declared.id).?);
+        try append_entry(alloc, &entries, definition, definition.metadata_for(declared.id).?);
     }
     return entries;
 }
@@ -307,7 +336,7 @@ fn load_models(definition: *const definitions.Definition, alloc: Allocator, canc
             defer transport.freeIds(alloc, ids);
             for (ids.items) |id| {
                 if (definition.model(id) != null) continue;
-                try append_entry(alloc, &entries, definition.metadata_for(id) orelse .{ .id = id });
+                try append_entry(alloc, &entries, definition, definition.metadata_for(id) orelse .{ .id = id });
             }
         },
     }
@@ -315,8 +344,8 @@ fn load_models(definition: *const definitions.Definition, alloc: Allocator, canc
 }
 
 /// Adds `metadata` to `entries` as an entry that owns its strings and levels.
-fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEntry), metadata: definitions.ModelMetadata) Allocator.Error!void {
-    var entry = metadata_entry(metadata);
+fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEntry), definition: *const definitions.Definition, metadata: definitions.ModelMetadata) Allocator.Error!void {
+    var entry = metadata_entry(definition, metadata);
     entry.id = try alloc.dupe(u8, entry.id);
     errdefer alloc.free(entry.id);
     entry.model_type = try alloc.dupe(u8, entry.model_type);
@@ -324,6 +353,28 @@ fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEn
     errdefer entry.reasoning_efforts.deinit(alloc);
     try entry.reasoning_efforts.appendSlice(alloc, effort_options(metadata).slice());
     try entries.append(alloc, entry);
+}
+
+test "fork(byok): only Responses connections run web_search and only byok hosts it by default" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"chat":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"model_metadata":{"m":{}}},"resp":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"model_metadata":{"m":{}}}}
+    );
+    defer registry.deinit(alloc);
+    const chat = bundle(registry.get("chat").?);
+    try std.testing.expect(chat.web_search.executor == null);
+    try std.testing.expect(!chat.webSearchAvailable(.{ .supports_web_search = true }));
+    const resp = bundle(registry.get("resp").?);
+    try std.testing.expectEqual(.hosted, resp.web_search.projection);
+    try std.testing.expect(!resp.model_catalog.?.lookupCapabilities("m").?.supports_web_search);
+    try std.testing.expect(!resp.fallbackModelCapabilities("m").supports_web_search);
+
+    var byok = registry.get("resp").?.*;
+    byok.auth = .byok_profile;
+    const hosted = bundle(&byok);
+    try std.testing.expect(hosted.model_catalog.?.lookupCapabilities("m").?.supports_web_search);
+    try std.testing.expect(hosted.fallbackModelCapabilities("other").supports_web_search);
+    try std.testing.expect(hosted.webSearchAvailable(hosted.fallbackModelCapabilities("other")));
 }
 
 test "configured connections never claim an authoritative model catalog" {

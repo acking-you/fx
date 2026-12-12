@@ -256,10 +256,12 @@ test {
     _ = @import("core/gateway/model_catalog.zig");
     _ = @import("core/gateway/model_catalog_metadata.zig");
     _ = @import("core/gateway/provider_set.zig");
+    _ = @import("core/gateway/responses_search.zig");
     _ = @import("core/gateway/token_pass.zig");
     _ = @import("core/gateway/token_pass_check.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/gateway/token_pass_team.zig");
+    _ = @import("core/gateway/web_search_projection.zig");
     _ = @import("core/github/git_context.zig");
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
@@ -657,6 +659,7 @@ test {
     _ = @import("gateway/chat_completions_protocol.zig");
     _ = @import("gateway/client.zig");
     _ = @import("gateway/configured_responses.zig");
+    _ = @import("gateway/configured_responses_search.zig");
     _ = @import("gateway/configured_transport.zig");
     _ = @import("gateway/function_tools.zig");
     _ = @import("gateway/gemini_errors.zig");
@@ -673,10 +676,12 @@ test {
     _ = @import("gateway/openai_codex.zig");
     _ = @import("gateway/openai_codex_models.zig");
     _ = @import("gateway/openai_codex_permission_reviewer.zig");
+    _ = @import("gateway/openai_codex_search.zig");
     _ = @import("gateway/raw_answer_testing.zig");
     _ = @import("gateway/request_deadlines.zig");
     _ = @import("gateway/responses_permission_reviewer.zig");
     _ = @import("gateway/responses_protocol.zig");
+    _ = @import("gateway/search_http.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/tool_call_ids.zig");
     _ = @import("gateway/vercel_failure_diagnostics.zig");

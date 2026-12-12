@@ -26,6 +26,15 @@ pub const Options = struct {
     /// fork(byok): the bash-first tool mode, resolved against
     /// `permission_mode` (`bashFirstEffective`).
     bash_first: types.BashFirstPreference = .auto,
+    /// fork(byok): whether the selected provider route can run `web_search`
+    /// (natively, through Codex's `web.run`, or through a local executor);
+    /// `provider_set.Bundle.webSearchAvailable`.
+    web_search_available: bool = true,
+    /// fork(byok): the selected route sends `web_search` as the
+    /// provider-neutral function and projects it at its own boundary (Codex
+    /// `web.run`, hosted Responses search, or local execution) instead of
+    /// the Vercel gateway's provider advertisement.
+    web_search_function: bool = false,
 
     pub fn bashFirstEffective(self: Options) bool {
         return self.bash_first.resolve(self.permission_mode);
@@ -602,14 +611,22 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
         !unifiedExecSupported()) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
+    if (std.mem.eql(u8, tool.name, "web_search") and !options.web_search_available) return false;
     if (options.permission_mode != .yolo) {
-        if (tool.provider_executed and !providerExecutionIsAllowed(tool.name, options.permission_rules)) return false;
+        if (providerOwned(tool, options) and tool.provider_executed and !providerExecutionIsAllowed(tool.name, options.permission_rules)) return false;
         // A deny keyed by the tool's name, and for monitor one keyed by
         // shell, takes it away; admission refuses its calls by the same rule.
         if (permissions.rulesHideTool(options.permission_rules, tool.name)) return false;
     }
     return true;
 }
+/// Whether the provider defines and runs `tool` itself from its own
+/// advertisement, so fx sends no function schema for it.
+fn providerOwned(tool: tool_dispatch.Tool, options: Options) bool {
+    if (options.web_search_function and std.mem.eql(u8, tool.name, "web_search")) return false;
+    return tool.provider_executed or tool.write_provider_advertisement_fn != null;
+}
+
 fn appendBuiltinTool(
     alloc: Allocator,
     advertised_names: *std.ArrayList([]const u8),
@@ -629,7 +646,7 @@ fn appendBuiltinTool(
     // they're denied too.
     if (toolNameInSet(options.behind_toolbox, tool.name)) return;
     try advertised_names.append(alloc, tool.name);
-    if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
+    if (!providerOwned(tool, options)) {
         try advertised_functions.append(alloc, tool.model_schema);
     }
     if (std.mem.eql(u8, tool.name, "subagent") and options.subagent_profiles.len > 0) {
@@ -640,7 +657,7 @@ fn appendBuiltinTool(
         }
         try writeProfileGuidance(guidance_writer, options.subagent_profiles);
     }
-    if (tool.write_provider_advertisement_fn != null) {
+    if (providerOwned(tool, options) and tool.write_provider_advertisement_fn != null) {
         if (first_custom_guidance.*) {
             first_custom_guidance.* = false;
         } else {
@@ -740,6 +757,33 @@ fn expectNotContainsName(names: []const []const u8, expected: []const u8) !void 
     for (names) |name| {
         if (std.mem.eql(u8, name, expected)) return error.TestExpectedEqual;
     }
+}
+
+test "fork(byok): an unavailable web search route hides web_search" {
+    const tools = [_]tool_dispatch.Tool{test_web_search_base};
+    var hidden = try buildTestModelToolProjectionForRegistry(std.testing.allocator, &tools, .{ .web_search_available = false });
+    defer hidden.deinit(std.testing.allocator);
+    try std.testing.expect(!containsName(hidden.advertised_names, "web_search"));
+    var shown = try buildTestModelToolProjectionForRegistry(std.testing.allocator, &tools, .{});
+    defer shown.deinit(std.testing.allocator);
+    try std.testing.expect(containsName(shown.advertised_names, "web_search"));
+}
+
+test "fork(byok): a function web search route sends the schema instead of the gateway advertisement" {
+    const tools = [_]tool_dispatch.Tool{test_web_search};
+    var gateway = try buildTestModelToolProjectionForRegistry(std.testing.allocator, &tools, .{ .permission_mode = .yolo });
+    defer gateway.deinit(std.testing.allocator);
+    try std.testing.expect(containsName(gateway.advertised_names, "web_search"));
+    try std.testing.expectEqual(@as(usize, 0), gateway.advertised_functions.len);
+
+    // No explicit permission rule: a function route runs search through
+    // fx's own admission, so it is offered in ask mode too.
+    var function = try buildTestModelToolProjectionForRegistry(std.testing.allocator, &tools, .{ .web_search_function = true });
+    defer function.deinit(std.testing.allocator);
+    try std.testing.expect(containsName(function.advertised_names, "web_search"));
+    try std.testing.expectEqual(@as(usize, 1), function.advertised_functions.len);
+    try std.testing.expectEqualStrings("web_search", function.advertised_functions[0].name);
+    try std.testing.expect(std.mem.find(u8, function.custom_guidance, "Test web search guidance.") == null);
 }
 
 test "provider-executed search follows settled advertisement permission" {

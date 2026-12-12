@@ -107,7 +107,11 @@ pub fn buildRequest(
     try writeResponsesInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, budget);
     try writer.writeByte(']');
 
-    const tool_count = try responses_protocol.writeTools(writer, alloc, request.tools);
+    // fork(byok): xAI runs `web_search` itself for a model that supports
+    // it; otherwise fx runs the function through the configured search.
+    const tool_count = try responses_protocol.writeTools(writer, alloc, request.tools, .{
+        .web_search = if (request.provider_options.native_web_search) .hosted else .function,
+    });
     if (tool_count > 0) {
         try writer.writeAll(",\"tool_choice\":");
         try text_utils.writeJsonCompact(request.tool_choice.label(), writer);
@@ -528,6 +532,28 @@ test "xAI Grok request uses Responses input and converts AI SDK tool schemas" {
     try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"high\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\":4096") != null);
+}
+
+test "fork(byok): xAI Grok projects unified web_search to the hosted Responses tool" {
+    const schemas = [_]model_tool_schema.FunctionSchema{
+        .{ .name = "web_search", .description = "Search", .input_schema = .{} },
+        .{ .name = "read_file", .description = "Read", .input_schema = .{} },
+    };
+    const names = [_][]const u8{ "web_search", "read_file" };
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Find current Zig news." }};
+    inline for (.{ true, false }) |native| {
+        const body = try buildRequest(std.testing.allocator, .{
+            .model = "grok-4.20",
+            .messages = &messages,
+            .tools = .{ .advertised_names = &names, .advertised_functions = &schemas },
+            .tool_choice = .auto,
+            .provider_options = .{ .native_web_search = native },
+        });
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqual(native, std.mem.find(u8, body, "{\"type\":\"web_search\"}") != null);
+        try std.testing.expectEqual(!native, std.mem.find(u8, body, "\"name\":\"web_search\"") != null);
+        try std.testing.expect(std.mem.find(u8, body, "\"name\":\"read_file\"") != null);
+    }
 }
 
 test "xAI Grok fast requests use the priority service tier" {
