@@ -1,4 +1,5 @@
 const std = @import("std");
+const device_oauth = @import("device_oauth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const jwt_claims = @import("jwt_claims.zig");
 const credentials = @import("credentials.zig");
@@ -113,6 +114,38 @@ pub fn startSignIn(
             .finish = finishSignIn,
         },
     );
+}
+
+/// fork(byok): starts a device-code sign-in. The device code is requested
+/// on the sign-in worker, so the caller only reads `snapshot()`.
+pub fn startDeviceSignIn(
+    runtime: *login_flow.SignInRuntime,
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+) !bool {
+    try credentials.requireSignInStorage(.chatgpt_subscription);
+    const configured_issuer = try configuredEndpoint(alloc, e2e_issuer_url_env, issuer_url);
+    defer alloc.free(configured_issuer);
+    const configured_token_endpoint = try configuredEndpoint(alloc, e2e_token_url_env, token_url);
+    defer alloc.free(configured_token_endpoint);
+    const context = try device_oauth.createContext(alloc, .{
+        .protocol = .codex,
+        .issuer = configured_issuer,
+        .token_endpoint = configured_token_endpoint,
+        .client_id = client_id,
+    });
+    return runtime.startPreparing(alloc, .{
+        .ctx = context,
+        .deinit_ctx = device_oauth.deinitContext,
+        .oauth_transport = transport,
+        .prepare = device_oauth.prepareLogin,
+        .poll = .{
+            .ctx = context,
+            .poll_device_token = device_oauth.poll,
+        },
+        .complete = completeSignIn,
+        .save = saveSignIn,
+    });
 }
 
 fn prepareBrowserSignIn(alloc: Allocator) !PreparedBrowserLogin {

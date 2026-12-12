@@ -158,6 +158,7 @@ test {
     _ = @import("core/auth/command_token.zig");
     _ = @import("core/auth/credential_authority.zig");
     _ = @import("core/auth/credentials.zig");
+    _ = @import("core/auth/device_oauth.zig");
     _ = @import("core/auth/dpop.zig");
     _ = @import("core/auth/gemini_api_key.zig");
     _ = @import("core/auth/google_oauth.zig");

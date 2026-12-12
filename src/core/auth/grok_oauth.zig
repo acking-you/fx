@@ -1,4 +1,5 @@
 const std = @import("std");
+const device_oauth = @import("device_oauth.zig");
 const base64_decode = @import("../shared/base64_decode.zig");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
@@ -140,6 +141,39 @@ pub fn startSignIn(
             .submit_manual_code = submitBrowserManualCode,
         },
     );
+}
+
+/// fork(byok): starts a device-code sign-in. The device code is requested
+/// on the sign-in worker, so the caller only reads `snapshot()`.
+pub fn startDeviceSignIn(
+    runtime: *login_flow.SignInRuntime,
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+) !bool {
+    try credentials.requireSignInStorage(.grok_subscription);
+    const configured_issuer = try configuredEndpoint(alloc, e2e_issuer_url_env, issuer_url);
+    defer alloc.free(configured_issuer);
+    const configured_token_endpoint = try configuredEndpoint(alloc, e2e_token_url_env, token_url);
+    defer alloc.free(configured_token_endpoint);
+    const context = try device_oauth.createContext(alloc, .{
+        .protocol = .grok,
+        .issuer = configured_issuer,
+        .token_endpoint = configured_token_endpoint,
+        .client_id = client_id,
+        .scope = browser_scope,
+    });
+    return runtime.startPreparing(alloc, .{
+        .ctx = context,
+        .deinit_ctx = device_oauth.deinitContext,
+        .oauth_transport = transport,
+        .prepare = device_oauth.prepareLogin,
+        .poll = .{
+            .ctx = context,
+            .poll_device_token = device_oauth.poll,
+        },
+        .complete = completeSignIn,
+        .save = saveSignIn,
+    });
 }
 
 fn submitBrowserManualCode(raw: ?*anyopaque, alloc: Allocator, code: []const u8) !void {
