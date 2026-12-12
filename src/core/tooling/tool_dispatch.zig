@@ -29,12 +29,9 @@ const text_utils = @import("../shared/text_utils.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_fetch_artifacts = @import("../session/web_fetch_artifacts.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
-const mcp_tool_words = @import("../mcp/tool_words.zig");
 const host = @import("../hosts/host.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
-const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
-const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const web_search_contract = @import("web_search_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -234,7 +231,7 @@ pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     PathOutsideWorkspace,
     WorkspaceUnavailable,
     Cancelled,
-    /// The terminal hung up at an MCP question the call asked (R2.5). The turn ends.
+    /// The terminal hung up at a question the call asked (R2.5). The turn ends.
     TerminalHungUp,
 };
 
@@ -271,6 +268,9 @@ pub const RemoteSetupContext = struct {
     allowed: bool = false,
     session_key: ?[]const u8 = null,
     turn_id: u64 = 0,
+    /// Asks the person the remote copy question. Null where no one can be
+    /// asked, so a run that needs consent is refused (E7).
+    asker: ?sandbox_policy.RemoteSetupAsker = null,
 };
 
 /// Context shared by core tool dispatch, validation, and execution.
@@ -349,43 +349,15 @@ pub const DispatchContext = struct {
     /// `ToolCall.carried_by`: the tool the model called when this is the call
     /// a `toolbox {run}` carries. Null for a direct call.
     tool_call_carried_by: ?[]const u8 = null,
-    /// `ToolCall.mcp_tool`: the names a host gave the MCP tool this call
-    /// runs, from its catalog or the session's record, so the person's line
-    /// names it after the tool went away. Borrowed for this call only.
-    tool_call_mcp_tool: ?core_types.McpToolName = null,
     web_search_progress_ctx: ?*anyopaque = null,
     on_web_search_progress: ?WebSearchProgressFn = null,
     web_fetch_progress_ctx: ?*anyopaque = null,
     on_web_fetch_progress: ?WebFetchProgressFn = null,
-    mcp_ctx: ?*anyopaque = null,
-    mcp_call_tool: ?tool_mcp_runtime.CallToolFn = null,
-    mcp_search_tools: ?tool_mcp_runtime.SearchToolsFn = null,
-    mcp_tool_schema: ?tool_mcp_runtime.ToolSchemaFn = null,
-    mcp_access: tool_mcp_runtime.Access = .unrestricted,
-    /// Set for a subagent's work: whether `mcp_access` is a view from before the servers changed.
-    mcp_access_changed: ?tool_mcp_runtime.AccessChangedFn = null,
-    mcp_input_responder: ?tool_mcp_runtime.InputResponder = null,
-    mcp_call_options: tool_mcp_runtime.CallOptions = .{},
-    mcp_execution_error_sink: ?*?anyerror = null,
-    /// This tool call's own permission check and MCP call, valid while it
-    /// runs; `toolbox {run}` uses it (`src/core/tool_bridge/capability.zig`).
-    mcp_call_capability: ?mcp_call_capability.Capability = null,
-    /// What the agent lends a command's `fx mcp call` for the command's life,
-    /// and where this tool call shows the rows of those calls while it follows
-    /// the command. Only the shell tool uses them.
-    mcp_call_agent: ?mcp_call_capability.AgentCapability = null,
-    mcp_call_row: ?mcp_call_capability.RowTarget = null,
-    /// The user's requests as this tool call's turn saw them, which the
-    /// command's calls' automatic review trusts. Valid while this call runs.
-    mcp_call_root_user_intent_context: []const u8 = "",
     /// What `toolbox {run}` runs through: the permission check and execution
     /// a direct call of the named tool gets. Valid while this call runs.
     toolbox_run: ?ToolboxRun = null,
-    /// The MCP servers the toolbox menu lists, by name.
-    toolbox_mcp_servers: []const []const u8 = &.{},
     /// The built-in tools the toolbox menu lists, by name.
     toolbox_behind: []const []const u8 = &.{},
-    mcp_permission_rules: core_types.PermissionRuleSet = .{},
     context_notice_ctx: ?*anyopaque = null,
     on_context_notice: ?ContextNoticeSinkFn = null,
     inner_usage_sink: ?*?core_types.ToolUsage = null,
@@ -460,7 +432,6 @@ pub const LabelArgKind = enum {
     resource,
     action,
     query,
-    server,
     selector,
     session_id,
     open,
@@ -487,8 +458,6 @@ pub const ExecutorKind = enum {
     vision,
     host,
     toolbox,
-    /// An MCP tool from a server, registered while it is sent or run.
-    mcp_tool,
 };
 
 pub const ApprovalPolicy = enum {
@@ -512,7 +481,7 @@ pub const ProcessLocalFn = *const fn (ToolInput) bool;
 
 pub const ToolboxDescription = union(enum) {
     definition: Definition,
-    /// Why the tool can't be used now, such as its server being unavailable.
+    /// Why the tool can't be used now.
     unavailable: Unavailable,
 
     pub const Unavailable = struct {
@@ -531,25 +500,16 @@ pub const ToolboxDescription = union(enum) {
     };
 };
 
-/// Whether this call's MCP view is a subagent's from before the session's
-/// servers changed, so it finds none of them.
-pub fn mcpViewChanged(ctx: DispatchContext) bool {
-    const changed = ctx.mcp_access_changed orelse return false;
-    const runtime_context = ctx.mcp_ctx orelse return false;
-    return changed(runtime_context, ctx.mcp_access);
-}
-
 /// Lent by the tool runtime to each call it dispatches, for `toolbox`. The
 /// agent loop runs what a `toolbox {run}` carries as its own direct call of
 /// it, so a run that reaches the toolbox tool is one that can't run.
 pub const ToolboxRun = struct {
     context: *anyopaque,
     /// Why `tool` can't run through toolbox: toolbox itself, a host's own
-    /// tool, or nothing toolbox can find, and for an MCP tool its server's
-    /// state. The model text and display text are allocated in `arena`.
+    /// tool, or nothing toolbox can find. The model text and display text are allocated in `arena`.
     explain_texts_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay,
     /// What `toolbox {open}` gives a tool `run` can run. Null when there is
-    /// no such built-in or MCP tool.
+    /// no such built-in tool.
     describe_fn: *const fn (context: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?ToolboxDescription,
     /// The built-in tools behind toolbox that match `query`, best first, for
     /// `toolbox {search}`. Allocated in `arena`.
@@ -695,17 +655,11 @@ pub fn unsupportedToolOutputTexts(
             .{model_context_encoding.scalar(hint)},
         );
     }
-    const texts = try model_context_encoding.formatModelAndDisplay(
+    return model_context_encoding.formatModelAndDisplay(
         alloc,
         "Unsupported tool: {f}",
         .{model_context_encoding.scalar(name)},
     );
-    // A person reads an MCP tool in words, never its alias.
-    if (!core_types.isMcpToolName(name)) return texts;
-    errdefer texts.deinit(alloc);
-    const shown = try mcp_tool_words.missingText(alloc, name, null);
-    if (texts.display) |old| alloc.free(old);
-    return .{ .model = texts.model, .display = shown };
 }
 
 pub const ProgressLabelKind = enum {
@@ -768,22 +722,16 @@ pub fn dispatchRunCommandCompatibility(
 }
 
 pub fn toolActivityKind(registry: Registry, tool_name: []const u8) core_types.ToolActivityKind {
-    return if (registry.lookup(tool_name)) |tool| tool.activity_kind else unregisteredActivityKind(tool_name);
+    return if (registry.lookup(tool_name)) |tool| tool.activity_kind else .command;
 }
 
 /// Whether a cancel that lands while the call runs makes it a cancelled
 /// command, which drops its result. A command fx runs itself is one. A host
 /// tool reads as a command but runs in the client, which can answer as the user
-/// cancels, and that finished answer is kept like an MCP call's.
+/// cancels, and that finished answer is kept.
 pub fn cancelMakesCommandCancelled(registry: Registry, tool_name: []const u8) bool {
-    const tool = registry.lookup(tool_name) orelse return unregisteredActivityKind(tool_name) == .command;
+    const tool = registry.lookup(tool_name) orelse return true;
     return tool.activity_kind == .command and tool.executor_kind != .host;
-}
-
-/// A name the registry does not hold is an MCP server's tool when it has the
-/// `mcp_` prefix every MCP tool name gets, and is otherwise treated as a command.
-fn unregisteredActivityKind(tool_name: []const u8) core_types.ToolActivityKind {
-    return if (core_types.isMcpToolName(tool_name)) .mcp else .command;
 }
 
 pub fn staticPresentation(tool: Tool) CallPresentation {
@@ -825,7 +773,7 @@ pub fn toolActivityKindForCall(
     call: core_types.ToolCall,
 ) core_types.ToolActivityKind {
     const presentation = toolCallPresentation(registry, call) orelse
-        return if (tool_presentation.isProviderSearchAlias(call.name)) .read else unregisteredActivityKind(call.name);
+        return if (tool_presentation.isProviderSearchAlias(call.name)) .read else .command;
     return presentation.activity_kind;
 }
 
@@ -850,7 +798,6 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .resource => tool_args.optionalStringArg(args, "resource"),
         .action => tool_args.optionalStringArg(args, "action"),
         .query => tool_args.optionalStringArg(args, "query"),
-        .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
         .session_id => tool_args.optionalStringArg(args, "session_id"),
         .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
@@ -877,7 +824,6 @@ fn openLabel(value: []const u8) ?[]const u8 {
 test "an open row names the skill, not the path it was opened by" {
     const cases = [_]struct { value: []const u8, label: []const u8 }{
         .{ .value = "review", .label = "review" },
-        .{ .value = "mcp_linear_create_issue", .label = "mcp_linear_create_issue" },
         .{ .value = "/Users/example/.fx/skills/review", .label = "review" },
         .{ .value = "/Users/example/.fx/skills/review/", .label = "review" },
         .{ .value = "/Users/example/.fx/skills/review/SKILL.md", .label = "review" },
@@ -1459,7 +1405,6 @@ test "a saved call to a provider's own web search reads as a read, as it does li
         .{ .name = "perplexity_search", .kind = .read },
         .{ .name = "parallel_search", .kind = .read },
         // Other names fx does not hold keep their kinds.
-        .{ .name = "mcp_github_search_code", .kind = .mcp },
         .{ .name = "retired_tool", .kind = .command },
     };
     for (cases) |case| {
@@ -1895,10 +1840,9 @@ test "unsupportedToolOutputTexts hints only bash using the visible shell tool na
     try std.testing.expectEqualStrings("Unsupported tool: bash", has_bash);
 
     const no_shell = (try unsupportedToolOutputTexts(arena, without_shell, "bash")).model;
-    // An MCP tool fx doesn't know: the model hears its alias, the person reads it in words.
-    const mcp = try unsupportedToolOutputTexts(arena, without_shell, "mcp_fixture_nosuch");
-    try std.testing.expectEqualStrings("Unsupported tool: mcp_fixture_nosuch", mcp.model);
-    try std.testing.expectEqualStrings("fx can't find Fixture to nosuch.", mcp.display.?);
+    const unknown = try unsupportedToolOutputTexts(arena, without_shell, "fixture_nosuch");
+    try std.testing.expectEqualStrings("Unsupported tool: fixture_nosuch", unknown.model);
+    try std.testing.expect(unknown.display == null);
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
 }
 

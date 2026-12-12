@@ -1010,13 +1010,6 @@ const TestApp = struct {
             return self.active;
         }
     } = .{},
-    mcp: struct {
-        host_menu: struct { active: bool = false } = .{},
-
-        pub fn hostMenuActive(self: *const @This()) bool {
-            return self.host_menu.active;
-        }
-    } = .{},
     auth: TestAuth = .{},
     subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},
@@ -2579,18 +2572,6 @@ test "app_upgrade_runtime auto-restart holds while any menu, picker, or catalog 
             .close = struct {
                 fn f(a: *TestApp) void {
                     a.instances.agents_menu.open = false;
-                }
-            }.f,
-        },
-        .{
-            .open = struct {
-                fn f(a: *TestApp) void {
-                    a.mcp.host_menu.active = true;
-                }
-            }.f,
-            .close = struct {
-                fn f(a: *TestApp) void {
-                    a.mcp.host_menu.active = false;
                 }
             }.f,
         },

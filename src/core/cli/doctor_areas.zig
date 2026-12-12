@@ -11,14 +11,11 @@ pub const sessions_checked_max: usize = 64;
 pub const Reach = enum {
     local,
     network,
-    /// Starts each approved MCP server, which may also reach the network.
-    servers,
 
     pub fn label(reach: Reach) []const u8 {
         return switch (reach) {
             .local => "local",
             .network => "network",
-            .servers => "starts servers",
         };
     }
 };
@@ -28,7 +25,6 @@ pub const Area = enum {
     install,
     config,
     auth,
-    mcp,
     sessions,
     git,
     skills,
@@ -39,7 +35,6 @@ pub const Area = enum {
             .install => "Install",
             .config => "Config",
             .auth => "Auth and model",
-            .mcp => "MCP servers",
             .sessions => "Sessions",
             .git => "Git",
             .skills => "Skills",
@@ -51,9 +46,8 @@ pub const Area = enum {
     pub fn summary(area: Area) []const u8 {
         return switch (area) {
             .install => "this fx and any other fx on PATH",
-            .config => "settings, .fx.json, env values, hooks",
+            .config => "settings, .fx.json, env values",
             .auth => "your credential, and the provider's model list",
-            .mcp => "MCP config, and each approved server's tools",
             .sessions => std.fmt.comptimePrint("your {d} newest saved sessions", .{sessions_checked_max}),
             .git => "git, and gh for fx pr and fx issue",
             .skills => "skill files that do not load",
@@ -65,7 +59,6 @@ pub const Area = enum {
         return switch (area) {
             .install, .config, .sessions, .skills, .themes => .local,
             .auth, .git => .network,
-            .mcp => .servers,
         };
     }
 
@@ -90,8 +83,8 @@ pub const Selection = std.EnumSet(Area);
 
 test "each area's command and fix name the area" {
     try std.testing.expectEqualStrings("fx doctor sessions", Area.command(.sessions));
-    try std.testing.expectEqualStrings("run fx doctor mcp again", Area.again(.mcp));
+    try std.testing.expectEqualStrings("run fx doctor git again", Area.again(.git));
     try std.testing.expectEqualStrings("your 64 newest saved sessions", Area.summary(.sessions));
     for (std.enums.values(Area)) |area| try std.testing.expectEqual(area, Area.parse(@tagName(area)).?);
-    try std.testing.expect(Area.parse("mpc") == null);
+    try std.testing.expect(Area.parse("mcp") == null);
 }

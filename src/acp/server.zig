@@ -7,10 +7,7 @@ const acp_runner = @import("../core/cli/acp_runner.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
-const hooks_host = @import("../core/hooks_host/hooks_host.zig");
 const closer = @import("../core/agent/runtime/closer.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const input_watch = @import("input_watch.zig");
@@ -23,7 +20,6 @@ const prompt_test_controls = @import("prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
 const skill_loading = @import("../core/skills/skill_loading.zig");
 const settings_catalog = @import("../core/config/settings_catalog.zig");
-const setting_change = @import("../core/config/setting_change.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
@@ -40,9 +36,6 @@ const model_catalog = @import("../core/gateway/model_catalog.zig");
 const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../core/hooks/hooks.zig");
-const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
-pub const mcp_call_lease = @import("mcp_call_lease.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const session_codec = @import("../core/session/session_codec.zig");
@@ -64,8 +57,6 @@ const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
-const elicitation = @import("../core/mcp/elicitation.zig");
-const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const permissions = @import("../core/permissions/permissions.zig");
 const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
@@ -74,13 +65,10 @@ const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
-const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
-const mcp_access_policy = @import("../core/mcp/access_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
 const writeJsonStr = jsonrpc.writeJsonStr;
-const legacy_url_completion_timeout_ms: i64 = 10 * 60 * 1000;
 const libfx_provider_tools = [_]tool_dispatch.Tool{
     host_tool_runtime.providerProjection(builtin_tools.web_search),
 };
@@ -110,7 +98,6 @@ const AcpMethod = enum {
     libfx_snapshot,
     libfx_journal_open,
     libfx_journal_images,
-    mcp_message,
     fx_session_history,
     unknown,
 
@@ -138,7 +125,6 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/snapshot")) return .libfx_snapshot;
         if (std.mem.eql(u8, method, "libfx/journal_open")) return .libfx_journal_open;
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
-        if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
         if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
         return .unknown;
     }
@@ -171,7 +157,6 @@ const AcpMethod = enum {
             .libfx_snapshot,
             .libfx_journal_open,
             .libfx_journal_images,
-            .mcp_message,
             .unknown,
             => true,
         };
@@ -203,10 +188,7 @@ pub const Config = acp_runner.Config;
 
 pub const OutboundKind = enum {
     permission,
-    elicitation,
     host_tool,
-    /// MCP over ACP request to a client-served MCP server.
-    mcp_message,
     /// libfx journal flush: the host answers once it holds every event.
     journal,
 };
@@ -226,32 +208,9 @@ pub const OutboundResponse = struct {
 const PendingOutbound = struct {
     kind: OutboundKind,
     response: ?OutboundResponse = null,
-    /// A permission request of a command's `fx mcp call`, which its turn's
-    /// end takes back (`cancelBridgePermissionRequests`).
-    from_bridge: bool = false,
 };
 
 const max_pending_outbound = 32;
-
-const PendingLegacyUrl = struct {
-    server_name: []u8,
-    source_id: []u8,
-    acp_id: []u8,
-    session_id: []u8,
-    tool_call_id: []u8,
-    binding: elicitation.Binding,
-    accepted: bool = false,
-    completed: bool = false,
-
-    fn deinit(self: *PendingLegacyUrl, alloc: Allocator) void {
-        alloc.free(self.server_name);
-        alloc.free(self.source_id);
-        alloc.free(self.acp_id);
-        alloc.free(self.session_id);
-        alloc.free(self.tool_call_id);
-        self.* = undefined;
-    }
-};
 
 /// Where an active session's provider, model, effort, Fast, and Ultrafast came from:
 /// what it saved (`.session`), the environment's (`.env`), or a change the
@@ -303,13 +262,9 @@ pub const ActiveSessionState = struct {
     session_grants: []types.PermissionGrant = &.{},
     session_rt: session_runtime.SessionRuntime,
     title_task: ?*session_title_generation.Task = null,
-    /// The session's MCP servers; null when it has none.
-    mcp_host: ?*mcp_host.Host = null,
     /// Session-scoped client system prompt, appended after fx's instructions.
     /// Owned by the server allocator; empty when the client supplied none.
     client_system_prompt: []u8 = &.{},
-    /// MCP identities shown for earlier tool calls, for session/load replay.
-    tool_identities: tool_call_identities.Record = .{},
     cancel_flag: std.atomic.Value(bool),
     /// Set with `cancel_flag` only by a cancel that stops the turn: the
     /// client's `session/cancel`, its closed steering, or a host tool it
@@ -376,8 +331,6 @@ const ActivePrompt = struct {
     reapable: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
-const UserHooksSlot = if (host_target.is_wasm) void else ?hooks_host.Runtime;
-
 /// A startup note from config, such as a refused `FX_GATEWAY_BASE_URL`, owned by `ServerState` until a session shows it.
 pub const StartupNote = struct {
     text: []u8,
@@ -412,7 +365,6 @@ pub const ServerState = struct {
     client_config_option_updates: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
-    client_elicitation: elicitation.Capabilities = .{},
     workspace_root: []u8 = &.{},
     /// The folder `fx acp` started in, as `initialize` found it. A session's
     /// `cwd` moves `workspace_root`, never this; a restore whose `cwd` is gone
@@ -518,10 +470,6 @@ pub const ServerState = struct {
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{}),
     lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
-    /// The user's hooks runtime for this connection, or null when hooks are off or on Wasm.
-    user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,
-    /// Set when the connection ends, so the sessions it closes report the reason exit.
-    ending: bool = false,
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
     outbound_mutex: std.Io.Mutex = .init,
@@ -529,20 +477,6 @@ pub const ServerState = struct {
     outbound_closed: bool = false,
     next_outbound_request_id: u64 = 1,
     pending_outbound: std.AutoHashMapUnmanaged(u64, PendingOutbound) = .empty,
-    legacy_url_mutex: std.Io.Mutex = .init,
-    pending_legacy_urls: std.ArrayList(PendingLegacyUrl) = .empty,
-    /// The open session's agent for its commands' `fx mcp call`, and the
-    /// prompter its running prompt turn lends them.
-    mcp_call_lease: mcp_call_lease.TurnLease = .{},
-
-    /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
-    pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
-        if (comptime host_target.is_wasm) {
-            return null;
-        } else {
-            return if (self.user_hooks) |*rt| rt else null;
-        }
-    }
 
     /// Frees the startup notes that no session has shown yet.
     pub fn clearStartupNotes(self: *ServerState) void {
@@ -557,7 +491,6 @@ pub const ServerState = struct {
     }
 
     pub fn deinit(self: *ServerState) void {
-        self.ending = true;
         dropStartupCredential(self);
         self.clearStartupNotes();
         self.clearStoreNotices();
@@ -584,9 +517,6 @@ pub const ServerState = struct {
                 .{@errorName(err)},
             );
         };
-        // A host `session/load` replaced may still be stopping its servers;
-        // they end before this process does.
-        if (comptime !host_target.is_wasm) if (self.cfg.allowsAcpMcp()) mcp_host.waitRetired();
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -617,9 +547,6 @@ pub const ServerState = struct {
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         self.lifecycle_runtime.deinit();
-        if (comptime !host_target.is_wasm) {
-            if (self.user_hooks) |*rt| rt.deinit();
-        }
         self.host_tools.deinit();
         if (self.host_instructions.len > 0) self.alloc.free(self.host_instructions);
         self.capability_resolver.deinit(self.alloc);
@@ -631,8 +558,6 @@ pub const ServerState = struct {
             if (entry.response) |*response| response.deinit(self.alloc);
         }
         self.pending_outbound.deinit(self.alloc);
-        clearPendingLegacyUrls(self);
-        self.pending_legacy_urls.deinit(self.alloc);
         self.configured_providers.deinit(self.alloc);
     }
 };
@@ -1071,7 +996,6 @@ pub fn sessionsStore(state: *ServerState) ?*session_adapter.Store {
 }
 
 pub fn releaseActiveSession(state: *ServerState) !void {
-    clearPendingLegacyUrls(state);
     if (state.active_session == null) return;
     disableSubagentHost(state);
     destroyActiveSession(state);
@@ -1183,14 +1107,7 @@ fn loadSandboxPolicyOnce(state: *ServerState) void {
 
 fn destroyActiveSession(state: *ServerState) void {
     if (state.active_session == null) return;
-    // Before anything of the session goes: a command's call may still use it.
-    endMcpCallAgent(state);
     const active = if (state.active_session) |*session| session else return;
-    // Every ACP session end comes here, including a session that a new one replaces. The user's
-    // SessionEnd hooks see it while its id is still alive.
-    if (comptime !host_target.is_wasm) {
-        if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other", active.permission_mode.label());
-    }
     if (active.title_task) |task| {
         debug_trace.logf("session", "event=title_generation_dropped reason=session_release", .{});
         task.destroy();
@@ -1198,12 +1115,10 @@ fn destroyActiveSession(state: *ServerState) void {
     state.alloc.free(active.session_id);
     state.alloc.free(active.model);
     if (active.client_system_prompt.len > 0) state.alloc.free(active.client_system_prompt);
-    active.tool_identities.deinit(state.alloc);
     active.steering.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
-        if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| h.destroy();
         if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
     }
     active.session_rt.deinit(state.alloc);
@@ -1391,27 +1306,12 @@ fn resolveSubagentAuthority(
     }
     state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
     defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-    const host = if (state.cfg.allowsAcpMcp()) active.mcp_host else null;
-    const integrations = if (host) |h|
-        h.catalog.snapshotToolNames(alloc)
-    else
-        alloc.alloc([]u8, 0);
-    const owned_integrations = integrations catch return error.OutOfMemory;
-    defer {
-        for (owned_integrations) |name| alloc.free(name);
-        alloc.free(owned_integrations);
-    }
-    var mcp_view: ?mcp_access_policy.View = if (host) |h|
-        try h.catalog.snapshotAccessView(alloc, root_id, root_id)
-    else
-        null;
-    defer if (mcp_view) |*view| view.deinit(alloc);
     var permission_state = active.session_rt.snapshotPermissionState(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.HostAuthorityUnavailable,
     };
     defer permission_state.deinit(alloc);
-    return subagent_tool_host.captureHostAuthorityWithMcpView(
+    return subagent_tool_host.captureHostAuthority(
         alloc,
         .{
             .tool_set = builtin_tools.advertisement_set,
@@ -1422,11 +1322,10 @@ fn resolveSubagentAuthority(
                 },
             },
         },
-        owned_integrations,
+        &.{},
         active.permission_rules,
         active.session_grants,
         permission_state,
-        if (mcp_view) |*view| view else null,
     );
 }
 
@@ -1711,10 +1610,6 @@ pub fn outboundClosedOrCancelled(state: *ServerState) bool {
 }
 
 pub fn beginOutboundRequest(state: *ServerState, kind: OutboundKind) !?u64 {
-    return beginOutboundRequestFrom(state, kind, false);
-}
-
-fn beginOutboundRequestFrom(state: *ServerState, kind: OutboundKind, from_bridge: bool) !?u64 {
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
     defer state.outbound_mutex.unlock(io_mod.getIo());
     if (outboundRefusedLocked(state) or
@@ -1725,7 +1620,7 @@ fn beginOutboundRequestFrom(state: *ServerState, kind: OutboundKind, from_bridge
     }
     const id = state.next_outbound_request_id;
     state.next_outbound_request_id += 1;
-    try state.pending_outbound.put(state.alloc, id, .{ .kind = kind, .from_bridge = from_bridge });
+    try state.pending_outbound.put(state.alloc, id, .{ .kind = kind });
     return id;
 }
 
@@ -1826,230 +1721,6 @@ fn publishRequestCancellation(state: *ServerState, id: u64) void {
     };
 }
 
-pub fn reserveLegacyUrl(
-    state: *ServerState,
-    origin: tool_mcp_runtime.InputOrigin,
-    source_id: []const u8,
-    acp_id: []const u8,
-    session_id: []const u8,
-    tool_call_id: []const u8,
-) !bool {
-    state.legacy_url_mutex.lockUncancelable(io_mod.getIo());
-    defer state.legacy_url_mutex.unlock(io_mod.getIo());
-    const now_ms = serverAwakeMillis();
-    var pending_index: usize = 0;
-    while (pending_index < state.pending_legacy_urls.items.len) {
-        const pending = &state.pending_legacy_urls.items[pending_index];
-        const stale_generation = std.mem.eql(u8, pending.server_name, origin.server_name) and
-            (pending.binding.runtime_generation != origin.runtime_generation or
-                pending.binding.connection_generation != origin.connection_generation or
-                pending.binding.client_generation != origin.client_generation or
-                pending.binding.auth_generation != origin.auth_generation);
-        if (pending.binding.deadline_ms >= now_ms and !stale_generation) {
-            pending_index += 1;
-            continue;
-        }
-        var expired = state.pending_legacy_urls.swapRemove(pending_index);
-        expired.deinit(state.alloc);
-    }
-    if (state.pending_legacy_urls.items.len >= max_pending_outbound) return false;
-    for (state.pending_legacy_urls.items) |pending| {
-        if (std.mem.eql(u8, pending.server_name, origin.server_name) and
-            std.mem.eql(u8, pending.source_id, source_id)) return false;
-    }
-
-    const server_name = try state.alloc.dupe(u8, origin.server_name);
-    errdefer state.alloc.free(server_name);
-    const owned_source_id = try state.alloc.dupe(u8, source_id);
-    errdefer state.alloc.free(owned_source_id);
-    const owned_acp_id = try state.alloc.dupe(u8, acp_id);
-    errdefer state.alloc.free(owned_acp_id);
-    const owned_session_id = try state.alloc.dupe(u8, session_id);
-    errdefer state.alloc.free(owned_session_id);
-    const owned_tool_call_id = try state.alloc.dupe(u8, tool_call_id);
-    errdefer state.alloc.free(owned_tool_call_id);
-    try state.pending_legacy_urls.append(state.alloc, .{
-        .server_name = server_name,
-        .source_id = owned_source_id,
-        .acp_id = owned_acp_id,
-        .session_id = owned_session_id,
-        .tool_call_id = owned_tool_call_id,
-        .binding = .{
-            .server_name = server_name,
-            .scope = .{ .acp_session = .{
-                .session_id = owned_session_id,
-                .tool_call_id = owned_tool_call_id,
-            } },
-            .runtime_generation = origin.runtime_generation,
-            .connection_generation = origin.connection_generation,
-            .client_generation = origin.client_generation,
-            .catalog_generation = origin.catalog_generation,
-            .request_generation = origin.request_generation,
-            .auth_generation = origin.auth_generation,
-            .deadline_ms = std.math.add(i64, now_ms, legacy_url_completion_timeout_ms) catch
-                std.math.maxInt(i64),
-        },
-    });
-    return true;
-}
-
-pub fn removeLegacyUrl(
-    state: *ServerState,
-    acp_id: []const u8,
-) void {
-    state.legacy_url_mutex.lockUncancelable(io_mod.getIo());
-    defer state.legacy_url_mutex.unlock(io_mod.getIo());
-    for (state.pending_legacy_urls.items, 0..) |pending, index| {
-        if (!std.mem.eql(u8, pending.acp_id, acp_id)) continue;
-        var removed = state.pending_legacy_urls.swapRemove(index);
-        removed.deinit(state.alloc);
-        return;
-    }
-}
-
-pub fn acceptLegacyUrl(
-    state: *ServerState,
-    origin: tool_mcp_runtime.InputOrigin,
-    acp_id: []const u8,
-) tool_mcp_runtime.LegacyUrlAcceptTransition {
-    var owned_acp_id: ?[]u8 = null;
-    state.legacy_url_mutex.lockUncancelable(io_mod.getIo());
-    const result = result: for (state.pending_legacy_urls.items, 0..) |*pending, index| {
-        if (!std.mem.eql(u8, pending.acp_id, acp_id)) continue;
-        if (pending.binding.runtime_generation != origin.runtime_generation or
-            pending.binding.connection_generation != origin.connection_generation or
-            pending.binding.client_generation != origin.client_generation or
-            pending.binding.catalog_generation != origin.catalog_generation or
-            pending.binding.request_generation != origin.request_generation or
-            pending.binding.auth_generation != origin.auth_generation)
-        {
-            break :result tool_mcp_runtime.LegacyUrlAcceptTransition.missing;
-        }
-        pending.accepted = true;
-        if (!pending.completed) {
-            break :result tool_mcp_runtime.LegacyUrlAcceptTransition.awaiting_completion;
-        }
-        var removed = state.pending_legacy_urls.swapRemove(index);
-        owned_acp_id = removed.acp_id;
-        removed.acp_id = &.{};
-        removed.deinit(state.alloc);
-        break :result tool_mcp_runtime.LegacyUrlAcceptTransition{ .completed = owned_acp_id.? };
-    } else tool_mcp_runtime.LegacyUrlAcceptTransition.missing;
-    state.legacy_url_mutex.unlock(io_mod.getIo());
-    return result;
-}
-
-fn clearPendingLegacyUrls(state: *ServerState) void {
-    state.legacy_url_mutex.lockUncancelable(io_mod.getIo());
-    defer state.legacy_url_mutex.unlock(io_mod.getIo());
-    for (state.pending_legacy_urls.items) |*pending| pending.deinit(state.alloc);
-    state.pending_legacy_urls.clearRetainingCapacity();
-}
-
-pub fn legacyUrlCompletionSink(state: *ServerState) tool_mcp_runtime.LegacyUrlCompletionSink {
-    return .{
-        .context = @ptrCast(state),
-        .accept = acceptLegacyUrlFromSink,
-        .consume = consumeLegacyUrlCompletion,
-        .publish = publishLegacyUrlCompletionFromSink,
-    };
-}
-
-fn acceptLegacyUrlFromSink(
-    raw_context: *anyopaque,
-    origin: tool_mcp_runtime.InputOrigin,
-    acp_id: []const u8,
-) tool_mcp_runtime.LegacyUrlAcceptTransition {
-    const state: *ServerState = @ptrCast(@alignCast(raw_context));
-    return acceptLegacyUrl(state, origin, acp_id);
-}
-
-fn consumeLegacyUrlCompletion(
-    raw_context: *anyopaque,
-    completion: tool_mcp_runtime.LegacyUrlCompletion,
-) tool_mcp_runtime.LegacyUrlConsumeTransition {
-    const state: *ServerState = @ptrCast(@alignCast(raw_context));
-    var acp_id: ?[]u8 = null;
-    var matched = false;
-    state.legacy_url_mutex.lockUncancelable(io_mod.getIo());
-    for (state.pending_legacy_urls.items, 0..) |*pending, index| {
-        if (!std.mem.eql(u8, pending.server_name, completion.server_name) or
-            !std.mem.eql(u8, pending.source_id, completion.elicitation_id)) continue;
-        if (pending.binding.runtime_generation != completion.runtime_generation or
-            pending.binding.connection_generation != completion.connection_generation or
-            pending.binding.client_generation != completion.client_generation or
-            pending.binding.auth_generation != completion.auth_generation) break;
-        const transition = elicitation.decideTransition(
-            .pending,
-            pending.binding,
-            .{
-                .server_name = completion.server_name,
-                .scope = pending.binding.scope,
-                .runtime_generation = completion.runtime_generation,
-                .connection_generation = completion.connection_generation,
-                .client_generation = completion.client_generation,
-                .catalog_generation = pending.binding.catalog_generation,
-                .request_generation = pending.binding.request_generation,
-                .auth_generation = completion.auth_generation,
-            },
-            serverAwakeMillis(),
-            true,
-        );
-        matched = true;
-        switch (transition) {
-            .consume => {
-                if (pending.accepted) {
-                    var removed = state.pending_legacy_urls.swapRemove(index);
-                    acp_id = removed.acp_id;
-                    removed.acp_id = &.{};
-                    removed.deinit(state.alloc);
-                } else {
-                    pending.completed = true;
-                }
-            },
-            .reject => {
-                var removed = state.pending_legacy_urls.swapRemove(index);
-                removed.deinit(state.alloc);
-            },
-        }
-        break;
-    }
-    state.legacy_url_mutex.unlock(io_mod.getIo());
-
-    return if (matched)
-        .{ .consumed = acp_id }
-    else
-        .missing;
-}
-
-fn publishLegacyUrlCompletionFromSink(raw_context: *anyopaque, id: []u8) void {
-    const state: *ServerState = @ptrCast(@alignCast(raw_context));
-    publishLegacyUrlCompletion(state, id);
-}
-
-fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
-    defer state.alloc.free(id);
-    var params: std.Io.Writer.Allocating = .init(state.alloc);
-    defer params.deinit();
-    params.writer.writeAll("{\"elicitationId\":") catch return;
-    text_utils.writeJsonCompact(id, &params.writer) catch return;
-    params.writer.writeByte('}') catch return;
-    state.writer.writeNotification(
-        state.alloc,
-        "elicitation/complete",
-        params.writer.buffered(),
-    ) catch {};
-}
-
-fn serverAwakeMillis() i64 {
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    const milliseconds = @divFloor(now.raw.nanoseconds, std.time.ns_per_ms);
-    return std.math.cast(i64, milliseconds) orelse if (milliseconds < 0)
-        std.math.minInt(i64)
-    else
-        std.math.maxInt(i64);
-}
-
 /// Permission compatibility wrapper over the shared outbound registry.
 pub fn beginPermissionRequest(state: *ServerState) ?u64 {
     return beginOutboundRequest(state, .permission) catch null;
@@ -2069,41 +1740,6 @@ pub fn cancelPermissionRequest(state: *ServerState, id: u64) void {
     cancelOutboundRequest(state, id);
 }
 
-/// `beginPermissionRequest` for a command's `fx mcp call`, which the turn's
-/// end takes back with `cancelBridgePermissionRequests`.
-pub fn beginBridgePermissionRequest(state: *ServerState) ?u64 {
-    return beginOutboundRequestFrom(state, .permission, true) catch null;
-}
-
-/// Takes back every `fx mcp call` permission request still open: each
-/// waiting check hears no answer, and the client is told to close each one.
-pub fn cancelBridgePermissionRequests(state: *ServerState) void {
-    var cancelled_ids: [max_pending_outbound]u64 = undefined;
-    var cancelled_count: usize = 0;
-    state.outbound_mutex.lockUncancelable(io_mod.getIo());
-    var pending = state.pending_outbound.iterator();
-    while (pending.next()) |entry| {
-        if (!entry.value_ptr.from_bridge or entry.value_ptr.response != null) continue;
-        entry.value_ptr.response = .{ .cancelled = true };
-        cancelled_ids[cancelled_count] = entry.key_ptr.*;
-        cancelled_count += 1;
-    }
-    state.outbound_cond.broadcast(io_mod.getIo());
-    state.outbound_mutex.unlock(io_mod.getIo());
-    for (cancelled_ids[0..cancelled_count]) |id| publishRequestCancellation(state, id);
-}
-
-/// The open session ends, and with it the agent its commands' `fx mcp call`
-/// acts for. Those commands can outlive it, so the bridge lets their
-/// requests go, and this returns once none uses the session.
-fn endMcpCallAgent(state: *ServerState) void {
-    if (comptime !mcp_call_bridge.supported) return;
-    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-    const id = state.mcp_call_lease.endAgent();
-    state.subagent_authority_mutex.unlock(io_mod.getIo());
-    if (id != 0) mcp_call_bridge.agentEnded(id);
-}
-
 fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     reapActivePrompt(state, false);
     if (!state.initialized) return;
@@ -2114,11 +1750,6 @@ fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mes
             if (notificationTargetsActiveSession(state, alloc, msg.params_raw)) {
                 _ = handleUserCancel(state);
             }
-        },
-        .mcp_message => {
-            // Request-scoped MCP notifications, such as progress, are not
-            // delivered to the running operation yet.
-            debug_trace.logf("acp", "dropped mcp/message notification bytes={d}", .{if (msg.params_raw) |raw| raw.len else 0});
         },
         else => {},
     }
@@ -2215,7 +1846,6 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .request_cancel,
         .session_cancel,
         .session_remove,
-        .mcp_message,
         .unknown,
         => state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.method_not_found,
@@ -3533,7 +3163,6 @@ const InitializeRequest = struct {
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
     client_config_option_updates: bool = false,
-    client_elicitation: elicitation.Capabilities = .{},
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
 
@@ -3590,7 +3219,6 @@ fn parseInitializeRequest(
         request.client_terminal = value == .bool and value.bool;
     }
     request.client_config_option_updates = acp_types.fxMetaBool(capabilities.object, "configOptionUpdates") orelse false;
-    request.client_elicitation = elicitation.parseAcpCapabilities(capabilities);
     if (allow_libfx) {
         if (capabilities.object.get("libfx")) |libfx| {
             if (libfx != .object) return error.InvalidInitializeParams;
@@ -4333,18 +3961,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = startup.takeWorkspaceAccess();
 
-    if (comptime !host_target.is_wasm) {
-        if (state.user_hooks) |*old| old.deinit();
-        state.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-            .enabled = startup.experimental_hooks and !state.cfg.minimalKernel(),
-            .home = state.cfg.home_override orelse io_mod.homeDir(),
-            .workspace_root = state.workspace_root,
-        }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-            break :blk null;
-        };
-    }
-
     if (state.selected_model.len > 0) state.alloc.free(state.selected_model);
     state.selected_model = &.{};
     if (state.cfg.model_override) |override| {
@@ -4560,7 +4176,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.client_terminal = request.client_terminal;
     state.client_notices = request.client_notices;
     state.client_config_option_updates = request.client_config_option_updates;
-    state.client_elicitation = request.client_elicitation;
     state.host_tools.deinit();
     state.host_tools = request.host_tools;
     request.host_tools = .{};
@@ -4577,13 +4192,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     defer out.deinit();
     try acp_types.writeInitializeResponse(&out.writer, .{
         .image_prompts = !host_target.is_wasm,
-        .mcp_servers = state.cfg.allowsAcpMcp(),
         .steering = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .system_prompt = !host_target.is_wasm and !state.cfg.minimalKernel(),
-        // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
-        // HTTP.
-        .mcp_over_acp = false,
-        .mcp_sse = false,
         .history_pages = session_sink.hostReadsHistoryPages(),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
@@ -5435,7 +5045,6 @@ fn handleCancel(state: *ServerState, notify_client: bool) void {
         if (state.cfg.minimalKernel()) session.steering.cancelForUser(&session.cancel_flag);
     }
     cancelPendingOutbound(state, notify_client);
-    clearPendingLegacyUrls(state);
 }
 
 pub fn cancelAndReapActivePrompt(state: *ServerState) void {
@@ -5579,17 +5188,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 }
             }
         }
-        // A model change that a PreModelSwitch hook refuses leaves the session on its current model.
-        var model_arena = std.heap.ArenaAllocator.init(alloc);
-        defer model_arena.deinit();
-        const old_model = try model_arena.allocator().dupe(u8, session.model);
-        if (!std.mem.eql(u8, old_model, value)) {
-            const decision = modelSwitchDecision(state, model_arena.allocator(), alloc, session, old_model, value);
-            prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-            if (decision.refusal) |notice| {
-                return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-            }
-        }
         // A subagent's turn reads the session's model route under this lock, from its own copy.
         const speeds_kept: anyerror!bool = blk: {
             state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -5613,8 +5211,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             pointWebSearchAtSession(state);
             break :blk dropUnsupportedSpeeds(state, alloc, msg, session);
         };
-        // The write succeeded: the model has changed, so the PostModelSwitch hooks hear of it.
-        if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
         if (!try speeds_kept) return;
     } else if (std.mem.eql(u8, config_id, "provider")) {
         const parsed_provider = model_provider.parse(value) orelse
@@ -5792,7 +5388,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Ultrafast mode must be true or false",
             });
-        if (!try speedChangeAllowed(state, alloc, msg, session, .ultrafast_mode, ultrafast)) return;
+        if (!try speedChangeSupported(state, alloc, msg, session, .ultrafast_mode, ultrafast)) return;
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         if (!try applyActiveSessionUltrafast(state, alloc, msg, session, ultrafast)) return;
@@ -5806,7 +5402,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Fast mode must be true or false",
             });
-        if (!try speedChangeAllowed(state, alloc, msg, session, .fast_mode, fast)) return;
+        if (!try speedChangeSupported(state, alloc, msg, session, .fast_mode, fast)) return;
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         if (!try applyActiveSessionFast(state, alloc, msg, session, fast)) return;
@@ -5831,7 +5427,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .message = "Reasoning effort is not available for the active model",
             });
         }
-        if (!try effortChangeAllowed(state, alloc, msg, session, effort)) return;
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         commitActiveSessionEffort(alloc, session, effort) catch {
@@ -6236,28 +5831,6 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     try std.testing.expectEqual(@as(?bool, true), state.process_ultrafast_override);
 }
 
-test "ACP Fast and Ultrafast changes send the TUI's ConfigChange fields" {
-    const fast_on = speedHookFields(.fast_mode, true);
-    try std.testing.expectEqualStrings("settings", fast_on.source);
-    try std.testing.expectEqualStrings("fast_mode", fast_on.key);
-    try std.testing.expectEqualStrings("off", fast_on.old_value);
-    try std.testing.expectEqualStrings("on", fast_on.new_value);
-
-    const ultrafast_off = speedHookFields(.ultrafast_mode, false);
-    try std.testing.expectEqualStrings("settings", ultrafast_off.source);
-    try std.testing.expectEqualStrings("ultrafast_mode", ultrafast_off.key);
-    try std.testing.expectEqualStrings("on", ultrafast_off.old_value);
-    try std.testing.expectEqualStrings("off", ultrafast_off.new_value);
-}
-
-test "ACP effort changes send the TUI's ConfigChange fields" {
-    const fields = effortHookFields("auto", "high");
-    try std.testing.expectEqualStrings("effort", fields.source);
-    try std.testing.expectEqualStrings("effort", fields.key);
-    try std.testing.expectEqualStrings("auto", fields.old_value);
-    try std.testing.expectEqualStrings("high", fields.new_value);
-}
-
 pub fn commitActiveSessionUltrafast(
     alloc: Allocator,
     session: *ActiveSessionState,
@@ -6310,106 +5883,6 @@ pub fn applySessionMode(registry: mode_registry.Registry, session: *ActiveSessio
     return mode;
 }
 
-/// The lifecycle for a setting or model change on `session`, built the way a turn builds its own.
-pub fn connectionLifecycle(state: *ServerState, session: *ActiveSessionState, alloc: Allocator) runtime_lifecycle.LifecycleContext {
-    return .{
-        .view = state.lifecycle_view,
-        .scope = .{
-            .kind = .acp,
-            .workspace_root = session.workspace_root,
-            .session_id = session.session_id,
-        },
-        .outcome_allocator = alloc,
-        .user_hooks = state.hooksRuntime(),
-        .trust_required = true,
-        .libfx = state.cfg.minimalKernel(),
-    };
-}
-
-/// What the PreModelSwitch hooks decided for a model change on this connection, with their notices.
-/// Both live in `arena`. Wasm runs no hooks.
-fn modelSwitchDecision(
-    state: *ServerState,
-    arena: Allocator,
-    alloc: Allocator,
-    session: *ActiveSessionState,
-    old_model: []const u8,
-    new_model: []const u8,
-) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
-    return runtime_user_hooks.preModelSwitch(connectionLifecycle(state, session, alloc), arena, old_model, new_model);
-}
-
-/// Tells the PostModelSwitch hooks that a model change on this connection was made.
-fn announceModelSwitch(state: *ServerState, alloc: Allocator, session: *ActiveSessionState, old_model: []const u8, new_model: []const u8) void {
-    if (comptime host_target.is_wasm) return;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const notices = runtime_user_hooks.postModelSwitch(connectionLifecycle(state, session, alloc), arena_state.allocator(), old_model, new_model);
-    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, notices);
-}
-
-/// What the ConfigChange hooks decided for a permission-mode change on this connection, with their
-/// notices. Both live in `arena`. Wasm runs no hooks.
-fn permissionModeDecision(
-    state: *ServerState,
-    arena: Allocator,
-    alloc: Allocator,
-    session: *ActiveSessionState,
-    old: types.PermissionMode,
-    new: types.PermissionMode,
-) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
-    return runtime_user_hooks.configChange(
-        connectionLifecycle(state, session, alloc),
-        arena,
-        "permissions",
-        "permission_mode",
-        permissions.permissionModeLabel(old),
-        permissions.permissionModeLabel(new),
-    );
-}
-
-/// The ConfigChange fields of one setting change, as the hook receives them.
-const SettingHookFields = struct {
-    source: []const u8,
-    key: []const u8,
-    old_value: []const u8,
-    new_value: []const u8,
-};
-
-/// The ConfigChange fields of a Fast or Ultrafast change, the same ones the TUI sends: the
-/// `setting_change.onOffSettingChange`, with the setting's enum name as the key.
-fn speedHookFields(setting: settings_catalog.SettingId, enabled: bool) SettingHookFields {
-    const change = setting_change.onOffSettingChange(setting, enabled);
-    return .{
-        .source = change.source,
-        .key = @tagName(change.setting),
-        .old_value = change.old_value,
-        .new_value = change.new_value,
-    };
-}
-
-/// What the ConfigChange hooks decided for a setting change on this connection, with their notices.
-/// Both live in `arena`. Wasm runs no hooks.
-fn settingChangeDecision(
-    state: *ServerState,
-    arena: Allocator,
-    alloc: Allocator,
-    session: *ActiveSessionState,
-    fields: SettingHookFields,
-) runtime_user_hooks.ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
-    return runtime_user_hooks.configChange(
-        connectionLifecycle(state, session, alloc),
-        arena,
-        fields.source,
-        fields.key,
-        fields.old_value,
-        fields.new_value,
-    );
-}
-
 fn speedValue(session: *const ActiveSessionState, setting: settings_catalog.SettingId) bool {
     return switch (setting) {
         .fast_mode => session.turn_settings.fast_mode,
@@ -6418,11 +5891,10 @@ fn speedValue(session: *const ActiveSessionState, setting: settings_catalog.Sett
     };
 }
 
-/// Asks the ConfigChange hooks before a Fast or Ultrafast change, as the TUI does. A value the
-/// session already has asks nothing. Turning a lane on first needs the model's support, as in the
-/// TUI. Writes the refusal and returns false when a hook refused the change, which then stays as it
-/// was. The hook runs outside the authority mutex, so a slow hook never holds it.
-fn speedChangeAllowed(
+/// Checks a Fast or Ultrafast change, as the TUI does. A value the session already has needs no check.
+/// Turning a lane on needs the model's support: without it, writes the model's error and returns false.
+/// The support check runs outside the authority mutex.
+fn speedChangeSupported(
     state: *ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
@@ -6437,14 +5909,6 @@ fn speedChangeAllowed(
     };
     if (enabled == current) return true;
     if (enabled and !try speedSupported(state, alloc, msg, session, setting)) return false;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const decision = settingChangeDecision(state, arena_state.allocator(), alloc, session, speedHookFields(setting, enabled));
-    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-    if (decision.refusal) |notice| {
-        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-        return false;
-    }
     return true;
 }
 
@@ -6463,51 +5927,6 @@ fn speedSupported(
     };
 }
 
-/// The ConfigChange fields of an effort change, the same ones the TUI sends: source "effort", the
-/// setting's enum name as the key, and the labels of the old and new effort.
-fn effortHookFields(old_label: []const u8, new_label: []const u8) SettingHookFields {
-    return .{
-        .source = settings_catalog.effort_change_source,
-        .key = @tagName(settings_catalog.SettingId.effort),
-        .old_value = old_label,
-        .new_value = new_label,
-    };
-}
-
-/// Asks the ConfigChange hooks before an effort change, as the TUI does. An effort with the same label
-/// as the session's asks nothing. The model's support check runs first, as in the TUI. Writes the
-/// refusal and returns false when a hook refused the change, which then stays as it was. Like
-/// speedChangeAllowed, the value is read under the authority mutex, and the hook runs outside it.
-fn effortChangeAllowed(
-    state: *ServerState,
-    alloc: Allocator,
-    msg: *jsonrpc.Message,
-    session: *ActiveSessionState,
-    effort: types.ReasoningEffort,
-) !bool {
-    const current = blk: {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        break :blk session.turn_settings.effort;
-    };
-    if (std.mem.eql(u8, effort.label(), current.label())) return true;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const decision = settingChangeDecision(
-        state,
-        arena_state.allocator(),
-        alloc,
-        session,
-        effortHookFields(current.label(), effort.label()),
-    );
-    prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-    if (decision.refusal) |notice| {
-        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-        return false;
-    }
-    return true;
-}
-
 /// Applies a client's mode choice to the active session and saves it as the
 /// profile's permission mode, like the CLI's /permissions. Writes an error
 /// and returns false for a mode the registry does not list.
@@ -6519,25 +5938,9 @@ fn selectSessionMode(
     id: []const u8,
 ) !bool {
     // Naming the mode changes nothing, so an unknown or refused mode leaves the session as it was.
-    const spec = state.cfg.mode_registry.lookup(id) orelse {
+    if (state.cfg.mode_registry.lookup(id) == null) {
         try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown mode" });
         return false;
-    };
-    // The hook runs outside the authority mutex, so a slow hook never holds it.
-    const current = blk: {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        break :blk session.permission_mode;
-    };
-    if (spec.permission_mode != current) {
-        var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
-        const decision = permissionModeDecision(state, arena_state.allocator(), alloc, session, current, spec.permission_mode);
-        prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
-        if (decision.refusal) |notice| {
-            try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = notice });
-            return false;
-        }
     }
     const applied = blk: {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -8033,8 +7436,8 @@ test "ACP outbound responses correlate out of order and ignore unknown ids" {
     };
     defer state.pending_outbound.deinit(alloc);
 
-    const first = (try beginOutboundRequest(&state, .elicitation)).?;
-    const second = (try beginOutboundRequest(&state, .elicitation)).?;
+    const first = (try beginOutboundRequest(&state, .host_tool)).?;
+    const second = (try beginOutboundRequest(&state, .host_tool)).?;
     handleClientResponse(&state, alloc, &.{
         .id = .{ .integer = @intCast(second) },
         .result_raw = "{\"action\":\"decline\"}",
@@ -8048,10 +7451,10 @@ test "ACP outbound responses correlate out of order and ignore unknown ids" {
         .result_raw = "{\"action\":\"cancel\"}",
     });
 
-    var second_response = awaitOutboundResponse(&state, second, .elicitation).?;
+    var second_response = awaitOutboundResponse(&state, second, .host_tool).?;
     defer second_response.deinit(alloc);
     try std.testing.expectEqualStrings("{\"action\":\"decline\"}", second_response.result_json.?);
-    var first_response = awaitOutboundResponse(&state, first, .elicitation).?;
+    var first_response = awaitOutboundResponse(&state, first, .host_tool).?;
     defer first_response.deinit(alloc);
     try std.testing.expectEqualStrings("{\"action\":\"cancel\"}", first_response.result_json.?);
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
@@ -8163,195 +7566,6 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
     });
     try std.testing.expectEqual(types.ToolPermissionDecision.once, awaitPermissionDecision(&state, after_reset));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
-}
-
-test "ACP legacy URL publication owns partial allocations" {
-    const Case = struct {
-        fn run(alloc: Allocator) !void {
-            var state = ServerState{
-                .alloc = alloc,
-                .cfg = undefined,
-                .writer = jsonrpc.Writer.init(),
-            };
-            defer {
-                clearPendingLegacyUrls(&state);
-                state.pending_legacy_urls.deinit(alloc);
-            }
-            const reserved = try reserveLegacyUrl(
-                &state,
-                .{
-                    .wire = .legacy_mcp_2025_11,
-                    .server_name = "fixture",
-                    .operation = .{ .tools_call = "echo" },
-                    .connection_generation = 1,
-                    .client_generation = 1,
-                    .catalog_generation = 1,
-                    .request_generation = 1,
-                    .auth_generation = 1,
-                    .deadline_ms = 1,
-                },
-                "legacy-id",
-                "acp-id",
-                "session-id",
-                "tool-call-id",
-            );
-            try std.testing.expect(reserved);
-        }
-    };
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{});
-}
-
-test "ACP legacy URL state requires consent and completion" {
-    const alloc = std.testing.allocator;
-    var state = ServerState{
-        .alloc = alloc,
-        .cfg = undefined,
-        .writer = jsonrpc.Writer.init(),
-    };
-    defer {
-        clearPendingLegacyUrls(&state);
-        state.pending_legacy_urls.deinit(alloc);
-    }
-    const origin = tool_mcp_runtime.InputOrigin{
-        .wire = .legacy_mcp_2025_11,
-        .server_name = "fixture",
-        .operation = .{ .tools_call = "echo" },
-        .runtime_generation = 1,
-        .connection_generation = 1,
-        .client_generation = 2,
-        .catalog_generation = 3,
-        .request_generation = 4,
-        .auth_generation = 5,
-        .deadline_ms = std.math.maxInt(i64),
-    };
-    try std.testing.expect(try reserveLegacyUrl(
-        &state,
-        origin,
-        "early",
-        "acp-early",
-        "session",
-        "call",
-    ));
-    const sink = legacyUrlCompletionSink(&state);
-    _ = sink.consume(sink.context, .{
-        .server_name = "fixture",
-        .elicitation_id = "early",
-        .runtime_generation = 1,
-        .connection_generation = 0,
-        .client_generation = 1,
-        .auth_generation = 4,
-    });
-    try std.testing.expectEqual(@as(usize, 1), state.pending_legacy_urls.items.len);
-    try std.testing.expect(!state.pending_legacy_urls.items[0].completed);
-    _ = sink.consume(sink.context, .{
-        .server_name = "fixture",
-        .elicitation_id = "early",
-        .runtime_generation = 2,
-        .connection_generation = 1,
-        .client_generation = 2,
-        .auth_generation = 5,
-    });
-    try std.testing.expectEqual(@as(usize, 1), state.pending_legacy_urls.items.len);
-    try std.testing.expect(!state.pending_legacy_urls.items[0].completed);
-    _ = sink.consume(sink.context, .{
-        .server_name = "fixture",
-        .elicitation_id = "early",
-        .runtime_generation = 1,
-        .connection_generation = 1,
-        .client_generation = 2,
-        .auth_generation = 5,
-    });
-    try std.testing.expectEqual(@as(usize, 1), state.pending_legacy_urls.items.len);
-    try std.testing.expect(state.pending_legacy_urls.items[0].completed);
-    try std.testing.expect(!state.pending_legacy_urls.items[0].accepted);
-    removeLegacyUrl(&state, "acp-early");
-    try std.testing.expectEqual(@as(usize, 0), state.pending_legacy_urls.items.len);
-
-    try std.testing.expect(try reserveLegacyUrl(
-        &state,
-        origin,
-        "late",
-        "acp-late",
-        "session",
-        "call",
-    ));
-    try std.testing.expectEqual(
-        tool_mcp_runtime.LegacyUrlAcceptTransition.awaiting_completion,
-        acceptLegacyUrl(&state, origin, "acp-late"),
-    );
-    try std.testing.expect(state.pending_legacy_urls.items[0].accepted);
-    try std.testing.expect(!state.pending_legacy_urls.items[0].completed);
-    removeLegacyUrl(&state, "acp-late");
-
-    try std.testing.expect(try reserveLegacyUrl(
-        &state,
-        origin,
-        "publish",
-        "acp-publish",
-        "session",
-        "call",
-    ));
-    try std.testing.expectEqual(
-        tool_mcp_runtime.LegacyUrlAcceptTransition.awaiting_completion,
-        acceptLegacyUrl(&state, origin, "acp-publish"),
-    );
-    const publication = sink.consume(sink.context, .{
-        .server_name = "fixture",
-        .elicitation_id = "publish",
-        .runtime_generation = 1,
-        .connection_generation = 1,
-        .client_generation = 2,
-        .auth_generation = 5,
-    }).consumed.?;
-    defer alloc.free(publication);
-    try std.testing.expectEqualStrings("acp-publish", publication);
-    try std.testing.expectEqual(@as(usize, 0), state.pending_legacy_urls.items.len);
-
-    try std.testing.expect(try reserveLegacyUrl(
-        &state,
-        origin,
-        "old-a",
-        "acp-old-a",
-        "session",
-        "call",
-    ));
-    try std.testing.expect(try reserveLegacyUrl(
-        &state,
-        origin,
-        "old-b",
-        "acp-old-b",
-        "session",
-        "call",
-    ));
-    var refreshed_catalog = origin;
-    refreshed_catalog.catalog_generation = 4;
-    try std.testing.expect(!try reserveLegacyUrl(
-        &state,
-        refreshed_catalog,
-        "old-a",
-        "acp-old-a-refresh",
-        "session",
-        "call",
-    ));
-    try std.testing.expectEqual(@as(usize, 2), state.pending_legacy_urls.items.len);
-    var recovered = origin;
-    recovered.runtime_generation = 2;
-    recovered.catalog_generation = 4;
-    try std.testing.expect(try reserveLegacyUrl(
-        &state,
-        recovered,
-        "old-a",
-        "acp-new",
-        "session",
-        "call",
-    ));
-    try std.testing.expectEqual(@as(usize, 1), state.pending_legacy_urls.items.len);
-    try std.testing.expectEqual(@as(u64, 2), state.pending_legacy_urls.items[0].binding.runtime_generation);
-    try std.testing.expectEqual(@as(u64, 1), state.pending_legacy_urls.items[0].binding.connection_generation);
-    removeLegacyUrl(&state, "acp-old-a");
-    try std.testing.expectEqual(@as(usize, 1), state.pending_legacy_urls.items.len);
-    try std.testing.expectEqualStrings("acp-new", state.pending_legacy_urls.items[0].acp_id);
-    removeLegacyUrl(&state, "acp-new");
 }
 
 test "ACP ultrafast writes preserve v2 baselines across other preference changes" {

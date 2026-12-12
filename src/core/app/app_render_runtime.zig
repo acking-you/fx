@@ -243,7 +243,7 @@ fn buildPendingCardProjection(
     const pending = agents.screenAgentOf(app).submission.pending orelse return null;
     switch (pending.phase) {
         .awaiting_frame, .awaiting_adoption => {},
-        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => return null,
+        .adopted, .awaiting_auth, .queued => return null,
     }
 
     const spans = pending.draft.skill_display_spans;
@@ -297,17 +297,7 @@ fn buildPendingCardProjection(
     };
 }
 
-/// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
-fn hookStatusText(app: anytype) []const u8 {
-    const App = @TypeOf(app.*);
-    if (comptime @hasField(App, "hook_job")) {
-        const text = app.hook_job.statusText();
-        if (text.len > 0) return text;
-    }
-    if (comptime @hasField(App, "folder_trust")) return app.folder_trust.statusText();
-    return "";
-}
-
+/// Whether the footer shows a pending prompt's working line: a pending submission that does not show its own state.
 fn pendingPromptActivityVisible(app: anytype) bool {
     if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
     const pending = agents.screenAgentOf(app).submission.pending orelse return false;
@@ -1127,16 +1117,6 @@ pub fn Runtime(comptime App: type) type {
                     render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else
                     .{},
-                .mcp_host_menu = if (comptime @hasField(App, "mcp")) .{
-                    .state = app.mcp.host_menu,
-                    .rows = app.mcp.host_menu_rows,
-                    .filter = app.input_runtime.edit_state.input.items,
-                    .tools = app.mcp.host_menu_tools,
-                    .notes = app.mcp.host_menu_notes,
-                    .sign_in_url = app.mcp.hostMenuSignInUrl(),
-                    .marker_phase = shimmer_pos,
-                    .reloading = app.mcp.reloading(),
-                } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,
                     app.slashRegistry(),
@@ -1213,10 +1193,7 @@ pub fn Runtime(comptime App: type) type {
                 .working_note = working_note,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
-                .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
-                .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
-                .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
                 else
@@ -1429,10 +1406,6 @@ pub fn Runtime(comptime App: type) type {
                 if (snapshot.reasons.contains(.first_frame)) {
                     App.startPromptCredentialPrewarm(app);
                 }
-            }
-            // MCP servers start once the first frame is on screen, never before.
-            if (comptime @hasDecl(App, "startMcpHostServers")) {
-                if (snapshot.reasons.contains(.first_frame)) App.startMcpHostServers(app);
             }
             if (comptime @hasDecl(App, "noteFirstFrameForModelCache")) {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForModelCache(app);
@@ -7366,24 +7339,24 @@ test "core.app_render_runtime keeps a cancelled row painted through its late end
     var history: std.ArrayList(u8) = .empty;
     defer history.deinit(alloc);
     var offset: u64 = 0;
-    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_mcp" };
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_fixture" };
     _ = try app.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
         .id = id,
         .reconciles_provisional_call_id = null,
-        .tool_name = "mcp_fixture_echo",
+        .tool_name = "fixture_echo",
         .activity_kind = .command,
-        .cancelled_summary = "Cancelled mcp_fixture_echo",
+        .cancelled_summary = "Cancelled fixture_echo",
     } });
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     try std.testing.expect(try app.shell.presentActiveToolCancellation(alloc));
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     const cancelled = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(cancelled);
-    try std.testing.expect(std.mem.find(u8, cancelled, "Cancelled mcp_fixture_echo") != null);
+    try std.testing.expect(std.mem.find(u8, cancelled, "Cancelled fixture_echo") != null);
 
     _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
         .id = id,
-        .outcome = .{ .kind = .cancelled, .summary = "Cancelled mcp_fixture_echo" },
+        .outcome = .{ .kind = .cancelled, .summary = "Cancelled fixture_echo" },
     } });
     _ = try app.shell.applyToolLifecycle(alloc, .{ .turn_finished = .{
         .turn_id = id.turn_id,

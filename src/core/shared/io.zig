@@ -1310,7 +1310,7 @@ fn liveLibcEnviron() ?RawEnviron {
 }
 
 /// What fx tells the user when `homeDir` returns null, after a prefix such as
-/// `fx mcp: `.
+/// `fx mod: `.
 pub const no_home_dir_reason = "HOME is not set to an absolute path";
 
 /// The home directory fx keeps its own files under: `HOME` when it is an
@@ -1571,6 +1571,15 @@ test "a file's age holds at the ends of i64 for any time the file system gives" 
 pub fn awakeMilliTimestamp() i64 {
     const ts = std.Io.Timestamp.now(getIo(), .awake);
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
+}
+
+/// Milliseconds on `io`'s awake clock, never negative: 0 before the clock
+/// starts and the largest value when it overflows.
+pub fn monotonicMillis(io: std.Io) u64 {
+    const now = std.Io.Clock.Timestamp.now(io, .awake);
+    if (now.raw.nanoseconds <= 0) return 0;
+    const milliseconds = @divFloor(now.raw.nanoseconds, std.time.ns_per_ms);
+    return std.math.cast(u64, milliseconds) orelse std.math.maxInt(u64);
 }
 
 pub fn writeFileAtomic(alloc: std.mem.Allocator, path: []const u8, text: []const u8) !void {

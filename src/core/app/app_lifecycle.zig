@@ -9,7 +9,6 @@ const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const closer = @import("../agent/runtime/closer.zig");
-const mcp_host = @import("../mcp_host/host.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -101,11 +100,11 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
     _ = std.c.tcsetattr(fd, .NOW, &found);
 }
 
-/// Kills every child a signal stops, fx's runs in flight and the hook groups
-/// among them, restores terminal state, installs the default disposition,
-/// and re-raises. A terminal is left to its launcher's watchdog, which ends
-/// the shell's group once fx's end closes its pipe. The closer reaches this
-/// too, so the TUI's close path stops hook groups as well (R3.9). Must remain
+/// Kills every child a signal stops, fx's runs in flight among them,
+/// restores terminal state, installs the default disposition, and
+/// re-raises. A terminal is left to its launcher's watchdog, which ends the
+/// shell's group once fx's end closes its pipe. The closer reaches this too,
+/// so the TUI's close path stops them as well (R3.9). Must remain
 /// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
 /// `sigaction(2)`, and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
@@ -163,8 +162,8 @@ pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
         // The exit that follows keeps this deadline (`closer.beginExit`).
         _ = close_latch.setEndDeadline(closer.waitsEndFrom(io_mod.awakeMilliTimestamp()));
-        // The terminal's hang-up never reached a sign-in helper, git, or a
-        // hook in a group of its own, nor a terminal's job-control command,
+        // The terminal's hang-up never reached a sign-in helper or git in a
+        // group of its own, nor a terminal's job-control command,
         // and releasing the terminal next puts SIGHUP's default back. So the
         // close's own stop runs first: no child starts from here on, and every
         // one stops by how it stops, terminals included
@@ -223,8 +222,6 @@ fn installAbnormalExitHandlersWithProgress(
         progress_abnormal_exit_restore
     else
         abnormal_exit_restore;
-    // Every close and cut asks the MCP servers to end before it kills them.
-    closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
     const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },

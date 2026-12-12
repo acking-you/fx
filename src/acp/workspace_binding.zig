@@ -3,7 +3,7 @@
 //! The server's workspace starts as the directory `fx acp` was launched in.
 //! `session/new`, `session/load`, and `session/resume` may name a different
 //! absolute directory; that session then uses it for file access, shell
-//! commands, project instructions, project skills, project MCP servers, and
+//! commands, project instructions, project skills, and
 //! its session record. The provider, credentials, and permission policy stay
 //! as resolved at `initialize`; the session's model follows that
 //! directory's settings (`session_pair.zig`).
@@ -159,11 +159,6 @@ pub fn commit(state: *server.ServerState, binding: *Binding) !void {
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = binding.root;
     binding.root = &.{};
-    if (comptime !host_target.is_wasm) {
-        if (state.user_hooks) |*rt| rt.setWorkspace(state.workspace_root) catch |err| {
-            debug_trace.logf("hooks", "could not move hooks to the new workspace: {s}", .{@errorName(err)});
-        };
-    }
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = binding.access;
     binding.access = .{};

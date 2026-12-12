@@ -97,11 +97,11 @@ const op_err: u8 = 0x7f;
 const scope_inline_marker: u8 = 0x7f;
 
 const scope_blob: []const u8 =
-    "session\x00auth\x00mcp\x00input\x00core\x00hooks\x00" ++
+    "session\x00auth\x00input\x00core\x00hooks\x00" ++
     "host\x00mailbox\x00agent\x00permission\x00gateway\x00subagent\x00" ++
-    "worker\x00acp\x00workspace\x00tool\x00mcp-owner\x00convert\x00" ++
+    "worker\x00acp\x00workspace\x00tool\x00convert\x00" ++
     "clipboard\x00scroll\x00recovery\x00monitor\x00theme\x00full_transcript_cache\x00" ++
-    "terminal_host\x00token_pass\x00config\x00ui_activity\x00resize\x00mcp-call\x00" ++
+    "terminal_host\x00token_pass\x00config\x00ui_activity\x00resize\x00" ++
     "upgrade\x00render\x00frame_plan\x00shell\x00images\x00keychain\x00" ++
     "cache_warming\x00catalog\x00remote run\x00pacer\x00doctor\x00context\x00" ++
     "notifications\x00full_transcript\x00profile\x00indexer\x00stream\x00skills\x00" ++
@@ -119,7 +119,7 @@ const scope_blob: []const u8 =
     "event_loop\x00frame_owner_violation\x00question\x00transcript.block_gap\x00transcript.sgr_drop_partial_tail\x00paint.rows\x00" ++
     "transcript_retention\x00transcript.visual_epoch_reset\x00transcript.raw_class\x00transcript.stream_new_turn\x00";
 
-const scope_count: usize = 124;
+const scope_count: usize = 121;
 
 const scope_offsets: [scope_count + 1]u16 = blk: {
     @setEvalBranchQuota(20_000);
@@ -1901,14 +1901,14 @@ test "packed trace templates match std.Io.Writer.print across every supported sp
     });
 
     // Word-count dispatch coverage: 1, 2, 3, 4, 5, 6, 7, and 8+ words.
-    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w1={d}", .{@as(u64, 1)});
-    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w2={s}", .{@as([]const u8, "two")});
-    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w3={s} {d}", .{ @as([]const u8, "three"), @as(u64, 3) });
-    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w4={s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b") });
-    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w5={s} {s} {d}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as(u64, 5) });
-    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w6={s} {s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c") });
-    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w7={s} {s} {s} {d}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c"), @as(u64, 7) });
-    try expectLogMatchesStdPrint(alloc, path, true, "mcp", "w8={s} {s} {s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c"), @as([]const u8, "d") });
+    try expectLogMatchesStdPrint(alloc, path, true, "clipboard", "w1={d}", .{@as(u64, 1)});
+    try expectLogMatchesStdPrint(alloc, path, true, "clipboard", "w2={s}", .{@as([]const u8, "two")});
+    try expectLogMatchesStdPrint(alloc, path, true, "clipboard", "w3={s} {d}", .{ @as([]const u8, "three"), @as(u64, 3) });
+    try expectLogMatchesStdPrint(alloc, path, true, "clipboard", "w4={s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b") });
+    try expectLogMatchesStdPrint(alloc, path, true, "clipboard", "w5={s} {s} {d}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as(u64, 5) });
+    try expectLogMatchesStdPrint(alloc, path, true, "clipboard", "w6={s} {s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c") });
+    try expectLogMatchesStdPrint(alloc, path, true, "clipboard", "w7={s} {s} {s} {d}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c"), @as(u64, 7) });
+    try expectLogMatchesStdPrint(alloc, path, true, "clipboard", "w8={s} {s} {s} {s}", .{ @as([]const u8, "a"), @as([]const u8, "b"), @as([]const u8, "c"), @as([]const u8, "d") });
 
     // Phrase-heavy real patterns and eventf across 0..6 and 8 words + empty fmt.
     const ctx: TraceContext = .{ .turn_id = 7, .step_id = 11, .subagent_id = 3 };
@@ -2028,7 +2028,7 @@ test "packed trace {t} defers error-name lookup past enabled and scope checks an
     try std.testing.expectEqual(before_disabled, testDeferredErrorNameCount());
 
     // Scope-filtered tracing must also skip resolving the error name.
-    try configure(.{ .file_path = path, .scope_filter = "mcp" });
+    try configure(.{ .file_path = path, .scope_filter = "clipboard" });
     logf("auth", "filtered err={t}", .{any_err});
     eventf("auth", "filtered_ev", .{ .step_id = 2 }, "err={t}", .{narrow_err});
     try std.testing.expectEqual(before_disabled, testDeferredErrorNameCount());

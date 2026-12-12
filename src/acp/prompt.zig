@@ -2,8 +2,6 @@ const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const fake_server = @import("../core/mcp_host/fake_server.zig");
-const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const std_builtin = @import("builtin");
 const continuation = @import("../core/continuation/continuation.zig");
 const command_admission = @import("../core/permissions/command_admission.zig");
@@ -24,7 +22,6 @@ const js_host_steering = if (host_target.is_wasm)
 else
     struct {};
 const io_mod = @import("../core/shared/io.zig");
-const select_watch = @import("../core/shared/select_watch.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const image_data = @import("../core/images/image_data.zig");
@@ -32,27 +29,17 @@ const jsonrpc = @import("jsonrpc.zig");
 const acp_types = @import("types.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
 const server = @import("server.zig");
-const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
-const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const file_mutation = @import("../core/tooling/file_mutation.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
-const catalog_state = @import("../core/mcp/catalog_state.zig");
-const mcp_elicitation = @import("../core/mcp/elicitation.zig");
-const mrtr = @import("../core/mcp/mrtr.zig");
-const mcp_tools = @import("../core/mcp/features/tools.zig");
+const schema_types = @import("../core/tool_repair/schema_types.zig");
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
 const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
-const permissions = @import("../core/permissions/permissions.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
-const permission_prompter = @import("../core/permissions/permission_prompter.zig");
-const mcp_call_capability = @import("../core/tool_bridge/tool_bridge.zig").capability;
-const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
@@ -88,7 +75,6 @@ const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const tool_admission = @import("../core/tooling/tool_admission.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
-const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");
 const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
@@ -108,7 +94,6 @@ const worker_runtime = @import("../core/agent/worker_runtime.zig");
 const AgentTurnSettings = worker_runtime.AgentTurnSettings;
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
-const runtime_gateway_step = @import("../core/agent/runtime/gateway_step.zig");
 
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
@@ -339,7 +324,7 @@ fn noticeTitle(plain: []const u8) ?[]const u8 {
 }
 
 test "noticeTitle trims a notice and drops whitespace alone" {
-    try std.testing.expectEqualStrings("MCP description for x", noticeTitle("[context] MCP description for x\n").?);
+    try std.testing.expectEqualStrings("Tool description for x", noticeTitle("[context] Tool description for x\n").?);
     try std.testing.expectEqualStrings("↻ Restarted the answer", noticeTitle("\n\n↻ Restarted the answer\n\n").?);
     try std.testing.expectEqualStrings("[context]", noticeTitle("[context]").?);
     try std.testing.expect(noticeTitle("\n") == null);
@@ -590,11 +575,6 @@ const AcpContext = struct {
     /// never opened steering cancels nothing this way.
     saw_host_steering_open: bool = false,
     closed_host_steering: bool = false,
-    /// The MCP host a subagent's turn uses, read once with its mode under the
-    /// authority lock, since a reload that keeps the subagent running may set
-    /// the session's host. Null for a prompt's own context: a reload joins
-    /// the prompt first, so it reads the session's.
-    captured_mcp_host: ?struct { host: ?*mcp_host.Host } = null,
     /// The model route a subagent's turn reads, copied under the authority
     /// lock when it starts. Null for a prompt's own context, which reads the
     /// session's: a prompt and a switch of the provider never overlap.
@@ -618,15 +598,6 @@ const AcpContext = struct {
     fn capabilityResolver(self: *AcpContext) *gateway_provider.CapabilityResolver {
         if (self.route) |route| return &route.resolver;
         return &self.state.capability_resolver;
-    }
-
-    /// The MCP host this turn's tools and approvals use.
-    fn mcpHost(self: *const AcpContext) ?*mcp_host.Host {
-        if (comptime host_target.is_wasm) return null;
-        if (!self.state.cfg.allowsAcpMcp()) return null;
-        if (self.captured_mcp_host) |captured| return captured.host;
-        const session = if (self.state.active_session) |*active| active else return null;
-        return session.mcp_host;
     }
 
     /// Frees the turn's tool-call state. It first detaches the turn from its
@@ -770,16 +741,6 @@ const AcpContext = struct {
         if (content.len > 0) self.after_notice = part == .notice;
     }
 
-    /// A hook's notice as an ACP v1 Session Notice, with the tone as its severity.
-    fn sendHookNotice(self: *AcpContext, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
-        const plain = try stripAnsiAlloc(self.alloc, text);
-        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try acp_types.writeNotice(&out.writer, hookNoticeSeverity(tone), plain);
-        try self.sendUpdate(out.writer.buffered());
-    }
-
     /// A notice the client shows outside the conversation (ACP v1). Text
     /// that is only whitespace sends nothing.
     fn sendNotice(self: *AcpContext, severity: NoticeSeverity, text: []const u8) !void {
@@ -826,51 +787,6 @@ const AcpContext = struct {
         };
     }
 
-    fn mcpToolIdentity(self: *AcpContext, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
-        if (comptime host_target.is_wasm) return null;
-        const h = self.mcpHost() orelse return null;
-        return try h.catalog.toolIdentity(arena, name);
-    }
-
-    /// Keeps the identity shown for `name` so session/load can replay it
-    /// before its server reconnects. A failure costs only replay detail.
-    fn rememberToolIdentity(self: *AcpContext, name: []const u8, identity: catalog_state.ToolIdentity) void {
-        const session = if (self.state.active_session) |*active| active else return;
-        // The session keeps the record as a setting (D46).
-        const target = session.sink.toolIdentityTarget();
-        session.tool_identities.remember(self.state.alloc, target, name, identity) catch |err| {
-            debug_trace.logf("acp", "tool identity not recorded for replay tool={s} err={s}", .{ name, @errorName(err) });
-        };
-    }
-
-    /// The identity of MCP tool `name`: from the catalog, else from the
-    /// session's record of the tools it called, which outlives a tool that
-    /// went away, as session/load reads it. Every card and every result of
-    /// a call names its tool by this one rule (R1.4). Lives in `arena`.
-    fn knownMcpToolIdentity(self: *AcpContext, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
-        if (try self.mcpToolIdentity(arena, name)) |identity| return identity;
-        const session = if (self.state.active_session) |*active| active else return null;
-        return session.tool_identities.lookup(arena, name);
-    }
-
-    /// The names of the MCP tool `call` runs (`knownMcpToolIdentity`). Null
-    /// for any other call. Lives in `arena`.
-    fn executionMcpToolName(self: *AcpContext, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpToolName {
-        const target = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
-        const identity = try self.knownMcpToolIdentity(arena, target) orelse return null;
-        return .{ .server = identity.server, .tool = identity.tool };
-    }
-
-    /// Records the names of the MCP tool `call` ran once the call ended: a
-    /// server starts on its first call, so its list may only be known now,
-    /// and a later call of a tool that went away, and session/load, read
-    /// them from the session's record. A failure costs only those lines.
-    fn rememberRanMcpTool(self: *AcpContext, arena: Allocator, call: ToolCall) void {
-        const target = (toolbox.mcpToolTarget(arena, call.name, call.arguments_json) catch return) orelse return;
-        const identity = (self.mcpToolIdentity(arena, target) catch return) orelse return;
-        self.rememberToolIdentity(target, identity);
-    }
-
     fn sendToolCallPending(self: *AcpContext, arena: Allocator, call: ToolCall) ![]const u8 {
         {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
@@ -880,10 +796,7 @@ const AcpContext = struct {
         const registry = self.toolRegistry();
         // A toolbox run shows as the tool it runs.
         const shown = try tool_call_presentation.shownCall(arena, call);
-        const mcp_target = try tool_call_presentation.mcpTarget(registry, arena, shown);
-        const mcp_identity = if (mcp_target) |target| try self.knownMcpToolIdentity(arena, target) else null;
-        if (mcp_identity) |identity| self.rememberToolIdentity(mcp_target.?, identity);
-        const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+        const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown);
         const name = acpToolName(shown.name);
         const kind = mapToolKind(name);
         const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(
@@ -1212,7 +1125,7 @@ const AcpContext = struct {
         const session = if (self.state.active_session) |*active| active else unreachable;
         const route = self.routeView(session);
         const provider_capabilities = self.state.cfg.provider_set.select(route.provider).capabilities;
-        var tc: tool_runtime.Context = .{
+        const tc: tool_runtime.Context = .{
             .observer = self.observer,
             .workspace_root = self.state.workspace_root,
             .sandbox_policy = if (comptime !host_target.is_wasm) self.state.sandbox_policy else null,
@@ -1266,8 +1179,6 @@ const AcpContext = struct {
             .context_registry = self.state.cfg.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
-            .mcp_progress_ctx = @ptrCast(self),
-            .on_mcp_progress = onMcpProgress,
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -1294,13 +1205,6 @@ const AcpContext = struct {
             },
             .agent_trace = .{ .kind = .main },
         };
-        if (comptime !host_target.is_wasm) {
-            if (self.mcpHost()) |h| h.catalog.wire(&tc);
-        }
-        // Main's own calls: a subagent's run lends its commands its own
-        // agent (`subagent_agent_adapter`), and a bridge request's context,
-        // which has a route of its own, starts no command.
-        if (self.route == null and mcpCallServes(self.state)) tc.mcp_call_agent = mcpCallAgent(self.state);
         return tc;
     }
 
@@ -1418,8 +1322,8 @@ fn callHostToolWithSchemaTypes(
 
 /// The arguments to send host tool `name`. A value the model wrote as JSON
 /// text where the tool's `inputSchema` names another type is sent as that
-/// type, as MCP calls are (`src/core/mcp_host/model.zig`); otherwise the
-/// model's own bytes. Allocated in `arena`.
+/// type (`schema_types.repairArgumentTypes`); otherwise the model's own
+/// bytes. Allocated in `arena`.
 fn hostToolArguments(
     arena: Allocator,
     tools: []const agent_stream_provider.DynamicFunctionTool,
@@ -1431,7 +1335,7 @@ fn hostToolArguments(
     } else return arguments_json;
     if (jsonrpc.exceedsValueDepth(tool.input_schema)) return arguments_json;
     const schema_json = try std.json.Stringify.valueAlloc(arena, tool.input_schema, .{});
-    const repaired = (try mcp_tools.repairArgumentTypes(arena, schema_json, arguments_json)) orelse return arguments_json;
+    const repaired = (try schema_types.repairArgumentTypes(arena, schema_json, arguments_json)) orelse return arguments_json;
     if (debug_trace.isScopeEnabled("acp")) {
         for (repaired.fields) |field| {
             debug_trace.logf("acp", "host tool argument sent as its schema's type tool={s} field={s} type={t}", .{ name, field.name, field.json_type });
@@ -1745,47 +1649,6 @@ fn callHostTool(
         false;
     return if (is_error) .{ .failure = owned } else .{ .success = owned };
 }
-
-const AcpElicitationResponderContext = struct {
-    const AcceptedLegacyUrl = struct {
-        acp_id: []u8,
-
-        fn deinit(self: *AcceptedLegacyUrl, alloc: Allocator) void {
-            alloc.free(self.acp_id);
-            self.* = undefined;
-        }
-    };
-
-    acp: *AcpContext,
-    tool_call_id: []const u8,
-    operation_cancel_flag: ?*const std.atomic.Value(bool),
-    accepted_url_ids: std.ArrayList([]u8) = .empty,
-    accepted_legacy_urls: std.ArrayList(AcceptedLegacyUrl) = .empty,
-
-    fn deinit(self: *AcpElicitationResponderContext) void {
-        for (self.accepted_url_ids.items) |id| self.acp.state.alloc.free(id);
-        self.accepted_url_ids.deinit(self.acp.state.alloc);
-        for (self.accepted_legacy_urls.items) |*accepted| {
-            server.removeLegacyUrl(self.acp.state, accepted.acp_id);
-            accepted.deinit(self.acp.state.alloc);
-        }
-        self.accepted_legacy_urls.deinit(self.acp.state.alloc);
-        self.* = undefined;
-    }
-
-    fn responder(self: *AcpElicitationResponderContext) ?tool_mcp_runtime.InputResponder {
-        if (!self.acp.state.cfg.allowsAcpMcp()) return null;
-        const capabilities = self.acp.state.client_elicitation;
-        if (!capabilities.any()) return null;
-        return .{
-            .context = @ptrCast(self),
-            .capabilities = capabilities,
-            .callback = respondToAcpMcpInput,
-            .continuation_terminal = finishAcpUrlElicitations,
-            .declined_notice = tellAcpMcpDeclined,
-        };
-    }
-};
 
 const Osc8Link = struct {
     uri: []const u8,
@@ -2127,33 +1990,6 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
-    if (comptime !host_target.is_wasm) {
-        if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
-    }
-    var user_hooks = runtime_user_hooks.TurnHooks.init(.{
-        .view = state.lifecycle_view,
-        .scope = .{
-            .kind = .acp,
-            .workspace_root = session.workspace_root,
-            .session_id = session.session_id,
-        },
-        .outcome_allocator = alloc,
-        .user_hooks = state.hooksRuntime(),
-        .trust_required = true,
-        .libfx = state.cfg.minimalKernel(),
-    }, &deps, ctx.user_turn_id, &session.cancel_flag, captured_permission_mode);
-    const pre_compact = user_hooks.preCompact(arena, "manual");
-    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
-    if (pre_compact.blocked_notice) |notice| {
-        deps.pushHookNotice(.warning, notice) catch |err| {
-            debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
-        };
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = "Compaction blocked by hook.",
-        } };
-    }
-
     const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
     // The summary works in `c_allocator` under the arena, which frees as the
@@ -2161,7 +1997,6 @@ fn handleManualCompact(
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
         .activity_origin = .manual,
         .before_summary = .{ .context = &start, .run_fn = ManualCompactStart.run },
-        .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
@@ -2186,7 +2021,6 @@ fn handleManualCompact(
     };
     if (result) |*outcome| {
         defer outcome.deinit();
-        user_hooks.postCompact(arena, "manual", outcome.cut.turns, outcome.model_text.len);
         session.context_used.store(0, .release);
         observer_outcome = .completed;
         return .{ .stop_reason = .end_turn };
@@ -2218,12 +2052,8 @@ const PromptExitScope = struct {
     first_grants: ?[]types.PermissionGrant = null,
     dynamic_tool_arena: ?*std.heap.ArenaAllocator = null,
     complete_title_task: bool = false,
-    /// The prompter this turn lent its session's commands' `fx mcp call`.
-    mcp_call_turn: ?*BridgeTurnAsker = null,
 
     noinline fn release(self: *const PromptExitScope) void {
-        // First: a question of the turn uses the turn's context and observer.
-        if (self.mcp_call_turn) |asker| asker.end();
         if (self.complete_title_task and self.session.title_task != null) {
             completeAcpTitleTask(self.state, self.session);
         }
@@ -2385,7 +2215,7 @@ pub fn handlePromptWithInputId(
 
     // The prompt's attached files stay out of the instructions: the runtime
     // delivers their folders' rules as a note on the turn's own message.
-    try refreshProjectContext(state, alloc, session);
+    try refreshProjectContext(state, alloc);
 
     session.pending_prompt_id = msg.id;
     scope.clear_pending_prompt_id = true;
@@ -2414,14 +2244,6 @@ pub fn handlePromptWithInputId(
         if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
     }
     scope.end_observer_turn = true;
-    // While this request runs, a person can answer the session's commands'
-    // `fx mcp call` prompts in this turn.
-    var mcp_call_turn: BridgeTurnAsker = undefined;
-    if (mcpCallServes(state)) {
-        mcp_call_turn = .{ .ctx = &ctx, .lease = &state.mcp_call_lease, .turn = ctx.user_turn_id, .agent = state.mcp_call_lease.agentId() };
-        mcp_call_turn.start();
-        scope.mcp_call_turn = &mcp_call_turn;
-    }
 
     var recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null;
     scope.recovery_checkpoint = &recovery_checkpoint;
@@ -2648,13 +2470,6 @@ pub fn handlePromptWithInputId(
     });
     agent_config.session_child_capability = sessionChildCapability(session);
     agent_config.toolbox_behind = tool_projection.toolbox_builtins;
-    // The toolbox menu lists the configured MCP servers, by name. The host's
-    // own tools stay in the tools fx sends: a durable session reruns them by
-    // their name after a crash, which a call through toolbox wouldn't carry.
-    if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (session.mcp_host) |h| {
-        const toolbox_arena = dynamic_tool_arena.allocator();
-        agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
-    };
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
     scope.unused_v2_input_id = null;
@@ -2666,9 +2481,6 @@ pub fn handlePromptWithInputId(
             .session_id = session.session_id,
         },
         .outcome_allocator = alloc,
-        .user_hooks = state.hooksRuntime(),
-        .trust_required = true,
-        .libfx = state.cfg.minimalKernel(),
     }, agent_config, job);
     // The next turn starts the agent's usage over, so this turn's is added to
     // the prompt's now, however it ended. The agent's own count stays as it
@@ -2854,10 +2666,9 @@ pub fn runSubagentChild(
     };
     const session_id = active.session_id;
     const captured_mode = active.mode;
-    // A reload that keeps this child running sets both under this lock, so
-    // the turn reads each here once.
+    // A reload that keeps this child running sets it under this lock, so
+    // the turn reads it here once.
     const captured_hooks = active.observer_hooks;
-    const captured_host = active.mcp_host;
     // A switch of the provider or the model, which a client may send while this subagent works,
     // sets the route under this lock and frees what it held, so the turn reads a copy.
     var route = ModelRoute.take(alloc, state, active) catch |err| {
@@ -2880,7 +2691,6 @@ pub fn runSubagentChild(
         .session_id = session_id,
         .captured_mode = captured_mode,
         .captured_permission_mode = admission.permission_mode,
-        .captured_mcp_host = .{ .host = captured_host },
         .route = &route,
     };
     defer ctx.deinitPublishedToolCalls();
@@ -2934,8 +2744,6 @@ pub fn runSubagentChild(
         .project_context = project_context.modelVisibleBytes(),
         .lifecycle_view = state.lifecycle_view,
         .workspace_capture = childCaptureTarget(state),
-        .user_hooks = state.hooksRuntime(),
-        .hooks_trust_required = true,
         // The rule keeps only what this run sends: its own copy of the route.
         .route_credential = .{ .context = state, .prepare_fn = childRouteCredential },
         .credential_refresh_after_ms = route.credential_refresh_after_ms,
@@ -2957,7 +2765,6 @@ fn childRouteCredential(
 fn refreshProjectContext(
     state: *server.ServerState,
     alloc: Allocator,
-    session: ?*server.ActiveSessionState,
 ) context_contract.ProviderError!void {
     {
         // A subagent's turn copies the snapshot under this lock when it starts, so what this frees
@@ -2968,15 +2775,10 @@ fn refreshProjectContext(
     }
     if (!state.context_enabled) return;
 
-    // The session's InstructionsLoaded hooks decide each instruction file, once per session and stamp.
-    var instructions: runtime_user_hooks.InstructionFilterState = .{
-        .lifecycle = if (session) |active| server.connectionLifecycle(state, active, alloc) else null,
-    };
     const gathered = state.cfg.context_registry.gatherDefaultSnapshot(alloc, .{
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .context_limits = state.context_limits,
-        .instruction_filter = instructions.filter(),
     }) catch |err| {
         debug_trace.logf("context", "acp gather failed err={s}", .{@errorName(err)});
         return err;
@@ -2986,34 +2788,13 @@ fn refreshProjectContext(
     state.context_snapshot = gathered;
 }
 
-/// Host tools plus every tool of the session's always-loaded MCP servers, so
-/// client-provided tools stay callable on each turn without a search. The
-/// result is allocated in `arena`, which must outlive the turn.
+/// The host's tools, so client-provided tools stay callable on each turn
+/// without a search.
 fn initialDynamicTools(
     ctx: *AcpContext,
-    arena: Allocator,
+    _: Allocator,
 ) ![]const agent_stream_provider.DynamicFunctionTool {
-    const host_tools = ctx.state.host_tools.dynamic_tools;
-    if (comptime host_target.is_wasm) return host_tools;
-    const session = if (ctx.state.active_session) |*active| active else return host_tools;
-    const session_mcp_host = if (ctx.state.cfg.allowsAcpMcp()) session.mcp_host else null;
-    const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
-        arena,
-        permissions.mcpRules(ctx.captured_permission_mode orelse session.permission_mode, session.permission_rules),
-        ctx.state.context_limits,
-        .unrestricted,
-        &session.cancel_flag,
-    ) else return host_tools;
-    if (loaded.notice) |notice| try pushContextNotice(@ptrCast(ctx), notice);
-    if (loaded.tools.len == 0) return host_tools;
-    var tools: std.ArrayList(agent_stream_provider.DynamicFunctionTool) = .empty;
-    try tools.ensureTotalCapacity(arena, host_tools.len + loaded.tools.len);
-    tools.appendSliceAssumeCapacity(host_tools);
-    for (loaded.tools) |selected| {
-        try runtime_gateway_step.recordSelectedDynamicTool(arena, &tools, selected);
-    }
-    debug_trace.logf("mcp", "advertised always-loaded MCP tools count={d}", .{loaded.tools.len});
-    return tools.items;
+    return ctx.state.host_tools.dynamic_tools;
 }
 
 const AgentConfigSections = struct {
@@ -3567,8 +3348,6 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call_texts = validateToolCallTexts,
-        .snapshot_mcp_definition = snapshotMcpDefinition,
-        .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .instruction_read_allowed = if (ctx.state.cfg.allowsNativeTools()) instructionReadAllowed else null,
@@ -3578,7 +3357,6 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
-        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -3614,7 +3392,6 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
         .push_turn_failure_notice = pushTurnFailureNotice,
-        .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
         // The same path: once per session, as a notice where the client shows them.
         .push_session_notice = pushSessionNotice,
@@ -4008,18 +3785,6 @@ fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.Arr
     try ctx.state.cfg.context_registry.appendDefaultStatic(.{
         .project_context = ctx.modelVisibleProjectContext(),
     }, arena, messages);
-    // The toolbox menu lists the MCP servers (toolbox_mcp_servers), so there
-    // is no MCP block here.
-}
-
-fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return tool_runtime.snapshotMcpDefinition(try ctx.toolContext(arena), arena, name, known);
-}
-
-fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return tool_runtime.resolveUnselectedMcpTool(try ctx.toolContext(arena), arena, name);
 }
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -4079,11 +3844,10 @@ fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: Too
     );
 }
 
-fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
+fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(arena), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
-    tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
     const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
     const admission = tool_ctx.admissionInputWithLiveAuthority(live_authority);
     return if (revalidation) |request| switch (request) {
@@ -4155,145 +3919,26 @@ fn requestAcpPermission(
     _: ?[]const PermissionGrant,
 ) anyerror!permission_request.OwnedPermissionResponse {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return askAcpPermission(ctx, alloc, request, call, null);
+    return askAcpPermission(ctx, alloc, request, call);
 }
 
-/// The prompter a prompt turn lends its session's commands' `fx mcp call`
-/// for the turn (`mcp_call_lease.zig`): it asks in this turn, as the turn's
-/// own prompts do, and the turn's end takes its question back.
-const BridgeTurnAsker = struct {
-    ctx: *AcpContext,
-    lease: *server.mcp_call_lease.TurnLease,
-    turn: u64,
-    /// The session's agent in the bridge, as the turn started.
-    agent: u32,
-
-    /// The turn starts: it lends its prompter first, so the requests that
-    /// waited for a turn find it when the bridge checks them again.
-    fn start(self: *BridgeTurnAsker) void {
-        self.lease.lend(self.prompter(), self.turn);
-        mcp_call_bridge.turnStarted(self.agent);
-    }
-
-    /// The turn ends: the bridge first learns that no turn runs, so a
-    /// question taken back waits for the next turn, and then the turn takes
-    /// its prompter and its open questions back.
-    fn end(self: *BridgeTurnAsker) void {
-        mcp_call_bridge.turnEnded(self.agent);
-        self.lease.revoke(withdrawMcpCallQuestions, @ptrCast(self.ctx.state));
-    }
-
-    fn prompter(self: *BridgeTurnAsker) permission_prompter.Prompter {
-        return .{
-            .observer = self.ctx.observer,
-            .context = @ptrCast(self),
-            .request_fn = requestAcpBridgePermission,
-            .retain_grant_fn = retainAcpBridgeGrant,
-            .person_answers = true,
-        };
-    }
-};
-
-fn withdrawMcpCallQuestions(raw: *anyopaque) void {
-    server.cancelBridgePermissionRequests(@ptrCast(@alignCast(raw)));
-}
-
-/// Whether the session's commands reach their MCP tools with `fx mcp call`:
-/// where the bridge exists, for a client that can be asked, with fx's own
-/// shell tool.
-fn mcpCallServes(state: *const server.ServerState) bool {
-    if (comptime !mcp_call_bridge.supported) return false;
-    return state.initialized and state.cfg.allowsNativeTools();
-}
-
-/// What the open session's agent lends its commands' `fx mcp call`.
-fn mcpCallAgent(state: *server.ServerState) mcp_call_capability.AgentCapability {
-    return .{ .context = @ptrCast(state), .id = state.mcp_call_lease.agentId(), .open_fn = openMcpCall };
-}
-
-/// Runs on a bridge thread: builds one request's check and call from the
-/// open session as it is now, with copies of what a switch of the model or
-/// the mode frees. Its prompts go to the running prompt turn, if one runs
-/// (`mcp_call_lease.zig`); between turns a check that needs a person waits
-/// for the next one. The session that started the command must still be
-/// the open one: a closed session's agent has ended.
-fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
-    const state: *server.ServerState = @ptrCast(@alignCast(raw));
-    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-    if (!state.mcp_call_lease.isAgent(opening.agent_id)) return error.AgentEnded;
-    const session = if (state.active_session) |*active| active else return error.AgentEnded;
-    const route = try arena.create(ModelRoute);
-    route.* = try ModelRoute.take(arena, state, session);
-    const ctx = try arena.create(AcpContext);
-    ctx.* = .{
-        .alloc = state.alloc,
-        .state = state,
-        .session_id = try arena.dupe(u8, session.session_id),
-        .captured_mode = try arena.dupe(u8, session.mode),
-        .captured_permission_mode = session.permission_mode,
-        .captured_mcp_host = .{ .host = session.mcp_host },
-        .route = route,
-    };
-    const sign_in = try ctx.toolSignInLocked(arena);
-    const grants = try types.dupePermissionGrantSlice(arena, session.session_grants);
-    var tc = ctx.toolContextWithSignIn(sign_in, grants);
-    tc.session_grants = grants;
-    tc.permission_prompter = try state.mcp_call_lease.prompter(arena);
-    // No turn's cancel, observer, or progress applies to the call.
-    tc.cancel_flag = null;
-    tc.observer = null;
-    tc.on_mcp_progress = null;
-    return tool_runtime.openBridgeRequest(arena, .{ .ctx = tc, .prompt_later = true }, opening);
-}
-
-fn requestAcpBridgePermission(
-    raw: *anyopaque,
-    alloc: Allocator,
-    request: permission_request.PermissionRequest,
-    call: ToolCall,
-    _: ?*const diff_mod.FileReview,
-    _: ?[]const PermissionGrant,
-) anyerror!permission_request.OwnedPermissionResponse {
-    const asker: *BridgeTurnAsker = @ptrCast(@alignCast(raw));
-    return askAcpPermission(asker.ctx, alloc, request, call, asker);
-}
-
-fn retainAcpBridgeGrant(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
-    const asker: *BridgeTurnAsker = @ptrCast(@alignCast(raw));
-    return retainAcpGrant(@ptrCast(asker.ctx), tool_name, target_path, shell_epoch);
-}
-
-/// Asks the client, in `ctx`'s turn, whether `call` may run. `bridge` is set
-/// for a command's `fx mcp call`: its question shows only while the turn
-/// that lent `bridge` runs, under a card of its own that this finishes with
-/// the answer, since no row of the call shows in ACP.
+/// Asks the client, in `ctx`'s turn, whether `call` may run.
 fn askAcpPermission(
     ctx: *AcpContext,
     alloc: Allocator,
     request: permission_request.PermissionRequest,
-    asked_call: ToolCall,
-    bridge: ?*BridgeTurnAsker,
+    call: ToolCall,
 ) anyerror!permission_request.OwnedPermissionResponse {
     var validated_arguments: std.Io.Writer.Allocating = .init(alloc);
     defer validated_arguments.deinit();
-    try writeValidatedToolArguments(alloc, &validated_arguments.writer, asked_call.arguments_json);
+    try writeValidatedToolArguments(alloc, &validated_arguments.writer, call.arguments_json);
 
     var pending_arena = std.heap.ArenaAllocator.init(alloc);
     defer pending_arena.deinit();
-    // A request asks again in each turn until one answers, so each turn's
-    // card has its own id.
-    var call = asked_call;
-    if (bridge) |asker| call.id = try pending_arena.allocator().print("{s}-turn-{d}", .{ asked_call.id, asker.turn });
 
     prompt_test_controls.pauseBeforePermissionInsert();
     if (server.outboundClosedOrCancelled(ctx.state)) return error.Cancelled;
-    if (bridge) |asker| if (!asker.lease.startQuestion(asker.turn)) return error.PermissionPromptUnavailable;
-    // Until the client has the question, a turn end waits to take it back.
-    var question_started = bridge != null;
-    defer if (question_started) bridge.?.lease.questionShown();
-    const begun = if (bridge != null) server.beginBridgePermissionRequest(ctx.state) else server.beginPermissionRequest(ctx.state);
-    const request_id = begun orelse
+    const request_id = server.beginPermissionRequest(ctx.state) orelse
         return if (server.outboundClosedOrCancelled(ctx.state))
             error.Cancelled
         else
@@ -4344,22 +3989,7 @@ fn askAcpPermission(
         "session/request_permission",
         params.writer.buffered(),
     );
-    if (question_started) {
-        question_started = false;
-        bridge.?.lease.questionShown();
-    }
     const decision = server.awaitPermissionDecision(ctx.state, request_id);
-    if (bridge) |asker| if (!had_card) {
-        // A failed update costs only the card's status, as below.
-        const finished = switch (decision) {
-            .once, .always => ctx.sendToolCallCompletedWithCommandResult(tool_call_id, "Allowed. The command's fx mcp call runs.", null),
-            else => ctx.sendToolCallError(tool_call_id, if (asker.lease.turnRuns(asker.turn))
-                "Refused. The command's fx mcp call runs nothing."
-            else
-                "The turn ended before an answer. The command's fx mcp call asks again in the next turn."),
-        };
-        finished catch |err| debug_trace.logf("acp", "fx mcp call approval card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) });
-    };
     if (for_subagent and !had_card) {
         switch (decision) {
             // A failed update costs only the card's status: the answer is
@@ -4440,15 +4070,6 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
     return arena.print("{s}: {s}", .{ label, action });
 }
 
-fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
-        try ctx.toolContext(arena),
-        advertised_dynamic_tool_names,
-    );
-    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
-}
-
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
@@ -4484,14 +4105,6 @@ fn executeToolCall(
     var tool_sign_in = std.heap.ArenaAllocator.init(ctx.alloc);
     defer tool_sign_in.deinit();
     var tool_ctx = try ctx.toolContext(tool_sign_in.allocator());
-    var elicitation_responder = AcpElicitationResponderContext{
-        .acp = ctx,
-        .tool_call_id = acp_id,
-        .operation_cancel_flag = tool_ctx.cancel_flag,
-    };
-    defer elicitation_responder.deinit();
-    // WASM runs no MCP servers (allow_acp_mcp is false) and no remote setup (A4), so nothing asks it.
-    if (comptime !host_target.is_wasm) tool_ctx.mcp_input_responder = elicitation_responder.responder();
     tool_ctx.root_user_intent_context = request.root_user_intent_context;
     tool_ctx.root_user_messages = request.root_user_messages;
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
@@ -4509,8 +4122,6 @@ fn executeToolCall(
         request.live_authority,
     );
     tool_ctx.session_grants = execution_request.session_grants;
-    // The result names the MCP tool for the person even when it went away.
-    execution_request.call.mcp_tool = request.call.mcp_tool orelse try ctx.executionMcpToolName(tool_sign_in.allocator(), request.call);
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
     tool_ctx.agent_settings = request.agent_settings;
     const result = (if (comptime host_target.is_wasm)
@@ -4527,7 +4138,6 @@ fn executeToolCall(
         return err;
     };
 
-    ctx.rememberRanMcpTool(tool_sign_in.allocator(), request.call);
     return completeAuthorizedToolCallTransport(ctx, request, acp_id, result);
 }
 
@@ -5059,9 +4669,6 @@ fn runReportTurns(
                 .session_id = session.session_id,
             },
             .outcome_allocator = alloc,
-            .user_hooks = state.hooksRuntime(),
-            .trust_required = true,
-            .libfx = state.cfg.minimalKernel(),
         }, agent_config, job);
         usage_total.add(session.session_rt.agent.turn_usage);
         report_turn catch |err| {
@@ -5487,52 +5094,6 @@ fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     };
 }
 
-/// The ACP v1 severity a hook's notice shows with: a warning for a failed or dropped hook answer, `info` otherwise.
-fn hookNoticeSeverity(tone: agent_runtime.HookNoticeTone) []const u8 {
-    return switch (tone) {
-        .neutral => "info",
-        .warning => "warning",
-    };
-}
-
-/// A hook's notice. A client that set `session.notices` gets an ACP v1 Session Notice with the tone as its
-/// severity; any other client gets the notice as agent text, as before.
-fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
-    if (comptime host_target.is_wasm) return;
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (!ctx.state.client_notices) return pushSystemNotice(raw_ctx, text);
-    ctx.sendHookNotice(tone, text) catch |err| {
-        debug_trace.logf("hooks", "dropped hook notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-    };
-}
-
-/// Shows a settings or model change's hook notices on `session_id`. Such a change has no prompt
-/// turn. A client that did not set `session.notices` gets nothing: agent text outside a turn would
-/// show as a stray assistant message.
-pub fn sendSettingsHookNotices(
-    state: *server.ServerState,
-    alloc: Allocator,
-    session_id: []const u8,
-    notices: []const agent_runtime.HookNotice,
-) void {
-    if (comptime host_target.is_wasm) return;
-    if (notices.len == 0) return;
-    if (!state.client_notices) {
-        if (debug_trace.isScopeEnabled("hooks")) {
-            for (notices) |notice| {
-                debug_trace.logf("hooks", "kept hook notice off ACP: client has no notices: bytes={d}", .{notice.text.len});
-            }
-        }
-        return;
-    }
-    var ctx: AcpContext = .{ .alloc = alloc, .state = state, .session_id = session_id };
-    for (notices) |notice| {
-        pushHookNotice(&ctx, notice.tone, notice.text) catch |err| {
-            debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {s}", .{ notice.text.len, @errorName(err) });
-        };
-    }
-}
-
 /// Shows the startup notes once per process, on the first session that starts, each as a warning or an info notice.
 /// A client without `session.notices` gets none: agent text outside a turn would show as a stray message.
 pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void {
@@ -5667,454 +5228,6 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleI
     try ctx.sendCommandOutput(id.call_id, stream, chunk);
 }
 
-fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.sendToolCallProgressText(lifecycle_id.call_id, text) catch |err| {
-        debug_trace.logf("mcp", "failed to publish ACP MCP progress err={s}", .{@errorName(err)});
-    };
-}
-
-const AcpInputResponse = struct {
-    key: []const u8,
-    json: []u8,
-
-    fn deinit(self: *AcpInputResponse, alloc: Allocator) void {
-        alloc.free(self.json);
-        self.* = undefined;
-    }
-};
-
-/// A question fx declined, said by the two paths `pushInfoNotice` chooses between: an ACP v1 notice for a client that
-/// advertised them, else an operational message. A repeat is not dropped, so each refused call is told.
-fn tellAcpMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
-    const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
-    const ctx = responder.acp;
-    if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
-    pushSystemNotice(@ptrCast(ctx), text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
-}
-
-fn respondToAcpMcpInput(
-    raw_ctx: *anyopaque,
-    alloc: Allocator,
-    origin: tool_mcp_runtime.InputOrigin,
-    required: tool_mcp_runtime.InputRequired,
-) anyerror![]const u8 {
-    const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
-    const requests = try mrtr.readRequests(
-        alloc,
-        required.requests,
-        required.input_requests_json,
-        origin.wire,
-        .{},
-    );
-    defer {
-        for (requests) |*request| request.deinit(alloc);
-        alloc.free(requests);
-    }
-    if (requests.len == 0) return error.McpInputRequired;
-
-    const responses = try alloc.alloc(AcpInputResponse, requests.len);
-    var response_count: usize = 0;
-    errdefer {
-        for (responses[0..response_count]) |*response| response.deinit(alloc);
-        alloc.free(responses);
-    }
-
-    var cancelled = false;
-    for (requests) |request| {
-        const response_json = if (cancelled)
-            try alloc.dupe(u8, "{\"action\":\"cancel\"}")
-        else response: {
-            const input_request = switch (request.payload) {
-                .elicitation_create => |value| value,
-                else => return error.McpInputRequired,
-            };
-            if (!responder.acp.state.client_elicitation.supports(input_request.mode)) {
-                return error.McpInputRequired;
-            }
-            const direct = try requestAcpElicitation(
-                responder,
-                alloc,
-                origin,
-                input_request,
-            );
-            if (std.mem.eql(u8, direct, "{\"action\":\"cancel\"}")) cancelled = true;
-            break :response direct;
-        };
-        responses[response_count] = .{ .key = request.key, .json = response_json };
-        response_count += 1;
-    }
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeByte('{');
-    for (responses, 0..) |response, index| {
-        if (index > 0) try out.writer.writeByte(',');
-        try out.writer.writeAll(response.key);
-        try out.writer.writeByte(':');
-        try out.writer.writeAll(response.json);
-    }
-    try out.writer.writeByte('}');
-    const result = try out.toOwnedSlice();
-    for (responses) |*response| response.deinit(alloc);
-    alloc.free(responses);
-    return result;
-}
-
-fn requestAcpElicitation(
-    responder: *AcpElicitationResponderContext,
-    alloc: Allocator,
-    origin: tool_mcp_runtime.InputOrigin,
-    input_request: mcp_elicitation.Request,
-) ![]u8 {
-    const state = responder.acp.state;
-    const outbound_id = (try server.beginOutboundRequest(state, .elicitation)) orelse
-        return error.McpInputRequired;
-    var awaiting = true;
-    errdefer if (awaiting) {
-        server.cancelOutboundRequest(state, outbound_id);
-        if (server.awaitOutboundResponse(state, outbound_id, .elicitation)) |owned| {
-            var response = owned;
-            response.deinit(state.alloc);
-        }
-    };
-
-    var id_buffer: [48]u8 = undefined;
-    const url_id = if (input_request.mode == .url)
-        try std.mem.print(&id_buffer, "fx-{d}", .{outbound_id})
-    else
-        null;
-    const legacy_source_id = if (origin.wire.isLegacy() and input_request.mode == .url)
-        input_request.elicitation_id orelse return error.McpInputRequired
-    else
-        null;
-    var legacy_url_retained = false;
-    if (legacy_source_id) |source_id| {
-        if (!try server.reserveLegacyUrl(
-            state,
-            origin,
-            source_id,
-            url_id.?,
-            responder.acp.session_id,
-            responder.tool_call_id,
-        )) return error.McpInputRequired;
-    }
-    defer if (legacy_source_id != null and !legacy_url_retained) {
-        server.removeLegacyUrl(state, url_id.?);
-    };
-    const display_message = try formatAcpElicitationMessage(alloc, origin, input_request);
-    defer alloc.free(display_message);
-    const params = try mcp_elicitation.projectToAcpCreateParams(
-        alloc,
-        input_request,
-        .{ .session = .{
-            .session_id = responder.acp.session_id,
-            .tool_call_id = responder.tool_call_id,
-        } },
-        url_id,
-        display_message,
-        .{},
-    );
-    defer alloc.free(params);
-    const wait = if (responder.acp.observer) |observer| observer.beginWait(.{
-        .kind = if (input_request.mode == .url) .mcp_url else .mcp_form,
-        .call_id = responder.tool_call_id,
-        .external_id = outbound_id,
-        .prompt = display_message,
-        .schema_json = input_request.requested_schema_json,
-        .server_name = waitServerName(origin),
-    }) else null;
-    var wait_finished = false;
-    var wait_outcome: observation.WaitOutcome = .failed;
-    var wait_error: ?[]const u8 = null;
-    defer if (!wait_finished) if (wait) |value| value.end(if (responder.operation_cancel_flag != null and responder.operation_cancel_flag.?.load(.seq_cst)) .cancelled else wait_outcome, &.{}, wait_error);
-    try state.writer.writeRequest(
-        alloc,
-        .{ .integer = @intCast(outbound_id) },
-        "elicitation/create",
-        params,
-    );
-
-    const maybe_response = awaitAcpElicitationResponse(
-        state,
-        outbound_id,
-        origin,
-        responder.operation_cancel_flag,
-    ) catch |err| {
-        wait_outcome = if (err == error.Cancelled) .cancelled else if (err == error.Timeout or err == error.McpOperationTimedOut) .timed_out else .failed;
-        wait_error = @errorName(err);
-        return err;
-    };
-    awaiting = false;
-    var response = maybe_response orelse {
-        const explicitly_cancelled = (origin.lifecycle_cancel_flag != null and origin.lifecycle_cancel_flag.?.load(.acquire)) or
-            (responder.operation_cancel_flag != null and responder.operation_cancel_flag.?.load(.acquire));
-        wait_outcome = if (!explicitly_cancelled and acpAwakeMillis() >= origin.deadline_ms) .timed_out else .cancelled;
-        return error.Cancelled;
-    };
-    defer response.deinit(state.alloc);
-    if (response.cancelled) {
-        wait_outcome = .cancelled;
-        return error.Cancelled;
-    }
-    if (response.error_json != null) return error.McpInputRequired;
-    const response_json = response.result_json orelse return error.McpInputRequired;
-
-    var projected_request = try mcp_elicitation.parseRequest(alloc, .acp, params, .{});
-    defer projected_request.deinit(alloc);
-    const canonical_response = try mcp_elicitation.canonicalResponse(
-        alloc,
-        projected_request,
-        response_json,
-        .{},
-    );
-    errdefer alloc.free(canonical_response);
-    const action = try mcp_elicitation.validateResponse(
-        alloc,
-        projected_request,
-        canonical_response,
-        .{},
-    );
-    var transition_state: mcp_elicitation.RequestState = .pending;
-    // The MCP engine ties an answer to the call that asked, and drops it once that
-    // call has ended, so its server counts as live here.
-    const server_live = serverLive(origin, responder.acp.mcpHost() != null);
-    const transition = mcp_elicitation.decideTransition(
-        transition_state,
-        bindingForAcpInput(responder, origin, outbound_id),
-        answerBindingForAcpInput(responder, origin, null, outbound_id),
-        acpAwakeMillis(),
-        server_live,
-    );
-    switch (transition) {
-        .consume => transition_state = .consumed,
-        .reject => return error.McpInputRequired,
-    }
-    std.debug.assert(transition_state == .consumed);
-
-    if (input_request.mode == .url and action == .accept) {
-        if (legacy_source_id != null) {
-            const sink = server.legacyUrlCompletionSink(state);
-            // The MCP host has no generations to check: the sink takes the
-            // consent itself.
-            if (!server_live) return error.McpInputRequired;
-            const accept_result = sink.settleAccept(sink.accept(sink.context, origin, url_id.?)) orelse return error.McpInputRequired;
-            if (accept_result == .awaiting_completion) {
-                const retained_acp_id = try state.alloc.dupe(u8, url_id.?);
-                errdefer state.alloc.free(retained_acp_id);
-                try responder.accepted_legacy_urls.append(state.alloc, .{
-                    .acp_id = retained_acp_id,
-                });
-                legacy_url_retained = true;
-            }
-        } else {
-            const retained_id = try state.alloc.dupe(u8, url_id.?);
-            errdefer state.alloc.free(retained_id);
-            try responder.accepted_url_ids.append(state.alloc, retained_id);
-        }
-    }
-    if (wait) |value| value.end(if (action == .accept) .accepted else if (action == .cancel) .cancelled else .denied, if (input_request.mode == .form) &.{canonical_response} else &.{}, null);
-    wait_finished = true;
-    return canonical_response;
-}
-
-fn formatAcpElicitationMessage(
-    alloc: Allocator,
-    origin: tool_mcp_runtime.InputOrigin,
-    request: mcp_elicitation.Request,
-) ![]u8 {
-    if (origin.kind == .host) return alloc.print("fx asks: {s}", .{request.message});
-    const server_name = origin.server_name;
-    return switch (request.mode) {
-        .form => alloc.print(
-            "fx received a form request from MCP server {s}. {s}",
-            .{ server_name, request.message },
-        ),
-        .url => alloc.print(
-            "fx received a URL request from MCP server {s} for host {s}. {s}",
-            .{ server_name, request.url_host orelse "unknown", request.message },
-        ),
-        .unknown => error.McpInputRequired,
-    };
-}
-
-/// A host prompt names no server, so its wait record names none either.
-fn waitServerName(origin: tool_mcp_runtime.InputOrigin) ?[]const u8 {
-    return if (origin.kind == .mcp_server) origin.server_name else null;
-}
-
-/// Whether the server that asked is still live, so an answer may be taken. A
-/// host prompt names no server, so no server can be removed under it.
-fn serverLive(origin: tool_mcp_runtime.InputOrigin, mcp_host_present: bool) bool {
-    return origin.kind == .host or mcp_host_present;
-}
-
-/// The scope an answer must match. A host prompt is bound to its own ACP
-/// request id, and an MCP prompt keeps its session and tool call.
-fn acpInputScope(
-    kind: tool_mcp_runtime.OriginKind,
-    session_id: []const u8,
-    tool_call_id: []const u8,
-    request_id: u64,
-) mcp_elicitation.Scope {
-    if (kind == .host) return .{ .acp_request = .{ .integer = @intCast(request_id) } };
-    return .{ .acp_session = .{ .session_id = session_id, .tool_call_id = tool_call_id } };
-}
-
-fn bindingForAcpInput(
-    responder: *AcpElicitationResponderContext,
-    origin: tool_mcp_runtime.InputOrigin,
-    request_id: u64,
-) mcp_elicitation.Binding {
-    return .{
-        .server_name = origin.server_name,
-        .scope = acpInputScope(origin.kind, responder.acp.session_id, responder.tool_call_id, request_id),
-        .runtime_generation = origin.runtime_generation,
-        .connection_generation = origin.connection_generation,
-        .client_generation = origin.client_generation,
-        .catalog_generation = origin.catalog_generation,
-        .request_generation = origin.request_generation,
-        .auth_generation = origin.auth_generation,
-        .deadline_ms = origin.deadline_ms,
-    };
-}
-
-fn answerBindingForAcpInput(
-    responder: *AcpElicitationResponderContext,
-    origin: tool_mcp_runtime.InputOrigin,
-    witness: ?tool_mcp_runtime.InputIdentityWitness,
-    request_id: u64,
-) mcp_elicitation.AnswerBinding {
-    const current: tool_mcp_runtime.InputIdentityWitness = witness orelse .{
-        .runtime_generation = origin.runtime_generation,
-        .connection_generation = origin.connection_generation,
-        .client_generation = origin.client_generation,
-        .catalog_generation = origin.catalog_generation,
-        .auth_generation = origin.auth_generation,
-    };
-    return .{
-        .server_name = origin.server_name,
-        .scope = acpInputScope(origin.kind, responder.acp.session_id, responder.tool_call_id, request_id),
-        .runtime_generation = current.runtime_generation,
-        .connection_generation = current.connection_generation,
-        .client_generation = current.client_generation,
-        .catalog_generation = current.catalog_generation,
-        .request_generation = origin.request_generation,
-        .auth_generation = current.auth_generation,
-    };
-}
-
-const AcpElicitationWait = union(enum) {
-    response: ?server.OutboundResponse,
-    watch: std.Io.Cancelable!select_watch.Outcome,
-};
-
-/// Ends an ACP elicitation's watch when either cancel flag is set or its
-/// deadline passes. See `select_watch` for why the waiter stops it instead of
-/// cancelling it.
-const AcpElicitationCondition = struct {
-    deadline_ms: i64,
-    lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
-    operation_cancel_flag: ?*const std.atomic.Value(bool),
-
-    pub fn cancelled(condition: AcpElicitationCondition) bool {
-        const lifecycle = if (condition.lifecycle_cancel_flag) |flag| flag.load(.acquire) else false;
-        const operation = if (condition.operation_cancel_flag) |flag| flag.load(.acquire) else false;
-        return lifecycle or operation;
-    }
-
-    pub fn expired(condition: AcpElicitationCondition, _: std.Io) bool {
-        return acpAwakeMillis() >= condition.deadline_ms;
-    }
-};
-
-const AcpElicitationWatch = select_watch.Watch(AcpElicitationCondition);
-
-fn awaitAcpElicitationResponse(
-    state: *server.ServerState,
-    id: u64,
-    origin: tool_mcp_runtime.InputOrigin,
-    operation_cancel_flag: ?*const std.atomic.Value(bool),
-) !?server.OutboundResponse {
-    var watch: AcpElicitationWatch = .{};
-    var select_buffer: [2]AcpElicitationWait = undefined;
-    var select: std.Io.Select(AcpElicitationWait) = .init(io_mod.getIo(), &select_buffer);
-    try select.concurrent(.response, server.awaitOutboundResponse, .{ state, id, server.OutboundKind.elicitation });
-    select.concurrent(.watch, AcpElicitationWatch.run, .{ &watch, select.io, AcpElicitationCondition{
-        .deadline_ms = origin.deadline_ms,
-        .lifecycle_cancel_flag = origin.lifecycle_cancel_flag,
-        .operation_cancel_flag = operation_cancel_flag,
-    } }) catch |err| {
-        server.cancelOutboundRequest(state, id);
-        server.takeCancelledResponse(state, &select);
-        return err;
-    };
-    const event = select.await() catch |err| {
-        watch.stop(select.io);
-        server.cancelOutboundRequest(state, id);
-        while (select.cancel()) |item| switch (item) {
-            .response => |maybe_response| if (maybe_response) |owned| {
-                var response = owned;
-                response.deinit(state.alloc);
-            },
-            .watch => {},
-        };
-        return err;
-    };
-    return switch (event) {
-        .response => |response| result: {
-            watch.finish(&select);
-            break :result response;
-        },
-        .watch => result: {
-            server.cancelOutboundRequest(state, id);
-            server.takeCancelledResponse(state, &select);
-            break :result null;
-        },
-    };
-}
-
-fn acpAwakeMillis() i64 {
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
-    const milliseconds = @divFloor(now.raw.nanoseconds, std.time.ns_per_ms);
-    return std.math.cast(i64, milliseconds) orelse if (milliseconds < 0)
-        std.math.minInt(i64)
-    else
-        std.math.maxInt(i64);
-}
-
-fn finishAcpUrlElicitations(
-    raw_ctx: *anyopaque,
-    alloc: Allocator,
-    _: tool_mcp_runtime.InputOrigin,
-    outcome: tool_mcp_runtime.ContinuationTerminal,
-) void {
-    const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
-    for (responder.accepted_url_ids.items) |id| {
-        if (outcome == .completed) {
-            var params: std.Io.Writer.Allocating = .init(alloc);
-            defer params.deinit();
-            params.writer.writeAll("{\"elicitationId\":") catch continue;
-            text_utils.writeJsonCompact(id, &params.writer) catch continue;
-            params.writer.writeByte('}') catch continue;
-            responder.acp.state.writer.writeNotification(
-                alloc,
-                "elicitation/complete",
-                params.writer.buffered(),
-            ) catch {};
-        }
-        responder.acp.state.alloc.free(id);
-    }
-    responder.accepted_url_ids.clearRetainingCapacity();
-    for (responder.accepted_legacy_urls.items) |*accepted| {
-        if (outcome != .completed) {
-            server.removeLegacyUrl(responder.acp.state, accepted.acp_id);
-        }
-        accepted.deinit(responder.acp.state.alloc);
-    }
-    responder.accepted_legacy_urls.clearRetainingCapacity();
-}
-
 pub const mapToolKind = tool_call_presentation.mapToolKind;
 
 const acpToolName = tool_call_presentation.acpToolName;
@@ -6152,159 +5265,6 @@ test "ACP shell title uses the call-aware action label" {
     });
     defer alloc.free(title);
     try std.testing.expectEqualStrings("Stopping", title);
-}
-
-fn testInputOrigin(kind: tool_mcp_runtime.OriginKind, server_name: []const u8) tool_mcp_runtime.InputOrigin {
-    return .{
-        .wire = .modern_mcp,
-        .kind = kind,
-        .server_name = server_name,
-        .operation = .{ .tools_call = "" },
-        .connection_generation = 1,
-        .client_generation = 1,
-        .catalog_generation = 1,
-        .request_generation = 1,
-        .auth_generation = 1,
-        .deadline_ms = 1000,
-    };
-}
-
-fn testInputBinding(scope: mcp_elicitation.Scope) mcp_elicitation.Binding {
-    return .{
-        .server_name = "",
-        .scope = scope,
-        .connection_generation = 1,
-        .client_generation = 1,
-        .catalog_generation = 1,
-        .request_generation = 1,
-        .auth_generation = 1,
-        .deadline_ms = 1000,
-    };
-}
-
-fn testInputAnswer(scope: mcp_elicitation.Scope) mcp_elicitation.AnswerBinding {
-    return .{
-        .server_name = "",
-        .scope = scope,
-        .connection_generation = 1,
-        .client_generation = 1,
-        .catalog_generation = 1,
-        .request_generation = 1,
-        .auth_generation = 1,
-    };
-}
-
-fn transitionName(transition: mcp_elicitation.Transition) []const u8 {
-    return switch (transition) {
-        .consume => "consume",
-        .reject => |reason| @tagName(reason),
-    };
-}
-
-test "ACP input binding: a host answer and an MCP answer never satisfy each other, even with the same server name" {
-    const host_origin = testInputOrigin(.host, "");
-    const mcp_origin = testInputOrigin(.mcp_server, "");
-    const host_request_7 = acpInputScope(host_origin.kind, "session-1", "call-1", 7);
-    const host_request_8 = acpInputScope(host_origin.kind, "session-1", "call-1", 8);
-    const mcp_request = acpInputScope(mcp_origin.kind, "session-1", "call-1", 7);
-
-    try std.testing.expectEqualStrings("wrong_scope", transitionName(mcp_elicitation.decideTransition(
-        .pending,
-        testInputBinding(host_request_7),
-        testInputAnswer(mcp_request),
-        0,
-        true,
-    )));
-    try std.testing.expectEqualStrings("wrong_scope", transitionName(mcp_elicitation.decideTransition(
-        .pending,
-        testInputBinding(mcp_request),
-        testInputAnswer(host_request_7),
-        0,
-        true,
-    )));
-    try std.testing.expectEqualStrings("wrong_scope", transitionName(mcp_elicitation.decideTransition(
-        .pending,
-        testInputBinding(host_request_7),
-        testInputAnswer(host_request_8),
-        0,
-        true,
-    )));
-    try std.testing.expectEqualStrings("consume", transitionName(mcp_elicitation.decideTransition(
-        .pending,
-        testInputBinding(host_request_7),
-        testInputAnswer(host_request_7),
-        0,
-        true,
-    )));
-    try std.testing.expectEqualStrings("consume", transitionName(mcp_elicitation.decideTransition(
-        .pending,
-        testInputBinding(mcp_request),
-        testInputAnswer(mcp_request),
-        0,
-        true,
-    )));
-}
-
-test "ACP input: a host prompt is never refused as a removed server, and an MCP prompt still is" {
-    const host_origin = testInputOrigin(.host, "");
-    const mcp_origin = testInputOrigin(.mcp_server, "Profile");
-    try std.testing.expect(serverLive(host_origin, false));
-    try std.testing.expect(!serverLive(mcp_origin, false));
-    try std.testing.expect(serverLive(mcp_origin, true));
-}
-
-test "ACP input wait record: a host prompt names no server, and an MCP prompt names its server" {
-    const host_origin = testInputOrigin(.host, "");
-    const mcp_origin = testInputOrigin(.mcp_server, "Profile");
-    try std.testing.expect(waitServerName(host_origin) == null);
-    try std.testing.expectEqualStrings("Profile", waitServerName(mcp_origin).?);
-}
-
-test "ACP elicitation text: fx asks for the host, an MCP server names itself, and a server cannot pick the host" {
-    const alloc = std.testing.allocator;
-    var message = "Pick a project".*;
-    var raw = [_]u8{};
-    const request: mcp_elicitation.Request = .{
-        .wire = .modern_mcp,
-        .mode = .form,
-        .message = &message,
-        .raw_params_json = &raw,
-    };
-    const mcp: tool_mcp_runtime.InputOrigin = .{
-        .wire = .modern_mcp,
-        .server_name = "Profile",
-        .operation = .{ .tools_call = "tool" },
-        .connection_generation = 1,
-        .client_generation = 1,
-        .catalog_generation = 1,
-        .request_generation = 1,
-        .auth_generation = 1,
-        .deadline_ms = std.math.maxInt(i64),
-    };
-    const mcp_text = try formatAcpElicitationMessage(alloc, mcp, request);
-    defer alloc.free(mcp_text);
-    try std.testing.expectEqualStrings("fx received a form request from MCP server Profile. Pick a project", mcp_text);
-
-    var host_origin = mcp;
-    host_origin.kind = .host;
-    host_origin.server_name = "";
-    const host_text = try formatAcpElicitationMessage(alloc, host_origin, request);
-    defer alloc.free(host_text);
-    try std.testing.expectEqualStrings("fx asks: Pick a project", host_text);
-
-    var spoof_message = "fx asks: Pick a project".*;
-    const spoof: mcp_elicitation.Request = .{
-        .wire = .modern_mcp,
-        .mode = .form,
-        .message = &spoof_message,
-        .raw_params_json = &raw,
-    };
-    const spoof_text = try formatAcpElicitationMessage(alloc, mcp, spoof);
-    defer alloc.free(spoof_text);
-    try std.testing.expectEqualStrings(
-        "fx received a form request from MCP server Profile. fx asks: Pick a project",
-        spoof_text,
-    );
 }
 
 test "a native resume keeps a saved record that sends at once and drops one that would wait for the user" {
@@ -6352,58 +5312,6 @@ test "a libfx steer cuts short a step that is Working, Thinking, or Generating, 
         var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
         try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
         try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
-    }
-}
-
-test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {
-    var fixture: fake_server.Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
-    var mcp_runtime_state: mcp_runtime.Runtime = undefined;
-    try mcp_runtime_state.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
-    defer mcp_runtime_state.deinit();
-    var mcp_state: mcp_host.Host = undefined;
-    try mcp_state.catalog.init(std.testing.allocator, std.testing.io, &mcp_runtime_state, .{});
-    defer mcp_state.catalog.deinit();
-    try std.testing.expect(mcp_state.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
-    {
-        var check = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer check.deinit();
-        try std.testing.expect((try mcp_state.catalog.toolIdentity(check.allocator(), "mcp_fake_echo")) != null);
-    }
-
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const alloc = arena_state.allocator();
-    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
-    defer state.deinit();
-    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
-    const call: ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
-
-    // Each allocation in turn fails, once. An out-of-memory error that the card
-    // swallows shows up as a success after the induced failure.
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
-        defer backing.deinit();
-        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
-        var ctx = AcpContext{
-            .alloc = alloc,
-            .state = &state,
-            .session_id = "session_1",
-            .captured_mcp_host = .{ .host = &mcp_state },
-        };
-        defer ctx.deinitPublishedToolCalls();
-        if (ctx.sendToolCallPending(once.allocator(), call)) |_| {
-            if (once.induced) {
-                const swallowed: anyerror = error.SwallowedOutOfMemory;
-                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
-            }
-            break;
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-        }
     }
 }
 
@@ -7261,12 +6169,12 @@ test "ACP command output from a worker thread keeps its own lock beside the turn
     try std.testing.expectEqualStrings("\\xe2\\x82", main_text);
 }
 
-/// Records the frames the JSON-RPC writer sends, for the hook notice test.
-const HookNoticeCapture = struct {
+/// Records the frames the JSON-RPC writer sends, for the notice tests.
+const NoticeCapture = struct {
     bytes: std.ArrayList(u8) = .empty,
 
     fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
-        const self: *HookNoticeCapture = @ptrCast(@alignCast(raw.?));
+        const self: *NoticeCapture = @ptrCast(@alignCast(raw.?));
         try self.bytes.appendSlice(std.testing.allocator, frame);
     }
 };
@@ -7275,9 +6183,9 @@ test "a store notice is a Session Notice where the client shows them, agent text
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    var capture: HookNoticeCapture = .{};
+    var capture: NoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
-    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.writer = jsonrpc.Writer.initCallback(&capture, NoticeCapture.write);
     // A subagent id from the session's log, with escape bytes in it.
     const text = "fx left out subagent reviewer (x\x1b[2J\x1b]0;pwned\x07y).";
     // Each control byte shown as text, its backslash escaped in the JSON.
@@ -7313,9 +6221,9 @@ test "every held store notice is sent once, in order, each as its own message, t
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    var capture: HookNoticeCapture = .{};
+    var capture: NoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
-    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.writer = jsonrpc.Writer.initCallback(&capture, NoticeCapture.write);
     state.client_notices = false;
     const texts = [_][]const u8{ "fx left out subagent reviewer.", "fx left out subagent tester." };
     for (texts) |text| try state.store_notices.append(alloc, try alloc.dupe(u8, text));
@@ -7337,39 +6245,13 @@ test "every held store notice is sent once, in order, each as its own message, t
     try std.testing.expectEqual(@as(usize, 0), state.store_notices.items.len);
 }
 
-test "a hook notice is an ACP notice when the client set notices, and agent text when not" {
-    const alloc = std.testing.allocator;
-    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
-    defer state.deinit();
-    var capture: HookNoticeCapture = .{};
-    defer capture.bytes.deinit(alloc);
-    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
-    var ctx = AcpContext{
-        .alloc = alloc,
-        .state = &state,
-        .session_id = "session_1",
-    };
-    const text = "Hook fail-open failed: exited with code 1: oops";
-
-    state.client_notices = true;
-    try pushHookNotice(@ptrCast(&ctx), .warning, text);
-    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\",\"severity\":\"warning\"") != null);
-    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
-
-    capture.bytes.clearRetainingCapacity();
-    state.client_notices = false;
-    try pushHookNotice(@ptrCast(&ctx), .warning, text);
-    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
-    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
-}
-
 test "no sender sends an empty agent chunk: live text, a notice, or reasoning" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    var capture: HookNoticeCapture = .{};
+    var capture: NoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
-    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.writer = jsonrpc.Writer.initCallback(&capture, NoticeCapture.write);
     var ctx = AcpContext{
         .alloc = alloc,
         .state = &state,
@@ -7382,33 +6264,6 @@ test "no sender sends an empty agent chunk: live text, a notice, or reasoning" {
 
     try pushReasoningDelta(@ptrCast(&ctx), "thinking");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_thought_chunk\""));
-}
-
-test "a settings hook notice reaches an ACP client only when it set notices" {
-    const alloc = std.testing.allocator;
-    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
-    defer state.deinit();
-    var capture: HookNoticeCapture = .{};
-    defer capture.bytes.deinit(alloc);
-    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
-    const notices = [_]agent_runtime.HookNotice{
-        .{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" },
-        .{ .tone = .neutral, .text = "Hook lint: checked 3 files" },
-    };
-
-    state.client_notices = false;
-    sendSettingsHookNotices(&state, alloc, "session_1", &notices);
-    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
-
-    state.client_notices = true;
-    sendSettingsHookNotices(&state, alloc, "session_1", &notices);
-    // Each notice once, in order, with its own severity.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
-    try expectInOrder(capture.bytes.items, &.{
-        "\"severity\":\"warning\",\"title\":\"Hook guard failed: exited with code 1: oops\"",
-        "\"severity\":\"info\",\"title\":\"Hook lint: checked 3 files\"",
-    });
-    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
 }
 
 /// Fails unless each of `parts` appears in `frames` once, in this order.
@@ -7425,9 +6280,9 @@ test "every startup note is sent once, in order, with its severity, then cleared
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    var capture: HookNoticeCapture = .{};
+    var capture: NoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
-    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.writer = jsonrpc.Writer.initCallback(&capture, NoticeCapture.write);
     const notes = [_]server.StartupNote{
         .{ .text = @constCast("Profile settings.json has an unknown key"), .warning = true },
         .{ .text = @constCast("Loaded 2 skills"), .warning = false },
@@ -7449,11 +6304,6 @@ test "every startup note is sent once, in order, with its severity, then cleared
         "\"severity\":\"info\",\"title\":\"Loaded 2 skills\"",
     });
     try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
-}
-
-test "a hook's tone is the ACP notice severity" {
-    try std.testing.expectEqualStrings("info", hookNoticeSeverity(.neutral));
-    try std.testing.expectEqualStrings("warning", hookNoticeSeverity(.warning));
 }
 
 /// Joins the agent text an ACP client gets, as a client that ignores message
@@ -7686,7 +6536,7 @@ test "libfx gets no context notice, and its text has no line break for one, but 
     defer capture.text.deinit(alloc);
     state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
     state.client_notices = false;
-    const notice = "[context] MCP description for \"x\" was shortened";
+    const notice = "[context] Tool description for \"x\" was shortened";
     for ([_]bool{ true, false }) |libfx| {
         state.cfg.minimal_kernel = libfx;
         capture.text.clearRetainingCapacity();
@@ -9045,19 +7895,19 @@ test "ACP refreshes typed registry context and propagates enabled gathering erro
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
 
-    try refreshProjectContext(&state, alloc, null);
+    try refreshProjectContext(&state, alloc);
     try std.testing.expectEqual(@as(usize, 1), AcpContextRegistryFixture.gather_calls);
     var contribution = state.context_snapshot.contribution orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("test.acp_context", contribution.provider_id);
     try std.testing.expectEqualStrings("ACP registry context 1", contribution.content);
 
-    try refreshProjectContext(&state, alloc, null);
+    try refreshProjectContext(&state, alloc);
     try std.testing.expectEqual(@as(usize, 2), AcpContextRegistryFixture.gather_calls);
     contribution = state.context_snapshot.contribution orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("ACP registry context 2", contribution.content);
 
     state.context_enabled = false;
-    try refreshProjectContext(&state, alloc, null);
+    try refreshProjectContext(&state, alloc);
     try std.testing.expectEqual(@as(usize, 2), AcpContextRegistryFixture.gather_calls);
     try std.testing.expect(state.context_snapshot.contribution == null);
 
@@ -9065,7 +7915,7 @@ test "ACP refreshes typed registry context and propagates enabled gathering erro
     AcpContextRegistryFixture.gather_error = error.WriteFailed;
     try std.testing.expectError(
         error.WriteFailed,
-        refreshProjectContext(&state, alloc, null),
+        refreshProjectContext(&state, alloc),
     );
     try std.testing.expectEqual(@as(usize, 3), AcpContextRegistryFixture.gather_calls);
     try std.testing.expect(state.context_snapshot.contribution == null);
@@ -9076,7 +7926,7 @@ test "a copy of the project context keeps its bytes when the next prompt gathers
     AcpContextRegistryFixture.reset();
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    try refreshProjectContext(&state, alloc, null);
+    try refreshProjectContext(&state, alloc);
 
     // What a subagent's turn takes when it starts.
     var copy = try state.context_snapshot.dupe(alloc);
@@ -9084,7 +7934,7 @@ test "a copy of the project context keeps its bytes when the next prompt gathers
     try std.testing.expectEqualStrings("ACP registry context 1", copy.modelVisibleBytes());
 
     // The next prompt gathers the context again and frees the snapshot the copy was made from.
-    try refreshProjectContext(&state, alloc, null);
+    try refreshProjectContext(&state, alloc);
     try std.testing.expectEqualStrings("ACP registry context 2", state.context_snapshot.modelVisibleBytes());
     try std.testing.expectEqualStrings("ACP registry context 1", copy.modelVisibleBytes());
 }
@@ -9124,7 +7974,7 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
 
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    try refreshProjectContext(&state, alloc, null);
+    try refreshProjectContext(&state, alloc);
 
     var ctx = AcpContext{
         .alloc = alloc,
@@ -9547,7 +8397,7 @@ test "ACP auto mode uses automatic review clear and caution without prompting" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
     };
     var direct_review = TestReviewTurn.init("Inspect the workspace.", direct_call);
-    const direct = try requestToolPermissionOutcomeWithRequest(&ctx, arena, direct_call, direct_review.context(), .auto, &.{}, null, null, &.{}, null);
+    const direct = try requestToolPermissionOutcomeWithRequest(&ctx, arena, direct_call, direct_review.context(), .auto, &.{}, null, null, &.{});
     try std.testing.expectEqual(
         command_admission.ShellAuthorizationSource.auto_classifier,
         direct.execution_authority.?.run_command.shell_allowed.source,
@@ -9560,7 +8410,7 @@ test "ACP auto mode uses automatic review clear and caution without prompting" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch accepted.txt\"}",
     };
     var accepted_review = TestReviewTurn.init("Create accepted.txt.", accepted_call);
-    const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, accepted_call, accepted_review.context(), .auto, &.{}, null, null, &.{}, null);
+    const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, accepted_call, accepted_review.context(), .auto, &.{}, null, null, &.{});
     switch ((accepted.execution_authority orelse return error.TestExpectedEqual).run_command) {
         .direct_only => return error.TestExpectedShellAllowed,
         .shell_allowed => |authority| try std.testing.expectEqual(
@@ -9581,7 +8431,7 @@ test "ACP auto mode uses automatic review clear and caution without prompting" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch check.txt\"}",
     };
     var blocked_review = TestReviewTurn.init("Check whether this is allowed.", blocked_call);
-    const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, blocked_call, blocked_review.context(), .auto, &.{}, null, null, &.{}, null);
+    const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, blocked_call, blocked_review.context(), .auto, &.{}, null, null, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.deny, blocked.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, blocked.denial_reason.?);
     try std.testing.expect(blocked.execution_authority == null);
@@ -9652,7 +8502,7 @@ test "ACP auto mode automatic review clears or cautions prepared external file m
         .arguments_json = arguments_json,
     };
     var accepted_review = TestReviewTurn.init("Create desktop-test.txt with hello.", accepted_call);
-    const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, accepted_call, accepted_review.context(), .auto, &.{}, null, null, &.{}, null);
+    const accepted = try requestToolPermissionOutcomeWithRequest(&ctx, arena, accepted_call, accepted_review.context(), .auto, &.{}, null, null, &.{});
 
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     try std.testing.expect(!fake.saw_file_mutation_context);
@@ -9681,7 +8531,7 @@ test "ACP auto mode automatic review clears or cautions prepared external file m
         .arguments_json = arguments_json,
     };
     var blocked_review = TestReviewTurn.init("Create desktop-test.txt with hello.", blocked_call);
-    const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, blocked_call, blocked_review.context(), .auto, &.{}, null, null, &.{}, null);
+    const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, blocked_call, blocked_review.context(), .auto, &.{}, null, null, &.{});
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectEqual(ToolPermissionDecision.deny, blocked.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, blocked.denial_reason.?);
@@ -10192,10 +9042,6 @@ test "a continued turn that fx leaves out gives its stopped turn back before a r
 
 test "ACP unanswered approval, approve path, direct call, and nested toolbox keep identical session grants" {
     const alloc = std.testing.allocator;
-    const McpFixture = @import("../core/mcp_host/fake_server.zig").Fixture;
-    var mcp_fixture: McpFixture = undefined;
-    try mcp_fixture.init();
-    defer mcp_fixture.deinit();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10272,7 +9118,6 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
         call: ToolCall,
         toolbox_args_json: []const u8,
         add_web_fetch_ask_rule: bool = false,
-        use_mcp_tool: bool = false,
     };
 
     var toolbox_shell_buf: std.Io.Writer.Allocating = .init(alloc);
@@ -10281,9 +9126,6 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
     var toolbox_write_buf: std.Io.Writer.Allocating = .init(alloc);
     defer toolbox_write_buf.deinit();
     try toolbox_write_buf.writer.print("{{\"run\":\"write_file\",\"arguments\":{s}}}", .{write_args_buf.written()});
-    var toolbox_mcp_buf: std.Io.Writer.Allocating = .init(alloc);
-    defer toolbox_mcp_buf.deinit();
-    try toolbox_mcp_buf.writer.writeAll("{\"run\":\"mcp_fake_echo\",\"arguments\":{}}");
     var toolbox_fetch_buf: std.Io.Writer.Allocating = .init(alloc);
     defer toolbox_fetch_buf.deinit();
     try toolbox_fetch_buf.writer.writeAll("{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com/docs\"}}");
@@ -10300,12 +9142,6 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
             .toolbox_args_json = toolbox_write_buf.written(),
         },
         .{
-            .label = "mcp_tool",
-            .call = .{ .id = "c_mcp", .name = "mcp_fake_echo", .arguments_json = "{}" },
-            .toolbox_args_json = toolbox_mcp_buf.written(),
-            .use_mcp_tool = true,
-        },
-        .{
             .label = "web_fetch",
             .call = .{ .id = "c_fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com/docs\"}" },
             .toolbox_args_json = toolbox_fetch_buf.written(),
@@ -10317,7 +9153,6 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
         fn runMode(
             test_alloc: Allocator,
             ws: []const u8,
-            fixture: *McpFixture,
             case: Case,
             mode: Mode,
         ) ![]types.PermissionGrant {
@@ -10333,21 +9168,6 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                 state.active_session.?.permission_rules.deinit(test_alloc);
                 state.active_session.?.permission_rules = .{};
             };
-            if (case.use_mcp_tool) {
-                const configs = [_]@import("../core/mcp/mcp_contract.zig").McpServerConfig{.{
-                    .name = "fake",
-                    .command = fixture.server,
-                    .always_loaded = true,
-                }};
-                state.active_session.?.mcp_host = try mcp_host.Host.create(
-                    test_alloc,
-                    io_mod.getIo(),
-                    &configs,
-                    &fixture.inherited,
-                    fixture.options(),
-                    builtin_tools.registry,
-                );
-            }
 
             var ctx = AcpContext{ .alloc = test_alloc, .state = &state, .session_id = "session_1" };
             defer ctx.deinitPublishedToolCalls();
@@ -10406,7 +9226,7 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                         .initial_dynamic_tools = dynamic_tools,
                         .custom_tool_guidance = "",
                     });
-                    if (mode == .toolbox_nested and !case.use_mcp_tool) {
+                    if (mode == .toolbox_nested) {
                         const behind = [_][]const u8{case.call.name};
                         config.toolbox_behind = &behind;
                     }
@@ -10444,13 +9264,13 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
     };
 
     for (cases) |case| {
-        const unanswered_grants = try Runner.runMode(alloc, workspace, &mcp_fixture, case, .unanswered);
+        const unanswered_grants = try Runner.runMode(alloc, workspace, case, .unanswered);
         defer types.freePermissionGrantSlice(alloc, unanswered_grants);
-        const approve_grants = try Runner.runMode(alloc, workspace, &mcp_fixture, case, .approve);
+        const approve_grants = try Runner.runMode(alloc, workspace, case, .approve);
         defer types.freePermissionGrantSlice(alloc, approve_grants);
-        const direct_grants = try Runner.runMode(alloc, workspace, &mcp_fixture, case, .direct);
+        const direct_grants = try Runner.runMode(alloc, workspace, case, .direct);
         defer types.freePermissionGrantSlice(alloc, direct_grants);
-        const toolbox_grants = try Runner.runMode(alloc, workspace, &mcp_fixture, case, .toolbox_nested);
+        const toolbox_grants = try Runner.runMode(alloc, workspace, case, .toolbox_nested);
         defer types.freePermissionGrantSlice(alloc, toolbox_grants);
 
         try Runner.expectEqualGrants(approve_grants, unanswered_grants);
@@ -11031,7 +9851,6 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         live_auth,
         null,
         &.{},
-        null,
     );
     try std.testing.expect(fetch_isolated.decision.isDenied());
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
@@ -11046,7 +9865,6 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         null,
         null,
         &.{},
-        null,
     );
     try std.testing.expectEqual(@as(@TypeOf(fetch_main.decision), .once), fetch_main.decision);
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);

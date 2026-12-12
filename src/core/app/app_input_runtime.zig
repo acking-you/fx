@@ -1679,7 +1679,6 @@ pub fn Runtime(comptime App: type) type {
                             .model => "model",
                             .help => "help",
                             .usage => "usage",
-                            .mcp => "mcp",
                             .skills => "skills",
                             .effort, .sessions => null,
                         } else if (skillsMenuActive(app)) "skills" else null;
@@ -1845,7 +1844,6 @@ pub fn Runtime(comptime App: type) type {
                 }
                 return true;
             }
-            if (try routeMcpHostMenuByte(app, byte)) return true;
             if (try routeForkQuestionByte(app, agent, byte)) return true;
             if (routeFolderQuestionByte(app, agent, byte)) return true;
             if (activeCompactCommandMenu(app)) |menu| {
@@ -1926,9 +1924,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// ← (`delta` -1) and → (1) in `menu`, which holds the composer. They
         /// move the cursor in its search, but on an empty `/usage` search
-        /// they change its period, in `/settings` they change the setting,
-        /// and in `/mcp` they go back a screen or into an item. True when the
-        /// menu took the key.
+        /// they change its period, and in `/settings` they change the
+        /// setting. True when the menu took the key.
         fn sidewaysComposerMenu(app: *App, agent: *AppAgent, menu: ComposerMenu, delta: i32) !bool {
             switch (menu) {
                 .usage => {
@@ -1940,7 +1937,6 @@ pub fn Runtime(comptime App: type) type {
                     try changeSettingsMenuSelection(app, agent, delta);
                     return true;
                 },
-                .mcp => return if (delta < 0) try backMcpHostMenuScreen(app) else try enterMcpHostMenuItem(app),
                 .agents, .model, .help, .effort, .skills, .sessions => return false,
             }
         }
@@ -1955,7 +1951,6 @@ pub fn Runtime(comptime App: type) type {
                 .help => try submitHelpMenuSelection(app, max_input_len, max_prompt_history),
                 .effort => try submitEffortMenuSelection(app, agent),
                 .usage => submitUsageMenuSelection(app),
-                .mcp => try submitMcpHostMenu(app),
                 .skills => try submitSkillsMenuSelection(app, max_input_len),
                 .sessions => if (comptime runtime_profile.allows(App, .durable_sessions))
                     try submitSessionPickerSelection(app, agent)
@@ -2280,7 +2275,7 @@ pub fn Runtime(comptime App: type) type {
                 .agents => return .passed,
                 .usage => return if (exitUsageMenuIfActive(app)) .used else .passed,
                 .sessions => if (sessionPickerOpening(agent)) return .passed,
-                .settings, .model, .help, .effort, .mcp, .skills => {},
+                .settings, .model, .help, .effort, .skills => {},
             }
             if (!app_commands.Handlers(App).closeComposerMenu(app, agent, menu, "ctrl_c")) return .passed;
             app.shell.render_requests.request(.footer);
@@ -2299,7 +2294,7 @@ pub fn Runtime(comptime App: type) type {
                 .usage => empty_search and cancelUsageMenu(app, "ctrl_d"),
                 .sessions => empty_search and !sessionPickerOpening(agent) and
                     app_commands.Handlers(App).closeComposerMenu(app, agent, menu, "ctrl_d"),
-                .settings, .model, .help, .mcp, .skills => empty_search and
+                .settings, .model, .help, .skills => empty_search and
                     app_commands.Handlers(App).closeComposerMenu(app, agent, menu, "ctrl_d"),
             };
             if (took) app.shell.render_requests.request(.footer);
@@ -2470,7 +2465,7 @@ pub fn Runtime(comptime App: type) type {
         /// last in `composer_menu.Surface`, and `top` does not list it.
         fn activeCatalogMenuOwnsByte(app: *App, agent: *AppAgent, byte: u8) bool {
             if (composer_menus.keyMenu(app, agent)) |menu| return switch (menu) {
-                .settings, .model, .help, .usage, .mcp, .skills, .sessions => true,
+                .settings, .model, .help, .usage, .skills, .sessions => true,
                 .agents, .effort => false,
             };
             if (comptime !@hasField(App, "skills")) return false;
@@ -2952,12 +2947,6 @@ pub fn Runtime(comptime App: type) type {
             return app.input_runtime.settings_menu.active;
         }
 
-        /// The `/mcp` menu.
-        fn mcpHostMenuActive(app: *App) bool {
-            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuActive")) return false;
-            return app.mcp.hostMenuActive();
-        }
-
         /// The menu whose search a newline would break, named as its trace
         /// names it. It holds the composer whether it is on top or under the
         /// sign-in picker, so the picker stays too.
@@ -2970,79 +2959,9 @@ pub fn Runtime(comptime App: type) type {
                 .help => "help",
                 .effort => "effort",
                 .usage => "usage",
-                .mcp => "mcp",
                 .skills => "skills",
                 .sessions => "session",
             };
-        }
-
-        /// Whether the menu asks Remove or Reject on the choice's row, where
-        /// ← and → choose between yes and no.
-        fn mcpHostMenuAsksOnRow(app: *App) bool {
-            const menu_state = &app.mcp.host_menu;
-            if (menu_state.screen != .confirm) return false;
-            const c = menu_state.confirm orelse return false;
-            return c.asksOnRow();
-        }
-
-        /// ← goes back a screen, like Esc, from a server's screen or an
-        /// approval; on a question asked on its row it chooses yes. With a
-        /// filter typed it moves the composer's cursor, and on the list there
-        /// is nothing to go back to.
-        fn backMcpHostMenuScreen(app: *App) !bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
-            if (!mcpHostMenuActive(app) or app.mcp.host_menu.screen == .list) return false;
-            if (mcpHostMenuAsksOnRow(app)) {
-                try app.mcpHostMenuKey(.left);
-                return true;
-            }
-            if (app.input_runtime.edit_state.input.items.len > 0) return false;
-            try app.mcpHostMenuKey(.escape);
-            return true;
-        }
-
-        /// → acts like Enter on the list and on a server's screen: it opens
-        /// the server or runs the selected choice. On a question asked on its
-        /// row it chooses no, and an approval still takes Enter, so → never
-        /// confirms by accident. With the cursor inside a typed filter, →
-        /// moves it instead.
-        fn enterMcpHostMenuItem(app: *App) !bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
-            if (!mcpHostMenuActive(app)) return false;
-            if (mcpHostMenuAsksOnRow(app)) {
-                try app.mcpHostMenuKey(.right);
-                return true;
-            }
-            if (app.mcp.host_menu.screen == .confirm) return false;
-            const edit = &app.input_runtime.edit_state;
-            if (edit.cursor != edit.input.items.len) return false;
-            try app.mcpHostMenuKey(.enter);
-            return true;
-        }
-
-        /// On the list and on a server's screen, typing goes to the composer,
-        /// which filters the servers or the server's tools. On a
-        /// confirmation any printable byte means no, like `[y/N]`. Control
-        /// bytes pass, so Ctrl+C and Ctrl+J/K still work.
-        fn routeMcpHostMenuByte(app: *App, byte: u8) !bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
-            if (!mcpHostMenuActive(app) or app.mcp.host_menu.screen == .list) return false;
-            if (app.mcp.host_menu.screen == .server and byte != '\r') return false;
-            if (byte == '\r') {
-                try app.mcpHostMenuKey(.enter);
-                return true;
-            }
-            if (byte < 0x20) return false;
-            if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "mcp_host_menu");
-            if (app.mcp.host_menu.screen == .confirm) try app.mcpHostMenuKey(.escape);
-            return true;
-        }
-
-        fn submitMcpHostMenu(app: *App) !bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
-            if (!mcpHostMenuActive(app)) return false;
-            try app.mcpHostMenuKey(.enter);
-            return true;
         }
 
         fn usageMenuActive(app: *App) bool {
@@ -3255,7 +3174,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Gives back the draft a menu that searches with the composer set
         /// aside (`app_commands.setDraftAsideForQueryMenu`) once no such menu
-        /// is open, such as `/mcp` closed by its own key, outside
+        /// is open, such as a menu closed by its own key, outside
         /// `app_commands.closeComposerMenu`. The query the menu left goes, and
         /// the footer paints the draft, as `restoreModelPickerDraft` does.
         fn settleQueryMenuDraft(app: *App) void {
@@ -3281,7 +3200,6 @@ pub fn Runtime(comptime App: type) type {
                 .settings => return "settings_menu_active",
                 .help => return "help_menu_active",
                 .usage => return "usage_menu_active",
-                .mcp => return "mcp_menu_active",
                 .skills => return "skills_menu_active",
                 .sessions => return "session_menu_active",
                 .model, .effort => {},
@@ -3925,7 +3843,6 @@ pub fn Runtime(comptime App: type) type {
                 .help => syncHelpMenu(app),
                 .effort => syncEffortMenu(app),
                 .usage => syncUsageMenu(app),
-                .mcp => syncMcpHostMenu(app, agent),
                 .skills => syncSkillsMenu(app),
                 .sessions => syncSessionMenu(app, agent),
             }
@@ -3938,15 +3855,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn syncEffortMenu(app: *App) void {
             app.input_runtime.effort_menu.setQuery(app.input_runtime.edit_state.input.items);
-        }
-
-        fn syncMcpHostMenu(app: *App, agent: *AppAgent) void {
-            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuFilterChanged")) return;
-            // A new tool filter keeps its selection in the lines drawn now,
-            // also when the terminal changed size since the last refresh.
-            if (comptime @hasDecl(@TypeOf(app.mcp), "fitHostMenuWindow"))
-                input_completion_runtime.CompletionRuntime(App).syncMcpHostMenuWindow(app, agent);
-            app.mcp.hostMenuFilterChanged(app.input_runtime.edit_state.input.items);
         }
 
         fn syncSettingsMenu(app: *App) void {
@@ -4161,8 +4069,8 @@ pub fn Runtime(comptime App: type) type {
             return if (delta < 0) "shift+tab" else "tab";
         }
 
-        /// `/effort` and `/mcp` own Tab, as `/model` does, though they have
-        /// no tabs, and their queries are never commands to complete. The
+        /// `/effort` owns Tab, as `/model` does, though it has no tabs, and
+        /// its query is never a command to complete. The
         /// agent list takes Tab itself (`routeAgentsMenuInput`).
         fn tabComposerMenu(app: *App, agent: *AppAgent, menu: ComposerMenu, delta: i32) !MenuTab {
             const changed = switch (menu) {
@@ -4174,7 +4082,7 @@ pub fn Runtime(comptime App: type) type {
                 .usage => try cycleUsageMenuPeriod(app, delta),
                 .skills => cycleSkillsMenuSource(app, delta),
                 .sessions => try toggleSessionPickerScopeIfActive(app, agent),
-                .effort, .mcp => return .ignored,
+                .effort => return .ignored,
             };
             return if (changed) .changed else .passed;
         }
@@ -4563,8 +4471,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// Esc in `menu`, which holds the composer, closes it and gives back
         /// the draft, dropping the search (`app_commands.closeComposerMenu`).
-        /// An MCP server's screen goes back to the list, a `/usage` detail
-        /// screen goes back to the table, and a session row that opens drops
+        /// A `/usage` detail screen goes back to the table, and a session row
+        /// that opens drops
         /// its open while the picker stays. The agent list goes back to the
         /// agent it opened on ahead of the prompts (`resolveEscape`).
         fn escapeComposerMenu(app: *App, agent: *AppAgent, menu: ComposerMenu) !bool {
@@ -4573,23 +4481,12 @@ pub fn Runtime(comptime App: type) type {
                 .usage => return cancelUsageMenu(app, "escape"),
                 .help => return cancelHelpMenu(app),
                 .effort => return cancelEffortMenu(app, "escape"),
-                .mcp => if (comptime @hasDecl(App, "mcpHostMenuKey")) {
-                    if (!mcpHostMenuOnList(app)) {
-                        try app.mcpHostMenuKey(.escape);
-                        return true;
-                    }
-                },
                 .sessions => if (comptime agents.hasAgentField(App, "session_persistence")) {
                     if (sessionPickerOpening(agent) and app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
                 },
                 .settings, .model, .skills => {},
             }
             return app_commands.Handlers(App).closeComposerMenu(app, agent, menu, "escape");
-        }
-
-        fn mcpHostMenuOnList(app: *App) bool {
-            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuOnList")) return true;
-            return app.mcp.hostMenuOnList();
         }
 
         /// A `$` or pasted skill mention list closes and keeps its text,
@@ -5272,17 +5169,6 @@ const RoutingFakeApp = struct {
     upgrade_apply_count: usize = 0,
     upgrade_denied_count: usize = 0,
     suspend_count: usize = 0,
-    mcp: struct {
-        host_menu_active: bool = false,
-
-        pub fn hostMenuActive(self: @This()) bool {
-            return self.host_menu_active;
-        }
-
-        pub fn closeHostMenu(self: *@This()) void {
-            self.host_menu_active = false;
-        }
-    } = .{},
     workspace_access: app_workspace_runtime.Access = .{},
     clipboard_image_reads: usize = 0,
     wait_card_answers: usize = 0,
@@ -5980,7 +5866,7 @@ test "app_input_runtime Escape closes help and clears its composer search" {
 }
 
 /// The menus that Ctrl+C and Ctrl+D close at once, like Esc. `/usage`,
-/// `/effort`, `/mcp`, and the agent list have their own tests.
+/// `/effort`, and the agent list have their own tests.
 const routing_menus_closed_like_escape = [_]ComposerMenu{ .help, .settings, .model, .skills, .sessions };
 
 fn openRoutingComposerMenu(app: *RoutingFakeApp, menu: ComposerMenu) !void {
@@ -5991,7 +5877,6 @@ fn openRoutingComposerMenu(app: *RoutingFakeApp, menu: ComposerMenu) !void {
         .help => app.input_runtime.help_menu.open(),
         .effort => try app.input_runtime.effort_menu.open(app.alloc, "openai/gpt-5", .{}, .auto),
         .usage => app.input_runtime.usage_menu.active = true,
-        .mcp => app.mcp.host_menu_active = true,
         .skills => app.skills.openMenu(app.input_runtime.edit_state.input.items),
         .sessions => app.agent().session_persistence.session_picker.active = true,
     }
@@ -6025,10 +5910,9 @@ const RoutingMenuAnswers = struct {
 };
 
 /// Each menu's row. A menu added to `ComposerMenu` without one fails to
-/// compile. RoutingFakeApp has no agent list runtime, no `/mcp` key handler,
-/// and no skills, so those rows hold what this app does with them: its
-/// agent list and `/mcp` take no ↓, ←, or Enter, and `/skills` has no row
-/// for ↓ to move to.
+/// compile. RoutingFakeApp has no agent list runtime and no skills, so
+/// those rows hold what this app does with them: its agent list takes no
+/// ↓, ←, or Enter, and `/skills` has no row for ↓ to move to.
 const routing_menu_answers = std.enums.EnumArray(ComposerMenu, RoutingMenuAnswers).init(.{
     .agents = .{ .typed_byte_is_search = false, .newline_refused_for = "agents", .ctrl_p_blocked_by = "agents_menu_active", .tab = .passed, .shift_tab = .passed, .down_moves = false, .left_taken = false, .enter_taken = false, .escape_closes = false, .ctrl_c = .passed, .ctrl_d_closes = false },
     .settings = .{ .typed_byte_is_search = true, .newline_refused_for = "settings", .ctrl_p_blocked_by = "settings_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = true, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
@@ -6036,7 +5920,6 @@ const routing_menu_answers = std.enums.EnumArray(ComposerMenu, RoutingMenuAnswer
     .help = .{ .typed_byte_is_search = true, .newline_refused_for = "help", .ctrl_p_blocked_by = "help_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .effort = .{ .typed_byte_is_search = false, .newline_refused_for = "effort", .ctrl_p_blocked_by = null, .tab = .ignored, .shift_tab = .ignored, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .usage = .{ .typed_byte_is_search = true, .newline_refused_for = "usage", .ctrl_p_blocked_by = "usage_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = true, .enter_taken = true, .escape_closes = true, .ctrl_c = .used, .ctrl_d_closes = true },
-    .mcp = .{ .typed_byte_is_search = true, .newline_refused_for = "mcp", .ctrl_p_blocked_by = "mcp_menu_active", .tab = .ignored, .shift_tab = .ignored, .down_moves = false, .left_taken = false, .enter_taken = false, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .skills = .{ .typed_byte_is_search = true, .newline_refused_for = "skills", .ctrl_p_blocked_by = "skills_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = false, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .sessions = .{ .typed_byte_is_search = true, .newline_refused_for = "session", .ctrl_p_blocked_by = "session_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
 });
@@ -6334,7 +6217,7 @@ test "a space on the sign-in picker over a $ skill list closes the picker and go
     }
 }
 
-test "every composer menu holds an auto-restart and takes the frame from the full transcript, /usage and /mcp too" {
+test "every composer menu holds an auto-restart and takes the frame from the full transcript, /usage too" {
     const alloc = std.testing.allocator;
     const Render = app_render_runtime.Runtime(RoutingFakeApp);
     for (std.enums.values(ComposerMenu)) |menu| {
@@ -6513,16 +6396,16 @@ test "a menu that searches with the composer and closes by its own key gives bac
     defer app.clearPendingImages(app.agent());
     try stageRoutingImageDraft(&app, "[Image #1] ");
     app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(&app);
-    app.mcp.host_menu_active = true;
+    app.input_runtime.usage_menu.active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "filter");
 
-    // While `/mcp` is open, the draft stays aside.
+    // While `/usage` is open, the draft stays aside.
     Runtime(RoutingFakeApp).settleModelPickerDraft(&app);
     try std.testing.expectEqualStrings("filter", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.query_menu_draft != null);
 
-    // `/mcp` closes outside `app_commands.closeComposerMenu`; the filter goes and the draft comes back.
-    app.mcp.host_menu_active = false;
+    // `/usage` closes outside `app_commands.closeComposerMenu`; the filter goes and the draft comes back.
+    app.input_runtime.usage_menu.active = false;
     app.shell.render_requests.clearReason(.footer);
     Runtime(RoutingFakeApp).settleModelPickerDraft(&app);
     try expectRoutingImageDraft(&app, "[Image #1] ");
@@ -11732,48 +11615,6 @@ test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of st
     }
 }
 
-test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting inline slash completion" {
-    const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    app.shell.layout.cols = 96;
-    app.mcp.host_menu_active = true;
-
-    try feedRoutingBytes(&app, "explain /he");
-    try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
-
-    try feedRoutingBytes(&app, "\x1b[C");
-    try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual("explain /he".len, app.input_runtime.edit_state.cursor);
-    try std.testing.expect(app.mcp.hostMenuActive());
-}
-
-test "FXC-2079 T1: Tab under /mcp menu keeps filter text without running inline completions" {
-    const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    app.mcp.host_menu_active = true;
-
-    try feedRoutingBytes(&app, "/he");
-    try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
-
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
-    try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.mcp.hostMenuActive());
-}
-
-test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catalog menus" {
-    const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    app.mcp.host_menu_active = true;
-
-    try feedRoutingBytes(&app, "abc");
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, RoutingFakeApp.input_byte_limit);
-    try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.mcp.hostMenuActive());
-}
-
 test "FXC-2121: insert_newline under /help and /settings menus leaves filter text unchanged" {
     const alloc = std.testing.allocator;
     {
@@ -11795,31 +11636,6 @@ test "FXC-2121: insert_newline under /help and /settings menus leaves filter tex
         _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.settings_menu.active);
-    }
-}
-
-test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other catalog menus" {
-    const alloc = std.testing.allocator;
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        app.mcp.host_menu_active = true;
-
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
-        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
-        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
-        try std.testing.expect(app.mcp.hostMenuActive());
-    }
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        app.mcp.host_menu_active = true;
-
-        try feedRoutingBytes(&app, "abc");
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
-        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
-        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
-        try std.testing.expect(app.mcp.hostMenuActive());
     }
 }
 
@@ -13909,7 +13725,7 @@ test "FXC-2247: wait card holds Shift+Tab before hidden catalog menu cyclers" {
     try std.testing.expect(std.mem.find(u8, trace, "shift+tab ignored reason=wait_card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden usage, settings, and mcp menus" {
+test "FXC-2247: wait card holds Left and Right before hidden usage and settings menus" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13943,133 +13759,6 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
         try feedRoutingBytes(&app, "\x1b[C");
         try std.testing.expect(!app.model_cache.menu.active);
         try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
-    }
-
-    // 3. /mcp host menu
-    {
-        const McpWaitCardApp = struct {
-            alloc: std.mem.Allocator,
-            workspace_root: []const u8 = "",
-            selected_model: std.ArrayList(u8) = .empty,
-            fast_mode: bool = false,
-            model_cache: model_cache_runtime.Runtime,
-            skills: skill_runtime.Runtime = .{},
-            approval_screen: interaction_state.ApprovalScreenState = .{},
-            auth: auth_runtime.Runtime = .{},
-            input_runtime: core_input_runtime.Runtime = .{},
-            terminal_input_runtime: test_ui_input.Runtime = .{},
-            shell: transcript_runtime.TranscriptRuntime = .{},
-            pacer: RoutingPacer = .{},
-            main_agent: struct {
-                wait_card_prompt: wait_card.WaitCardPrompt = .{},
-                question_prompt: question_prompt.QuestionPrompt = .{},
-                approval_prompt: approval_prompt.ApprovalPrompt = .{},
-                effort: types.ReasoningEffort = .auto,
-                pending_images: std.ArrayList(types.ImageAttachment) = .empty,
-                stream: types.StreamState = .{},
-                worker: RoutingWorker = .{},
-            } = .{},
-            mcp: McpState = .{},
-
-            const McpState = struct {
-                host_menu: struct {
-                    screen: enum { list, server, confirm } = .server,
-                    confirm: ?struct {
-                        pub fn asksOnRow(_: @This()) bool {
-                            return false;
-                        }
-                    } = null,
-                } = .{},
-                key_calls: usize = 0,
-
-                pub fn hostMenuActive(_: *@This()) bool {
-                    return true;
-                }
-            };
-
-            pub fn agent(self: *@This()) *@TypeOf(self.main_agent) {
-                return &self.main_agent;
-            }
-
-            pub fn transitionFullTranscriptProjection(_: *@This(), _: anytype) !bool {
-                return false;
-            }
-
-            pub fn appendReplaceableTranscriptLineClassified(_: *@This(), _: []const u8, _: anytype) !u32 {
-                return 1;
-            }
-
-            pub fn appendQuestionAnswers(_: *@This(), _: anytype) !u32 {
-                return 1;
-            }
-
-            pub fn stopStream(_: *@This(), _: anytype) void {}
-
-            pub fn clearPendingImages(_: *@This(), _: anytype) void {}
-
-            pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
-
-            pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
-                return routing_test_slash_registry;
-            }
-
-            pub fn modelCompletions(_: *@This(), _: []const u8, _: [][]const u8) usize {
-                return 0;
-            }
-
-            pub fn peekNextImageId(_: *@This(), _: anytype) usize {
-                return 1;
-            }
-
-            pub fn nextImageId(_: *@This(), _: anytype) usize {
-                return 1;
-            }
-
-            pub fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
-
-            pub fn urlOpener(_: *const @This()) host.UrlOpener {
-                return .{ .open_fn = routingOpenUrl };
-            }
-
-            pub fn cancelPromptRetryAfterAuth(_: *@This(), _: anytype) void {}
-
-            pub fn selectCredentialSource(_: *@This(), _: types.CredentialSource) !bool {
-                return true;
-            }
-
-            pub fn applyAuthPickerChoice(_: *@This(), _: anytype, _: auth_runtime.Choice) !void {}
-
-            pub fn resolvedModelCapabilities(_: *const @This(), _: []const u8) model_capabilities.Capabilities {
-                return .{};
-            }
-
-            pub fn persistRuntimePreferences(_: *@This(), _: anytype, _: app_session_runtime.SessionPreferencePatch) app_session_runtime.PreferenceCommitResult {
-                return .{};
-            }
-
-            pub fn persistPermissionModePreference(_: *@This(), _: types.PermissionMode) !void {}
-
-            pub fn mcpHostMenuKey(self: *@This(), _: @import("../mcp_host/menu.zig").Key) !void {
-                self.mcp.key_calls += 1;
-            }
-        };
-
-        var app: McpWaitCardApp = .{
-            .alloc = alloc,
-            .model_cache = model_cache_runtime.Runtime.init(alloc, "/v1/models"),
-        };
-        defer app.input_runtime.deinit(alloc);
-        defer app.terminal_input_runtime.deinit(alloc);
-        defer app.shell.deinit(alloc);
-        defer app.skills.deinit(alloc);
-        defer app.model_cache.deinit();
-        defer app.auth.deinit(alloc);
-        defer app.selected_model.deinit(alloc);
-        app.main_agent.wait_card_prompt.active = true;
-
-        _ = try Runtime(McpWaitCardApp).routeResolvedEscapeAction(&app, .cursor_left, .{ .move = .{ .kind = .character_left } }, null, null, false, 4096);
-        _ = try Runtime(McpWaitCardApp).routeResolvedEscapeAction(&app, .cursor_right, .{ .move = .{ .kind = .character_right } }, null, null, false, 4096);
-        try std.testing.expectEqual(@as(usize, 0), app.mcp.key_calls);
     }
 
     debug_trace.shutdown();
@@ -24181,170 +23870,4 @@ test "app_input_runtime mouse and paste ingress update the idle upgrade quiet ti
         100,
     );
     try std.testing.expect(app.upgrader.last_user_input_ms.? > 2_000);
-}
-
-test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
-    const McpOnlyFakeApp = struct {
-        alloc: std.mem.Allocator,
-        input_runtime: core_input_runtime.Runtime = .{},
-        shell: struct {
-            render_requests: RenderRequests = .{},
-            const RenderRequests = struct {
-                pub fn request(_: *@This(), _: anytype) void {}
-            };
-        } = .{},
-        mcp: McpProbe = .{},
-
-        const McpProbe = struct {
-            active: bool = true,
-            active_calls: usize = 0,
-            close_calls: usize = 0,
-            filter_calls: usize = 0,
-            last_filter: [32]u8 = undefined,
-            last_filter_len: usize = 0,
-
-            pub fn hostMenuActive(self: *@This()) bool {
-                self.active_calls += 1;
-                return self.active;
-            }
-
-            pub fn closeHostMenu(self: *@This()) void {
-                self.close_calls += 1;
-                self.active = false;
-            }
-
-            pub fn hostMenuFilterChanged(self: *@This(), query: []const u8) void {
-                self.filter_calls += 1;
-                const len = @min(query.len, self.last_filter.len);
-                @memcpy(self.last_filter[0..len], query[0..len]);
-                self.last_filter_len = len;
-            }
-        };
-    };
-
-    const alloc = std.testing.allocator;
-    var app: McpOnlyFakeApp = .{ .alloc = alloc };
-    defer app.input_runtime.deinit(alloc);
-
-    // This app has no agents, so its agent type is empty.
-    var no_agent: Runtime(McpOnlyFakeApp).AppAgent = .{};
-    try app.input_runtime.edit_state.input.appendSlice(alloc, "gh");
-    Runtime(McpOnlyFakeApp).syncMcpHostMenu(&app, &no_agent);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp.filter_calls);
-    try std.testing.expectEqualStrings("gh", app.mcp.last_filter[0..app.mcp.last_filter_len]);
-
-    // Ctrl+C asks which menu holds the composer, then closes it.
-    const menu = composer_menu.Menus(McpOnlyFakeApp).active(&app, &no_agent).?;
-    try std.testing.expectEqual(ComposerMenu.mcp, menu);
-    try std.testing.expectEqual(Runtime(McpOnlyFakeApp).MenuCtrlC.closed, Runtime(McpOnlyFakeApp).ctrlCComposerMenu(&app, &no_agent, menu));
-    try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
-    try std.testing.expect(!app.mcp.active);
-    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
-
-    app.mcp.active = true;
-    try app.input_runtime.edit_state.input.appendSlice(alloc, "mcp");
-    try std.testing.expect(app_worker_runtime.Runtime(McpOnlyFakeApp).giveBackBorrowedComposer(&app, "failed_prompt_restored"));
-    try std.testing.expectEqual(@as(usize, 2), app.mcp.close_calls);
-    try std.testing.expect(!app.mcp.active);
-    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
-    try std.testing.expect(app.mcp.active_calls >= 2);
-}
-
-/// An app with an `/mcp` menu that records the window it is given and the
-/// tool filters it sees, and a footer whose row budget comes from its
-/// terminal's rows. With `steering_fails`, that budget cannot be read.
-/// `snapshot_calls` counts each read, which copies the queued steering
-/// messages.
-const McpWindowTestApp = struct {
-    alloc: std.mem.Allocator,
-    input_runtime: core_input_runtime.Runtime = .{},
-    shell: struct {
-        layout: struct { rows: u16 = 40, cols: u16 = 100, content_bottom: u16 = 30 } = .{},
-    } = .{},
-    main_agent: struct {
-        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
-        worker: struct {
-            steering_fails: bool = false,
-            snapshot_calls: usize = 0,
-
-            pub fn snapshotSteeringPresentation(self: *@This(), _: std.mem.Allocator) !worker_runtime.SteeringPresentationSnapshot {
-                self.snapshot_calls += 1;
-                if (self.steering_fails) return error.OutOfMemory;
-                return .{};
-            }
-        } = .{},
-    } = .{},
-    mcp: struct {
-        active: bool = true,
-        window: ?usize = null,
-        /// Each call in order: the window, then the filter it came before.
-        calls: [4][]const u8 = undefined,
-        call_count: usize = 0,
-
-        pub fn hostMenuActive(self: *const @This()) bool {
-            return self.active;
-        }
-
-        pub fn fitHostMenuWindow(self: *@This(), window: usize) void {
-            self.window = window;
-            self.calls[self.call_count] = "window";
-            self.call_count += 1;
-        }
-
-        pub fn hostMenuFilterChanged(self: *@This(), _: []const u8) void {
-            self.calls[self.call_count] = "filter";
-            self.call_count += 1;
-        }
-    } = .{},
-};
-
-test "the /mcp menu takes the window its panel draws, keeps the last one when the budget cannot be read, and takes none while closed" {
-    const alloc = std.testing.allocator;
-    var app: McpWindowTestApp = .{ .alloc = alloc };
-    defer app.input_runtime.deinit(alloc);
-    const completion = input_completion_runtime.CompletionRuntime(McpWindowTestApp);
-
-    // 40 rows give the panel its 14 rows: 12 lines below the title.
-    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(?usize, 12), app.mcp.window);
-    // 18 rows leave it 8: 6 lines.
-    app.shell.layout.rows = 18;
-    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
-    // A budget that cannot be read keeps the window the panel drew last.
-    app.shell.layout.rows = 40;
-    app.main_agent.worker.steering_fails = true;
-    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
-    try std.testing.expectEqual(@as(usize, 3), app.main_agent.worker.snapshot_calls);
-    // A closed menu is left alone, and its footer is not read.
-    app.main_agent.worker.steering_fails = false;
-    app.mcp.active = false;
-    completion.syncMcpHostMenuWindow(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
-    try std.testing.expectEqual(@as(usize, 3), app.main_agent.worker.snapshot_calls);
-}
-
-test "a tool filter gives the /mcp menu the window drawn now before the filter applies, with no refresh first" {
-    const alloc = std.testing.allocator;
-    var app: McpWindowTestApp = .{ .alloc = alloc };
-    defer app.input_runtime.deinit(alloc);
-    app.shell.layout.rows = 18;
-
-    Runtime(McpWindowTestApp).syncMcpHostMenu(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(?usize, 6), app.mcp.window);
-    try std.testing.expectEqual(@as(usize, 2), app.mcp.call_count);
-    try std.testing.expectEqualStrings("window", app.mcp.calls[0]);
-    try std.testing.expectEqualStrings("filter", app.mcp.calls[1]);
-
-    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
-
-    // While the menu is closed, an edit only reaches the filter, which
-    // ignores it, and the footer is not read.
-    app.mcp.active = false;
-    app.mcp.call_count = 0;
-    Runtime(McpWindowTestApp).syncMcpHostMenu(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp.call_count);
-    try std.testing.expectEqualStrings("filter", app.mcp.calls[0]);
-    try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
 }

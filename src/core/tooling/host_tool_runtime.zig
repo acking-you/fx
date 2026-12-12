@@ -400,7 +400,7 @@ test "host tool runtime rejects unknown provider tools" {
     );
 }
 
-test "host tool runtime preserves long MCP descriptions" {
+test "host tool runtime preserves long host tool descriptions" {
     const alloc = std.testing.allocator;
     const description = text_utils.repeat("Tool parameter guidance. ", 100);
     const parsed = try std.json.parseFromSlice(

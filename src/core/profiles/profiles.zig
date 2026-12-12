@@ -73,8 +73,6 @@ pub const Profile = struct {
     /// Set, it decides the agent's tools, even ones its parent lacks;
     /// null, the agent has its parent's.
     tools: ?[]const []const u8 = null,
-    /// MCP server names, matched and inherited the same way as `tools`.
-    mcp_servers: ?[]const []const u8 = null,
     prompt: []const u8 = "",
     prompt_mode: PromptMode = .append,
     ignored: []const Ignored = &.{},
@@ -221,8 +219,7 @@ pub fn validName(name: []const u8) bool {
     return true;
 }
 
-/// fx's own profiles: `main` and `agent`. Neither sets tools, MCP servers,
-/// or a mode, so an agent in either is a copy of the one that started it,
+/// fx's own profiles: `main` and `agent`. Neither sets tools or a mode, so an agent in either is a copy of the one that started it,
 /// and an instance in `main` has every tool fx has.
 pub fn builtin(name: []const u8) ?Profile {
     if (std.mem.eql(u8, name, main_name)) return .{
@@ -286,7 +283,8 @@ pub fn parse(
         } else if (std.mem.eql(u8, key, "tools")) {
             profile.tools = try nameList(arena, failure, name, key, value);
         } else if (std.mem.eql(u8, key, "mcp_servers")) {
-            profile.mcp_servers = try nameList(arena, failure, name, key, value);
+            // Retired: MCP is not supported, and older profiles still load.
+            continue;
         } else if (std.mem.eql(u8, key, "prompt")) {
             const raw = try stringField(arena, failure, name, key, value);
             profile.prompt_mode = std.meta.stringToEnum(PromptMode, raw) orelse
@@ -308,7 +306,7 @@ pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []c
     const tools = profile.tools orelse return true;
     if (listAllows(tools, tool, false)) return true;
     // A profile written for the tools toolbox replaces keeps what they gave:
-    // toolbox reaches its skills and MCP tools now. One that lists a tool
+    // toolbox reaches its skills now. One that lists a tool
     // the run keeps behind toolbox reaches it there. What toolbox runs is
     // still decided against the profile, call by call.
     if (toolbox.isCall(tool)) {
@@ -317,9 +315,9 @@ pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []c
         for (toolbox.replaced) |name| if (listAllows(tools, name, false)) return true;
         for (behind) |name| if (listAllows(tools, name, false)) return true;
     }
-    // Opening a skill, opening an MCP tool, and searching are each named for
-    // the tool they replaced; a profile that lists toolbox itself allows all
-    // three, apart from one it leaves out by name.
+    // Opening a skill and searching are each named for the tool they
+    // replaced; a profile that lists toolbox itself allows both, apart from
+    // one it leaves out by name.
     if (toolbox.isReplaced(tool)) return !listDenies(tools, tool) and listAllows(tools, toolbox.tool_name, false);
     return false;
 }
@@ -332,21 +330,10 @@ fn listDenies(entries: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-pub fn allowsMcpServer(profile: *const Profile, server: []const u8) bool {
-    const servers = profile.mcp_servers orelse return true;
-    return listAllows(servers, server, false);
-}
-
 /// Whether `profile` decides its agent's tools rather than inheriting its
 /// parent's.
 pub fn setsTools(profile: *const Profile) bool {
     return profile.tools != null;
-}
-
-/// Whether `profile` decides its agent's MCP servers rather than inheriting
-/// its parent's.
-pub fn setsMcpServers(profile: *const Profile) bool {
-    return profile.mcp_servers != null;
 }
 
 /// The mode an agent in `profile` asks to run under: the profile's own, or its
@@ -1285,7 +1272,7 @@ fn stringField(arena: Allocator, failure: *?[]const u8, name: []const u8, key: [
     return value.string;
 }
 
-/// The text of one entry of a `tools` or `mcp_servers` list: a non-empty string
+/// The text of one entry of a `tools` list: a non-empty string
 /// of at most `max_list_entry_bytes`, or null for anything else. A profile
 /// file and a saved copy of its lists (`started_with.zig`) both take entries
 /// by this rule.
@@ -1331,8 +1318,6 @@ test "a profile's settings, tools, and prompt parse from profile.json and prompt
     try testing.expectEqual(PromptMode.replace, profile.prompt_mode);
     try testing.expect(allowsTool(&profile, "read_file", &toolbox.default_behind));
     try testing.expect(!allowsTool(&profile, "write_file", &toolbox.default_behind));
-    try testing.expect(allowsMcpServer(&profile, "github"));
-    try testing.expect(!allowsMcpServer(&profile, "slack"));
     try testing.expectEqual(@as(usize, 0), profile.ignored.len);
 }
 
@@ -1412,7 +1397,6 @@ test "fx's main and agent profiles decide nothing, so an agent in either copies 
     try testing.expect(allowsTool(&agent, "subagent", &toolbox.default_behind));
     try testing.expect(allowsTool(&agent, "write_file", &toolbox.default_behind));
     try testing.expect(!setsTools(&main) and !setsTools(&agent));
-    try testing.expect(!setsMcpServers(&main) and !setsMcpServers(&agent));
     try testing.expect(main.permission_mode == null and agent.permission_mode == null);
     try testing.expect(builtin("reviewer") == null);
 }
@@ -1439,7 +1423,7 @@ test "a profile's * covers every tool, subagent included, and only !subagent lea
     const unset = try testParse(arena_state.allocator(), .home,
         \\{"description": "Unset"}
     , "");
-    try testing.expect(!setsTools(&unset) and !setsMcpServers(&unset));
+    try testing.expect(!setsTools(&unset));
     try testing.expect(allowsTool(&unset, "shell", &toolbox.default_behind));
 }
 
@@ -1471,13 +1455,12 @@ test "a profile decides toolbox's open and search as the tools they replaced" {
     const arena = arena_state.allocator();
     // Written for the old tools: toolbox comes with what they gave, no more.
     const old = try testParse(arena, .home,
-        \\{"description": "Old", "tools": ["read_file", "mcp_select_tool"]}
+        \\{"description": "Old", "tools": ["read_file", "skill"]}
     , "");
     try testing.expect(allowsTool(&old, "toolbox", &toolbox.default_behind));
-    try testing.expect(allowsTool(&old, "mcp_select_tool", &toolbox.default_behind));
-    try testing.expect(!allowsTool(&old, "skill", &toolbox.default_behind));
+    try testing.expect(allowsTool(&old, "skill", &toolbox.default_behind));
     try testing.expect(!allowsTool(&old, "capability_search", &toolbox.default_behind));
-    // Listing toolbox, or every tool, allows all three.
+    // Listing toolbox, or every tool, allows both.
     for ([_][]const u8{
         \\{"description": "Box", "tools": ["toolbox"]}
         ,

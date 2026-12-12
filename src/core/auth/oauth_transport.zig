@@ -109,9 +109,7 @@ pub const Response = struct {
     /// True for a 4xx other than 429: the only answer whose body can end a
     /// saved login, such as a refresh's `invalid_grant`. A 3xx, a 429, or a
     /// 5xx can be a proxy's or a CDN's page and passes on a retry, so the
-    /// login stays whatever its body says. MCP logins keep the same rule in
-    /// `src/mcp/auth/oauth.zig` `refreshRefusal`, since `src/mcp/` imports
-    /// only `std` and its own files.
+    /// login stays whatever its body says.
     pub fn refusedByIssuer(self: Response) bool {
         return self.status >= 400 and self.status <= 499 and self.status != 429;
     }

@@ -8,7 +8,6 @@ const config_runtime = @import("../config/config_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
@@ -372,8 +371,6 @@ pub fn Bindings(comptime App: type) type {
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
-                .snapshot_mcp_definition = agentSnapshotMcpDefinition,
-                .resolve_unselected_mcp_tool = if (comptime @hasDecl(App, "resolveUnselectedMcpTool")) agentResolveUnselectedMcpTool else null,
                 .check_tool_availability = agentCheckToolAvailability,
                 .validate_tool_call_texts = agentValidateToolCallTexts,
                 .request_tool_permission = agentRequestToolPermission,
@@ -392,7 +389,6 @@ pub fn Bindings(comptime App: type) type {
                 .describe_tool_action_denied = agentDescribeToolActionDenied,
                 .subagent_status_renderer = subagentStatusRenderer(agent),
                 .permission_target_for_call = agentPermissionTargetForCall,
-                .mcp_permission_for_call = if (comptime @hasDecl(App, "mcpPermissionForCallWithAdvertised")) agentMcpPermissionForCall else null,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
                 .propagate_history_turn = agentPropagateHistoryTurn,
@@ -452,7 +448,6 @@ pub fn Bindings(comptime App: type) type {
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
-                .push_hook_notice = agentPushHookNotice,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
                 .push_session_notice = agentPushSessionNotice,
@@ -755,25 +750,6 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushCommandOutput(app, agent, lifecycle_id, stream, chunk);
         }
 
-        pub fn onMcpProgress(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            var label_buf: [512]u8 = undefined;
-            const label = std.mem.print(
-                &label_buf,
-                "{s}● {s}{s}",
-                .{ ui_render.bold_style, text, reset_style },
-            ) catch ui_render.bold_style ++ "● MCP progress" ++ reset_style;
-            app_worker_runtime.Runtime(App).pushToolLifecycle(app, agent, .{ .progress = .{
-                .id = lifecycle_id,
-                .text = label,
-            } }) catch |err| {
-                debug_trace.logf("mcp", "failed to publish MCP tool progress err={s}", .{@errorName(err)});
-                return;
-            };
-            debug_trace.logf("mcp", "queued MCP tool progress turn_id={d}", .{lifecycle_id.turn_id});
-        }
-
         pub fn onToolProgress(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -783,22 +759,6 @@ pub fn Bindings(comptime App: type) type {
             } }) catch |err| {
                 debug_trace.logf("subagent", "failed to publish subagent progress err={s}", .{@errorName(err)});
             };
-        }
-
-        /// Shows a row a running tool call adds for a call of its own
-        /// (`tool_runtime` `nested_tool_lifecycle`).
-        pub fn pushNestedToolLifecycle(ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_worker_runtime.Runtime(App).pushToolLifecycle(appOf(agent), agent, event);
-        }
-
-        /// Keeps the row of a call made through `fx mcp call` in the
-        /// agent's session, so a resume shows it again
-        /// (`tool_runtime.ToolLifecyclePublisher`).
-        pub fn saveNestedBridgeCall(ctx: *anyopaque, record: types.BridgeCallRecord) !void {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).saveBridgeCall(agent, record);
         }
 
         fn renderSubagentStatusLine(ctx: *anyopaque, buf: []u8, status: types.SubagentStatus) []const u8 {
@@ -1073,10 +1033,10 @@ pub fn Bindings(comptime App: type) type {
             return model_capabilities.capabilitiesForModel(model);
         }
 
-        fn agentRequestToolPermission(ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) !command_admission.PermissionOutcome {
+        fn agentRequestToolPermission(ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, revalidation: ?agent_runtime.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.requestToolPermissionSyncWithAdvertised(agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json);
+            return app.requestToolPermissionSyncWithAdvertised(agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names);
         }
 
         fn agentInstructionReadAllowed(ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
@@ -1095,21 +1055,6 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app.requestPreparedFileMutationPermissionSyncWithAdvertised(agent, arena, call, prepared, review_turn, permission_mode, local_grants, live_authority, advertised_dynamic_tool_names);
-        }
-
-        fn agentSnapshotMcpDefinition(ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            if (comptime @hasDecl(App, "snapshotMcpDefinition")) {
-                return app.snapshotMcpDefinition(agent, arena, name, known);
-            }
-            return .unavailable;
-        }
-
-        fn agentResolveUnselectedMcpTool(ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            return app.resolveUnselectedMcpTool(agent, arena, name);
         }
 
         fn agentValidateToolCallTexts(ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -1152,12 +1097,6 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app.describeToolActionDeniedWithAdvertised(agent, arena, call, display_target, label, advertised_dynamic_tool_names);
-        }
-
-        fn agentMcpPermissionForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            return app.mcpPermissionForCallWithAdvertised(agent, arena, call, advertised_dynamic_tool_names);
         }
 
         fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -1518,20 +1457,6 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "",
                 .tone = .neutral,
-                .body = text,
-            });
-        }
-
-        fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            // The hook's text is escaped where the notice is built (user_hooks.zig), so it is safe to draw here (R4.6).
-            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
-                .topic = "hooks",
-                .tone = switch (tone) {
-                    .neutral => .neutral,
-                    .warning => .warning,
-                },
                 .body = text,
             });
         }
@@ -2427,7 +2352,7 @@ const FakeApp = struct {
         try messages.append(arena, .{ .role = .system, .content = "runtime" });
     }
 
-    fn requestToolPermissionSyncWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: ?agent_runtime.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
+    fn requestToolPermissionSyncWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: ?agent_runtime.LivePermissionRevalidation, _: []const []const u8) !command_admission.PermissionOutcome {
         _ = self;
         _ = arena;
         _ = call;
@@ -3267,28 +3192,6 @@ test "web progress callback keeps typed lifecycle facts during cancellation" {
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
 }
 
-test "MCP progress callback publishes the owning tool lifecycle" {
-    var app = FakeApp.init(std.testing.allocator);
-    defer app.deinit();
-    const lifecycle_id = types.ToolLifecycleId{
-        .turn_id = 42,
-        .call_id = "mcp-progress",
-    };
-
-    Bindings(FakeApp).onMcpProgress((&app).agent(), lifecycle_id, "MCP fixture halfway");
-
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
-    const lifecycle = app.agent().worker.events.items[0].tool_lifecycle;
-    try std.testing.expect(lifecycle.* == .progress);
-    try std.testing.expectEqual(@as(u64, 42), lifecycle.progress.id.turn_id);
-    try std.testing.expectEqualStrings("mcp-progress", lifecycle.progress.id.call_id);
-    try std.testing.expect(std.mem.find(
-        u8,
-        lifecycle.progress.text,
-        "● MCP fixture halfway",
-    ) != null);
-}
-
 test "subagent status renderer honors session and parent workspace toggles" {
     const StatusApp = struct {
         main_agent: struct {} = .{},
@@ -3730,14 +3633,11 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
         fn checkToolAvailability(_: *@This(), _: anytype, _: Allocator, _: ToolCall) !?[]const u8 {
             return null;
         }
-        fn requestToolPermissionSyncWithAdvertised(_: *@This(), _: anytype, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: ?agent_runtime.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
+        fn requestToolPermissionSyncWithAdvertised(_: *@This(), _: anytype, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: ?agent_runtime.LivePermissionRevalidation, _: []const []const u8) !command_admission.PermissionOutcome {
             return .{ .decision = .once, .execution_authority = .ordinary };
         }
         fn requestPreparedFileMutationPermissionSyncWithAdvertised(_: *@This(), _: anytype, _: Allocator, _: ToolCall, _: *tool_admission.PreparedFileMutationCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: []const []const u8) !command_admission.PermissionOutcome {
             return .{ .decision = .once, .execution_authority = .ordinary };
-        }
-        fn resolveUnselectedMcpTool(_: *@This(), _: anytype, _: Allocator, _: []const u8) !?tool_mcp_runtime.SelectedTool {
-            return null;
         }
         fn describeToolActionWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
             return arena.dupe(u8, "");

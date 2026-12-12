@@ -11933,7 +11933,6 @@ test "late starts and progress leave a row the cancel key showed cancelled as it
             .tool_name = "grep_files",
             .activity_kind = .list,
             .arguments_json = "{\"pattern\":\"LATE\"}",
-            .mcp_tool = .{ .server = "late_server", .tool = "late_tool" },
             .cancelled_summary = "Cancelled LATE",
         } });
         try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
@@ -11955,7 +11954,6 @@ test "late starts and progress leave a row the cancel key showed cancelled as it
         try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
         try std.testing.expectEqualStrings(shown_tool, detail.tool_name);
         try std.testing.expectEqual(types.ToolActivityKind.read, detail.activity_kind.?);
-        try std.testing.expect(detail.mcp_server == null);
         try std.testing.expectEqualStrings("Cancelled notes.md", detail.cancelled_summary.?);
     }
 }
@@ -11971,7 +11969,6 @@ test "a late start and the names it brings leave a row that shows its end as it 
                 .tool_name = "run_command",
                 .activity_kind = .command,
                 .arguments_json = arguments,
-                .mcp_tool = .{ .server = "late_server", .tool = "late_tool" },
                 .cancelled_summary = "Cancelled late",
             };
         }
@@ -12015,7 +12012,6 @@ test "a late start and the names it brings leave a row that shows its end as it 
         const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(lifecycleId(1, call_id)).?.entry_id).?;
         try std.testing.expect(detail.command_display == null);
         try std.testing.expect(detail.command_action_label == null);
-        try std.testing.expect(detail.mcp_server == null);
         try std.testing.expect(detail.cancelled_summary == null);
     }
     var after = try runtime.prepareTranscriptSource(alloc, null);

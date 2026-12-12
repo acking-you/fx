@@ -37,7 +37,6 @@ pub const Surface = enum {
     /// `/settings`. Its Model row opens the model list inside it, which is
     /// the `model` menu too, so it comes before `model`.
     settings,
-    mcp,
     help,
     /// The session picker of the agent whose composer it is.
     sessions,
@@ -107,7 +106,6 @@ pub const SignInPicker = struct {
 pub const ComposerMenu = enum {
     agents,
     settings,
-    mcp,
     help,
     sessions,
     model,
@@ -188,10 +186,6 @@ pub fn Menus(comptime App: type) type {
                 .help => if (comptime hasInputMenu("help_menu")) app.input_runtime.help_menu.active else false,
                 .effort => if (comptime hasInputMenu("effort_menu")) app.input_runtime.effort_menu.active else false,
                 .usage => if (comptime hasInputMenu("usage_menu")) app.input_runtime.usage_menu.active else false,
-                .mcp => if (comptime @hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "hostMenuActive"))
-                    app.mcp.hostMenuActive()
-                else
-                    false,
                 .skills => if (comptime @hasField(App, "skills") and @hasField(@FieldType(App, "skills"), "menu"))
                     app.skills.menu.active and !app.skills.menu.origin.isMention()
                 else

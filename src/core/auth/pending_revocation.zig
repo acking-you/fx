@@ -17,13 +17,9 @@
 //! SIGHUP, leaves it for the next retry (`tests/tla/auth/KeptDropped.tla`
 //! `NeverLost`).
 //!
-//! MCP logins keep theirs the same way, with what their revocation needs
-//! (`mcp_host/kept_sign_outs.zig`), and `fx mcp login` and `fx mcp logout`
-//! retry them.
-//!
 //! Codex and Grok keep theirs in a private file in the profile folder, next to
-//! their logins. The fx login, Google, and MCP logins keep theirs in the macOS
-//! Keychain when their login's store is there (`Place.of`, `mcpPlace`), each
+//! their logins. The fx login and Google keep theirs in the macOS
+//! Keychain when their login's store is there (`Place.of`), each
 //! with a marker file that holds no token, so that a start with nothing kept
 //! reads no Keychain item; otherwise in a private profile file. On a Keychain
 //! install, an existing plaintext record merges into the Keychain and is removed
@@ -62,7 +58,6 @@ pub const Source = enum {
     grok,
     google,
     fx_login,
-    mcp,
 
     fn files(self: Source) Files {
         return switch (self) {
@@ -70,7 +65,6 @@ pub const Source = enum {
             .grok => .{ .record = "grok-revocations.json", .lock = "grok-revocations.lock", .label = "Grok kept sign-outs" },
             .google => .{ .record = "google-revocations.json", .lock = "google-revocations.lock", .label = "Google kept sign-outs", .keychain_marker = "google-revocations.keychain" },
             .fx_login => .{ .record = "auth-revocations.json", .lock = "auth-revocations.lock", .label = "fx login kept sign-outs", .keychain_marker = "auth-revocations.keychain" },
-            .mcp => .{ .record = "mcp-revocations.json", .lock = "mcp-revocations.lock", .label = "MCP kept sign-outs", .keychain_marker = "mcp-revocations.keychain" },
         };
     }
 };
@@ -106,17 +100,16 @@ const lock_wait_ms: i64 = native_keychain.keychain_call_ms + leased_lock.slack_m
 /// The tokens of one sign-out, and what sending its revocation again takes.
 /// Borrowed. A field its source does not use is empty.
 pub const Tokens = struct {
-    /// Identifies the sign-out. For an MCP login, the token its revocation
-    /// sends: the refresh token when it has one, else the access token.
+    /// Identifies the sign-out.
     refresh_token: []const u8,
-    /// The fx login's access token and issuer, and the client id of the fx
-    /// login and of an MCP login.
+    /// The fx login's access token, issuer, and client id.
     access_token: []const u8 = "",
     issuer: []const u8 = "",
     client_id: []const u8 = "",
-    /// An MCP login's revocation (`mcp_host/kept_sign_outs.zig`): the kind of
+    /// A revocation sent to a server of the sign-out's own: the kind of
     /// token `refresh_token` is, where it goes, how the client authenticates,
-    /// and the server signed in to, which decides the endpoints it may use.
+    /// and the server signed in to. No source fills them now; a record an
+    /// older fx wrote with them still reads.
     token_type_hint: []const u8 = "",
     revocation_endpoint: []const u8 = "",
     client_secret: []const u8 = "",
@@ -514,36 +507,13 @@ fn googleKeychainDelete(_: ?*anyopaque, alloc: Allocator) anyerror!void {
     _ = try native_keychain.deleteGooglePendingRevocations(alloc);
 }
 
-/// MCP logins' record, in its own Keychain item.
-const mcp_keychain_backend: KeychainBackend = .{
-    .load_fn = mcpKeychainLoad,
-    .store_fn = mcpKeychainStore,
-    .delete_fn = mcpKeychainDelete,
-};
-
-fn mcpKeychainLoad(_: ?*anyopaque, alloc: Allocator) anyerror!?[]u8 {
-    return native_keychain.loadMcpPendingRevocations(alloc) catch |err| switch (err) {
-        error.KeychainItemNotFound => null,
-        else => err,
-    };
-}
-
-fn mcpKeychainStore(_: ?*anyopaque, value: []const u8) anyerror!void {
-    return native_keychain.storeMcpPendingRevocations(value);
-}
-
-fn mcpKeychainDelete(_: ?*anyopaque, alloc: Allocator) anyerror!void {
-    _ = try native_keychain.deleteMcpPendingRevocations(alloc);
-}
-
 /// Whether opening a record may create the profile folder.
 const Open = enum { existing, create };
 
 /// Where a source's record is.
 pub const Place = struct {
     source: Source,
-    /// Set for the fx login when its login is in the Keychain, and for MCP
-    /// logins when their credential store is.
+    /// Set for the fx login and Google when their login is in the Keychain.
     keychain: ?KeychainBackend = null,
     /// The home folder whose profile folder holds the record; null for the
     /// process's own.
@@ -556,7 +526,7 @@ pub const Place = struct {
         return switch (source) {
             .fx_login => oauth_session.selectStoresInKeychain(os_tag, disable_switch),
             .google => google_session.selectStoresInKeychain(os_tag, disable_switch),
-            .codex, .grok, .mcp => false,
+            .codex, .grok => false,
         };
     }
 
@@ -564,7 +534,6 @@ pub const Place = struct {
         return switch (source) {
             .fx_login => native_keychain_backend,
             .google => google_keychain_backend,
-            .mcp => mcp_keychain_backend,
             .codex, .grok => null,
         };
     }
@@ -582,7 +551,7 @@ pub const Place = struct {
         const login_in_keychain = switch (source) {
             .fx_login => oauth_session.storesInKeychain(),
             .google => google_session.storesInKeychain(),
-            .codex, .grok, .mcp => false,
+            .codex, .grok => false,
         };
         return ofWithLoginInKeychain(source, login_in_keychain);
     }
@@ -832,32 +801,9 @@ const Mutation = struct {
     }
 };
 
-/// Where MCP logins keep their sign-outs: beside their credential store, in
-/// the profile folder under `home`, or in the Keychain when `keychain` says
-/// the store is there (`mcp_host/credentials.zig`). `home` is borrowed.
-pub fn mcpPlace(home: []const u8, keychain: bool) Place {
-    if (comptime host_target.is_wasm) return .{ .source = .mcp, .home = home };
-    const use_keychain = keychain and native_keychain.mayUseKeychain();
-    return .{ .source = .mcp, .home = home, .keychain = if (use_keychain) mcp_keychain_backend else null };
-}
-
-/// Whether MCP logins may have sign-outs kept under `home`, in the Keychain
-/// or a file, checked by the file or marker alone, without the lock.
-pub fn mcpMayHaveKept(home: []const u8) bool {
-    for ([_]bool{ false, true }) |keychain| {
-        const exists = mcpPlace(home, keychain).recordExists() catch |err| blk: {
-            debug_trace.logf("auth", "kept sign-outs not looked for source=mcp err={s}", .{@errorName(err)});
-            break :blk false;
-        };
-        if (exists) return true;
-    }
-    return false;
-}
-
 /// Keeps a sign-out's tokens before its revocation is sent, leased to this
 /// process while it sends them. Returns that lease, or null when they were
-/// not kept; the debug trace then says why. Not for `.mcp`, which uses
-/// `keepIn`.
+/// not kept; the debug trace then says why.
 pub fn keep(alloc: Allocator, source: Source, tokens: Tokens) ?Lease {
     return keepIn(alloc, .of(source), tokens);
 }
@@ -865,7 +811,7 @@ pub fn keep(alloc: Allocator, source: Source, tokens: Tokens) ?Lease {
 /// Keeps a sign-out's tokens without a lease, for when no request sends them
 /// now, such as when fx exits. The next `retry`, in this process or another,
 /// sends them. Returns whether they were kept; when they were not, the debug
-/// trace says why. Not for `.mcp`.
+/// trace says why.
 pub fn keepUnleased(alloc: Allocator, source: Source, tokens: Tokens) bool {
     const place: Place = .of(source);
     keepAt(alloc, place, tokens, io_mod.milliTimestamp(), null) catch |err| {
@@ -1026,8 +972,8 @@ pub const DroppedNotice = struct {
 /// one that its provider confirms. It leaves alone the ones another live fx
 /// is sending, and leases the rest while it sends them. A failure leaves the
 /// rest of that provider's sign-outs for the next retry, since it is likely
-/// down: for an MCP login, the rest of that server's, so the other servers'
-/// still go. It gives back the lease on the ones a failure leaves kept, so
+/// down: for a sign-out kept with its server, the rest of that server's, so
+/// the other servers' still go. It gives back the lease on the ones a failure leaves kept, so
 /// the next retry, also in this fx, sends them again, such as the one
 /// `fx login` runs once it signed in. Runs `before` once, before the first
 /// request. Reports how many sign-outs were dropped unrevoked that nobody
@@ -1077,7 +1023,7 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
     // The servers that failed this retry, by `server_url`: each one is likely
     // down, so its later sign-outs wait for the next retry. Codex, Grok, and
     // the fx login keep no server URL, so their first failure stops the
-    // retry; one MCP server that fails leaves the others to go on.
+    // retry; one server that fails leaves the others to go on.
     var failed_servers: std.ArrayList([]const u8) = .empty;
     defer failed_servers.deinit(alloc);
     for (kept.entries.items) |entry| {
@@ -1301,12 +1247,12 @@ test "a refused retry keeps the sign-out and the ones after it" {
     try expectKept(place, &.{ "b", "c" });
 }
 
-test "an MCP server that refuses keeps only its own sign-outs back, and the other servers' still go" {
+test "a server that refuses keeps only its own sign-outs back, and the other servers' still go" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const place = testPlace(&tmp, .mcp);
-    const refusing = "https://refusing.example.com/mcp";
-    const working = "https://working.example.com/mcp";
+    const place = testPlace(&tmp, .codex);
+    const refusing = "https://refusing.example.com/oauth";
+    const working = "https://working.example.com/oauth";
     try keepAt(testing.allocator, place, .{ .refresh_token = "refused-1", .server_url = refusing }, 1, null);
     try keepAt(testing.allocator, place, .{ .refresh_token = "works-1", .server_url = working }, 2, null);
     try keepAt(testing.allocator, place, .{ .refresh_token = "refused-2", .server_url = refusing }, 3, null);
@@ -1487,7 +1433,7 @@ test "a record that holds only a dropped count stays until the person is told" {
 test "a sign-out dropped to fit the record's size is reported dropped by the next retry" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const place = testPlace(&tmp, .mcp);
+    const place = testPlace(&tmp, .codex);
     // Eight sign-outs with every field at its limit pass `max_record_bytes`.
     var field_text: [max_field_bytes]u8 = @splat('f');
     for (0..max_entries) |index| {
@@ -1591,7 +1537,7 @@ test "dropped sign-outs nobody was told of are told by the next retry, in this f
 test "a dropped count whose fx died before it told it is told by the next retry" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const place = testPlace(&tmp, .mcp);
+    const place = testPlace(&tmp, .codex);
     var fake: FakeRevoker = .{};
     defer fake.deinit();
     // No process has this ID: its fx was killed, such as by a closed
@@ -1775,67 +1721,6 @@ test "the fx login's sign-out keeps its issuer, client id, and both tokens" {
     try testing.expectEqualStrings("cl_1", kept.client_id);
 }
 
-test "an MCP login's sign-out keeps its revocation in its own private record" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const place = testPlace(&tmp, .mcp);
-    const tokens: Tokens = .{
-        .refresh_token = "refresh",
-        .client_id = "client",
-        .token_type_hint = "refresh_token",
-        .revocation_endpoint = "https://auth.example.com/revoke",
-        .client_secret = "secret \"quoted\"",
-        .client_auth = "client_secret_basic",
-        .server_url = "https://mcp.example.com/mcp",
-    };
-    try keepAt(testing.allocator, place, tokens, 1, null);
-    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "mcp-revocations.json"));
-    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "auth-revocations.json"));
-
-    var mutation = (try Mutation.begin(place, .existing)).?;
-    defer mutation.deinit();
-    var list = try mutation.load(testing.allocator);
-    defer list.deinit(testing.allocator);
-    const kept = list.entries.items[0].asTokens();
-    inline for (field_names) |name| try testing.expectEqualStrings(@field(tokens, name), @field(kept, name));
-}
-
-test "MCP sign-outs are kept under their credential store's home, and found there without the lock" {
-    if (comptime host_target.is_wasm) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
-    defer testing.allocator.free(home);
-    try testing.expect(!mcpMayHaveKept(home));
-    const place = mcpPlace(home, false);
-    try keepAt(testing.allocator, place, .{ .refresh_token = "r", .revocation_endpoint = "https://as/revoke" }, 1, null);
-    try testing.expect(mcpMayHaveKept(home));
-    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "mcp-revocations.json"));
-
-    var fake: FakeRevoker = .{};
-    defer fake.deinit();
-    _ = try retryAt(testing.allocator, place, 2, fake.revoker(), null);
-    try testing.expectEqual(@as(usize, 1), fake.sent.items.len);
-    try testing.expect(!mcpMayHaveKept(home));
-}
-
-test "an MCP Keychain record has its own marker, apart from the fx login's" {
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var keychain: MemoryKeychain = .{};
-    defer keychain.deinit();
-    const place: Place = .{ .source = .mcp, .keychain = keychain.backend(), .parent = tmp.dir };
-    try keepAt(testing.allocator, place, .{ .refresh_token = "r", .revocation_endpoint = "https://as/revoke" }, 1, null);
-    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "mcp-revocations.keychain"));
-    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, keychain_marker));
-    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "mcp-revocations.json"));
-    // The fx login's record, which is somewhere else, still reads as empty.
-    var fake: FakeRevoker = .{};
-    defer fake.deinit();
-    _ = try retryAt(testing.allocator, testPlace(&tmp, .fx_login), 2, fake.revoker(), null);
-    try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
-}
-
 test "pending revocation backend selection uses profile file when FX_DISABLE_KEYCHAIN is on" {
     try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, null));
     try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, "0"));
@@ -1849,7 +1734,7 @@ test "pending revocation backend selection uses profile file when FX_DISABLE_KEY
     try env.put("FX_DISABLE_KEYCHAIN", "1");
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
-    try testing.expect(mcpPlace("/Users/example", true).keychain == null);
+    try testing.expect(Place.of(.google).keychain == null);
 }
 
 test "google kept sign-outs select Keychain on macOS with switch off and profile file with switch on" {
@@ -2531,7 +2416,7 @@ test "a kept sign-out record parses or is refused on fuzzed bytes, and what pars
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"r\"}]}",
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":-9223372036854775808,\"refresh_token\":\"r\",\"access_token\":\"a\",\"issuer\":\"https://vercel.com\",\"client_id\":\"c\"}]}",
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"r\"},{\"saved_at_ms\":2,\"refresh_token\":\"r\"}]}",
-            "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"r\",\"client_id\":\"c\",\"token_type_hint\":\"refresh_token\",\"revocation_endpoint\":\"https://as/revoke\",\"client_secret\":\"s\",\"client_auth\":\"client_secret_basic\",\"server_url\":\"https://mcp\"}]}",
+            "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"r\",\"client_id\":\"c\",\"token_type_hint\":\"refresh_token\",\"revocation_endpoint\":\"https://as/revoke\",\"client_secret\":\"s\",\"client_auth\":\"client_secret_basic\",\"server_url\":\"https://server\"}]}",
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"r\",\"client_secret\":7}]}",
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1.5,\"refresh_token\":\"r\"}]}",
             "{\"version\":1,\"entries\":[],\"dropped\":3}",

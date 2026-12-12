@@ -1627,14 +1627,14 @@ fn buildApprovalPanelLineWithLabel(
     const r = ui_render.reset_style;
     const target = approvalTarget(label);
     const explanation = approval.request.explanation;
-    const dynamic_mcp = approval.request.tool_arguments_preview != null;
+    const dynamic_tool = approval.request.tool_arguments_preview != null;
 
     if (row_count >= interaction_state.approval_panel_rows_spacious) {
         return switch (row_index) {
             0 => "  Permission needed · Choose one",
             1 => "",
-            2 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(label, dynamic_mcp), r }) catch "  Permission request",
-            3 => approvalReasonLine(buf, label, target, explanation, dynamic_mcp),
+            2 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(label, dynamic_tool), r }) catch "  Permission request",
+            3 => approvalReasonLine(buf, label, target, explanation, dynamic_tool),
             4 => approvalActionLine(buf, label, target),
             5 => "",
             6 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
@@ -1648,8 +1648,8 @@ fn buildApprovalPanelLineWithLabel(
 
     return switch (row_index) {
         0 => "  Permission needed · Choose one",
-        1 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(label, dynamic_mcp), r }) catch "  Permission request",
-        2 => approvalReasonLine(buf, label, target, explanation, dynamic_mcp),
+        1 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(label, dynamic_tool), r }) catch "  Permission request",
+        2 => approvalReasonLine(buf, label, target, explanation, dynamic_tool),
         3 => approvalActionLine(buf, label, target),
         4 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
         5 => approvalChoiceLine(buf, approval.choice_index == 1, approvalChoiceLabel(approval, 1)),
@@ -2009,10 +2009,10 @@ fn approvalTitle(
     };
 }
 
-fn approvalKind(label: []const u8, dynamic_mcp: bool) []const u8 {
+fn approvalKind(label: []const u8, dynamic_tool: bool) []const u8 {
     if (std.mem.startsWith(u8, label, "Remember ") or
         std.mem.startsWith(u8, label, "Revoke saved-session")) return "Permission rule";
-    if (dynamic_mcp) return "MCP tool";
+    if (dynamic_tool) return "Host tool";
     if (commandLabelPrefix(label) != null) return "Command";
     if (std.mem.startsWith(u8, label, "write_file ")) return "Write file";
     if (std.mem.startsWith(u8, label, "edit_file ")) return "Edit file";
@@ -2021,7 +2021,7 @@ fn approvalKind(label: []const u8, dynamic_mcp: bool) []const u8 {
     return "Tool";
 }
 
-fn approvalQuestion(label: []const u8, dynamic_mcp: bool) []const u8 {
+fn approvalQuestion(label: []const u8, dynamic_tool: bool) []const u8 {
     if (std.mem.eql(u8, label, "Remember allow for this saved session")) {
         return "Remember allow for this saved session?";
     }
@@ -2031,7 +2031,7 @@ fn approvalQuestion(label: []const u8, dynamic_mcp: bool) []const u8 {
     if (std.mem.eql(u8, label, "Revoke saved-session permission rule")) {
         return "Revoke this saved-session permission rule?";
     }
-    if (dynamic_mcp) return "Allow this MCP tool call?";
+    if (dynamic_tool) return "Allow this host tool call?";
     if (commandLabelPrefix(label) != null) return "Would you like to run the following command?";
     if (std.mem.startsWith(u8, label, "write_file ")) return "Would you like to create or update this file?";
     if (std.mem.startsWith(u8, label, "edit_file ")) return "Would you like to edit this file?";
@@ -2059,7 +2059,7 @@ fn approvalReasonLine(
     label: []const u8,
     target: []const u8,
     explanation: ?[]const u8,
-    dynamic_mcp: bool,
+    dynamic_tool: bool,
 ) []const u8 {
     const dim = ui_render.dim_style;
     const r = ui_render.reset_style;
@@ -2077,12 +2077,12 @@ fn approvalReasonLine(
     if (approvalAnnotation(target)) |annotation| {
         return std.mem.print(buf, "  {s}Reason:{s} {s}", .{ dim, r, annotation }) catch "  Reason: permission required";
     }
-    if (dynamic_mcp) {
+    if (dynamic_tool) {
         return std.mem.print(
             buf,
-            "  {s}Reason:{s} This MCP tool needs approval before fx can send the request.",
+            "  {s}Reason:{s} This host tool needs approval before fx can send the request.",
             .{ dim, r },
-        ) catch "  Reason: MCP tool approval required";
+        ) catch "  Reason: host tool approval required";
     }
     if (commandLabelPrefix(label) != null) {
         if (firstUrlHost(target)) |host| {
@@ -2143,7 +2143,7 @@ pub fn commandTargetForApproval(label: []const u8, command: ?[]const u8) ?[]cons
 
 fn approvalAlwaysChoice(request: permission_request.PermissionRequest) []const u8 {
     if (request.tool_arguments_preview != null) {
-        return "2. Allow this MCP tool for this session";
+        return "2. Allow this host tool for this session";
     }
     if (commandLabelPrefix(request.label) != null) return "2. Yes, and don't ask again for this exact command";
     return "2. Yes, and don't ask again for this request";
@@ -2219,8 +2219,8 @@ test "program status permission choices match the prompt's numbered choices" {
         "write_file notes.md [1] Yes [2] Yes, and don't ask again for this request [3] No",
     );
     try expectProgramStatusChoices(
-        .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"x\"}" },
-        "mcp docs.search [1] Allow once [2] Allow this MCP tool for this session [3] Deny",
+        .{ .label = "docs.search", .tool_arguments_preview = "{\"q\":\"x\"}" },
+        "docs.search [1] Allow once [2] Allow this host tool for this session [3] Deny",
     );
     try expectProgramStatusChoices(
         .{ .label = "Remember allow for this saved session", .confirmation_only = true },
@@ -2466,7 +2466,7 @@ test "approval panel shows bounded terminal-safe tool arguments with ellipsis" {
     var prompt = ApprovalPrompt{};
     defer prompt.deinit(alloc);
     try std.testing.expect(try prompt.syncRequest(alloc, .{
-        .label = "mcp_fixture_echo",
+        .label = "fixture_echo",
         .tool_arguments_preview = "{\"text\":\"\x1b\n\xff sentinel\"}",
     }));
 
@@ -2486,11 +2486,11 @@ test "approval panel shows bounded terminal-safe tool arguments with ellipsis" {
 
     const projection = prompt.projection().?;
     inline for ([_]struct { row: u16, expected: []const u8 }{
-        .{ .row = 0, .expected = "MCP tool" },
-        .{ .row = 2, .expected = "Allow this MCP tool call?" },
-        .{ .row = 3, .expected = "This MCP tool needs approval" },
+        .{ .row = 0, .expected = "Host tool" },
+        .{ .row = 2, .expected = "Allow this host tool call?" },
+        .{ .row = 3, .expected = "This host tool needs approval" },
         .{ .row = 6, .expected = "Allow once" },
-        .{ .row = 7, .expected = "Allow this MCP tool for this session" },
+        .{ .row = 7, .expected = "Allow this host tool for this session" },
         .{ .row = 8, .expected = "Deny" },
     }) |expectation| {
         var row = try composeApprovalPanelRow(
@@ -3642,14 +3642,14 @@ test "an approval placeholder that runs out of memory while it grows gives the r
 test "inline approval rows that run out of memory while they grow are freed" {
     const alloc = std.testing.allocator;
     // Rows long enough to grow more than once, so a later growth can fail
-    // after an earlier one. The action row draws an MCP tool's arguments
+    // after an earlier one. The action row draws a host tool's arguments
     // with its own cut. From #4679's deep review: a request with no preview
     // grows the action row, and a long explanation grows the row below it,
     // more than once each at 200 columns.
     const Case = struct { request: permission_request.PermissionRequest, width: u16 };
     const cases = [_]Case{
         .{ .request = .{ .label = "shell.run printf 'INLINE_COMMAND_START " ++ text_utils.repeat("x", 300) ++ " INLINE_COMMAND_END'" }, .width = 160 },
-        .{ .request = .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" }, .width = 160 },
+        .{ .request = .{ .label = "docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" }, .width = 160 },
         .{ .request = .{ .label = "web.fetch https://example.com/" ++ text_utils.repeat("x", 220) }, .width = 200 },
         .{ .request = .{ .label = "web.fetch https://example.com/", .explanation = text_utils.repeat("detailed permission explanation ", 7) }, .width = 200 },
     };

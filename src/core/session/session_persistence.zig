@@ -19,7 +19,6 @@ const session_title_generation = @import("session_title_generation.zig");
 const session_open_test_controls = @import("session_open_test_controls.zig");
 const session_adapter = @import("session_adapter.zig");
 const resume_folder = @import("resume_folder.zig");
-const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_store = @import("session_store.zig");
 const session_catalog_cache = @import("session_catalog_cache.zig");
@@ -1277,7 +1276,7 @@ pub const SessionPickerOpen = struct {
 
 /// The restart the folder question asked for: fx exits, then starts again
 /// as `fx --resume <id>` in the session's folder, the one path that reads a
-/// folder's settings, instructions, skills, hooks, and MCP servers (D112).
+/// folder's settings, instructions and skills (D112).
 pub const FolderRelaunch = struct {
     const max_session_id_bytes = 256;
 
@@ -2266,16 +2265,12 @@ pub const Persistence = struct {
     /// copying the app after it opens the store (`adoptStore`).
     v2_store: ?*session_adapter.Store = null,
     v2: ?*session_adapter.Session = null,
-    /// The MCP tools `v2` called, by alias, so a resume names each call's
-    /// server and tool before the servers connect (D46). The worker thread
-    /// records them, so it allocates with `std.heap.c_allocator`.
-    tool_identities: tool_call_identities.SessionRecord = .{},
 
     /// Fieldwise initialization avoids retaining undefined optional payloads
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 54) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2334,7 +2329,6 @@ pub const Persistence = struct {
         storage.open_failure = null;
         storage.v2_store = null;
         storage.v2 = null;
-        storage.tool_identities = .{};
     }
 
     pub fn deinit(self: *Persistence, alloc: Allocator) void {
@@ -2429,7 +2423,6 @@ pub const Persistence = struct {
         }
         // Before the session closes: a start capture still running uses it.
         self.turn_capture.deinit();
-        self.tool_identities.deinit(std.heap.c_allocator);
         self.switch_recorded_input_ids.deinit(alloc);
         if (self.v2) |v2| v2.close();
         for (self.fork_copies.items) |copy| copy.finish();

@@ -644,17 +644,13 @@ test "a subagent's footer name says how its last turn ended once no turn is goin
 test "wait card: the note reason names the kind and never the item" {
     // Only the sources main cannot answer are noted; a plain agent question is
     // not, because it is the subagent's own business (rule R3.8).
-    try std.testing.expect(questionNoteReason(.agent_question, false) == null);
-    try std.testing.expectEqualStrings("Out of credits", questionNoteReason(.route_recovery, false).?);
-    try std.testing.expectEqualStrings("an MCP server asks for input", questionNoteReason(.mcp_elicitation, false).?);
-    try std.testing.expectEqualStrings("an MCP server asks to sign in", questionNoteReason(.mcp_elicitation, true).?);
+    try std.testing.expect(questionNoteReason(.agent_question) == null);
+    try std.testing.expectEqualStrings("Out of credits", questionNoteReason(.route_recovery).?);
     // Each reason is a fixed sentence: no URL, field name or value can ride it.
-    for ([_]worker_runtime.QuestionPromptSource{ .route_recovery, .mcp_elicitation }) |source| {
-        for ([_]bool{ false, true }) |sign_in| {
-            const reason = questionNoteReason(source, sign_in) orelse continue;
-            for ([_][]const u8{ "http", "://", "=", "?" }) |carried| {
-                try std.testing.expect(std.mem.find(u8, reason, carried) == null);
-            }
+    for ([_]worker_runtime.QuestionPromptSource{.route_recovery}) |source| {
+        const reason = questionNoteReason(source) orelse continue;
+        for ([_][]const u8{ "http", "://", "=", "?" }) |carried| {
+            try std.testing.expect(std.mem.find(u8, reason, carried) == null);
         }
     }
 }
@@ -1134,11 +1130,10 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
 /// The fixed reason a subagent's question prompt gives its parent, or null for
 /// a plain agent question, which main must not hear of. The reason names the
 /// kind only: never the question, a field value or a URL (`R4.8`).
-pub fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
+pub fn questionNoteReason(source: worker_runtime.QuestionPromptSource) ?[]const u8 {
     return switch (source) {
         .agent_question => null,
         .route_recovery => "Out of credits",
-        .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
     };
 }
 
@@ -1300,14 +1295,13 @@ pub fn Runtime(comptime App: type) type {
                 handOnClosedFirstCues(app);
             } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
-                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false) or
-                    mcpCallWaits(&app.main_agent)))
+                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false)))
             {
                 if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child) and !mcpCallWaits(&child.agent)) continue;
+                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1442,15 +1436,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether a command's `fx mcp call` of `agent` waits for the app to
-        /// build its context, which a visit does (`serviceMcpCallBuilds`). A
-        /// hidden agent whose turns have ended has no other work, and the call
-        /// comes whether or not one runs.
-        fn mcpCallWaits(agent: *agents.Agent) bool {
-            if (comptime !agents.hasAgentField(App, "mcp_call")) return false;
-            return agent.mcp_call.hasPending();
-        }
-
         /// Whether `agent`'s approval prompt no longer matches its worker: the
         /// worker waits on a decision the prompt doesn't show, or the prompt
         /// shows one the worker stopped waiting on. A waiting worker queues no
@@ -1557,7 +1542,6 @@ pub fn Runtime(comptime App: type) type {
             if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
             if (viewPickerHoldsItem(app)) return;
-            if (viewHookHoldsPick(app, borrower)) return;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
@@ -1638,7 +1622,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `child` waits on something only the person can continue,
         /// with no prompt of its own to show for it, so its tree's view shows
         /// a card (`WaitCardPrompt`). A wait that shows a prompt, such as the
-        /// out-of-credits picker or an MCP question, is the prompt's to show,
+        /// out-of-credits picker, is the prompt's to show,
         /// and the model picker the view opens for the wait stands in the
         /// footer the same way, so the card waits behind it. The row alone
         /// outlives a cancelled turn, so the wait also needs the worker still
@@ -1669,21 +1653,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "model_choice_target")) return false;
             if (app.model_choice_target == null) return false;
             return modelPickerHolds(app);
-        }
-
-        /// Whether a hook check holds a pick the person submitted in this view:
-        /// for the view's own agent, or for a subagent whose items it shows.
-        /// The pick stands where its picker stood, so it is the view's one
-        /// modal until the hooks decide: nothing is lent beside it, and Esc
-        /// twice reaches the check (`tests/tla/subagent/ViewWaits.tla`
-        /// OneAtATime, CardYieldsToHeldPick).
-        fn viewHookHoldsPick(app: *App, borrower: *const AppAgent) bool {
-            if (comptime !@hasField(App, "hook_gate")) return false;
-            const key = app.hook_gate.heldPickAgent() orelse return false;
-            const agent = openAgentAt(app, key) orelse return false;
-            if (agent == borrower) return true;
-            const child = hostedOf(app, agent) orelse return false;
-            return lendsTo(app, child, borrower);
         }
 
         /// Whether the `/model` picker the view opened for `child`'s wait is
@@ -1755,8 +1724,6 @@ pub fn Runtime(comptime App: type) type {
             // closes, oldest item first.
             if (viewPickerHoldsItem(app)) return false;
             const borrower = rootInstance(app, child);
-            // So does a pick its hook check still holds.
-            if (viewHookHoldsPick(app, borrower)) return false;
             if (instanceOnScreen(app) != borrower) return false;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return false;
             if (borrower.wait_card_prompt.asked != child.wait_asked) return false;
@@ -2281,8 +2248,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether any agent has a turn running or waiting: the main
-        /// agent's or a hosted agent's. Every agent uses the same MCP
-        /// servers, so a reload of them waits until none has.
+        /// agent's or a hosted agent's.
         pub fn anyWorkGoing(app: *App) bool {
             if (app.main_agent.worker.isProcessing() or app.main_agent.worker.queuedPromptCount() > 0) return true;
             for (app.child_agents.items) |child| if (child.workGoing()) return true;
@@ -3462,11 +3428,8 @@ pub fn Runtime(comptime App: type) type {
         /// answers those, so no instance's screen lends one and the footer and
         /// the agent list never say the child needs the person
         /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
-        fn parentRoutedApproval(app: *App, child: *ChildAgent) bool {
+        fn parentRoutedApproval(_: *App, child: *ChildAgent) bool {
             const run = if (child.agent.child_run) |*value| value else return false;
-            // A command's `fx mcp call` asks the person on the subagent's
-            // own worker, turn or not, and never main. Its prompt may be lent.
-            if (subagentApproval(app, child).any_time) return false;
             return run.turn != null and run.startedByParent();
         }
 
@@ -3752,12 +3715,6 @@ pub fn Runtime(comptime App: type) type {
         /// shows a request that waits for the user: the screen's row for the
         /// agent on it, the one kept with its transcript for a hidden one.
         fn requestWaitsForUser(app: *App, target: ?*ChildAgent) bool {
-            // A request whose model pick a hook check holds is being answered, not waiting for the person, until the
-            // hooks decide: so no card is lent for it, the footer and the list do not ask for it, and the keys stay
-            // with the composer and the check (`tests/tla/subagent/ViewWaits.tla` CardYieldsToHeldPick).
-            if (comptime @hasField(App, "hook_gate")) {
-                if (app.hook_gate.holdsPickFor(@intFromPtr(targetAgent(app, target)))) return false;
-            }
             if (target == app.agent_on_screen) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForUser();
@@ -3895,7 +3852,6 @@ pub fn Runtime(comptime App: type) type {
         fn stopWorkersThenCommands(set: []const *ChildAgent, comptime mode: ChildStop) void {
             for (set) |child| {
                 child.agent.worker.requestShutdown();
-                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             }
             for (set) |child| switch (mode) {
                 .cooperative => child.agent.managed_executions.shutdown(),
@@ -4629,18 +4585,14 @@ pub fn Runtime(comptime App: type) type {
         /// What an agent that leaves takes with it, in the one step both
         /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
         /// can take its address: a clipboard read it started finishes without
-        /// it, and a hook check it started stops, so its answer is dropped and
-        /// no view waits on it any more (`tests/tla/subagent/ViewWaits.tla`
-        /// HeldOnlyWhileOpen).
+        /// it.
         fn forgetAgent(app: *App, agent: *AppAgent) void {
             if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
-            if (comptime @hasField(App, "hook_gate")) app.hook_gate.forgetAgent(@intFromPtr(agent));
         }
 
         /// The open agent at address `key`: the first instance's while it is
         /// open, or a subagent's or another instance's in the list. Null once
-        /// it closed. The one lookup of the agent a hook check belongs to
-        /// (`app_agent_runtime.gatedTarget`, `viewHookHoldsPick`).
+        /// it closed.
         pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
             if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
             for (app.child_agents.items) |child| {
@@ -4657,8 +4609,6 @@ pub fn Runtime(comptime App: type) type {
         /// dropped before they started, for its caller's one notice.
         pub fn dropHosted(app: *App, child: *ChildAgent) DroppedPrompts {
             child.agent.worker.requestShutdown();
-            // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
-            if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
             child.agent.managed_executions.shutdown();
             // A slot thread that never lets go leaves the agent allocated and
             // its worker whole, so it reads no freed memory, rather than
@@ -4889,7 +4839,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.role != .subagent) return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
-            const reason = questionNoteReason(source, agentWaitsForSignIn(app, agent)) orelse return;
+            const reason = questionNoteReason(source) orelse return;
             host.noteChildNeedsUser(child.id, child.displayName(), reason);
         }
 
@@ -4906,13 +4856,10 @@ pub fn Runtime(comptime App: type) type {
                     var arena_state = std.heap.ArenaAllocator.init(app.alloc);
                     defer arena_state.deinit();
                     const arena = arena_state.allocator();
-                    // The start carries the names of the MCP tool it runs,
-                    // so the label names it in words as the child's rows do.
                     const call: types.ToolCall = .{
                         .id = started.id.call_id,
                         .name = started.tool_name,
                         .arguments_json = started.arguments_json orelse "{}",
-                        .mcp_tool = started.mcp_tool,
                     };
                     // The plain label, as fx ask names the call; the screen's
                     // own rows are styled.
@@ -5056,8 +5003,6 @@ pub fn Runtime(comptime App: type) type {
         /// so it also runs for an agent whose slot thread has not let go.
         fn closeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.worker.requestShutdown();
-            // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
-            if (comptime agents.hasAgentField(App, "mcp_call")) agent.mcp_call.end();
             agent.managed_executions.shutdown();
             if (agent.worker_thread) |thread| thread.join();
             agent.worker_thread = null;

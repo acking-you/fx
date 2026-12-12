@@ -10,6 +10,8 @@ pub const max_name_bytes: usize = 64;
 pub const max_version_bytes: usize = 64;
 pub const max_description_bytes: usize = 512;
 
+/// `mcp` is a field older mods carry for MCP servers. fx does not run MCP
+/// servers, so it accepts the field, whatever it holds, and ignores it.
 const known_fields = [_][]const u8{ "name", "version", "description", "providers", "mcp" };
 
 pub const Manifest = struct {
@@ -20,9 +22,6 @@ pub const Manifest = struct {
     /// The `providers` object, or null when the file has none. Its connections
     /// are decoded later by the configured provider registry.
     providers: ?std.json.Value,
-    /// The `mcp` object, or null when the file has none. Its servers are
-    /// decoded later by the mod MCP parser.
-    mcp: ?std.json.Value,
 };
 
 pub const DecodeError = error{
@@ -36,7 +35,6 @@ pub const DecodeError = error{
     BadVersion,
     BadDescription,
     BadProviders,
-    BadMcp,
 } || std.mem.Allocator.Error;
 
 /// Decodes one `mod.json`. Every slice and the providers tree live in `arena`.
@@ -56,7 +54,6 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8) DecodeError!Manifest 
         .version = try requiredVersion(fields),
         .description = try optionalDescription(fields),
         .providers = try optionalProviders(fields),
-        .mcp = try optionalMcp(fields),
     };
 }
 
@@ -95,7 +92,6 @@ pub fn message(err: DecodeError) []const u8 {
             .{max_description_bytes},
         ),
         error.BadProviders => std.fmt.comptimePrint("The mod providers must be an object with at most {d} entries.", .{max_mods}),
-        error.BadMcp => std.fmt.comptimePrint("The mod mcp servers must be an object with at most {d} entries.", .{max_mods}),
         error.OutOfMemory => "fx ran out of memory while it read mod.json.",
     };
 }
@@ -182,12 +178,6 @@ fn optionalProviders(fields: std.json.ObjectMap) DecodeError!?std.json.Value {
     return value;
 }
 
-fn optionalMcp(fields: std.json.ObjectMap) DecodeError!?std.json.Value {
-    const value = fields.get("mcp") orelse return null;
-    if (value != .object or value.object.count() > max_mods) return error.BadMcp;
-    return value;
-}
-
 fn stringField(fields: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const value = fields.get(key) orelse return null;
     return if (value == .string) value.string else null;
@@ -208,15 +198,6 @@ fn providersText(arena: std.mem.Allocator, count: usize) ![]const u8 {
     return arena.print("{s}}}}}", .{text});
 }
 
-fn mcpText(arena: std.mem.Allocator, count: usize) ![]const u8 {
-    var text: []const u8 = "{\"name\":\"glm\",\"version\":\"1\",\"mcp\":{";
-    for (0..count) |i| {
-        const separator = if (i == 0) "" else ",";
-        text = try arena.print("{s}{s}\"m{d}\":{{}}", .{ text, separator, i });
-    }
-    return arena.print("{s}}}}}", .{text});
-}
-
 test "a minimal manifest decodes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -225,10 +206,9 @@ test "a minimal manifest decodes" {
     try std.testing.expectEqualStrings("1.0.0", manifest.version);
     try std.testing.expectEqualStrings("", manifest.description);
     try std.testing.expect(manifest.providers == null);
-    try std.testing.expect(manifest.mcp == null);
 }
 
-test "a full manifest decodes with its description, providers, and mcp" {
+test "a full manifest decodes with its description and providers, and an mcp field is ignored" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const manifest = try decode(arena_state.allocator(),
@@ -239,7 +219,6 @@ test "a full manifest decodes with its description, providers, and mcp" {
     try std.testing.expectEqualStrings("1.0.0-rc.1+build", manifest.version);
     try std.testing.expectEqualStrings("GLM coding plan", manifest.description);
     try std.testing.expectEqual(@as(usize, 1), manifest.providers.?.object.count());
-    try std.testing.expectEqual(@as(usize, 1), manifest.mcp.?.object.count());
 }
 
 test "bytes over the size limit are refused before any parsing" {
@@ -397,19 +376,18 @@ test "providers hold at most max_mods entries" {
     try std.testing.expectError(error.BadProviders, decode(alloc, try providersText(alloc, max_mods + 1)));
 }
 
-test "mcp must be an object" {
-    try expectRefused(error.BadMcp, "{\"name\":\"glm\",\"version\":\"1\",\"mcp\":[]}");
-    try expectRefused(error.BadMcp, "{\"name\":\"glm\",\"version\":\"1\",\"mcp\":null}");
-    try expectRefused(error.BadMcp, "{\"name\":\"glm\",\"version\":\"1\",\"mcp\":\"fs\"}");
-}
-
-test "mcp holds at most max_mods entries" {
+test "an mcp field of any shape is accepted and ignored" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const alloc = arena_state.allocator();
-    const full = try decode(alloc, try mcpText(alloc, max_mods));
-    try std.testing.expectEqual(max_mods, full.mcp.?.object.count());
-    try std.testing.expectError(error.BadMcp, decode(alloc, try mcpText(alloc, max_mods + 1)));
+    for ([_][]const u8{
+        "{\"name\":\"glm\",\"version\":\"1\",\"mcp\":[]}",
+        "{\"name\":\"glm\",\"version\":\"1\",\"mcp\":null}",
+        "{\"name\":\"glm\",\"version\":\"1\",\"mcp\":\"fs\"}",
+        "{\"name\":\"glm\",\"version\":\"1\",\"mcp\":{\"fs\":{\"command\":\"../outside\"}}}",
+    }) |text| {
+        const manifest = try decode(arena_state.allocator(), text);
+        try std.testing.expectEqualStrings("glm", manifest.name);
+    }
 }
 
 test "every refusal has a plain sentence for the person" {
@@ -424,7 +402,6 @@ test "every refusal has a plain sentence for the person" {
         error.BadVersion,
         error.BadDescription,
         error.BadProviders,
-        error.BadMcp,
         error.OutOfMemory,
     };
     for (refusals) |err| {

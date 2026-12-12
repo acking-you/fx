@@ -57,8 +57,8 @@ pub const Config = struct {
     /// Where the agent that runs the command runs, for the variables
     /// `child_env` gives the command. Borrowed for the run.
     identity: child_env.Identity = .{},
-    /// Variables added to the command's environment after `child_env`'s,
-    /// such as the `fx mcp call` bridge's address. Borrowed for the run.
+    /// Variables added to the command's environment after `child_env`'s.
+    /// Borrowed for the run.
     extra_environment: []const EnvironmentVariable = &.{},
     /// Optional lifecycle hooks for the spawned command process (`pid` is valid
     /// between `on_process_started` and `on_process_exited`).
@@ -77,29 +77,20 @@ fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
-test "a command the bridge did not register loses the inherited fx mcp call names, and a registered one gets its own" {
+test "a command's extra variables follow child_env's and keep the rest of its environment" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
-    // An outer fx's command started this fx, so fx's own environment holds
-    // that command's access to the outer chat.
-    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
-    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    try environment.put("FIXTURE_EXTRA", "inherited");
     try environment.put("PATH", "/usr/bin");
 
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
-    try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
-    try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
+    try std.testing.expectEqualStrings("inherited", environment.get("FIXTURE_EXTRA").?);
+    try std.testing.expectEqualStrings("fx", environment.get("AI_AGENT").?);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
 
-    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
-    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
-    const registered = [_]EnvironmentVariable{
-        .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
-        .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
-    };
-    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
-    try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get("FX_MCP_CALL_SOCKET").?);
-    try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+    const extra = [_]EnvironmentVariable{.{ .name = "FIXTURE_EXTRA", .value = "given" }};
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &extra });
+    try std.testing.expectEqualStrings("given", environment.get("FIXTURE_EXTRA").?);
 }
 
 pub const CallbackProjection = enum {
@@ -8082,7 +8073,7 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
         try std.testing.expectEqual(@as(usize, 1), try parent.stdout.?.readStreaming(io, &.{&byte}));
         try std.testing.expectEqual(@as(u8, 'C'), byte[0]);
         // Pass a dedicated idle root instead of the test runner PID, which holds
-        // process-wide test helper children (e.g. mcp/io/process.zig's reaper).
+        // process-wide test helper children.
         try refreshForegroundTargetTreeWithAdditionalRoot(&descendants, parent.id.?, own_root.id.?);
         try std.testing.expect(descendants.processes.items.len >= 1);
         try parent.stdin.?.writeStreamingAll(io, "\n");

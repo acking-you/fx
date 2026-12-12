@@ -121,7 +121,7 @@ pub const Agent = struct {
     requested_compaction: ?RequestedCompaction = null,
     /// The toolbox menu this conversation sent first. Later requests send the
     /// same bytes until the conversation is cleared, compactions included,
-    /// whatever the skills and MCP servers do meanwhile
+    /// whatever the skills and custom tools do meanwhile
     /// (`tests/tla/toolbox/Toolbox.tla` MenuFixed). Owned by the agent, freed
     /// with its allocator in `clearHistory`, `restoreHistory`, and `deinit`,
     /// and kept across `dropHistory`.

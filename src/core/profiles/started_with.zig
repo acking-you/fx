@@ -3,13 +3,13 @@
 //! so a restart, a resume in another repository, or an edit of the profile
 //! file cannot change what the child may do.
 //!
-//! Only what the profile itself set is saved: its tool list, its MCP server
-//! list, and its permission mode, with where it came from. What a profile left
-//! unset has no entry, and follows the agent that started the child, live. The
-//! lists are saved as written, patterns included, so fx's own tools and the
-//! live MCP servers still decide what they name. A profile's prompt, model,
-//! effort, and description are not saved here. The prompt is read again by
-//! name, from the folder of the source saved here. The model and effort are
+//! Only what the profile itself set is saved: its tool list and its
+//! permission mode, with where it came from. What a profile left unset has no
+//! entry, and follows the agent that started the child, live. The list is
+//! saved as written, patterns included, so fx's own tools still decide what
+//! it names. An `mcp_servers` list an older fx saved is read and ignored. A
+//! profile's prompt, model, effort, and description are not saved here. The
+//! prompt is read again by name, from the folder of the source saved here. The model and effort are
 //! kept in memory until the child's first turn starts, and then saved in the
 //! child's own preferences, so a child that is lost before that turn loses
 //! them (`tests/tla/session_manager/system-design.md` D34).
@@ -43,7 +43,6 @@ pub const StartedWith = struct {
     permission_mode: ?types.PermissionMode = null,
     /// A list the profile set, as written. Null when it set none.
     tools: ?[]const []const u8 = null,
-    mcp_servers: ?[]const []const u8 = null,
 };
 
 /// What `profile` set. The result borrows `profile`.
@@ -53,7 +52,6 @@ pub fn of(profile: *const profiles.Profile) StartedWith {
         .mod_name = if (profile.source == .mod) profile.mod_name else null,
         .permission_mode = if (profile.source == .home) profile.permission_mode else null,
         .tools = if (profile.source == .builtin) null else profile.tools,
-        .mcp_servers = if (profile.source == .builtin) null else profile.mcp_servers,
     };
 }
 
@@ -68,7 +66,6 @@ pub fn toProfile(started: StartedWith, name: []const u8) profiles.Profile {
         .mod_name = started.mod_name,
         .permission_mode = started.permission_mode,
         .tools = started.tools,
-        .mcp_servers = started.mcp_servers,
     };
 }
 
@@ -78,7 +75,6 @@ const Wire = struct {
     mod: ?[]const u8 = null,
     permission_mode: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
-    mcp_servers: ?[]const []const u8 = null,
 };
 
 /// The block as fx saves it: one JSON object with nothing in it for what the
@@ -90,7 +86,6 @@ pub fn encode(arena: Allocator, started: StartedWith) Allocator.Error![]u8 {
         .mod = if (started.source == .mod) started.mod_name else null,
         .permission_mode = if (started.permission_mode) |mode| @tagName(mode) else null,
         .tools = started.tools,
-        .mcp_servers = started.mcp_servers,
     }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
@@ -131,8 +126,17 @@ pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     if (!fits(canonical)) return .invalid;
     var again: std.Io.Writer.Allocating = .init(arena);
     text_utils.writeJsonCompact(block, &again.writer) catch return error.OutOfMemory;
-    if (!std.mem.eql(u8, again.written(), canonical)) return .invalid;
+    if (!std.mem.eql(u8, again.written(), try canonicalAsSaved(arena, block, canonical))) return .invalid;
     return .{ .started = started };
+}
+
+/// What `canonical` read as when an older fx, which had MCP, wrote it: that
+/// fx put a saved `mcp_servers` list last, and this one reads it and drops it.
+fn canonicalAsSaved(arena: Allocator, block: std.json.Value, canonical: []const u8) Allocator.Error![]const u8 {
+    const servers = block.object.get("mcp_servers") orelse return canonical;
+    var list: std.Io.Writer.Allocating = .init(arena);
+    text_utils.writeJsonCompact(servers, &list.writer) catch return error.OutOfMemory;
+    return arena.print("{s},\"mcp_servers\":{s}}}", .{ canonical[0 .. canonical.len - 1], list.written() });
 }
 
 fn extract(arena: Allocator, block: std.json.Value) Allocator.Error!?StartedWith {
@@ -160,13 +164,14 @@ fn extract(arena: Allocator, block: std.json.Value) Allocator.Error!?StartedWith
         } else if (std.mem.eql(u8, name, "tools")) {
             started.tools = (try names(arena, value)) orelse return null;
         } else if (std.mem.eql(u8, name, "mcp_servers")) {
-            started.mcp_servers = (try names(arena, value)) orelse return null;
+            // Saved by an older fx that had MCP; read and ignored.
+            _ = (try names(arena, value)) orelse return null;
         } else return null;
     }
     if (!has_version or !has_source) return null;
     if ((started.source == .mod) != (started.mod_name != null)) return null;
     if (started.source != .home and started.permission_mode != null) return null;
-    if (started.source == .builtin and (started.tools != null or started.mcp_servers != null)) return null;
+    if (started.source == .builtin and started.tools != null) return null;
     return started;
 }
 
@@ -191,21 +196,17 @@ pub fn dupe(alloc: Allocator, started: StartedWith) Allocator.Error!StartedWith 
     const mod_name = if (started.mod_name) |text| try alloc.dupe(u8, text) else null;
     errdefer if (mod_name) |text| alloc.free(text);
     const tools = if (started.tools) |list| try profiles.cloneNames(alloc, list) else null;
-    errdefer if (tools) |list| freeNames(alloc, list);
-    const mcp_servers = if (started.mcp_servers) |list| try profiles.cloneNames(alloc, list) else null;
     return .{
         .source = started.source,
         .mod_name = mod_name,
         .permission_mode = started.permission_mode,
         .tools = tools,
-        .mcp_servers = mcp_servers,
     };
 }
 
 pub fn free(alloc: Allocator, started: StartedWith) void {
     if (started.mod_name) |text| alloc.free(text);
     if (started.tools) |list| freeNames(alloc, list);
-    if (started.mcp_servers) |list| freeNames(alloc, list);
 }
 
 fn freeNames(alloc: Allocator, list: []const []const u8) void {
@@ -216,7 +217,7 @@ fn freeNames(alloc: Allocator, list: []const []const u8) void {
 pub fn eql(a: StartedWith, b: StartedWith) bool {
     return a.source == b.source and optEql(a.mod_name, b.mod_name) and
         a.permission_mode == b.permission_mode and
-        namesEql(a.tools, b.tools) and namesEql(a.mcp_servers, b.mcp_servers);
+        namesEql(a.tools, b.tools);
 }
 
 fn optEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -260,14 +261,12 @@ test "a block holds only what the profile set, and nothing for what it left unse
     );
     const encoded = try encode(arena, of(&reviewer));
     try testing.expectEqualStrings(
-        "{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"glob_files\",\"grep_files\",\"toolbox\"],\"mcp_servers\":[\"github\"]}",
+        "{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"glob_files\",\"grep_files\",\"toolbox\"]}",
         encoded,
     );
-    try testing.expectEqual(@as(usize, 129), encoded.len);
 
-    // A repository's profile that sets a tool list and no servers has no
-    // server entry, and one that sets none has no list, which differs from an
-    // empty list.
+    // A repository's profile that sets an empty tool list keeps it, which
+    // differs from setting none.
     const project = try profiles.parse(arena, "helper", .project, "{\"description\": \"Helps\", \"permission_mode\": \"yolo\", \"tools\": []}", "", &failure);
     try testing.expectEqualStrings("{\"v\":1,\"from\":\"project\",\"tools\":[]}", try encode(arena, of(&project)));
 }
@@ -280,7 +279,6 @@ test "a block read back from a spawn line is what was written" {
         .source = .home,
         .permission_mode = .yolo,
         .tools = &.{ "*", "!shell" },
-        .mcp_servers = &.{},
     };
     const spawn = try arena.print("{{\"agent\":\"reviewer\",\"fingerprint\":\"ab\",\"profile\":\"reviewer\",\"started_with\":{s}}}", .{try encode(arena, started)});
     const got = try read(arena, spawn);
@@ -288,15 +286,25 @@ test "a block read back from a spawn line is what was written" {
 
     const built = toProfile(got.started, "reviewer");
     try testing.expectEqual(types.PermissionMode.yolo, built.permission_mode.?);
-    try testing.expect(profiles.setsTools(&built) and profiles.setsMcpServers(&built));
+    try testing.expect(profiles.setsTools(&built));
     try testing.expect(profiles.allowsTool(&built, "read_file", &.{}));
     try testing.expect(!profiles.allowsTool(&built, "shell", &.{}));
-    try testing.expect(!profiles.allowsMcpServer(&built, "github"));
 
     // Data with no block, or that is not an object, has none.
     try testing.expectEqual(Read.none, try read(arena, "{\"agent\":\"reviewer\",\"fingerprint\":\"ab\"}"));
     try testing.expectEqual(Read.none, try read(arena, "[]"));
     try testing.expectEqual(Read.none, try read(arena, "not json"));
+}
+
+test "a block an older fx saved with an mcp_servers list still reads, without the list" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const got = try read(arena, "{\"started_with\":{\"v\":1,\"from\":\"home\",\"tools\":[\"read_file\"],\"mcp_servers\":[\"github\"]}}");
+    try testing.expect(got == .started);
+    try testing.expectEqualStrings("{\"v\":1,\"from\":\"home\",\"tools\":[\"read_file\"]}", try encode(arena, got.started));
+    // Out of the place that fx wrote it, the list makes the block invalid.
+    try testing.expectEqual(Read.invalid, try read(arena, "{\"started_with\":{\"v\":1,\"mcp_servers\":[],\"from\":\"home\"}}"));
 }
 
 test "a block fx would not write reads as invalid" {
@@ -377,7 +385,7 @@ test "a block over its budget is not saved, and one over it that is read is inva
 }
 
 test "a copy of a block is owned by its allocator" {
-    const started: StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "glob_files" }, .mcp_servers = &.{"github"} };
+    const started: StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "glob_files" } };
     const copy = try dupe(testing.allocator, started);
     defer free(testing.allocator, copy);
     try testing.expect(eql(started, copy));
@@ -407,14 +415,13 @@ fn fuzzRead(_: void, smith: *std.testing.Smith) anyerror!void {
             const encoded = try encode(arena, started);
             try testing.expect(fits(encoded));
             if (started.source != .home) try testing.expect(started.permission_mode == null);
-            if (started.source == .builtin) try testing.expect(started.tools == null and started.mcp_servers == null);
+            if (started.source == .builtin) try testing.expect(started.tools == null);
             const spawn_again = try arena.print("{{\"{s}\":{s}}}", .{ key, encoded });
             const again = try read(arena, spawn_again);
             try testing.expect(again == .started and eql(started, again.started));
             // The profile built from it allows exactly what its lists say.
             const built = toProfile(started, "fuzz");
             try testing.expectEqual(started.tools != null, profiles.setsTools(&built));
-            try testing.expectEqual(started.mcp_servers != null, profiles.setsMcpServers(&built));
         },
     }
 }
@@ -450,7 +457,6 @@ test "a mod profile started_with round trips with its mod name and never carries
         .mod_name = "alpha",
         .permission_mode = .yolo,
         .tools = &.{ "read_file", "!shell" },
-        .mcp_servers = &.{"github"},
     };
     const started = of(&mod_profile);
     try testing.expect(started.permission_mode == null);
@@ -458,7 +464,7 @@ test "a mod profile started_with round trips with its mod name and never carries
 
     const encoded = try encode(arena, started);
     try testing.expectEqualStrings(
-        "{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"tools\":[\"read_file\",\"!shell\"],\"mcp_servers\":[\"github\"]}",
+        "{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"tools\":[\"read_file\",\"!shell\"]}",
         encoded,
     );
     const spawn_line = try arena.print("{{\"agent\":\"kid\",\"started_with\":{s}}}", .{encoded});

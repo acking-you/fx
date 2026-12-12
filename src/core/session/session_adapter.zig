@@ -36,7 +36,7 @@
 
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
-const atomic_value = @import("../mcp/atomic_value.zig");
+const atomic_value = @import("../shared/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
@@ -3615,20 +3615,6 @@ pub const Session = struct {
         self.logDroppedCaptures(reason, self.droppedCaptureCounts(turn));
     }
 
-    /// Saves a call a command made through `fx mcp call` in the open turn,
-    /// as it ends (`bridge_call_type`). The shell call that follows the
-    /// command is still running, so the turn is open; with none open,
-    /// nothing is written and the caller logs the row as dropped.
-    pub fn saveBridgeCall(self: *Session, record: types.BridgeCallRecord) !void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        if (!self.turn_open) return error.NoOpenTurn;
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        _ = try self.write(&.{.{ .item = .{ .type = bridge_call_type, .data = try encodeBridgeCall(a, record) } }});
-    }
-
     /// Marks the open turn as one that stopped between steps for an
     /// upgrade's restart, after its record was saved clean. The next launch
     /// continues it as the same turn (`interruptedRequest`). Returns false
@@ -5043,23 +5029,6 @@ pub const Session = struct {
         try self.putSetting(scratch.allocator(), .client_prompt, try jsonString(scratch.allocator(), text));
     }
 
-    /// The MCP tool identities this session recorded for replay, as their
-    /// JSON object, or null. Caller owns it.
-    pub fn toolIdentities(self: *Session, alloc: Allocator) !?[]u8 {
-        var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
-        const raw = (try self.handle.state(scratch.allocator())).tool_identities orelse return null;
-        return try alloc.dupe(u8, raw);
-    }
-
-    /// Keeps the session's tool identity record, a JSON object; the same
-    /// record again writes nothing.
-    pub fn setToolIdentities(self: *Session, record_json: []const u8) !void {
-        var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
-        try self.putSetting(scratch.allocator(), .tool_identities, record_json);
-    }
-
     /// Writes `key` only when its value changed, in `sa`.
     fn putSetting(self: *Session, sa: Allocator, key: sm.SetKey, value: []const u8) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -5067,7 +5036,6 @@ pub const Session = struct {
         const state = try self.handle.state(sa);
         const current = switch (key) {
             .client_prompt => state.client_prompt,
-            .tool_identities => state.tool_identities,
             else => unreachable,
         };
         if (current) |stored| if (std.mem.eql(u8, stored, value)) return;
@@ -8123,8 +8091,6 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     errdefer freeMovedList(types.PersistedContextNote, alloc, context_notes);
     const model_calls = try joinedList(types.ModelCallRecord, alloc, head.execution.model_calls, tail.model_calls);
     errdefer freeMovedList(types.ModelCallRecord, alloc, model_calls);
-    const bridge_calls = try joinedList(types.BridgeCallRecord, alloc, head.execution.bridge_calls, tail.bridge_calls);
-    errdefer freeMovedList(types.BridgeCallRecord, alloc, bridge_calls);
 
     // Nothing below can fail: the lists are moved, and the inputs' lists freed.
     for (steering[head.execution.steering.len..]) |*entry| entry.after_tool_step_count += head_steps;
@@ -8138,13 +8104,11 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     freeMovedList(types.PersistedSteering, alloc, head.execution.steering);
     freeMovedList(types.PersistedContextNote, alloc, head.execution.context_notes);
     freeMovedList(types.ModelCallRecord, alloc, head.execution.model_calls);
-    freeMovedList(types.BridgeCallRecord, alloc, head.execution.bridge_calls);
     freeMovedList(types.ToolExecutionStep, alloc, tail.tool_steps);
     freeMovedList(types.FileEvidence, alloc, tail.files);
     freeMovedList(types.PersistedSteering, alloc, tail.steering);
     freeMovedList(types.PersistedContextNote, alloc, tail.context_notes);
     freeMovedList(types.ModelCallRecord, alloc, tail.model_calls);
-    freeMovedList(types.BridgeCallRecord, alloc, tail.bridge_calls);
     // The runtime context of the turn that captured it wins, and the other is freed.
     var runtime_context = head.execution.runtime_context;
     if (tail.runtime_context) |texts| {
@@ -8171,7 +8135,6 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
         .effort_update = if (head.execution.turn_effort != null) head.execution.effort_update else tail.effort_update,
         .turn_summary = turn_summary,
         .model_calls = model_calls,
-        .bridge_calls = bridge_calls,
     };
 
     var user = head.user;
@@ -8409,10 +8372,7 @@ noinline fn replay(
                         try attachFileReview(src, pa, &builder, piece);
                         continue;
                     }
-                    if (std.mem.eql(u8, piece.type, bridge_call_type)) {
-                        try attachBridgeCall(src, pa, &builder, piece);
-                        continue;
-                    }
+                    if (std.mem.eql(u8, piece.type, legacy_bridge_call_type)) continue;
                     if (std.mem.eql(u8, piece.type, cancelled_command_type)) {
                         try noteCancelledCommand(src, pa, &builder, piece);
                         continue;
@@ -9157,11 +9117,10 @@ test "a close mark after the yield marker leaves the turn yielded" {
     try testing.expect(scan.yielded());
 }
 
-/// `execution` without its display-only records: the model and bridge calls, which a continuation's rebuild never carries and the yielded turn keeps in its own log turn.
+/// `execution` without its display-only records: the model calls, which a continuation's rebuild never carries and the yielded turn keeps in its own log turn.
 fn withoutDisplayRecords(execution: types.ExecutionMemory) types.ExecutionMemory {
     var copy = execution;
     copy.model_calls = &.{};
-    copy.bridge_calls = &.{};
     return copy;
 }
 
@@ -9396,54 +9355,10 @@ fn checkWorkspaceCapture(alloc: Allocator, payload: []const u8) error{ OutOfMemo
     if (!try std.json.validate(alloc, payload)) return error.InvalidWorkspaceCapture;
 }
 
-/// A call a command made through `fx mcp call`, saved in the open turn as it
-/// ends, while the shell call that follows its command still runs. Its data is a
-/// `types.BridgeCallRecord`: the shell call's id, the request id, the tool's
-/// name, and how the call ended, never its arguments or its result. Replay
-/// gives it to the turn, and a resume shows its row in its shell call's
-/// group (D99). Older fx drops it as an unknown item.
-const bridge_call_type = "mcp_bridge_call";
-
-/// The `mcp_bridge_call` item data for `record`, owned by `a`.
-fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
-    if (!types.validBridgeCallRecord(record)) return error.InvalidBridgeCall;
-    var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
-    try text_utils.writeJsonCompact(record, &out.writer);
-    return try out.toOwnedSlice();
-}
-
-/// A bridge call's record from the log, or null when it can't be parsed or
-/// fails its checks, as a newer fx's outcome would. A newer fx's extra
-/// fields are ignored. Strings are in `arena`.
-fn decodeBridgeCall(arena: Allocator, data: []const u8) Allocator.Error!?types.BridgeCallRecord {
-    const record = json_decode.text_only.parseFromSliceLeaky(types.BridgeCallRecord, arena, data, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    return if (types.validBridgeCallRecord(record)) record else null;
-}
-
-/// Gives the turn the record an `mcp_bridge_call` item holds. One that can't
-/// be read is logged and left out: it only draws a row, so it never fails
-/// the session.
-fn attachBridgeCall(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
-    const data = src.pieceData(a, piece) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("session", "event=sessions_v2_bridge_call_unreadable session={s} err={s} dropped=bridge_call_row", .{ src.id, @errorName(err) });
-            return;
-        },
-    };
-    const record = (try decodeBridgeCall(a, data)) orelse {
-        debug_trace.logf("session", "event=sessions_v2_bridge_call_invalid session={s} dropped=bridge_call_row", .{src.id});
-        return;
-    };
-    try builder.appendBridgeCall(record);
-}
+/// A call that an older fx's `fx mcp call` made, saved in its turn. fx runs
+/// no MCP servers now, so replay skips the item, and a session that holds it
+/// still resumes (D99).
+const legacy_bridge_call_type = "mcp_bridge_call";
 
 /// The item right before an `interruption` piece when the turn cancelled a
 /// command that saved no output, `{"call_id":…}`: the piece names neither a
@@ -10263,11 +10178,6 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     // A recovery record reads back the same from the form fx writes.
     if (parseRecoveryRecord(data)) |record| {
         try std.testing.expectEqual(record, parseRecoveryRecord(try recoveryRecordData(a, record)).?);
-    }
-    // A bridge call's record is one fx may show and could save again.
-    if (try decodeBridgeCall(a, data)) |record| {
-        try std.testing.expect(types.validBridgeCallRecord(record));
-        _ = try encodeBridgeCall(a, record);
     }
     // A cancel's question reads only from JSON.
     if (try decodeCancelQuestion(a, data) != null) try std.testing.expect(try std.json.validate(a, data));
@@ -11654,8 +11564,6 @@ test "a saved item's or piece's text reads only from a JSON string" {
     try testing.expect((try decodeOpenedRecord(a, "{\"call_id\":\"call-open\",\"kind\":[114,101,97,100],\"target\":\"src/client.rs\"}")) == null);
     try testing.expect((try decodeToolDisplayOutput(a, "{\"call_id\":\"call-read\",\"display_output\":\"plain\"}")) != null);
     try testing.expect((try decodeToolDisplayOutput(a, "{\"call_id\":\"call-read\",\"display_output\":[112,108,97,105,110]}")) == null);
-    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"github.search\",\"outcome\":\"completed\"}")) != null);
-    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":[116],\"outcome\":\"completed\"}")) == null);
     const call = "{\"at_ms\":1762300000000,\"elapsed_ms\":2140,\"purpose\":\"turn\",\"outcome\":\"completed\",\"provider\":\"gateway\",\"model\":";
     try testing.expect((try decodeModelCall(a, call ++ "\"m\"}")) != null);
     try testing.expect((try decodeModelCall(a, call ++ "[109]}")) == null);
@@ -20055,7 +19963,7 @@ test "replay keeps a model call record a newer fx wrote and leaves out one it ca
     try testing.expect((try decodeModelCall(a, "not json")) == null);
 }
 
-test "the calls a command made through fx mcp call come back on resume with their shell call, tool, and outcome only (D99)" {
+test "a session whose turn holds an older fx's fx mcp call records still resumes, without them (D99)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -20064,53 +19972,25 @@ test "the calls a command made through fx mcp call come back on resume with thei
     var fixture: NoteTestSteps = .{};
     fixture.init();
     const user: types.UserTurn = .{ .text = @constCast("page through the list") };
-    // No turn is open before the first write, so there is nothing to save into.
-    try testing.expectError(error.NoOpenTurn, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-0", .tool = "mcp_fixture_echo", .outcome = .completed }));
-    // The shell call is saved as running, then its command's calls end.
     try s.appendProgress(user, .{}, .{ .calls = fixture.calls[0..1] });
-    const records = [_]types.BridgeCallRecord{
-        .{ .call_id = "call-1", .request_id = "fx-mcp-call-1", .tool = "mcp_fixture_echo", .outcome = .completed },
-        .{ .call_id = "call-1", .request_id = "fx-mcp-call-2", .tool = "mcp_fixture_echo", .outcome = .completed },
-        .{ .call_id = "call-1", .request_id = "fx-mcp-call-3", .tool = "mcp_fixture_echo", .outcome = .failed },
-    };
-    for (records) |record| try s.saveBridgeCall(record);
-    // A record a newer fx wrote with an outcome this one doesn't know.
-    _ = try s.write(&.{.{ .item = .{ .type = bridge_call_type, .data = "{\"call_id\":\"call-1\",\"request_id\":\"fx-mcp-call-4\",\"tool\":\"mcp_fixture_echo\",\"outcome\":\"retried\"}" } }});
-    try testing.expectError(error.InvalidBridgeCall, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-5", .tool = "mcp_\x1b[2J", .outcome = .completed }));
+    // The items an older fx wrote while the shell call ran.
+    _ = try s.write(&.{.{ .item = .{ .type = legacy_bridge_call_type, .data = "{\"call_id\":\"call-1\",\"request_id\":\"fx-mcp-call-1\",\"tool\":\"mcp_fixture_echo\",\"outcome\":\"completed\"}" } }});
+    _ = try s.write(&.{.{ .item = .{ .type = legacy_bridge_call_type, .data = "not json" } }});
     try s.commitTurn(.{ .assistant = .{
         .user = user,
         .assistant = @constCast("done"),
         .execution = .{ .tool_steps = fixture.steps[0..1] },
     } }, types.ConversationLanguage.default());
-    try testing.expectError(error.NoOpenTurn, s.saveBridgeCall(records[0]));
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
-
-    const io = io_mod.getIo();
-    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
-    defer testing.allocator.free(log_path);
-    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
-    defer testing.allocator.free(bytes);
-    // Each call is one line with exactly these four fields, outside the
-    // streamed pieces, so the turn was never rewritten.
-    try testing.expect(std.mem.find(u8, bytes, superseded_type) == null);
-    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, bytes, "\"" ++ bridge_call_type ++ "\""));
-    try testing.expect(std.mem.find(u8, bytes, "\"data\":{\"call_id\":\"call-1\",\"request_id\":\"fx-mcp-call-1\",\"tool\":\"mcp_fixture_echo\",\"outcome\":\"completed\"}") != null);
-    try testing.expect(std.mem.find(u8, bytes, "fx-mcp-call-5") == null);
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
     defer r.close();
     var restored = try r.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
-    const saved = restored.history[0].assistant.execution.bridge_calls;
-    try testing.expectEqual(records.len, saved.len);
-    for (records, saved) |want, got| {
-        try testing.expectEqualStrings(want.call_id, got.call_id);
-        try testing.expectEqualStrings(want.request_id, got.request_id);
-        try testing.expectEqualStrings(want.tool, got.tool);
-        try testing.expectEqual(want.outcome, got.outcome);
-    }
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expectEqualStrings("done", restored.history[0].assistant.assistant);
     try testing.expectEqual(@as(usize, 1), restored.history[0].assistant.execution.tool_steps.len);
 }
 
@@ -20668,22 +20548,6 @@ test "replay reads a reopened record a newer fx wrote and leaves out one it can'
     try testing.expect(try decodeOpenedRecord(a, "{\"call_id\":\"\",\"kind\":\"read\",\"target\":\"a.rs\"}") == null);
     try testing.expect(try decodeOpenedRecord(a, "{\"call_id\":\"c\",\"target\":\"a.rs\"}") == null);
     try testing.expect(try decodeOpenedRecord(a, "not json") == null);
-}
-
-test "replay keeps a bridge call record a newer fx wrote and leaves out one it can't show" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const newer = (try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"mcp_s_t\",\"outcome\":\"cancelled\",\"elapsed_ms\":4}")).?;
-    try testing.expectEqualStrings("mcp_s_t", newer.tool);
-    try testing.expectEqual(types.BridgeCallOutcome.cancelled, newer.outcome);
-    // An outcome this fx doesn't know, escape bytes, an empty name, a
-    // missing field, and bytes that aren't JSON.
-    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"t\",\"outcome\":\"exploded\"}")) == null);
-    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"c\",\"request_id\":\"r\",\"tool\":\"t\\u001b]0;x\\u0007\",\"outcome\":\"failed\"}")) == null);
-    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"\",\"request_id\":\"r\",\"tool\":\"t\",\"outcome\":\"failed\"}")) == null);
-    try testing.expect((try decodeBridgeCall(a, "{\"call_id\":\"c\",\"tool\":\"t\",\"outcome\":\"failed\"}")) == null);
-    try testing.expect((try decodeBridgeCall(a, "not json")) == null);
 }
 
 test "a compaction inside a turn drops the context notes it covers and keeps the later ones on resume (D93)" {
@@ -21347,9 +21211,9 @@ test "an older session moves off its side folder on its first writable open, and
     const prompt = (try r.clientPrompt(testing.allocator)).?;
     defer testing.allocator.free(prompt);
     try testing.expectEqualStrings("You run inside Mini.", prompt);
-    const identities = (try r.toolIdentities(testing.allocator)).?;
-    defer testing.allocator.free(identities);
-    try testing.expect(std.mem.find(u8, identities, "mcp_mini_read") != null);
+    // An older fx's record of the MCP tools a session called is kept as
+    // it was, though nothing reads it now.
+    try testing.expectEqual(@as(usize, 1), try countSettings(t.store.manager, id, .tool_identities));
     try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
 
     // An image whose blob is lost keeps its old path, as a lost snapshot does.
@@ -21691,7 +21555,7 @@ test "a move cut short is redone on the next open, and old names still resolve (
     try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
 }
 
-test "an ACP client's prompt and tool identities are settings, written only when they change (D46)" {
+test "an ACP client's prompt is a setting, written only when it changes (D46)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -21700,15 +21564,11 @@ test "an ACP client's prompt and tool identities are settings, written only when
     // Held with the session until its first turn, like the seed.
     try testing.expectEqual(@as(?[]u8, null), try s.clientPrompt(testing.allocator));
     try s.setClientPrompt("You run inside Mini.");
-    try s.setClientPrompt("You run inside Mini.");
-    try s.setToolIdentities("{\"a\":{\"server\":\"s\",\"tool\":\"t\",\"title\":null}}");
     try s.commitTurn(assistantTurn("q", "a"), types.ConversationLanguage.default());
-    try s.setToolIdentities("{\"a\":{\"server\":\"s\",\"tool\":\"t\",\"title\":null}}");
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
     try testing.expectEqual(@as(usize, 1), try countSettings(t.store.manager, id, .client_prompt));
-    try testing.expectEqual(@as(usize, 1), try countSettings(t.store.manager, id, .tool_identities));
 
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .acp);
     defer r.close();
@@ -22389,7 +22249,7 @@ test "a converted v1 session's side files keep their old names, and its prompt i
     try testing.expect(try userItemLists(&t, id, &image_hash));
 }
 
-test "a converted v1 session keeps its ACP client's prompt and tool identities (D46)" {
+test "a converted v1 session keeps its ACP client's prompt and an older fx's tool identities (D46)" {
     const alloc = testing.allocator;
     var t: TestHome = undefined;
     try t.init();
@@ -22399,16 +22259,13 @@ test "a converted v1 session keeps its ACP client's prompt and tool identities (
     // A v1 ACP session with a client system prompt and an MCP tool.
     const id = (try v1.fixture("acp", 1))[0];
     const saved_prompt = try v1.file(id, "client", "system-prompt.txt");
-    const saved_identities = try v1.file(id, "client", "mcp-tool-identities.json");
 
     const s = try openConverted(&t, id);
     defer s.close();
     const prompt = (try s.clientPrompt(alloc)).?;
     defer alloc.free(prompt);
     try testing.expectEqualStrings(saved_prompt, prompt);
-    const identities = (try s.toolIdentities(alloc)).?;
-    defer alloc.free(identities);
-    try testing.expectEqualStrings(saved_identities, identities);
+    try testing.expectEqual(@as(usize, 1), try countSettings(t.store.manager, id, .tool_identities));
 }
 
 test "a converted v1 session's hosted terminal state lands where v2 keeps it (D45)" {
@@ -25823,17 +25680,6 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
         var arena = std.heap.ArenaAllocator.init(failing.allocator());
         defer arena.deinit();
         try testing.expectError(error.OutOfMemory, decodeAuthor(arena.allocator(), "{\"by\":\"\\u0075ser\"}"));
-        try testing.expect(failing.has_induced_failure);
-    }
-    // 6. decodeBridgeCall
-    {
-        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = 0 });
-        var arena = std.heap.ArenaAllocator.init(failing.allocator());
-        defer arena.deinit();
-        try testing.expectError(
-            error.OutOfMemory,
-            decodeBridgeCall(arena.allocator(), "{\"tool_call_id\":\"c1\",\"call_id\":\"b1\",\"tool\":\"t\",\"server\":\"s\",\"status\":\"ok\",\"at_ms\":1}"),
-        );
         try testing.expect(failing.has_induced_failure);
     }
     // 7. decodeCancelledCommand

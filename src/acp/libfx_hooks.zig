@@ -267,9 +267,6 @@ const WireEvent = struct {
             .permission_end = "permission.end",
             .wait_start = "wait.start",
             .wait_end = "wait.end",
-            .mcp_start = "mcp.start",
-            .mcp_request = "mcp.request",
-            .mcp_end = "mcp.end",
             .delegation = "delegation",
         };
         try writer.beginObject();
@@ -389,9 +386,7 @@ const WireEvent = struct {
                 try field(writer, "kind", value.request.kind);
                 try field(writer, "callId", value.request.call_id);
                 try field(writer, "externalId", value.request.external_id);
-                try field(writer, "server", value.request.server_name);
                 try content.writeText(writer, "prompt", value.request.prompt);
-                try content.writeText(writer, "schemaJson", value.request.schema_json);
                 try field(writer, "questionCount", value.request.questions.len);
                 if (content.enabled) {
                     try writer.objectField("questions");
@@ -427,23 +422,6 @@ const WireEvent = struct {
                     content.truncated = content.truncated or value.answers.len > max_entries;
                     try writer.endArray();
                 }
-            },
-            .mcp_start => |value| {
-                try field(writer, "operationId", value.id);
-                try field(writer, "callId", value.identity.call_id);
-                try field(writer, "server", value.identity.server);
-                try field(writer, "tool", value.identity.tool);
-                try field(writer, "transport", value.identity.transport);
-            },
-            .mcp_request => |value| {
-                try field(writer, "operationId", value.id);
-                try field(writer, "requestId", value.request_id);
-                try field(writer, "requestIdKind", value.kind);
-            },
-            .mcp_end => |value| {
-                try field(writer, "operationId", value.id);
-                try field(writer, "status", value.status);
-                try field(writer, "error", value.error_name);
             },
             .delegation => |value| {
                 try field(writer, "callId", value.call_id);

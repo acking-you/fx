@@ -46,7 +46,6 @@ const fork_menu_presentation = @import("../../ui/footer/fork_menu_presentation.z
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const help_menu_presentation = @import("../../ui/footer/help_menu_presentation.zig");
-const mcp_host_menu_presentation = @import("../../ui/footer/mcp_host_menu_presentation.zig");
 const settings_menu_presentation = @import("../../ui/footer/settings_menu_presentation.zig");
 const usage_presentation = @import("../../ui/footer/usage_presentation.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
@@ -451,36 +450,12 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .help => try routeHelpMenuMove(app, agent, delta),
                 .effort => try routeEffortMenuMove(app, agent, delta),
                 .usage => try routeUsageMenuMove(app, agent, delta),
-                .mcp => try routeMcpHostMenuMove(app, agent, delta),
                 .skills => try routeSkillsMenuMove(app, agent, delta),
                 .sessions => if (comptime runtime_profile.allows(App, .durable_sessions))
                     try routeSessionPickerMove(app, agent, delta)
                 else
                     false,
             };
-        }
-
-        fn routeMcpHostMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
-            if (!app.mcp.hostMenuActive()) return false;
-            // A server's screen moves within the lines the terminal draws.
-            syncMcpHostMenuWindow(app, agent);
-            try app.mcpHostMenuKey(if (delta < 0) .up else .down);
-            return true;
-        }
-
-        /// Gives the `/mcp` menu the lines its server screen draws now, so a
-        /// move, a tool filter, and a refresh each keep the selection in view
-        /// in the lines on screen, also after the terminal changed size.
-        /// A closed menu costs nothing: the composer calls this on each edit.
-        pub fn syncMcpHostMenuWindow(app: *App, agent: *AppAgent) void {
-            if (comptime !@hasDecl(@TypeOf(app.mcp), "fitHostMenuWindow")) return;
-            if (!app.mcp.hostMenuActive()) return;
-            const budget = inlineMenuRowBudget(app, agent, mcp_host_menu_presentation.max_inline_rows) catch |err| {
-                debug_trace.logf("mcp", "MCP menu kept its last window err={s}", .{@errorName(err)});
-                return;
-            };
-            app.mcp.fitHostMenuWindow(mcp_host_menu_presentation.serverWindow(budget));
         }
 
         fn routeSettingsMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
@@ -3626,82 +3601,4 @@ test "file picker loading Tab preserves pending request and Enter never queues a
     try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
     rt.navigateFilePicker(&app, (&app).agent(), 1);
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
-}
-
-test "FXC-2023 T5: catalogMenuOwnsSurface treats active /mcp menu as owning composer surface" {
-    const alloc = std.testing.allocator;
-    const McpSurfaceTestApp = struct {
-        alloc: std.mem.Allocator,
-        input_runtime: core_input_runtime.Runtime = .{},
-        main_agent: struct {
-            pending_images: std.ArrayList(types.ImageAttachment) = .empty,
-            stream: types.StreamState = .{},
-        } = .{},
-        mcp: struct {
-            host_menu_active: bool = false,
-
-            pub fn hostMenuActive(self: *const @This()) bool {
-                return self.host_menu_active;
-            }
-        } = .{},
-
-        pub fn mcpHostMenuKey(_: *@This(), _: anytype) !void {}
-        pub fn slashRegistry(_: *const @This()) command_specs.SlashRegistry {
-            return .{};
-        }
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-            return &self.main_agent;
-        }
-    };
-
-    var app: McpSurfaceTestApp = .{ .alloc = alloc };
-    defer app.input_runtime.deinit(alloc);
-    app.mcp.host_menu_active = true;
-
-    const rt = CompletionRuntime(McpSurfaceTestApp);
-    try std.testing.expect(rt.catalogMenuOwnsSurface(&app, app.agent()));
-    try std.testing.expect(!rt.inlineCompletionSurfaceAvailable(&app, app.agent()));
-    try std.testing.expect(!rt.filePickerEligible(&app, app.agent()));
-}
-
-test "FXC-2235: closeComposerMenusForPicker closes app.mcp host menu without mcpHostMenuKey" {
-    const alloc = std.testing.allocator;
-    const McpOnlyFakeApp = struct {
-        alloc: std.mem.Allocator,
-        input_runtime: core_input_runtime.Runtime = .{},
-        shell: struct {
-            render_requests: RenderRequests = .{},
-            const RenderRequests = struct {
-                pub fn request(_: *@This(), _: anytype) void {}
-            };
-        } = .{},
-        mcp: McpProbe = .{},
-
-        const McpProbe = struct {
-            active: bool = true,
-            active_calls: usize = 0,
-            close_calls: usize = 0,
-
-            pub fn hostMenuActive(self: *@This()) bool {
-                self.active_calls += 1;
-                return self.active;
-            }
-
-            pub fn closeHostMenu(self: *@This()) void {
-                self.close_calls += 1;
-                self.active = false;
-            }
-        };
-    };
-
-    var app: McpOnlyFakeApp = .{ .alloc = alloc };
-    defer app.input_runtime.deinit(alloc);
-    // The typed `/mcp` filter is the menu's query, never the draft.
-    try app.input_runtime.textReplacementState().replace(alloc, "github");
-
-    CompletionRuntime(McpOnlyFakeApp).closeComposerMenusForPicker(&app, "worker_model_picker");
-    try std.testing.expectEqual(@as(usize, 1), app.mcp.active_calls);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp.close_calls);
-    try std.testing.expect(!app.mcp.active);
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }

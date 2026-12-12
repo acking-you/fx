@@ -215,7 +215,7 @@ pub const LaunchCompletion = struct {
 
     /// These are tool-set descriptions, not guarantees about side effects.
     /// In particular, omitting file edits does not make shell, installation,
-    /// delegation, or MCP tools read-only.
+    /// or delegation tools read-only.
     fn toolsText(entry: profiles.Entry) []const u8 {
         const tools = entry.tools orelse return "all tools";
         if (tools.len == 1 and std.mem.eql(u8, tools[0], "*")) return "all tools";
@@ -267,7 +267,7 @@ test "launch tool summaries never promise read-only behavior" {
     var no_edits = base;
     no_edits.tools = &.{ "*", "!edit_file", "!write_file" };
     try std.testing.expectEqualStrings("custom", LaunchCompletion.toolsText(no_edits));
-    for ([_][]const u8{ "install_skill", "subagent", "mcp_select_tool", "shell" }) |tool| {
+    for ([_][]const u8{ "install_skill", "subagent", "shell" }) |tool| {
         var effectful = base;
         effectful.tools = &.{tool};
         try std.testing.expectEqualStrings("custom", LaunchCompletion.toolsText(effectful));
@@ -505,7 +505,7 @@ test "reportProfile skips allocation when profile scope is disabled or filtered 
     var failing_app: FakeApp = .{ .alloc = std.testing.failing_allocator };
     try Rt.reportProfile(&failing_app, &failing_app.main_agent, "main");
 
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "clipboard");
     try Rt.reportProfile(&failing_app, &failing_app.main_agent, "main");
     debug_trace.shutdown();
     const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));

@@ -235,7 +235,7 @@ test "overrides and settings name a movable tool and a placement" {
     try std.testing.expectError(error.InvalidToolPlacementValue, parseJsonObject(wrong.value));
 }
 
-const fuzz_names = [_][]const u8{ "shell", "install_skill", "read_tool_result", " web_search\t", "Shell", "toolbox", "skill", "vision", "mcp_x", "" };
+const fuzz_names = [_][]const u8{ "shell", "install_skill", "read_tool_result", " web_search\t", "Shell", "toolbox", "skill", "vision", "host_x", "" };
 const fuzz_values = [_][]const u8{ "toolbox", "direct", "DIRECT", " Toolbox\n", "toolboxx", "", "\"direct\"", "true" };
 const fuzz_separators = [_][]const u8{ "=", " = ", "==", "" };
 

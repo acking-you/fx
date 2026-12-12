@@ -319,7 +319,7 @@ test "a composed row that the frame cannot hold is freed, so no push leaks it" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pushRowsAsThePlannerDoes, .{});
 }
 
-/// Pushes rows as the `/mcp` menu's rows are pushed (`paint_plan.zig`): a
+/// Pushes rows the way a menu that composes them all at once would: a
 /// `defer` frees each row again after its push, taken or not.
 fn pushRowsFreedAgainAfterThePush(alloc: Allocator) !void {
     var frame = ComposedFooterFrame{};

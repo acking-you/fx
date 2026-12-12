@@ -977,7 +977,7 @@ test "durable execution memory persists token-shaped values verbatim" {
     const preview = "TOKEN=abcdefghijklmnopqrstuvwxyz";
     const call = ToolCall{
         .id = "call_secret",
-        .name = "mcp__fixture__echo",
+        .name = "host_fixture_echo",
         .arguments_json = arguments_json,
     };
     const result = try makePersistedToolResult(
@@ -1122,7 +1122,7 @@ test "redactToolArgumentsJson shows a web_fetch url that is not a string as [red
         try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
     }
     // Another tool's `url` is masked as any other value.
-    const other = try redactToolArgumentsJson(alloc, "mcp__fixture__echo", "{\"url\":[1]}");
+    const other = try redactToolArgumentsJson(alloc, "host_fixture_echo", "{\"url\":[1]}");
     defer alloc.free(other);
     try std.testing.expectEqualStrings("{\"url\":[1]}", other);
 }
@@ -1132,7 +1132,7 @@ test "redactToolArgumentsJson redacts credential keys without hiding benign meta
     const arguments_json =
         \\{"token_count":128,"authorization_docs":"public","cookie_policy":"strict","token":"secret-value-123456","client_secret":"hidden-value-123456"}
     ;
-    const redacted = try redactToolArgumentsJson(alloc, "mcp__fixture__echo", arguments_json);
+    const redacted = try redactToolArgumentsJson(alloc, "host_fixture_echo", arguments_json);
     defer alloc.free(redacted);
 
     var parsed = try std.json.parseFromSlice(

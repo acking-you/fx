@@ -30,9 +30,6 @@ pub const ParsedCommand = union(enum) {
     stats,
     usage,
     undo,
-    mcp: []const u8,
-    hook: []const u8,
-    trust: []const u8,
     mods: []const u8,
     skills: []const u8,
     copy: []const u8,
@@ -108,7 +105,7 @@ test "sensitive and unknown commands cannot run or become a draft from a shortcu
     const refused = [_]ParsedCommand{
         .{ .permissions = "ask" }, .{ .allowlist = "view" },   .{ .settings = "" },
         .{ .shell = "" },          .{ .launch_instance = "" }, .{ .workspace = "" },
-        .{ .mcp = "" },            .{ .skills = "" },          .login,
+        .{ .mods = "" },           .{ .skills = "" },          .login,
         .provider,                 .quit,                      .reset_session,
         .unknown,
     };
@@ -141,9 +138,6 @@ pub const CommandHandlers = struct {
     show_stats: *const fn (ctx: *anyopaque) anyerror!void,
     show_usage: *const fn (ctx: *anyopaque) anyerror!void,
     undo_last: *const fn (ctx: *anyopaque) anyerror!void,
-    handle_mcp: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
-    handle_hook: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
-    trust: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_mods: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_skills: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     copy_last: *const fn (ctx: *anyopaque, target: []const u8) anyerror!void,
@@ -166,14 +160,13 @@ pub const CommandHandlers = struct {
     unknown: *const fn (ctx: *anyopaque, cmd: []const u8) anyerror!void,
 };
 
-/// The text after the command's name, without the blanks at its ends. `/mcp`,
-/// `/hook`, and `/mods` read it as shell words, so there a blank after a `\`
-/// is part of the last word and stays: `/mcp add x -- echo a\ ` gives echo
-/// the argument `a `.
+/// The text after the command's name, without the blanks at its ends. `/mods`
+/// reads it as shell words, so there a blank after a `\` is part of the
+/// last word and stays: `/mods show a\ ` names the mod `a `.
 fn command_payload(kind: SlashKind, cmd: []const u8, prefix: []const u8) []const u8 {
     const text = cmd[prefix.len..];
     return switch (kind) {
-        .mcp, .hook, .mods => command_lex.trimCommand(text),
+        .mods => command_lex.trimCommand(text),
         else => std.mem.trim(u8, text, " \t"),
     };
 }
@@ -204,9 +197,6 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .stats => .stats,
         .usage => .usage,
         .undo => .undo,
-        .mcp => .{ .mcp = payload },
-        .hook => .{ .hook = payload },
-        .trust => .{ .trust = payload },
         .mods => .{ .mods = payload },
         .skills => .{ .skills = payload },
         .copy => .{ .copy = payload },
@@ -275,9 +265,6 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .stats => try handlers.show_stats(handlers.ctx),
         .usage => try handlers.show_usage(handlers.ctx),
         .undo => try handlers.undo_last(handlers.ctx),
-        .mcp => |rest| try handlers.handle_mcp(handlers.ctx, rest),
-        .hook => |rest| try handlers.handle_hook(handlers.ctx, rest),
-        .trust => |rest| try handlers.trust(handlers.ctx, rest),
         .mods => |rest| try handlers.handle_mods(handlers.ctx, rest),
         .skills => |rest| try handlers.handle_skills(handlers.ctx, rest),
         .copy => |target| try handlers.copy_last(handlers.ctx, target),
@@ -393,38 +380,18 @@ test "parse extracts image commands" {
     }
 }
 
-test "parse routes hook and its alias to the hook command" {
-    switch (parse(testSlashRegistry(), "/hook")) {
-        .hook => |rest| try std.testing.expectEqualStrings("", rest),
-        else => return error.TestExpectedEqual,
-    }
-    switch (parse(testSlashRegistry(), "/hooks trust lint")) {
-        .hook => |rest| try std.testing.expectEqualStrings("trust lint", rest),
-        else => return error.TestExpectedEqual,
-    }
-}
-
-test "parse extracts mcp command payload" {
-    switch (parse(testSlashRegistry(), "/mcp add everything npx -y @modelcontextprotocol/server-everything")) {
-        .mcp => |rest| try std.testing.expectEqualStrings("add everything npx -y @modelcontextprotocol/server-everything", rest),
-        else => return error.TestExpectedEqual,
-    }
-}
-
 test "parse keeps a blank after a backslash at the end of a payload that is read as shell words" {
     const Case = struct { text: []const u8, payload: []const u8 };
     for ([_]Case{
-        // `/mcp`, `/hook`, and `/mods` read their payload as shell words, so `a\ ` is the word `a `.
-        .{ .text = "/mcp add x -- echo a\\ ", .payload = "add x -- echo a\\ " },
-        .{ .text = "/hook show guard\\ ", .payload = "show guard\\ " },
+        // `/mods` reads its payload as shell words, so `a\ ` is the word `a `.
+        .{ .text = "/mods show a\\ ", .payload = "show a\\ " },
         .{ .text = "/mods show m\\\t", .payload = "show m\\\t" },
         // A blank that no `\` escapes still goes, and so does one after an escaped `\`.
-        .{ .text = "/mcp list  \t", .payload = "list" },
-        .{ .text = "/hooks   trust lint ", .payload = "trust lint" },
+        .{ .text = "/mods list  \t", .payload = "list" },
         .{ .text = "/mods show m\\\\ ", .payload = "show m\\\\" },
     }) |case| {
         const payload = switch (parse(testSlashRegistry(), case.text)) {
-            .mcp, .hook, .mods => |rest| rest,
+            .mods => |rest| rest,
             else => return error.TestExpectedEqual,
         };
         std.testing.expectEqualStrings(case.payload, payload) catch |err| {
@@ -510,8 +477,8 @@ test "parse returns empty payload for bare prefix commands" {
         .model => |query| try std.testing.expectEqualStrings("", query),
         else => return error.TestExpectedEqual,
     }
-    switch (parse(testSlashRegistry(), "/mcp")) {
-        .mcp => |rest| try std.testing.expectEqualStrings("", rest),
+    switch (parse(testSlashRegistry(), "/mods")) {
+        .mods => |rest| try std.testing.expectEqualStrings("", rest),
         else => return error.TestExpectedEqual,
     }
     switch (parse(testSlashRegistry(), "/allowlist")) {
@@ -668,9 +635,6 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .show_stats = unexpectedNoPayload,
         .show_usage = unexpectedNoPayload,
         .undo_last = unexpectedNoPayload,
-        .handle_mcp = unexpectedPayload,
-        .handle_hook = unexpectedPayload,
-        .trust = unexpectedPayload,
         .handle_mods = unexpectedPayload,
         .handle_skills = unexpectedPayload,
         .copy_last = unexpectedPayload,
@@ -871,26 +835,4 @@ test "route propagates callback errors" {
     handlers.show_status = failStatus;
 
     try std.testing.expectError(error.TestRouteFailure, route(testSlashRegistry(), &handlers, "/status"));
-}
-
-test "parse gives /trust its trimmed words, and route hands them to the trust handler" {
-    for ([_][2][]const u8{ .{ "/trust", "" }, .{ "/trust ", "" }, .{ "/trust  yes ", "yes" } }) |case| {
-        switch (parse(testSlashRegistry(), case[0])) {
-            .trust => |rest| try std.testing.expectEqualStrings(case[1], rest),
-            else => return error.TestUnexpectedResult,
-        }
-    }
-
-    var ctx: TestContext = .{};
-    var handlers = testHandlers(&ctx);
-    handlers.trust = struct {
-        fn record(raw: *anyopaque, rest: []const u8) anyerror!void {
-            testContext(raw).called = "trust";
-            testContext(raw).payload = rest;
-        }
-    }.record;
-
-    try route(testSlashRegistry(), &handlers, "/trust yes");
-    try std.testing.expectEqualStrings("trust", ctx.called);
-    try std.testing.expectEqualStrings("yes", ctx.payload);
 }

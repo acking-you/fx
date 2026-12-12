@@ -1,6 +1,6 @@
 //! Tests of the two places `native_keychain.zig` reads a secret from a child
-//! process: the API key read, and the runner the OAuth session and MCP
-//! credential reads share. Each runs a fake child in place of `/usr/bin/security`
+//! process: the API key read, and the runner the OAuth and Google session
+//! reads share. Each runs a fake child in place of `/usr/bin/security`
 //! or `osascript`, so none of them touches the real Keychain. The tests that
 //! store to or delete from the real Keychain stay in `native_keychain.zig`,
 //! which `src/main.zig` does not run.
@@ -12,7 +12,7 @@ const io_mod = @import("../shared/io.zig");
 const secret = @import("../auth/secret.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
-/// The largest reply the OAuth session and MCP credential reads accept.
+/// The largest reply the script-backed session reads accept.
 const reply_limit: usize = 1024 * 1024;
 
 /// A child that prints `first` and `second` joined, `filler` bytes of filler,
@@ -117,7 +117,7 @@ test "the Keychain runner gives back no block that holds the reply it grew" {
     for ([_]?*const std.atomic.Value(bool){ null, &never_cancelled }) |flag| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const alloc = scan.allocator();
-        const result = try native_keychain.runMcpKeychainProcess(alloc, &argv, flag, .limited(reply_limit + 1));
+        const result = try native_keychain.runKeychainScriptProcess(alloc, &argv, flag, .limited(reply_limit + 1));
         try std.testing.expect(std.mem.startsWith(u8, result.stdout, marker));
         secret.zeroAndFree(alloc, result.stdout);
         alloc.free(result.stderr);
@@ -134,7 +134,7 @@ test "a Keychain reply over the limit gives back no block that holds it" {
     const argv = replyArgv(marker, reply_filler, "; printf '\\n'");
     try std.testing.expectError(
         error.StreamTooLong,
-        native_keychain.runMcpKeychainProcess(scan.allocator(), &argv, null, .limited(1024)),
+        native_keychain.runKeychainScriptProcess(scan.allocator(), &argv, null, .limited(1024)),
     );
     try scan.expectWiped();
 }
@@ -171,7 +171,7 @@ test "Keychain reads over libc return the reply and leave the marker to the scan
     try expectMarkerFirst(key, first, second);
     try std.testing.expectEqual(reply_bytes, key.len);
 
-    const result = try native_keychain.runMcpKeychainProcess(alloc, &argv, null, .limited(reply_limit + 1));
+    const result = try native_keychain.runKeychainScriptProcess(alloc, &argv, null, .limited(reply_limit + 1));
     defer alloc.free(result.stderr);
     defer secret.zeroAndFree(alloc, result.stdout);
     try expectMarkerFirst(result.stdout, first, second);

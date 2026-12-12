@@ -187,7 +187,6 @@ pub const ParallelHookExecContext = struct {
     advertised_dynamic_tool_names: []const []const u8,
     agent_settings: AgentTurnSettings,
     toolbox_behind: []const []const u8 = &.{},
-    toolbox_mcp_servers: []const []const u8 = &.{},
     classification_complete: []const bool = &.{},
     presentation_group_id: ?types.ToolPresentationGroupId = null,
 };
@@ -435,7 +434,6 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .advertised_dynamic_tool_names = exec_ctx.advertised_dynamic_tool_names,
         .agent_settings = exec_ctx.agent_settings,
         .toolbox_behind = exec_ctx.toolbox_behind,
-        .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
         .classification_complete = index < exec_ctx.classification_complete.len and
             exec_ctx.classification_complete[index],
         .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .call_id = call.id },
@@ -456,8 +454,6 @@ fn duplicateParallelToolResult(alloc: Allocator, call: ToolCall, execution: Tool
 
     if (execution.diff_entry != null or
         execution.finish_turn or
-        execution.selected_dynamic_tools.len != 0 or
-        execution.retired_dynamic_tool_names.len != 0 or
         execution.tool_result_memory_prepared or
         execution.committed_file_handoff != null or
         execution.deferred_tool_completion != null)
@@ -850,7 +846,7 @@ test "parallel classifier rejects prompts approvals dynamic tools and mutations"
         toolCall("skill_1", "install_skill", "{\"source\":\"repo\"}"),
         toolCall("browser_1", "browser_snapshot", "{}"),
         toolCall("command_1", "run_command", "{\"command\":\"git status --short\"}"),
-        toolCall("unknown_1", "dynamic_mcp_tool", "{}"),
+        toolCall("unknown_1", "dynamic_host_tool", "{}"),
     };
 
     for (cases) |call| {

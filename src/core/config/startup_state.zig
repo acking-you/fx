@@ -148,7 +148,6 @@ pub const StartupState = struct {
     sandbox_project: []u8 = &.{},
     notification_attention_required: bool = false,
     notification_max: bool = false,
-    experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
     /// Where the settings set `theme`: `user_global`, `user_workspace`, or
@@ -386,8 +385,6 @@ pub const StartupStatus = struct {
     agent_step_limit: usize,
     update_channel: update_target.Channel = .stable,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
-    /// Resolved `experimental.hooks`; `fx status` and `fx doctor` report the hooks state with it.
-    experimental_hooks: bool = false,
 
     pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
         alloc.free(self.workspace_root);
@@ -653,7 +650,6 @@ pub fn loadStartupStatusWithAuthMode(
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
         .update_channel = settings.update_channel orelse .stable,
         .config_diagnostics = detailed.diagnostics,
-        .experimental_hooks = settings.experimental_hooks orelse false,
     };
     auth_status.owned_team = null;
     detailed.diagnostics = &.{};
@@ -1014,7 +1010,6 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
-    state.experimental_hooks = settings.experimental_hooks orelse false;
 }
 
 const StartupFastMode = struct {

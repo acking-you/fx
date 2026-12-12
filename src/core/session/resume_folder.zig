@@ -1,6 +1,6 @@
 //! The folder a resumed session works in. A session is a conversation about
 //! the folder it last worked in: its saved paths, project instructions,
-//! skills, hooks, and project MCP servers all come from there. So a resume
+//! and skills all come from there. So a resume
 //! goes back to that folder while it exists, and fx never moves a session to
 //! another folder without saying so. Pure: the caller reads the saved folder
 //! and the real paths of both folders.

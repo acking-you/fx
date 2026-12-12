@@ -718,8 +718,8 @@ test "alternation and grouping" {
 
 test "anchors bind to start and end of text" {
     const alloc = std.testing.allocator;
-    try expectMatches(alloc, "^mcp__", "mcp__a__b", true);
-    try expectMatches(alloc, "^mcp__", "x_mcp__a", false);
+    try expectMatches(alloc, "^ext__", "ext__a__b", true);
+    try expectMatches(alloc, "^ext__", "x_ext__a", false);
     try expectMatches(alloc, "_file$", "edit_file", true);
     try expectMatches(alloc, "_file$", "edit_file2", false);
     try expectMatches(alloc, "^exact$", "exact", true);

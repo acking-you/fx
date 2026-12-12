@@ -16342,7 +16342,7 @@ test "processQueuedPrompt tells the host a cut reply's next answer is new, but n
 
 test "processQueuedPrompt starts the notice on a line of its own after text and a cut start of a tool it does not know" {
     const alloc = std.testing.allocator;
-    // A name outside the registry, as an MCP tool called by its own name: its
+    // A name outside the registry, called by its own name: its
     // start shows no row and ends no line.
     const cut_start = [_]ToolCall{toolCall("call_cut", "echo_from_server", "{}")};
     const completions = [_]FakeCompletion{

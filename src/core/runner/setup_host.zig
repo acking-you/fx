@@ -14,7 +14,6 @@ const remote_slot = @import("remote_slot.zig");
 const config = @import("config.zig");
 const config_write = @import("config_write.zig");
 const settings_keys = @import("../config/settings_keys.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -28,15 +27,8 @@ const test_server = @import("vercel/test_server.zig");
 
 const TokenHash = remote_slot.TokenHash;
 
-const host_wire: @import("../mcp/elicitation.zig").Wire = .modern_mcp;
-const host_operation: @import("../mcp/elicitation.zig").Operation = .{ .tools_call = "" };
-
 pub const team_setting_key = settings_keys.sandbox_team_key;
 pub const project_setting_key = settings_keys.sandbox_project_key;
-
-const copy_key = "copy";
-const choice_yes = "Yes";
-const choice_no = "No";
 
 const e4_prefix = "fx did not run this command: ";
 const e4_suffix = " Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.";
@@ -121,6 +113,25 @@ pub const Host = struct {
     fx_bin: ?[]const u8 = null,
 };
 
+/// The copy question fx puts to the person before it copies a repository
+/// to Vercel. `deadline_ms` is on `Clock.awake_ms`'s clock; past it the
+/// asker gives up with `error.QuestionTimedOut`. `cancel` ends the question.
+pub const Question = struct {
+    message: []const u8,
+    deadline_ms: i64,
+    cancel: *std.atomic.Value(bool),
+};
+
+/// Asks the person `Question` and returns their answer. It fails with
+/// `error.QuestionTimedOut` when no answer came in time, with
+/// `error.TerminalHungUp` when the person's terminal is gone, and with any
+/// other error when it could not ask. No surface of this build asks, so a
+/// call without one refuses where consent is needed.
+pub const Asker = struct {
+    context: *anyopaque,
+    ask: *const fn (*anyopaque, std.mem.Allocator, Question) anyerror!setup.Answer,
+};
+
 pub const Call = struct {
     arena: std.mem.Allocator,
     workspace_root: []const u8,
@@ -128,7 +139,7 @@ pub const Call = struct {
     session_key: ?[]const u8,
     turn_id: u64,
     setup_allowed: bool,
-    responder: ?tool_mcp_runtime.InputResponder,
+    asker: ?Asker,
     cancel: *std.atomic.Value(bool),
 };
 
@@ -139,7 +150,7 @@ pub fn callFor(
     remote_setup_allowed: bool,
     session_key: ?[]const u8,
     turn_id: u64,
-    responder: ?tool_mcp_runtime.InputResponder,
+    asker: ?Asker,
     cancel: *std.atomic.Value(bool),
 ) Call {
     return .{
@@ -149,7 +160,7 @@ pub fn callFor(
         .session_key = if (remote_setup_allowed) session_key else null,
         .turn_id = turn_id,
         .setup_allowed = remote_setup_allowed,
-        .responder = responder,
+        .asker = asker,
         .cancel = cancel,
     };
 }
@@ -206,16 +217,10 @@ const ConfigRead = union(enum) {
 };
 
 const Reply = union(enum) {
-    answered: []const u8,
+    answered: setup.Answer,
     timed_out,
     failed,
     hung_up,
-};
-
-const Parsed = union(enum) {
-    accept: std.json.ObjectMap,
-    dismissed,
-    invalid,
 };
 
 pub fn ensureReady(host: *Host, call: Call) std.mem.Allocator.Error!Result {
@@ -397,8 +402,7 @@ fn configOf(host: *Host, call: Call, login: HostLogin) std.mem.Allocator.Error!C
 }
 
 fn channelOf(call: Call) setup.Channel {
-    const responder = call.responder orelse return .none;
-    return if (responder.capabilities.form) .form else .none;
+    return if (call.asker != null) .form else .none;
 }
 
 fn runOwner(host: *Host, call: Call, token: vercel.Token, first: setup.Transition) std.mem.Allocator.Error!Result {
@@ -605,135 +609,29 @@ fn askCopy(call: Call, state: setup.State, ask: setup.CopyAsk) std.mem.Allocator
         "Copy this repository to Vercel team {f}, project {f}? fx copies its tracked and unignored files to a sandbox there for remote commands.",
         .{ text_utils.terminalSafe(ask.team.name), text_utils.terminalSafe(ask.project_name) },
     );
-    const schema = try copySchema(call.arena);
-    const reply = try prompt(call, copy_key, message, schema, asked_at_ms);
+    const reply = try prompt(call, message, asked_at_ms);
     if (cancelled(call)) return .owner_canceled;
     return switch (reply) {
-        .answered => |bytes| .{ .answered = copyAnswer(try parseReply(call.arena, bytes)) },
+        .answered => |answer| .{ .answered = answer },
         .timed_out => .{ .tick = asked_at_ms + setup.question_limit_ms },
         .failed => .prompt_failed,
         .hung_up => .terminal_hung_up,
     };
 }
 
-fn prompt(call: Call, key: []const u8, message: []const u8, schema: std.json.Value, asked_at_ms: i64) std.mem.Allocator.Error!Reply {
-    const responder = call.responder orelse return .failed;
-    const params = try objectOf(call.arena, &.{
-        .{ .key = "message", .value = str(message) },
-        .{ .key = "requestedSchema", .value = schema },
-    });
-    const request = try objectOf(call.arena, &.{
-        .{ .key = "method", .value = str("elicitation/create") },
-        .{ .key = "params", .value = params },
-    });
-    const requests = try objectOf(call.arena, &.{.{ .key = key, .value = request }});
-    const input = std.json.Stringify.valueAlloc(call.arena, requests, .{}) catch return error.OutOfMemory;
-    const origin: tool_mcp_runtime.InputOrigin = .{
-        .wire = host_wire,
-        .kind = .host,
-        .server_name = "",
-        .operation = host_operation,
-        .connection_generation = 0,
-        .client_generation = 0,
-        .catalog_generation = 0,
-        .request_generation = 0,
-        .auth_generation = 0,
+fn prompt(call: Call, message: []const u8, asked_at_ms: i64) std.mem.Allocator.Error!Reply {
+    const asker = call.asker orelse return .failed;
+    const answer = asker.ask(asker.context, call.arena, .{
+        .message = message,
         .deadline_ms = asked_at_ms + setup.question_limit_ms,
-        .lifecycle_cancel_flag = call.cancel,
-    };
-    const answer = responder.callback(responder.context, call.arena, origin, .{ .input_requests_json = input }) catch |err| return switch (err) {
+        .cancel = call.cancel,
+    }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.McpInputTimedOut => .timed_out,
+        error.QuestionTimedOut => .timed_out,
         error.TerminalHungUp => .hung_up,
         else => .failed,
     };
-    return .{ .answered = try entryFor(call.arena, key, answer) };
-}
-
-fn entryFor(arena: std.mem.Allocator, key: []const u8, answer: []const u8) std.mem.Allocator.Error![]const u8 {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, answer, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return "{}",
-    };
-    const object = switch (root) {
-        .object => |obj| obj,
-        else => return "{}",
-    };
-    const entry = object.get(key) orelse return "{}";
-    return std.json.Stringify.valueAlloc(arena, entry, .{}) catch return error.OutOfMemory;
-}
-
-fn parseReply(arena: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!Parsed {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .invalid,
-    };
-    const fields = switch (root) {
-        .object => |obj| obj,
-        else => return .invalid,
-    };
-    const action = switch (fields.get("action") orelse return .invalid) {
-        .string => |text| text,
-        else => return .invalid,
-    };
-    if (std.mem.eql(u8, action, "decline") or std.mem.eql(u8, action, "cancel")) return .dismissed;
-    if (!std.mem.eql(u8, action, "accept")) return .invalid;
-    const content = switch (fields.get("content") orelse return .invalid) {
-        .object => |obj| obj,
-        else => return .invalid,
-    };
-    return .{ .accept = content };
-}
-
-fn copyAnswer(parsed: Parsed) setup.Answer {
-    const object = switch (parsed) {
-        .dismissed => return .dismissed,
-        .invalid => return .invalid,
-        .accept => |found| found,
-    };
-    const value = object.get(copy_key) orelse return .invalid;
-    const text = switch (value) {
-        .string => |s| s,
-        else => return .invalid,
-    };
-    if (std.mem.eql(u8, text, choice_yes)) return .yes;
-    if (std.mem.eql(u8, text, choice_no)) return .no;
-    return .invalid;
-}
-
-const Field = struct {
-    key: []const u8,
-    value: std.json.Value,
-};
-
-fn str(value: []const u8) std.json.Value {
-    return .{ .string = value };
-}
-
-fn objectOf(arena: std.mem.Allocator, fields: []const Field) std.mem.Allocator.Error!std.json.Value {
-    var object: std.json.ObjectMap = .empty;
-    for (fields) |field| try object.put(arena, field.key, field.value);
-    return .{ .object = object };
-}
-
-fn arrayOf(arena: std.mem.Allocator, items: []const std.json.Value) std.mem.Allocator.Error!std.json.Value {
-    var array = std.json.Array.init(arena);
-    try array.appendSlice(items);
-    return .{ .array = array };
-}
-
-fn copySchema(arena: std.mem.Allocator) std.mem.Allocator.Error!std.json.Value {
-    return objectOf(arena, &.{
-        .{ .key = "type", .value = str("object") },
-        .{ .key = "required", .value = try arrayOf(arena, &.{str(copy_key)}) },
-        .{ .key = "properties", .value = try objectOf(arena, &.{.{
-            .key = copy_key,
-            .value = try objectOf(arena, &.{
-                .{ .key = "type", .value = str("string") },
-                .{ .key = "enum", .value = try arrayOf(arena, &.{ str(choice_yes), str(choice_no) }) },
-            }),
-        }}) },
-    });
+    return .{ .answered = answer };
 }
 
 fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refusal) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
@@ -924,9 +822,9 @@ const not_found_reply: test_server.Reply = .{ .status = "404 Not Found", .body =
 const status_500: test_server.Reply = .{ .status = "500 Internal Server Error", .body = "" };
 const status_401: test_server.Reply = .{ .status = "401 Unauthorized", .body = "{}" };
 
-const accept_yes = "{\"action\":\"accept\",\"content\":{\"copy\":\"Yes\"}}";
-const accept_no = "{\"action\":\"accept\",\"content\":{\"copy\":\"No\"}}";
-const decline_reply = "{\"action\":\"decline\"}";
+const accept_yes: setup.Answer = .yes;
+const accept_no: setup.Answer = .no;
+const decline_reply: setup.Answer = .dismissed;
 
 const Step = struct {
     answer: Answer,
@@ -934,7 +832,7 @@ const Step = struct {
     gate: ?*std.Io.Event = null,
 
     const Answer = union(enum) {
-        json: []const u8,
+        reply: setup.Answer,
         timed_out,
         broken,
         hung_up,
@@ -973,29 +871,19 @@ const Scripted = struct {
     saw_token: bool = false,
     saw_escape: bool = false,
     saw_evil: bool = false,
-    wrong_origin: bool = false,
     last_message: [512]u8 = undefined,
     last_message_len: usize = 0,
 
-    fn respond(context: *anyopaque, alloc: std.mem.Allocator, origin: tool_mcp_runtime.InputOrigin, required: tool_mcp_runtime.InputRequired) anyerror![]const u8 {
+    fn respond(context: *anyopaque, _: std.mem.Allocator, question: Question) anyerror!setup.Answer {
         const self: *Scripted = @ptrCast(@alignCast(context));
         self.prompts += 1;
-        const json = required.input_requests_json;
-        if (origin.kind != .host) self.wrong_origin = true;
-        if (std.mem.find(u8, json, self.token) != null) self.saw_token = true;
-        if (std.mem.find(u8, json, "\\u001b") != null) self.saw_escape = true;
-        if (std.mem.find(u8, json, "evil") != null) self.saw_evil = true;
-        if (std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{})) |root| {
-            if (root.object.get(copy_key)) |req| {
-                if (req.object.get("params")) |params| {
-                    if (params.object.get("message")) |msg| {
-                        const copy_len = @min(self.last_message.len, msg.string.len);
-                        @memcpy(self.last_message[0..copy_len], msg.string[0..copy_len]);
-                        self.last_message_len = copy_len;
-                    }
-                }
-            }
-        } else |_| {}
+        const message = question.message;
+        if (std.mem.find(u8, message, self.token) != null) self.saw_token = true;
+        if (std.mem.findScalar(u8, message, 0x1b) != null) self.saw_escape = true;
+        if (std.mem.find(u8, message, "evil") != null) self.saw_evil = true;
+        const copy_len = @min(self.last_message.len, message.len);
+        @memcpy(self.last_message[0..copy_len], message[0..copy_len]);
+        self.last_message_len = copy_len;
         if (self.asked) |event| event.set(io_mod.getIo());
         const step = self.steps[@min(self.next, self.steps.len - 1)];
         self.next += 1;
@@ -1003,8 +891,8 @@ const Scripted = struct {
         if (step.gate) |gate| try gate.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
         if (self.before) |hook| try hook(self);
         return switch (step.answer) {
-            .json => |bytes| try keyedFor(alloc, json, bytes),
-            .timed_out => error.McpInputTimedOut,
+            .reply => |answer| answer,
+            .timed_out => error.QuestionTimedOut,
             .broken => error.QuestionFailed,
             .hung_up => error.TerminalHungUp,
         };
@@ -1014,12 +902,6 @@ const Scripted = struct {
         return self.last_message[0..self.last_message_len];
     }
 };
-
-fn keyedFor(alloc: std.mem.Allocator, input_json: []const u8, bare: []const u8) ![]const u8 {
-    const root = try std.json.parseFromSliceLeaky(std.json.Value, alloc, input_json, .{});
-    const key = root.object.keys()[0];
-    return fmt_rt.allocPrint(alloc, "{{\"{s}\":{s}}}", .{ key, bare });
-}
 
 fn addRule(self: *Scripted) anyerror!void {
     try self.tmp_dir.writeFile(testing.io, .{ .sub_path = "fxhome/sandbox/config.json", .data = rule_config });
@@ -1038,7 +920,7 @@ const TestEnv = struct {
     capture: Capture,
     cancel: std.atomic.Value(bool),
     scripted: Scripted,
-    responder: tool_mcp_runtime.InputResponder,
+    asker: Asker,
     host: Host,
 
     fn create(alloc: std.mem.Allocator, replies: []const test_server.Reply, steps: []const Step) !*TestEnv {
@@ -1068,11 +950,7 @@ const TestEnv = struct {
         self.capture = .{};
         self.cancel = .init(false);
         self.scripted = .{ .steps = steps, .cancel = &self.cancel, .tmp_dir = self.tmp.dir };
-        self.responder = .{
-            .context = &self.scripted,
-            .capabilities = .{ .form = true },
-            .callback = Scripted.respond,
-        };
+        self.asker = .{ .context = &self.scripted, .ask = Scripted.respond };
         self.host = .{
             .alloc = alloc,
             .slot = self.slot,
@@ -1128,7 +1006,7 @@ const TestEnv = struct {
     }
 
     fn call(self: *TestEnv, arena: std.mem.Allocator, repo: []const u8, intent: SetupIntent, key: ?[]const u8, turn: u64, allowed: bool, form: bool) Call {
-        return callFor(arena, repo, intent, allowed, key, turn, if (form) self.responder else null, &self.cancel);
+        return callFor(arena, repo, intent, allowed, key, turn, if (form) self.asker else null, &self.cancel);
     }
 
     fn run(self: *TestEnv, arena: std.mem.Allocator, repo: []const u8, key: ?[]const u8, turn: u64) !Result {
@@ -1182,7 +1060,7 @@ fn expectReady(result: Result, team_id: []const u8, project_id: []const u8) !voi
 
 test "team from CLI config resolves team and fx-sandbox, asks copy question once, writes config and consent" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ user_plain_reply, team_acme_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
     try env.writeCliLogin("team_1");
@@ -1201,7 +1079,7 @@ test "team from CLI config resolves team and fx-sandbox, asks copy question once
 
 test "team from user defaultTeamId resolves when CLI config is absent" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
 
@@ -1215,7 +1093,7 @@ const status_503: test_server.Reply = .{ .status = "503 Service Unavailable", .b
 
 test "a user check answered 503 once is sent again, and setup goes on and gets ready" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ status_503, user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
 
@@ -1245,7 +1123,7 @@ test "a user check answered 503 twice refuses with the step and the status after
 
 test "team from explicit slug overrides CLI config and defaultTeamId" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_explicit_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
     try env.writeCliLogin("team_1");
@@ -1281,7 +1159,7 @@ test "no team found refuses with up to 10 team slugs and fx config set fix" {
 
 test "explicit project exists uses it; missing explicit project refuses with project fix" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_custom_reply }, &steps);
     defer env.destroy();
 
@@ -1308,7 +1186,7 @@ test "explicit project exists uses it; missing explicit project refuses with pro
 
 test "fx-sandbox missing asks copy question first, then creates after yes" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, not_found_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
 
@@ -1322,7 +1200,7 @@ test "fx-sandbox missing asks copy question first, then creates after yes" {
 
 test "fx-sandbox create failure refuses with HTTP status and project fix, writes nothing" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, not_found_reply, status_500 }, &steps);
     defer env.destroy();
 
@@ -1345,7 +1223,7 @@ test "fx-sandbox create failure refuses with HTTP status and project fix, writes
 
 test "decline creates nothing, writes no config or consent, and sets per-turn mark" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_no } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_no } }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, not_found_reply }, &steps);
     defer env.destroy();
 
@@ -1366,9 +1244,9 @@ test "decline creates nothing, writes no config or consent, and sets per-turn ma
 test "consent in repo A asks again in repo B, asks once for same repo and destination, and asks again on destination change" {
     const alloc = testing.allocator;
     const steps = [_]Step{
-        .{ .answer = .{ .json = accept_yes } },
-        .{ .answer = .{ .json = accept_yes } },
-        .{ .answer = .{ .json = accept_yes } },
+        .{ .answer = .{ .reply = accept_yes } },
+        .{ .answer = .{ .reply = accept_yes } },
+        .{ .answer = .{ .reply = accept_yes } },
     };
     const env = try TestEnv.create(alloc, &.{
         user_default_team_reply,
@@ -1408,7 +1286,7 @@ test "concurrent calls in the same repo ask once" {
     const alloc = testing.allocator;
     var asked: std.Io.Event = .unset;
     var gate: std.Io.Event = .unset;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes }, .gate = &gate }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes }, .gate = &gate }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
     env.scripted.asked = &asked;
@@ -1436,7 +1314,7 @@ test "concurrent calls in the same repo ask once" {
 
 test "no channel refuses without prompt when no consent, and succeeds once consented" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
 
@@ -1455,7 +1333,7 @@ test "no channel refuses without prompt when no consent, and succeeds once conse
 
 test "sub-agent refuses E10 without prompt when no consent, and succeeds once consented" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
 
@@ -1474,7 +1352,7 @@ test "sub-agent refuses E10 without prompt when no consent, and succeeds once co
 
 test "cancel during the copy question writes nothing and sets no mark" {
     const alloc = testing.allocator;
-    const steps = [_]Step{.{ .answer = .{ .json = decline_reply }, .cancel_first = true }};
+    const steps = [_]Step{.{ .answer = .{ .reply = decline_reply }, .cancel_first = true }};
     const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
     defer env.destroy();
 
@@ -1507,22 +1385,22 @@ test "a hang-up at the copy question ends the setup as hung_up, with nothing wri
 
 test "prompt returns OutOfMemory, not a refusal, when the question's allocation fails" {
     const Ask = struct {
-        fn fail(_: *anyopaque, _: std.mem.Allocator, _: tool_mcp_runtime.InputOrigin, _: tool_mcp_runtime.InputRequired) anyerror![]const u8 {
+        fn fail(_: *anyopaque, _: std.mem.Allocator, _: Question) anyerror!setup.Answer {
             return error.OutOfMemory;
         }
     };
     var marker: u8 = 0;
-    const responder: tool_mcp_runtime.InputResponder = .{ .context = &marker, .callback = Ask.fail };
+    const asker: Asker = .{ .context = &marker, .ask = Ask.fail };
     var cancel = std.atomic.Value(bool).init(false);
 
     var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
     defer arena.deinit();
-    const callback_call = callFor(arena.allocator(), "/ws", .{}, true, "session", 1, responder, &cancel);
-    try testing.expectError(error.OutOfMemory, prompt(callback_call, "team", "Team?", .null, 0));
+    const callback_call = callFor(arena.allocator(), "/ws", .{}, true, "session", 1, asker, &cancel);
+    try testing.expectError(error.OutOfMemory, prompt(callback_call, "Team?", 0));
 
     var failing = testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    const arena_call = callFor(failing.allocator(), "/ws", .{}, true, "session", 1, responder, &cancel);
-    try testing.expectError(error.OutOfMemory, prompt(arena_call, "team", "Team?", .null, 0));
+    const arena_call = callFor(failing.allocator(), "/ws", .{}, true, "session", 1, asker, &cancel);
+    try testing.expectError(error.OutOfMemory, prompt(arena_call, "Team?", 0));
 }
 
 test "E5, E6, E14, E15, and terminal-safe outside text hold" {
@@ -1550,7 +1428,7 @@ test "E5, E6, E14, E15, and terminal-safe outside text hold" {
     try testing.expectEqual(setup.Mark.no_answer, env_timeout.slot.markFor("session-a", 5));
 
     // E14
-    const rule_steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const rule_steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env_rule = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &rule_steps);
     defer env_rule.destroy();
     env_rule.scripted.before = addRule;
@@ -1559,7 +1437,7 @@ test "E5, E6, E14, E15, and terminal-safe outside text hold" {
 
     // Terminal-safe + token leak check
     const leak_token = "fx-leak-token-7f3a91";
-    const evil_steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+    const evil_steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
     const env_evil = try TestEnv.create(alloc, &.{ user_default_team_reply, team_evil_reply, project_evil_reply }, &evil_steps);
     defer env_evil.destroy();
     env_evil.host.env = .{ .vercel_token = leak_token, .home = env_evil.home_path };
@@ -1594,7 +1472,7 @@ fn refusedWith(result: Result, text: []const u8) bool {
 // token that the call's arena gives back unwiped stays in the scanned block (R4.8).
 test "a login read from auth.json leaves no copy of its token in the call's freed arena, plain or escaped" {
     inline for (.{ wipe_probe, wipe_probe_escaped }) |written| {
-        const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
+        const steps = [_]Step{.{ .answer = .{ .reply = accept_yes } }};
         const env = try TestEnv.create(testing.allocator, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
         defer env.destroy();
         try env.writeAuthJson("{\"token\":\"" ++ written ++ "\",\"expiresAt\":1900000000}");
@@ -1635,8 +1513,8 @@ test "an auth.json that fails its check leaves no copy of its token in the call'
 test "unset project goes back to fx-sandbox and asks again, and same effective values make no REST call" {
     const alloc = testing.allocator;
     const steps = [_]Step{
-        .{ .answer = .{ .json = accept_yes } },
-        .{ .answer = .{ .json = accept_yes } },
+        .{ .answer = .{ .reply = accept_yes } },
+        .{ .answer = .{ .reply = accept_yes } },
     };
     const env = try TestEnv.create(alloc, &.{
         user_default_team_reply,
@@ -1671,8 +1549,8 @@ test "unset project goes back to fx-sandbox and asks again, and same effective v
 test "a Vercel CLI currentTeam change asks again for the new team" {
     const alloc = testing.allocator;
     const steps = [_]Step{
-        .{ .answer = .{ .json = accept_yes } },
-        .{ .answer = .{ .json = accept_yes } },
+        .{ .answer = .{ .reply = accept_yes } },
+        .{ .answer = .{ .reply = accept_yes } },
     };
     const env = try TestEnv.create(alloc, &.{
         user_plain_reply,

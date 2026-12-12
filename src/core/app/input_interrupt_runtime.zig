@@ -54,15 +54,6 @@ pub fn InterruptRuntime(comptime App: type) type {
                     if (app.auth.providerPreparationPending()) return true;
                 }
             }
-            // A setting change that waits for its hooks is active work too (R2.4).
-            // A finished check waits only for the tick, so Esc and Ctrl-C keep their normal meaning then.
-            if (comptime @hasField(App, "hook_gate")) {
-                if (app.hook_gate.cancelable()) return true;
-            }
-            // A `/hook test` counts as active work, so Esc and Ctrl-C reach it. Other `/hook` verbs do not.
-            if (comptime @hasField(App, "hook_job")) {
-                if (app.hook_job.cancelable()) return true;
-            }
             return activeCancellationTarget(agent) != .none;
         }
 
@@ -99,18 +90,6 @@ pub fn InterruptRuntime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         return;
                     }
-                }
-            }
-            if (comptime @hasField(App, "hook_gate")) {
-                if (app.hook_gate.cancel()) {
-                    app.shell.render_requests.request(.footer);
-                    return;
-                }
-            }
-            if (comptime @hasField(App, "hook_job")) {
-                if (app.hook_job.cancel()) {
-                    app.shell.render_requests.request(.footer);
-                    return;
                 }
             }
             if (activeCancellationTarget(agent) == .context_compaction) {
@@ -351,35 +330,6 @@ test "idle compaction feedback dismissal is scoped and never cancels active work
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expect(!app.agent().worker.isCancelRequested());
     try std.testing.expect(!InterruptRuntime(FakeApp).dismissCompactionFeedback(&app, (&app).agent()));
-}
-
-test "a hook check that finished is not active work while it waits for the tick" {
-    // A change whose check is done but not yet taken: it still waits, and Esc can no longer stop it.
-    const FinishedGate = struct {
-        pub fn isPending(_: *const @This()) bool {
-            return true;
-        }
-        pub fn cancelable(_: *const @This()) bool {
-            return false;
-        }
-        pub fn cancel(_: *@This()) bool {
-            return false;
-        }
-    };
-    const FakeApp = struct {
-        main_agent: struct {
-            worker: worker_runtime.WorkerRuntime = .{},
-            stream: struct { active: bool = false } = .{},
-        } = .{},
-        hook_gate: FinishedGate = .{},
-
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-            return &self.main_agent;
-        }
-    };
-    var app: FakeApp = .{};
-    defer app.agent().worker.deinit(std.testing.allocator);
-    try std.testing.expect(!InterruptRuntime(FakeApp).hasActiveOperation(&app, (&app).agent()));
 }
 
 test "a steer's interrupt of the model leaves the user's cancel to stop the turn" {

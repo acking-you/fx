@@ -115,6 +115,9 @@ pub const RemoteClock = setup_host.Clock;
 pub const ensureRemoteReady = setup_host.ensureReady;
 pub const remote_trace = setup_host.debug_trace_sink;
 pub const remoteCall = setup_host.callFor;
+pub const RemoteSetupAsker = setup_host.Asker;
+pub const RemoteSetupQuestion = setup_host.Question;
+pub const RemoteSetupAnswer = @import("setup.zig").Answer;
 pub const settingsErrorText = setup_host.settingsErrorText;
 pub const runningBinaryPath = setup_host.runningBinaryPath;
 

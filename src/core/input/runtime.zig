@@ -87,7 +87,7 @@ pub const Runtime = struct {
     /// Set while the help menu opens over a draft (e.g. via a personal
     /// shortcut) and borrows the composer as its query box.
     help_menu_draft: ?composer_stash.State = null,
-    /// Set while `/settings`, `/mcp`, a typed `/skills`, or the session
+    /// Set while `/settings`, a typed `/skills`, or the session
     /// picker opens over a draft, such as the images a command typed after
     /// them keeps, and borrows the composer as its query box
     /// (`setDraftAsideForQueryMenu`).

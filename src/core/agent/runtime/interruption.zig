@@ -556,7 +556,7 @@ test "traceInterruptedPersistence skips formatting when off or filtered and gate
     try traceInterruptedPersistence(std.testing.failing_allocator, job, "partial", active_tool, &completed_names, ctx);
 
     // Unrelated scope: skips formatting allocation and writes nothing.
-    try debug_trace.configureForTestWithScopes(alloc, filtered_path, "mcp");
+    try debug_trace.configureForTestWithScopes(alloc, filtered_path, "clipboard");
     try traceInterruptedPersistence(std.testing.failing_allocator, job, "partial", active_tool, &completed_names, ctx);
     debug_trace.shutdown();
     const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "filtered.log", alloc, .limited(1 << 16));

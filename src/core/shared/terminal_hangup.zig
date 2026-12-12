@@ -2,7 +2,7 @@
 //! poll that shows the terminal closed, was revoked, or lost fx's process
 //! group from the foreground (`tests/tla/terminal_hangup/TerminalHangup.tla`
 //! and `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). The terminal app,
-//! the CLI commands, sign-in, and MCP prompts ask it, so it imports nothing
+//! the CLI commands, and sign-in prompts ask it, so it imports nothing
 //! from the screen.
 
 const builtin = @import("builtin");

@@ -28,7 +28,7 @@ pub const composeDividerRow = row_text.composeDividerRow;
 pub const appendClipped = row_text.appendClipped;
 pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
-pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, usage, auth };
+pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, usage, auth };
 pub const CappedInputRows = struct {
     row_limit: usize,
     total_lines: u16,
@@ -604,14 +604,8 @@ pub fn composeHintRow(
         ctx.waiting_note
     else if (ctx.upgrade_status.len > 0)
         ctx.upgrade_status
-    else if (ctx.gate_status.len > 0)
-        ctx.gate_status
-    else if (ctx.hook_status.len > 0)
-        ctx.hook_status
-    else if (ctx.trace_status.len > 0)
-        ctx.trace_status
     else
-        ctx.mcp_status;
+        ctx.trace_status;
     var indicated_buf: [max_status_line_len + 192]u8 = undefined;
     const indicated_text = joinStatusParts(&indicated_buf, &.{ status_text, ctx.working_note, ctx.agent_label });
     var without_count_buf: [max_status_line_len + 192]u8 = undefined;
@@ -2310,13 +2304,13 @@ test "compose hint row keeps the subagent count beside the update notice when it
     // The count joins any other status the same way.
     ctx.upgrade_status = "";
     ctx.working_note = "2 subagents working";
-    ctx.mcp_status = "connecting to 1 MCP server…";
-    var mcp = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
-    defer mcp.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("connecting to 1 MCP server… · 2 subagents working · main ↓", hintRowRightText(mcp.items, &right_buf));
+    ctx.trace_status = "Preparing trace…";
+    var trace = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
+    defer trace.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("Preparing trace… · 2 subagents working · main ↓", hintRowRightText(trace.items, &right_buf));
 
     // No width paints past the row.
-    ctx.mcp_status = "";
+    ctx.trace_status = "";
     ctx.upgrade_status = "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip";
     for (0..220) |width| {
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, @intCast(width));
@@ -2357,22 +2351,18 @@ test "compose hint row drops the subagent count before it cuts a long model name
     }
 }
 
-test "compose hint row joins the subagent count to hook and trace statuses and without an agent label" {
+test "compose hint row joins the subagent count to the trace status and without an agent label" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
     ctx.working_note = "1 subagent working";
     var right_buf: [256]u8 = undefined;
 
-    const statuses = [_]struct { gate: []const u8, hook: []const u8, trace: []const u8 = "", shown: []const u8 }{
-        .{ .gate = "Checking hooks for the model change… Esc twice stops it", .hook = "", .shown = "Checking hooks for the model change… Esc twice stops it · 1 subagent working" },
-        .{ .gate = "", .hook = "Running /hook test… Esc twice stops it", .trace = "Preparing trace…", .shown = "Running /hook test… Esc twice stops it · 1 subagent working" },
-        .{ .gate = "", .hook = "", .trace = "Preparing trace…", .shown = "Preparing trace… · 1 subagent working" },
-        .{ .gate = "", .hook = "", .shown = "1 subagent working" },
+    const statuses = [_]struct { trace: []const u8 = "", shown: []const u8 }{
+        .{ .trace = "Preparing trace…", .shown = "Preparing trace… · 1 subagent working" },
+        .{ .shown = "1 subagent working" },
     };
     for (statuses) |status| {
-        ctx.gate_status = status.gate;
-        ctx.hook_status = status.hook;
         ctx.trace_status = status.trace;
         var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
         defer row.deinit(std.testing.allocator);
@@ -2380,8 +2370,6 @@ test "compose hint row joins the subagent count to hook and trace statuses and w
     }
 
     // With no agent label, the count still gives way first on a short row.
-    ctx.gate_status = "";
-    ctx.hook_status = "";
     ctx.trace_status = "";
     ctx.upgrade_status = "update ready: ctrl+g to reload";
     var wide = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);

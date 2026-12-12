@@ -857,7 +857,7 @@ pub fn isLinkTarget(url: []const u8) bool {
 }
 
 test "a link target is printable ASCII with no space" {
-    try std.testing.expect(isLinkTarget("https://mcp.example.com/authorize?state=a%20b&x=1#y"));
+    try std.testing.expect(isLinkTarget("https://auth.example.com/authorize?state=a%20b&x=1#y"));
     for ([_][]const u8{ "", "https://h/a b", "https://h/a\x1b\\\x1b]8;;evil", "https://h/a\x07", "https://h/\xc3\xa9", "https://h/\x7f" }) |odd| {
         try std.testing.expect(!isLinkTarget(odd));
     }
@@ -3399,7 +3399,7 @@ const Unit = struct { byte: u8, len: usize };
 /// string, whose escapes they decode, or plain text. A span they find stays
 /// inside it and starts and ends on whole units, so masking a JSON document
 /// leaves it valid JSON. Plain text can hold a piece of a JSON string, such
-/// as a server's error in an MCP failure, so there `\n`, `\r`, and `\t` read
+/// as a server's error in a tool failure, so there `\n`, `\r`, and `\t` read
 /// as the bytes they stand for too; every other backslash is a byte, so a
 /// shell's `\"` stays a shell's escape. In the same way a JSON string reads
 /// the `\\n`, `\\r`, and `\\t` of a JSON string inside it.

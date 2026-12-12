@@ -14,7 +14,7 @@ const agent_checkpoint = @import("core/agent/runtime/checkpoint.zig");
 const io_mod = @import("core/shared/io.zig");
 const cond_wait = @import("core/shared/cond_wait.zig");
 const fetch_state = @import("napi_fetch_state.zig");
-const http_config = @import("core/mcp/http_config.zig");
+const url_authority = @import("core/shared/url_authority.zig");
 const host_stream_provider = @import("gateway/host_stream_provider.zig");
 const host_openai_codex = @import("gateway/host_openai_codex.zig");
 const openai_codex = @import("gateway/openai_codex.zig");
@@ -1107,7 +1107,7 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         else => return error.InvalidGatewayUrl,
     }) orelse (alloc.dupe(u8, builtin_gateway.default_chat_url) catch return error.OutOfMemory);
     errdefer alloc.free(gateway_chat_url);
-    http_config.validateEndpoint(gateway_chat_url) catch return error.InvalidGatewayUrl;
+    url_authority.validateEndpoint(gateway_chat_url) catch return error.InvalidGatewayUrl;
     if (!std.mem.eql(u8, gateway_chat_url, builtin_gateway.default_chat_url)) {
         const uri = std.Uri.parse(gateway_chat_url) catch return error.InvalidGatewayUrl;
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InvalidGatewayUrl;

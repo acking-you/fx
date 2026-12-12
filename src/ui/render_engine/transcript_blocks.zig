@@ -112,12 +112,6 @@ pub const ToolDetailRecord = struct {
     /// `ToolResultMemory.command_placement`). Null for any other call or a
     /// row restored from a saved session (R3.5).
     command_placement: ?types.CommandPlacement = null,
-    /// The MCP server a call's tool is on and the tool's own name, as core
-    /// knew them when the call started or the session recorded them
-    /// (`types.McpToolName`); null for any other call, or one core could not
-    /// name. Only the compact rows read them.
-    mcp_server: ?[]u8 = null,
-    mcp_tool: ?[]u8 = null,
     failure_reason: ?[]u8 = null,
     command_session_id: ?[]u8 = null,
     /// The words a live call's row reads if a cancel stops it
@@ -148,8 +142,6 @@ pub const ToolDetailRecord = struct {
         }
         if (self.resolved_path) |value| alloc.free(value);
         if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
-        if (self.mcp_server) |value| alloc.free(value);
-        if (self.mcp_tool) |value| alloc.free(value);
         types.freeOpenedRecord(alloc, self.opened_record);
         if (self.failure_reason) |value| alloc.free(value);
         if (self.command_session_id) |value| alloc.free(value);
@@ -4830,14 +4822,14 @@ test "semantic notice topics never render the tool-activity bullet or forced cap
     const alloc = std.testing.allocator;
     for ([_]types.NoticeTone{ .neutral, .information, .success, .warning, .@"error", .cancelled }) |tone| {
         const rendered = try renderSemanticNotice(alloc, .{
-            .topic = "mcp",
+            .topic = "auth",
             .tone = tone,
             .body = "body",
         }, .{}, 80);
         defer alloc.free(rendered);
         try std.testing.expect(std.mem.find(u8, rendered, "●") == null);
-        try std.testing.expect(std.mem.find(u8, rendered, "Mcp") == null);
-        try std.testing.expect(std.mem.find(u8, rendered, "mcp:") != null);
+        try std.testing.expect(std.mem.find(u8, rendered, "Auth") == null);
+        try std.testing.expect(std.mem.find(u8, rendered, "auth:") != null);
     }
 }
 

@@ -1,9 +1,8 @@
 //! The one door every child fx starts goes through (`spawn`, `runChild`,
-//! `run`), and the one list of the children fx has not reaped yet and of
-//! its connections to the shared MCP owner.
+//! `run`), and the one list of the children fx has not reaped yet.
 //!
-//! Each entry is listed with its owner and with how it stops, until its
-//! caller reaps the child, or closes the connection, and calls `release`:
+//! Each entry is listed with how it stops, until its
+//! caller reaps the child and calls `release`:
 //! - `group`: a child that leads a process group of its own is killed with
 //!   its group; `process`: one in another's group, fx's own included, is
 //!   killed alone, never by group;
@@ -13,35 +12,21 @@
 //!   by its own stop (hang-up, grace, kill, record marked lost), which the
 //!   terminal client registers (`setTerminalStop`), and only then is the
 //!   launcher reaped. When fx dies, the launcher's watchdog kills the shell's
-//!   group as fx's end closes its pipe;
-//! - `connection`: a connection to the shared MCP owner is shut down, so the
-//!   owner stops the servers only this fx held.
+//!   group as fx's end closes its pipe.
 //!
-//! The owner is the hooks runtime that started a hook, or 0 for a child that
-//! belongs to fx itself. A cancel stops only what the turns own
-//! (`killTurnChildren`), and leaves fx's own children to fx's exit. A close,
-//! the end of the client's input, and the window's hang-up while no turn
-//! runs stop every entry, each by how it stops, in the same one pass
+//! A close, the end of the client's input, and the window's hang-up while no
+//! turn runs stop every entry, each by how it stops, in the same one pass
 //! (`stopEvery`). A handler that ends fx in signal context stops every child
 //! it can by signal (`killLive`) (`tests/tla/recovery/HeadlessClose.tla`
-//! CloseStop, StopsByKind, CancelScope).
+//! CloseStop, StopsByKind).
 //!
 //! A start takes its slot in one step with the check that fx's end began
 //! (`stopEvery`, `stopAll`): once it began, no start spawns. From a close's
 //! save on, a start holds on the close's latch until the closer ends fx. A
 //! stop first waits for the starts that took a slot to list their child
 //! (`HeadlessClose.tla` NoStepAfterClose, ChildrenStopped). A child listed
-//! after the save is stopped at once. A child that must outlive fx, the
-//! shared MCP owner and the MCP stop helper, starts through
-//! `spawnOutliving`: it holds and is refused the same way, and is not
-//! listed. An owner's pid is kept only so that `reapOutliving` waits for it
-//! if it exits while fx lives; the stop helper's is not kept, because its
-//! owner may still signal that pid. scripts/check-process-door-boundary.sh refuses a
-//! start anywhere else.
-//!
-//! No child gets the `fx mcp call` access that an outer fx's command gave
-//! this fx, whether it has an environment of its own or gets fx's
-//! (`withoutInheritedBridgeNames`).
+//! after the save is stopped at once. scripts/check-process-door-boundary.sh
+//! refuses a start anywhere else.
 //!
 //! `run` runs a child the way `std.process.run` does, but in a process group
 //! of its own, so nothing the child starts outlives the run: when the run
@@ -66,9 +51,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
-const child_wait = @import("child_wait.zig");
 const signal_disposition = @import("signal_disposition.zig");
-const child_env = @import("../child_env/child_env.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
@@ -169,19 +152,10 @@ pub const Stop = enum(u3) {
     /// terminal and leave its command running: its terminal stops by its own
     /// stop (`setTerminalStop`), and no signal from fx reaches it.
     terminal = 4,
-    /// A connection to the shared MCP owner, by its descriptor: it is shut
-    /// down. In signal context nothing is done, since fx's end closes it.
-    connection = 5,
 };
 
 /// The signal a foreground supervisor takes as its force request.
 pub const supervisor_stop_signal = std.posix.SIG.USR1;
-
-/// Who started a child, for `killOwned`: a hooks runtime, or 0 for fx itself.
-pub const Owner = u32;
-
-/// Owners fit the list's entries, which keep 28 bits for them.
-pub const owner_limit: Owner = 1 << 28;
 
 /// What a start asks of the door besides `std.process.spawn`'s options.
 pub const How = struct {
@@ -189,7 +163,6 @@ pub const How = struct {
     supervisor: bool = false,
     /// The child is a terminal's launcher (`Stop.terminal`).
     terminal: bool = false,
-    owner: Owner = 0,
 };
 
 /// A listed child: its entry and the value the entry holds, which `release`
@@ -227,10 +200,7 @@ pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError
 /// wasm starts no process, and its word is too short to pack one.
 const can_start = builtin.target.os.tag != .wasi and @bitSizeOf(Word) >= 64;
 
-fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError!Spawned {
-    var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer environment_arena.deinit();
-    const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
+fn spawnListed(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
     const leads_group = if (options.pgid) |group| group == 0 else false;
     const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else if (leads_group) .group else .process;
     // A supervisor and a launcher make their own session; a group of their
@@ -249,7 +219,7 @@ fn spawnListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError
         entries[index].store(0, .seq_cst);
         return err;
     };
-    const value = pack(child.id.?, stop, how.owner);
+    const value = pack(child.id.?, stop);
     entries[index].store(value, .seq_cst);
     // A close's save, or an ending signal, that came after the slot was taken
     // may have passed this child: the close's pass waits for it, a signal's
@@ -317,156 +287,6 @@ fn setChildDefaults(io: std.Io) void {
     child_defaults_set.store(true, .release);
 }
 
-/// Why a child that `spawnOutliving` starts must outlive fx.
-pub const Outlives = enum {
-    /// The shared MCP owner serves every fx on the profile; it stops the
-    /// servers only a session held when that session's connection ends.
-    mcp_owner,
-    /// The MCP stop helper stops the servers that are left once fx is gone.
-    mcp_stop_helper,
-};
-
-/// Starts a child that must outlive fx, as `std.process.spawn` does. It
-/// holds from a close's save as `spawn` does, and is not listed, so no stop
-/// reaches it. An owner's pid is kept for `reapOutliving`, which waits for it
-/// if it exits while fx lives; the caller never waits for it. The stop
-/// helper's is not: its owner, `src/mcp/io/process.zig` `tell`, sends SIGKILL
-/// to its pid, and a reaped pid can belong to another process by then, while
-/// an unreaped zombie keeps its pid.
-pub fn spawnOutliving(io: std.Io, given: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
-    var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer environment_arena.deinit();
-    const options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
-    try takeStart();
-    defer endStart();
-    debug_trace.logf("process_group", "start kind=outliving reason={s}", .{@tagName(why)});
-    setChildDefaults(io);
-    const child = try std.process.spawn(io, options);
-    if (why == .mcp_owner) if (child.id) |pid| keepOutliving(&outliving, pid, why);
-    return child;
-}
-
-/// `options`, with none of the `fx mcp call` access that an outer fx's
-/// command gave this fx, when fx's environment holds the bridge's names, as
-/// when such a command started this fx. A child with no environment of its
-/// own gets a copy of fx's without them. A child with one of its own, such
-/// as a copy of fx's that a caller changed, loses each name whose value is
-/// fx's own, in a copy, so the caller's map stays as it is. No child of fx
-/// needs an outer fx's access; a command that the bridge registered keeps
-/// the socket and token of this fx's own bridge, which are never the outer
-/// ones. Both copies are made in `arena`. When fx's environment holds the
-/// names and cannot be read, the child does not start (`RULES.md` R4.2).
-/// When it holds neither name, `options` is unchanged, so a start pays
-/// nothing.
-fn withoutInheritedBridgeNames(arena: std.mem.Allocator, options: std.process.SpawnOptions) error{ OutOfMemory, AccessDenied }!std.process.SpawnOptions {
-    return withoutBridgeNamesOf(arena, options, io_mod.cloneEnvironMap);
-}
-
-/// `withoutInheritedBridgeNames`, with fx's environment read by `readOwn`,
-/// so a test can make the read fail.
-fn withoutBridgeNamesOf(
-    arena: std.mem.Allocator,
-    options: std.process.SpawnOptions,
-    comptime readOwn: fn (std.mem.Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map,
-) error{ OutOfMemory, AccessDenied }!std.process.SpawnOptions {
-    const own_socket = io_mod.getenv(child_env.bridge_socket_name);
-    const own_token = io_mod.getenv(child_env.bridge_token_name);
-    if (own_socket == null and own_token == null) return options;
-    // Made in `arena` only when the child's environment changes, so a start
-    // that keeps its options allocates nothing.
-    var environment: std.process.Environ.Map = undefined;
-    if (options.environ_map) |given| {
-        const socket_inherited = holdsValue(given, child_env.bridge_socket_name, own_socket);
-        const token_inherited = holdsValue(given, child_env.bridge_token_name, own_token);
-        if (!socket_inherited and !token_inherited) return options;
-        environment = try given.clone(arena);
-        if (socket_inherited) _ = environment.swapRemove(child_env.bridge_socket_name);
-        if (token_inherited) _ = environment.swapRemove(child_env.bridge_token_name);
-    } else {
-        environment = readOwn(arena) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                debug_trace.logf("process_group", "child not started: fx's environment holds the fx mcp call names and was not read err={s}", .{@errorName(err)});
-                return error.AccessDenied;
-            },
-        };
-        child_env.removeBridgeNames(&environment);
-    }
-    const kept = try arena.create(std.process.Environ.Map);
-    kept.* = environment;
-    var without = options;
-    without.environ_map = kept;
-    return without;
-}
-
-/// Whether `environment` gives `name` the value `own`, which fx inherited.
-fn holdsValue(environment: *const std.process.Environ.Map, name: []const u8, own: ?[]const u8) bool {
-    const value = environment.get(name) orelse return false;
-    return std.mem.eql(u8, value, own orelse return false);
-}
-
-/// The most owners `spawnOutliving` keeps at once, with room for owners that
-/// exit while fx lives.
-pub const max_outliving = 16;
-
-/// The children `spawnOutliving` started that fx has not reaped, by pid; 0 is
-/// a free slot. Only the one `reapOutliving` that runs clears a slot.
-var outliving: [max_outliving]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
-var outliving_reaping: std.atomic.Value(bool) = .init(false);
-
-/// Reaps each child `spawnOutliving` started that has exited, so none stays
-/// a zombie while fx lives (`RULES.md` R3.9). It never blocks, so any thread
-/// may call it: one that finds another call running returns at once, as that
-/// call waits for every kept child.
-pub fn reapOutliving() void {
-    if (comptime can_start) reapOutlivingNow();
-}
-
-fn reapOutlivingNow() void {
-    if (outliving_reaping.swap(true, .acquire)) return;
-    defer outliving_reaping.store(false, .release);
-    var system: child_wait.SystemWaitpid = .{};
-    reapKept(&outliving, &system);
-}
-
-/// Puts `pid` in a free slot of `table`. With none free it keeps no record
-/// and says so: that child, should it exit while fx lives, stays a zombie
-/// until fx exits.
-fn keepOutliving(table: []std.atomic.Value(std.posix.pid_t), pid: std.posix.pid_t, why: Outlives) void {
-    for (table) |*slot| {
-        if (slot.cmpxchgStrong(0, pid, .acq_rel, .monotonic) == null) return;
-    }
-    debug_trace.logf("process_group", "outliving child not kept reason=every slot is taken pid={d} kind={s}", .{ pid, @tagName(why) });
-}
-
-/// One non-blocking wait for each kept child (`child_wait.pollExit`): one
-/// that exited, or that is no longer fx's child, leaves its slot.
-/// `waiter.waitpid` makes one call; tests pass a fake.
-fn reapKept(table: []std.atomic.Value(std.posix.pid_t), waiter: anytype) void {
-    for (table) |*slot| {
-        const pid = slot.load(.acquire);
-        if (pid == 0) continue;
-        var status: c_int = undefined;
-        switch (child_wait.pollExit(pid, &status, waiter)) {
-            .still_running => {},
-            .exited, .failed => slot.store(0, .release),
-        }
-    }
-}
-
-/// Test-only: the pids `spawnOutliving` keeps now, in `out`.
-pub fn outlivingForTest(out: *[max_outliving]std.posix.pid_t) []std.posix.pid_t {
-    if (comptime !builtin.is_test) @compileError("outlivingForTest is test-only");
-    var count: usize = 0;
-    for (&outliving) |*slot| {
-        const pid = slot.load(.acquire);
-        if (pid == 0) continue;
-        out[count] = pid;
-        count += 1;
-    }
-    return out[0..count];
-}
-
 /// Runs a child as `std.process.run` does with `options`, through `spawn`:
 /// same process group, same pipes, same limits. The caller owns the
 /// result's `stdout` and `stderr`.
@@ -522,32 +342,10 @@ pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOpti
 /// Stops every listed child that a signal stops: for a handler that ends fx
 /// in signal context, where `stopEvery` cannot wait. A terminal is left to
 /// its launcher's watchdog, which kills the shell's group once fx's end
-/// closes its pipe, and a connection closes with fx. Async-signal-safe:
+/// closes its pipe. Async-signal-safe:
 /// atomic loads and kill(2).
 pub fn killLive() void {
     for (&entries) |*entry| stopEntry(entry.load(.seq_cst));
-}
-
-/// Stops the listed children that `owner` started, and no other. Signal-safe
-/// as `killLive`.
-pub fn killOwned(owner: Owner) void {
-    std.debug.assert(owner != 0);
-    for (&entries) |*entry| {
-        const value = entry.load(.seq_cst);
-        if (value != 0 and value != reserved and ownerOf(value) == owner) stopEntry(value);
-    }
-}
-
-/// For a cancel: stops the listed children the turns own, the hooks their
-/// runtimes started, and none that belongs to fx itself, such as a terminal
-/// or a server, which fx's exit ends by its own stop
-/// (`tests/tla/recovery/HeadlessClose.tla` CancelScope). Signal-safe as
-/// `killLive`.
-pub fn killTurnChildren() void {
-    for (&entries) |*entry| {
-        const value = entry.load(.seq_cst);
-        if (value != 0 and value != reserved and ownerOf(value) != 0) stopEntry(value);
-    }
 }
 
 /// Whether an entry is free: a hint for a caller that refuses before it
@@ -562,12 +360,10 @@ pub fn hasRoom() bool {
 /// Every stop of fx's children before fx gives back its terminal and its
 /// signals: a close after its save, the end of the client's input (through
 /// the closer), and the window's hang-up while no turn runs. In one pass it
-/// closes the door, so no start spawns from here on, a SessionEnd hook of
-/// the shutdown that follows included; waits for the starts that took their
-/// place to list their child; stops every listed entry by how it stops: the
-/// children a signal stops get it, every connection is shut down, and the
-/// terminals stop by their own stop; then waits for every child to be
-/// released, which its caller does once it reaped it, and for the runs in
+/// closes the door, so no start spawns from here on; waits for the starts
+/// that took their place to list their child; stops every listed entry by
+/// how it stops: the children a signal stops get it, and the terminals stop
+/// by their own stop; then waits for every child to be released, which its caller does once it reaped it, and for the runs in
 /// flight to leave. All the waits share `wait_ms`. Returns how much of what
 /// it waits for (`liveCount`) was left at the bound; fx ends anyway
 /// (`HeadlessClose.tla` CloseStop, StopsByKind, ChildrenStopped,
@@ -577,7 +373,6 @@ pub fn stopEvery(wait_ms: u32) usize {
     var waited_ms: u32 = 0;
     while (startsInFlight() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) pause();
     killLive();
-    if (comptime can_start) shutConnections();
     if (terminal_stop.load(.acquire)) |stop| stop();
     while (liveCount() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) {
         // Each child's caller releases it, and each run leaves, on its own
@@ -587,16 +382,6 @@ pub fn stopEvery(wait_ms: u32) usize {
     const left = liveCount();
     debug_trace.logf("process_group", "event=close_children_stopped left={d} waited_ms={d}", .{ left, waited_ms });
     return left;
-}
-
-/// Waits until `left` says none of the children another owner just
-/// signalled still runs, such as the MCP servers after their SIGTERM at exit,
-/// for at most `wait_ms`, and signals none, before `stopEvery` kills what is
-/// left. Returns how many `left` last counted.
-pub fn waitForSignalled(wait_ms: u32, left: *const fn () usize) usize {
-    var waited_ms: u32 = 0;
-    while (left() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) pause();
-    return left();
 }
 
 /// The wait a close and an idle hang-up give `stopEvery`: a command's
@@ -611,12 +396,11 @@ pub fn setTerminalStop(stop: *const fn () void) void {
 
 /// What a stop waits for: the children still listed, a start's slot
 /// included, the starts in flight, and the runs in flight, which leave once
-/// they killed their group. Connections end with fx and are not waited for.
+/// they killed their group.
 fn liveCount() usize {
     var count: usize = startsInFlight() + in_flight.load(.seq_cst);
     for (&entries) |*entry| {
-        const value = entry.load(.seq_cst);
-        if (value == 0 or (value != reserved and stopOf(value) == .connection)) continue;
+        if (entry.load(.seq_cst) == 0) continue;
         count += 1;
     }
     return count;
@@ -627,75 +411,6 @@ fn pause() void {
     // `std.Io` may be gone.
     const time: std.c.timespec = .{ .sec = 0, .nsec = stop_poll_ms * std.time.ns_per_ms };
     _ = std.c.nanosleep(&time, null);
-}
-
-/// Takes a connection's place before fx connects to the shared MCP owner:
-/// it holds from a close's save and is refused once fx's end began, as a
-/// child's start is. On success the caller lists the connection
-/// (`listConnection`) or gives the place back (`abandonConnection`).
-pub fn beginConnection() error{Canceled}!void {
-    return takeStart();
-}
-
-pub fn abandonConnection() void {
-    endStart();
-}
-
-/// Lists a connection fx opened to the shared MCP owner until the caller
-/// releases it (`releaseConnection`), before it closes the descriptor. One
-/// listed after a close's save, or once fx's end began, is shut down at
-/// once: the close's pass may have passed it. Null when every entry is
-/// taken; the caller then closes the connection.
-pub fn listConnection(fd: std.posix.fd_t) ?Slot {
-    defer endStart();
-    const index = reserve() orelse {
-        debug_trace.logf("process_group", "refused kind=connection reason=every list entry is taken", .{});
-        return null;
-    };
-    const value = pack(fd, .connection, 0);
-    entries[index].store(value, .seq_cst);
-    if (close_latch.isClosing() or stopBegun()) {
-        lockConnections();
-        defer unlockConnections();
-        _ = shutConnection(value);
-    }
-    return .{ .index = index, .value = value };
-}
-
-/// Ends a connection's listing, before its descriptor closes, so no pass
-/// shuts down a descriptor that another file took since.
-pub fn releaseConnection(slot: Slot) void {
-    lockConnections();
-    defer unlockConnections();
-    release(slot);
-}
-
-fn shutConnections() void {
-    lockConnections();
-    defer unlockConnections();
-    var ended: usize = 0;
-    for (&entries) |*entry| {
-        const value = entry.load(.seq_cst);
-        if (value == 0 or value == reserved or stopOf(value) != .connection) continue;
-        if (shutConnection(value)) ended += 1;
-    }
-    debug_trace.logf("process_group", "event=close_connections_ended count={d}", .{ended});
-}
-
-fn shutConnection(value: Word) bool {
-    return std.c.shutdown(pidOf(value), std.c.SHUT.RDWR) == 0;
-}
-
-/// Held while a pass shuts connections down or a caller releases one, so a
-/// descriptor is never shut after its owner closed it. Never in signal
-/// context, and never with `std.Io`, which atexit may have taken down.
-fn lockConnections() void {
-    // A failed yield only makes this look again sooner.
-    while (connection_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.Thread.yield() catch {};
-}
-
-fn unlockConnections() void {
-    connection_lock.store(false, .release);
 }
 
 /// How many children are listed now.
@@ -739,7 +454,7 @@ const ending_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
 const SigInt = @typeInfo(std.posix.SIG).@"enum".tag_type;
 
 /// The children fx started and has not released: each entry packs a pid, its
-/// stop, and its owner in one word, so a signal handler never reads one
+/// and its stop in one word, so a signal handler never reads one
 /// child's pid with another's stop; 0 is free, and `reserved` holds an entry
 /// for a start that has not spawned yet.
 var entries: [max_children]std.atomic.Value(Word) = @splat(.init(0));
@@ -752,7 +467,6 @@ var in_flight: std.atomic.Value(u32) = .init(0);
 var door: std.atomic.Value(u32) = .init(0);
 const door_stopping: u32 = 1 << 31;
 var terminal_stop: std.atomic.Value(?*const fn () void) = .init(null);
-var connection_lock: std.atomic.Value(bool) = .init(false);
 /// The first ending signal the forwarder took, or 0.
 var pending: std.atomic.Value(SigInt) = .init(0);
 /// Held while a run enters or leaves, so the forwarder goes in when the
@@ -862,11 +576,11 @@ fn killGroup(pid: std.posix.pid_t) void {
     std.posix.kill(-pid, .KILL) catch {};
 }
 
-/// The pid, or a connection's descriptor, in the low 32 bits, the stop in
-/// the next 3, the owner above.
-fn pack(id: std.posix.pid_t, stop: Stop, owner: Owner) Word {
-    std.debug.assert((id > 0 or (stop == .connection and id == 0)) and owner < owner_limit);
-    return @intCast((@as(u64, owner) << 35) | (@as(u64, @backingInt(stop)) << 32) | @as(u32, @bitCast(id)));
+/// The pid in the low 32 bits, the stop in
+/// the next 3.
+fn pack(id: std.posix.pid_t, stop: Stop) Word {
+    std.debug.assert(id > 0);
+    return @intCast((@as(u64, @backingInt(stop)) << 32) | @as(u32, @bitCast(id)));
 }
 
 fn pidOf(value: Word) std.posix.pid_t {
@@ -875,10 +589,6 @@ fn pidOf(value: Word) std.posix.pid_t {
 
 fn stopOf(value: Word) Stop {
     return @fromBackingInt(@as(u3, @truncate(@as(u64, value) >> 32)));
-}
-
-fn ownerOf(value: Word) Owner {
-    return @intCast(@as(u64, value) >> 35);
 }
 
 fn reserve() ?usize {
@@ -905,7 +615,7 @@ fn stopListed(value: Word) void {
         .process => _ = std.c.kill(pid, std.c.SIG.KILL),
         .supervisor => _ = std.c.kill(pid, supervisor_stop_signal),
         // Never a signal: the terminal's own stop and fx's end stop these.
-        .terminal, .connection => {},
+        .terminal => {},
     }
 }
 
@@ -929,7 +639,7 @@ pub fn fillForTest(out: []Slot) usize {
     var count: usize = 0;
     while (count < out.len) : (count += 1) {
         const index = reserve() orelse break;
-        const value = pack(fake_pid, .process, 0);
+        const value = pack(fake_pid, .process);
         entries[index].store(value, .seq_cst);
         out[count] = .{ .index = index, .value = value };
     }
@@ -970,160 +680,6 @@ fn recordListing(pid: std.posix.pid_t) void {
     std.posix.sigaction(.HUP, null, &hup_action);
     seen_hup = hup_action.handler.handler;
     seen_pid.store(pid, .seq_cst);
-}
-
-/// Puts the `fx mcp call` access of an outer fx's command, and one other
-/// name, in this process's environment and in fx's view of it, as when an
-/// outer fx's command started this fx. `restore` takes them away.
-const OuterAccess = struct {
-    const c = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    const kept_name = "PROCESS_DOOR_TEST_KEPT";
-    view: std.process.Environ.Map,
-
-    fn set() !OuterAccess {
-        if (c.setenv(child_env.bridge_socket_name, "/tmp/fx-mcp-outer/s", 1) != 0) return error.SetenvFailed;
-        if (c.setenv(child_env.bridge_token_name, "outer-token", 1) != 0) return error.SetenvFailed;
-        if (c.setenv(kept_name, "kept", 1) != 0) return error.SetenvFailed;
-        var view = try io_mod.cloneEnvironMap(std.testing.allocator);
-        errdefer view.deinit();
-        try view.put(child_env.bridge_socket_name, "/tmp/fx-mcp-outer/s");
-        try view.put(child_env.bridge_token_name, "outer-token");
-        try view.put(kept_name, "kept");
-        return .{ .view = view };
-    }
-
-    fn restore(self: *OuterAccess) void {
-        io_mod.resetEnvironForTest();
-        self.view.deinit();
-        _ = c.unsetenv(child_env.bridge_socket_name);
-        _ = c.unsetenv(child_env.bridge_token_name);
-        _ = c.unsetenv(kept_name);
-    }
-};
-
-const show_access = "printf '%s|%s|%s' \"$FX_MCP_CALL_SOCKET\" \"$FX_MCP_CALL_TOKEN\" \"$PROCESS_DOOR_TEST_KEPT\"";
-
-test "a child with no environment of its own gets none of the fx mcp call access fx inherited, and the rest" {
-    if (comptime !can_start) return error.SkipZigTest;
-    var outer = try OuterAccess.set();
-    defer outer.restore();
-    io_mod.setEnvironMap(&outer.view);
-
-    const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access } });
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-    try std.testing.expectEqualStrings("||kept", result.stdout);
-}
-
-test "a child that outlives fx gets none of the fx mcp call access fx inherited" {
-    if (comptime !can_start) return error.SkipZigTest;
-    var outer = try OuterAccess.set();
-    defer outer.restore();
-    io_mod.setEnvironMap(&outer.view);
-
-    const io = std.testing.io;
-    var child = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore }, .mcp_stop_helper);
-    var buffer: [256]u8 = undefined;
-    var reader = child.stdout.?.reader(io, &buffer);
-    const seen = try reader.interface.allocRemaining(std.testing.allocator, .limited(256));
-    defer std.testing.allocator.free(seen);
-    _ = try child.wait(io);
-    try std.testing.expectEqualStrings("||kept", seen);
-}
-
-test "a child given a changed copy of fx's environment gets none of the fx mcp call access fx inherited, and the rest" {
-    if (comptime !can_start) return error.SkipZigTest;
-    var outer = try OuterAccess.set();
-    defer outer.restore();
-    io_mod.setEnvironMap(&outer.view);
-    // As `fx mod add` gives git and `fx doctor` gives gh: fx's environment and a name of the caller's own.
-    var given = try io_mod.cloneEnvironMap(std.testing.allocator);
-    defer given.deinit();
-    try given.put("PROCESS_DOOR_TEST_GIVEN", "given");
-
-    const result = try run(std.testing.allocator, std.testing.io, .{
-        .argv = &.{ "/bin/sh", "-c", show_access ++ "; printf '|%s' \"$PROCESS_DOOR_TEST_GIVEN\"" },
-        .environ_map = &given,
-    });
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-    try std.testing.expectEqualStrings("||kept|given", result.stdout);
-    // The child got a copy: the caller's map still holds what it put there.
-    try std.testing.expectEqualStrings("outer-token", given.get(child_env.bridge_token_name).?);
-}
-
-test "a command given this fx's own fx mcp call access keeps it, though fx inherited an outer fx's" {
-    if (comptime !can_start) return error.SkipZigTest;
-    var outer = try OuterAccess.set();
-    defer outer.restore();
-    io_mod.setEnvironMap(&outer.view);
-    // As the bridge gives a command it registered: this fx's own socket and token.
-    var given = try io_mod.cloneEnvironMap(std.testing.allocator);
-    defer given.deinit();
-    try given.put(child_env.bridge_socket_name, "/tmp/fx-mcp-own/s");
-    try given.put(child_env.bridge_token_name, "own-token");
-
-    const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .environ_map = &given });
-    defer std.testing.allocator.free(result.stdout);
-    defer std.testing.allocator.free(result.stderr);
-    try std.testing.expectEqualStrings("/tmp/fx-mcp-own/s|own-token|kept", result.stdout);
-}
-
-test "a child loses an outer fx's mcp call token that fx inherited without the socket" {
-    if (comptime !can_start) return error.SkipZigTest;
-    var outer = try OuterAccess.set();
-    defer outer.restore();
-    _ = outer.view.swapRemove(child_env.bridge_socket_name);
-    if (OuterAccess.c.unsetenv(child_env.bridge_socket_name) != 0) return error.UnsetenvFailed;
-    io_mod.setEnvironMap(&outer.view);
-    var given = try io_mod.cloneEnvironMap(std.testing.allocator);
-    defer given.deinit();
-
-    for ([_]?*const std.process.Environ.Map{ null, &given }) |environment| {
-        const result = try run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", show_access }, .environ_map = environment });
-        defer std.testing.allocator.free(result.stdout);
-        defer std.testing.allocator.free(result.stderr);
-        try std.testing.expectEqualStrings("||kept", result.stdout);
-    }
-}
-
-test "a start whose own environment holds none of the fx mcp call values fx inherited allocates nothing" {
-    var outer = try OuterAccess.set();
-    defer outer.restore();
-    io_mod.setEnvironMap(&outer.view);
-    // As the bridge gives a command it registered: an environment of its own with this fx's own socket.
-    var given = std.process.Environ.Map.init(std.testing.allocator);
-    defer given.deinit();
-    try given.put(child_env.bridge_socket_name, "/tmp/fx-mcp-own/s");
-    const options: std.process.SpawnOptions = .{ .argv = &.{"/bin/true"}, .environ_map = &given };
-    // Every allocation fails, so a start that keeps its options passes only when it allocates nothing.
-    const kept = try withoutBridgeNamesOf(std.testing.failing_allocator, options, io_mod.cloneEnvironMap);
-    try std.testing.expect(kept.environ_map.? == &given);
-}
-
-test "a child with no environment of its own does not start when fx's environment holds the fx mcp call names and cannot be read" {
-    var outer = try OuterAccess.set();
-    defer outer.restore();
-    io_mod.setEnvironMap(&outer.view);
-    const unreadable = struct {
-        fn read(_: std.mem.Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map {
-            return error.EnvironmentUnavailable;
-        }
-    }.read;
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const options: std.process.SpawnOptions = .{ .argv = &.{"/bin/true"} };
-    try std.testing.expectError(error.AccessDenied, withoutBridgeNamesOf(arena, options, unreadable));
-
-    // With neither name in fx's environment, a start reads nothing and keeps its options.
-    _ = outer.view.swapRemove(child_env.bridge_socket_name);
-    _ = outer.view.swapRemove(child_env.bridge_token_name);
-    const kept = try withoutBridgeNamesOf(arena, options, unreadable);
-    try std.testing.expect(kept.environ_map == null);
 }
 
 test "a run lists its group and takes a default ending signal while it runs, then gives both back" {
@@ -1390,20 +946,6 @@ test "a stop closes the door first: a run that entered before it starts no child
     try std.testing.expectEqual(@as(u32, 0), in_flight.load(.seq_cst));
 }
 
-test "a cancel stops what the turns own and leaves fx's own children" {
-    const io = std.testing.io;
-    var own = try spawn(io, sleeperOptions(0), .{});
-    defer release(own.slot);
-    var hook = try spawn(io, sleeperOptions(0), .{ .owner = 7 });
-    defer release(hook.slot);
-    killTurnChildren();
-    try expectKilled(io, &hook.child);
-    // kill(2) sends SIGKILL before it returns, so had the cancel reached fx's
-    // own child, it would end by SIGKILL, not by the SIGTERM sent now.
-    _ = std.c.kill(-own.child.id.?, std.c.SIG.TERM);
-    try expectEndedBy(io, &own.child, .TERM);
-}
-
 var terminal_stops: std.atomic.Value(u32) = .init(0);
 
 fn countTerminalStop() void {
@@ -1419,7 +961,6 @@ test "no signal from fx reaches a terminal's launcher, and the pass runs the ter
     defer release(launcher.slot);
     try std.testing.expectEqual(@as(?Stop, .terminal), stopOfListedForTest(launcher.child.id.?));
     killLive();
-    killTurnChildren();
     // The launcher stays listed until its terminal's stop reaps it, so the
     // pass counts it at its bound.
     defer resetStopForTest();
@@ -1427,50 +968,6 @@ test "no signal from fx reaches a terminal's launcher, and the pass runs the ter
     try std.testing.expectEqual(@as(u32, 1), terminal_stops.load(.seq_cst));
     _ = std.c.kill(launcher.child.id.?, std.c.SIG.TERM);
     try expectEndedBy(io, &launcher.child, .TERM);
-}
-
-/// Whether `fd`'s peer ended within `ms`: its read returns end of file.
-fn peerEnded(fd: std.posix.fd_t, ms: i32) !bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    if (try std.posix.poll(&fds, ms) == 0) return false;
-    var byte: [1]u8 = undefined;
-    return try std.posix.read(fd, &byte) == 0;
-}
-
-fn socketPair() ![2]std.posix.fd_t {
-    var fds: [2]std.posix.fd_t = undefined;
-    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
-    return fds;
-}
-
-test "a close's pass shuts every listed connection, and signal context leaves them" {
-    const pair = try socketPair();
-    defer for (pair) |fd| {
-        _ = std.c.close(fd);
-    };
-    try beginConnection();
-    const slot = listConnection(pair[0]) orelse return error.ListFull;
-    killLive();
-    try std.testing.expect(!try peerEnded(pair[1], 20));
-    defer resetStopForTest();
-    _ = stopEvery(0);
-    try std.testing.expect(try peerEnded(pair[1], 1_000));
-    releaseConnection(slot);
-    try std.testing.expectEqual(@as(usize, 0), liveCount());
-}
-
-test "a connection listed after a close's save is shut at once" {
-    close_latch.resetForTest();
-    defer close_latch.resetForTest();
-    const pair = try socketPair();
-    defer for (pair) |fd| {
-        _ = std.c.close(fd);
-    };
-    try beginConnection();
-    close_latch.close();
-    const slot = listConnection(pair[0]) orelse return error.ListFull;
-    defer releaseConnection(slot);
-    try std.testing.expect(try peerEnded(pair[1], 1_000));
 }
 
 test "no child starts once a close saved" {
@@ -1519,130 +1016,6 @@ test "a full list refuses a start before it spawns" {
     defer for (filled[0..count]) |slot| release(slot);
     try std.testing.expect(!hasRoom());
     try std.testing.expectError(error.TooManyChildren, spawn(std.testing.io, sleeperOptions(0), .{}));
-}
-
-/// Replays each of pids 1 to 4 its own waitpid replies and counts its calls.
-/// Past a pid's replies it reports ECHILD, so a loop that asks too often
-/// shows in `calls`.
-const FakeOutlivingWaitpid = struct {
-    replies: [5][]const child_wait.WaitpidResult,
-    calls: [5]usize = @splat(0),
-
-    pub fn waitpid(self: *FakeOutlivingWaitpid, pid: std.posix.pid_t, _: *c_int) child_wait.WaitpidResult {
-        const index: usize = @intCast(pid);
-        self.calls[index] += 1;
-        const replies = self.replies[index];
-        if (self.calls[index] > replies.len) return .{ .waited = -1, .err = .CHILD };
-        return replies[self.calls[index] - 1];
-    }
-};
-
-fn keptPids(table: []const std.atomic.Value(std.posix.pid_t), out: []std.posix.pid_t) []std.posix.pid_t {
-    for (table, out) |*slot, *pid| pid.* = slot.load(.acquire);
-    return out[0..table.len];
-}
-
-test "reaping outliving children keeps the running ones and frees the slot of each that exited or is not fx's" {
-    const running: child_wait.WaitpidResult = .{ .waited = 0, .err = .SUCCESS };
-    const interrupted: child_wait.WaitpidResult = .{ .waited = -1, .err = .INTR };
-    var fake = FakeOutlivingWaitpid{ .replies = .{
-        &.{},
-        &.{ interrupted, running },
-        &.{.{ .waited = 2, .err = .SUCCESS }},
-        &.{.{ .waited = -1, .err = .CHILD }},
-        &.{ interrupted, .{ .waited = 4, .err = .SUCCESS } },
-    } };
-    var table: [5]std.atomic.Value(std.posix.pid_t) = .{ .init(1), .init(0), .init(2), .init(3), .init(4) };
-
-    reapKept(&table, &fake);
-
-    var out: [5]std.posix.pid_t = undefined;
-    try std.testing.expectEqualSlices(std.posix.pid_t, &.{ 1, 0, 0, 0, 0 }, keptPids(&table, &out));
-    // One question each, and one more after each interrupted one.
-    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 1, 1, 2 }, &fake.calls);
-    // A free slot is never asked about, and a second pass asks only pid 1.
-    reapKept(&table, &fake);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 3, 1, 1, 2 }, &fake.calls);
-}
-
-test "an outliving child goes in a free slot, and a full table keeps no record and says so" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
-    defer alloc.free(trace_path);
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "process_group");
-
-    var table: [2]std.atomic.Value(std.posix.pid_t) = .{ .init(5), .init(0) };
-    keepOutliving(&table, 6, .mcp_owner);
-    keepOutliving(&table, 7, .mcp_stop_helper);
-
-    var out: [2]std.posix.pid_t = undefined;
-    try std.testing.expectEqualSlices(std.posix.pid_t, &.{ 5, 6 }, keptPids(&table, &out));
-    var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
-    defer trace_file.close(std.testing.io);
-    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
-    defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "outliving child not kept reason=every slot is taken pid=7 kind=mcp_stop_helper") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "pid=6") == null);
-}
-
-test "a stop helper is never kept for the reap, so the pid its owner may still kill stays its own" {
-    const io = std.testing.io;
-    const helper = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 }, .mcp_stop_helper);
-    const helper_pid = helper.id.?;
-    // Its own cleanup: the test waits for it, as nothing in fx does.
-    defer _ = std.c.waitpid(helper_pid, null, 0);
-    var kept: [max_outliving]std.posix.pid_t = undefined;
-    try std.testing.expect(std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), helper_pid) == null);
-}
-
-test "an outliving child is reaped once it exits, and the reap never waits for one that runs" {
-    const io = std.testing.io;
-    const long = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 }, .mcp_owner);
-    const long_pid = long.id.?;
-    defer {
-        // Cleanup only: the sleeper may already be gone and reaped.
-        std.posix.kill(long_pid, .KILL) catch {};
-        _ = std.c.waitpid(long_pid, null, 0);
-    }
-    const short = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore, .pgid = 0 }, .mcp_owner);
-    const short_pid = short.id.?;
-    // The pipe ends when the short child exits.
-    const out = short.stdout.?;
-    var byte: [1]u8 = undefined;
-    while (std.c.read(out.handle, &byte, 1) != 0) {}
-    out.close(io);
-
-    var kept: [max_outliving]std.posix.pid_t = undefined;
-    try std.testing.expect(std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), long_pid) != null);
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
-    while (std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), short_pid) != null) {
-        if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.ChildNeverReaped;
-        const started = std.Io.Clock.awake.now(io).toMilliseconds();
-        reapOutliving();
-        // The sleeper still runs, so a reap that waited for it would take 30 s.
-        try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 1_000);
-        // An exited child can be waited for a moment after its pipe ends.
-        std.Thread.yield() catch {};
-    }
-    // Nothing waits for it any more: a zombie would still answer.
-    const again = std.c.waitpid(short_pid, null, std.c.W.NOHANG);
-    try std.testing.expectEqual(@as(std.posix.pid_t, -1), again);
-    try std.testing.expectEqual(std.c.E.CHILD, std.c.errno(again));
-    try std.testing.expect(std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), long_pid) != null);
-
-    try std.posix.kill(long_pid, .KILL);
-    while (std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), long_pid) != null) {
-        if (std.Io.Clock.awake.now(io).toMilliseconds() > deadline) return error.ChildNeverReaped;
-        reapOutliving();
-        // A killed child can be waited for a moment after the signal.
-        std.Thread.yield() catch {};
-    }
 }
 
 test "every child the door starts gets the close signals at their default, and fx keeps those it ignores" {

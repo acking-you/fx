@@ -1,9 +1,7 @@
 //! The checks of a URL for the places in core and the gateway that read one with `std.Uri.parse`, for what that parser
 //! takes and fx must not. It finds the last `]` and the last `:` of an authority that starts with `[`, so it takes
 //! `https://[]/x` and `https://[::1]:foo]/x`, and reads `http://[::1]evil.test:8080/x` as host `[::1]` and port 8080,
-//! dropping `evil.test`. It also keeps a space or a control character. The MCP engine imports only `std` and its own
-//! files, so `src/mcp/protocol/elicitation_url.zig` keeps its own copy of both rules; tests in
-//! `src/core/mcp_host/wire_tests.zig` hold each pair together. Pure; nothing allocates.
+//! dropping `evil.test`. It also keeps a space or a control character. Pure; nothing allocates.
 
 const std = @import("std");
 
@@ -30,18 +28,41 @@ pub fn bracketedAuthorityIsBad(url: []const u8) bool {
     return tail[0] != ':' or !isPort(tail[1..]);
 }
 
-/// A port is digits that fit a `u16`: `std.fmt.parseInt` also takes a sign and separators, which no port has. This is the
-/// engine's rule (`src/mcp/protocol/elicitation_url.zig` `portDigits`), and `src/core/mcp_host/wire_tests.zig` checks
-/// that the two answer alike.
+/// A port is digits that fit a `u16`: `std.fmt.parseInt` also takes a sign and separators, which no port has.
 /// Whether `url` writes its port with anything but digits, for a host that is not bracketed: `https://x.test:+80/x`
-/// and `https://x.test:8_0/x` read as a URL to `std.Uri.parse`, and `discovery.parseUrl` refuses them. This is the
-/// engine's rule (`src/mcp/protocol/elicitation_url.zig`), and `src/core/mcp_host/wire_tests.zig` checks that the two
-/// answer alike.
+/// and `https://x.test:8_0/x` read as a URL to `std.Uri.parse`, and `discovery.parseUrl` refuses them.
 pub fn authorityPortIsBad(url: []const u8) bool {
     const host_port = hostPort(url) orelse return false;
     if (host_port.len == 0 or host_port[0] == '[') return false;
     const colon = std.mem.findScalarLast(u8, host_port, ':') orelse return false;
     return !digitPort(host_port[colon + 1 ..]);
+}
+
+/// Whether `url` is an endpoint fx may send to: https to any host, or plain
+/// http to localhost, 127.0.0.1 or [::1], with no user name, password,
+/// fragment, space or control character, and no bracketed host or port the
+/// rules above refuse.
+pub fn validateEndpoint(url: []const u8) error{InvalidEndpoint}!void {
+    if (hasSpaceOrControl(url)) return error.InvalidEndpoint;
+    const uri = std.Uri.parse(url) catch return error.InvalidEndpoint;
+    if (uri.user != null or uri.password != null or uri.fragment != null) return error.InvalidEndpoint;
+    const host_component = uri.host orelse return error.InvalidEndpoint;
+    if (bracketedAuthorityIsBad(url) or authorityPortIsBad(url)) return error.InvalidEndpoint;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InvalidEndpoint;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = host_component.toRaw(&host_buf) catch return error.InvalidEndpoint;
+    if (std.mem.eql(u8, host, "127.0.0.1") or std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "[::1]")) return;
+    return error.InvalidEndpoint;
+}
+
+test "an endpoint is https, or plain http to the local host, with nothing that hides where it goes" {
+    for ([_][]const u8{ "https://gateway.test/v1", "https://gateway.test:8443/v1", "http://localhost:3000/v1", "http://127.0.0.1:8080", "http://[::1]:9000/x" }) |url| {
+        try validateEndpoint(url);
+    }
+    for ([_][]const u8{ "http://gateway.test/v1", "ftp://gateway.test", "https://user:pw@gateway.test", "https://gateway.test/#f", "https://gate way.test", "https://[]/x", "https://gateway.test:foo/x", "not a url" }) |url| {
+        try std.testing.expectError(error.InvalidEndpoint, validateEndpoint(url));
+    }
 }
 
 /// The host and port of `url`, without any `userinfo@` before them, or null
@@ -69,8 +90,7 @@ fn isPort(digits: []const u8) bool {
     return true;
 }
 
-/// Forms the rule refuses, and forms it leaves alone. The engine's copy answers the same on every row
-/// (`src/core/mcp_host/wire_tests.zig`).
+/// Forms the rule refuses, and forms it leaves alone.
 pub const bad_forms = [_][]const u8{
     "https://[]/x",                "https://[]:443/x",      "https://[]:0/x",           "https://[]?a=1",
     "https://[]#a",                "https://[]",            "https://[]:]",             "https://[::1]:foo]",
@@ -87,7 +107,7 @@ pub const bad_forms = [_][]const u8{
 pub const good_forms = [_][]const u8{
     "https://[::1]/x",         "https://[::1]:443/x",         "https://[::1]:0/x",            "https://[::1]:65535/x",
     "https://[::1]",           "https://[::1]?a=1",           "https://[::1]#a",              "http://[::1]:80/x",
-    "https://[fe80::1]:1/x",   "https://[::2]/x",             "http://[::1]:4321/mcp",        "https://example.test/x",
+    "https://[fe80::1]:1/x",   "https://[::2]/x",             "http://[::1]:4321/api",        "https://example.test/x",
     "http://localhost:8080/x", "http://127.0.0.1:1234/token", "https://example.test:99999/x", "not a url",
     "",                        "https://u@example.test/x",    "https:///x",                   "http://:80/x",
     "https://exa]mple.test/x",

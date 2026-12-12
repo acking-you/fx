@@ -1,14 +1,14 @@
-//! Stops every child a signal stops, the hook process groups among them,
-//! when a CLI surface ends by a signal (R3.9). The handler calls only
+//! Stops every child a signal stops when a CLI surface ends by a signal
+//! (R3.9). The handler calls only
 //! async-signal-safe functions: `killLive`, which loads atomics and calls
 //! `kill(2)`, then `sigaction(2)` and `raise(3)`. It allocates nothing, takes
 //! no lock, and writes no trace.
 
 const std = @import("std");
-const process_group = @import("../shared/process_group.zig");
-const signal_disposition = @import("../shared/signal_disposition.zig");
+const process_group = @import("process_group.zig");
+const signal_disposition = @import("signal_disposition.zig");
 
-/// The signals a CLI surface that runs hooks handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
+/// The signals a CLI surface handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
 /// pass a subset of this list to `installExitSignals` and `restoreExitSignals`, so the list is defined once.
 pub const surface_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
 
@@ -22,7 +22,7 @@ fn slotOf(sig: std.posix.SIG) usize {
     return std.mem.findScalar(std.posix.SIG, &surface_signals, sig) orelse @panic("exit signal is not in surface_signals");
 }
 
-/// Stops the groups of fx's runs in flight and the hook groups, then re-raises the signal with its default
+/// Stops the groups of fx's runs in flight, then re-raises the signal with its default
 /// action, so the process ends by that signal, as it would without this handler. A run passes a signal at
 /// its default on to its group itself, but this handler replaces the default, so it stops those groups too,
 /// as the TUI's abnormal-exit handler does. `fx ask`'s closer ends with it after its save (`closer.zig`).
@@ -38,8 +38,8 @@ pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
 }
 
 /// Installs `exitBySignal` for each signal in `signals`, and keeps the previous dispositions. A signal that starts
-/// ignored stays ignored (`signal_disposition.zig`). Call it once, on the main thread, before the surface starts a
-/// hook. Pair it with `restoreExitSignals` on the same list.
+/// ignored stays ignored (`signal_disposition.zig`). Call it once, on the main thread, before the surface starts its
+/// work. Pair it with `restoreExitSignals` on the same list.
 pub fn installExitSignals(signals: []const std.posix.SIG) void {
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = exitBySignal },

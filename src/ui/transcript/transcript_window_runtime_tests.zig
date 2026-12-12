@@ -1768,16 +1768,6 @@ test "freed tool_details.result with result_handle keeps resize reprint and rare
             .outcome = .failed,
             .result = "{\"error\":{\"message\":\"invalid fields\",\"invalid_fields\":[\"profile\",\"shell\"]}}",
         },
-        .{
-            .id = "c-mcp",
-            .name = "mcp_github_get_issue",
-            .kind = .mcp,
-            .args = "{}",
-            .label = "Used Github to get issue",
-            .status = .completed,
-            .outcome = .completed,
-            .result = "{\"server\":\"github\",\"output\":\"ok\"}",
-        },
     };
 
     var saved_read_entry_id: u32 = 0;

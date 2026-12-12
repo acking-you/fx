@@ -4663,7 +4663,7 @@ test "diff re-anchors the cursor after a glyph with a variation selector" {
     defer previous.deinit();
     var target = try Grid.init(testing.allocator, 20, 1);
     defer target.deinit();
-    try target.feed("a \u{26A1}\u{FE0E}\x1b[12G13 MCP");
+    try target.feed("a \u{26A1}\u{FE0E}\x1b[12G13 KIT");
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
@@ -6153,7 +6153,7 @@ test "a clone reads past the limits as its grid does" {
 
 test "linkFits says which links a grid reads whole" {
     const alloc = testing.allocator;
-    inline for (.{ "", "id=fx-mcp-sign-in" }) |params| {
+    inline for (.{ "", "id=fx-sign-in" }) |params| {
         const room = max_string_bytes - "8;".len - params.len - ";".len;
         const fits = text_utils.repeat("u", room);
         const longer = fits ++ "u";

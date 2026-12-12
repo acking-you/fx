@@ -16,7 +16,6 @@ pub const TopLevelKind = enum {
     logout,
     status,
     permissions,
-    mcp,
     slack,
     models,
     provider,
@@ -33,7 +32,6 @@ pub const TopLevelKind = enum {
     config,
     theme,
     completion,
-    hook,
     mod,
 };
 
@@ -62,9 +60,6 @@ pub const SlashKind = enum {
     stats,
     usage,
     undo,
-    mcp,
-    hook,
-    trust,
     mods,
     skills,
     copy,
@@ -896,7 +891,7 @@ pub const SlashRegistry = struct {
     commands: []const PackedSlashSpec = &.{},
     exclude_mods: bool = false,
     /// Argument completions the app supplies at run time, one group per
-    /// command, such as `/mcp`'s and `/launch`'s. An empty group is unused.
+    /// command, such as `/launch`'s. An empty group is unused.
     argument_groups: [max_argument_groups][]const mod_registry.ArgumentCompletion = @splat(&.{}),
 
     pub fn fromSpecs(comptime specs: []const SlashSpec) SlashRegistry {
@@ -1505,7 +1500,6 @@ pub fn nthSlashCompletion(registry: SlashRegistry, prefix: []const u8, n: usize)
 /// known arg-completion commands. Returns 0 when
 /// the prefix is not an arg-completion command.
 pub fn argCompletionAnchor(prefix: []const u8) usize {
-    if (mcpVerbsOn() and argCompletionPrefix(prefix, "/mcp") != null) return "/mcp ".len;
     if (argCompletionPrefix(prefix, "/launch") != null) return "/launch ".len;
     if (statuslineArgCompletionPrefix(prefix) != null) return "/statusline ".len;
     if (notificationsArgCompletionPrefix(prefix) != null) return "/sound ".len;
@@ -1755,11 +1749,6 @@ const allowlist_workspace_add_tool_completions = packWords(scopedAllowlistComple
 const allowlist_global_add_tool_completions = packWords(scopedAllowlistCompletions("global", allowlist_add_tool_source));
 const allowlist_workspace_remove_tool_completions = packWords(scopedAllowlistCompletions("workspace", allowlist_remove_tool_source));
 const allowlist_global_remove_tool_completions = packWords(scopedAllowlistCompletions("global", allowlist_remove_tool_source));
-
-/// `/mcp` completes the MCP verbs and server names.
-fn mcpVerbsOn() bool {
-    return true;
-}
 
 /// The command a non-empty group of the app's completions is for.
 fn runtimeArgCommand(group: []const mod_registry.ArgumentCompletion) []const u8 {
@@ -2620,10 +2609,10 @@ test "top-level help renders flags as compact aligned rows" {
 
 test "command help lists subcommands under Commands, nested words with their parent" {
     const specs = [_]TopLevelSpec{.{
-        .kind = .mcp,
-        .token = "mcp",
-        .usage = "mcp <command> ...",
-        .summary = "Manage MCP servers",
+        .kind = .mod,
+        .token = "mod",
+        .usage = "mod <command> ...",
+        .summary = "Manage mods",
         .subcommands = &.{
             .{ .usage = "list", .description = "List servers" },
             .{ .usage = "trust", .description = "", .subcommands = &.{
@@ -2633,7 +2622,7 @@ test "command help lists subcommands under Commands, nested words with their par
         },
     }};
     const registry = TopLevelRegistry.fromSpec(.{ .specs = &specs, .description = "", .interactive_hint = "" });
-    const text = try renderTopLevelCommandHelp(std.testing.allocator, registry, .mcp);
+    const text = try renderTopLevelCommandHelp(std.testing.allocator, registry, .mod);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text,
         \\Commands:
@@ -3199,20 +3188,20 @@ pub const slack_install_spec: TopLevelSpec = .{
     .details = &.{
         "install opens Slack authorization through fx.sh and saves the bot credentials on this computer.",
         "status shows local installation metadata; refresh renews tokens without browser authorization.",
-        "This is a workspace bot installer. Employee MCP login remains fx mcp login NAME.",
+        "This is a workspace bot installer.",
         "Credentials are saved in ~/.fx/slack/installation.json with owner-only permissions.",
         "Refresh runs only when requested; no background service is installed.",
     },
 };
 
 test "app argument completions route each command to its own group" {
-    const mcp = [_]mod_registry.ArgumentCompletion{ .{ .full = "/mcp list" }, .{ .full = "/mcp show" } };
+    const mods = [_]mod_registry.ArgumentCompletion{ .{ .full = "/mods list" }, .{ .full = "/mods show" } };
     const launch = [_]mod_registry.ArgumentCompletion{
         .{ .full = "/launch main", .description = "gpt-5", .select_description = true },
         .{ .full = "/launch scout", .description = "haiku 4-5", .select_description = true },
     };
     var registry: SlashRegistry = .{};
-    registry.argument_groups = .{ &mcp, &launch, &.{} };
+    registry.argument_groups = .{ &mods, &launch, &.{} };
 
     try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(registry, "/launch "));
     try std.testing.expectEqualStrings("main", nthSlashCompletionLabel(registry, "/launch ", 0).?);
@@ -3221,8 +3210,8 @@ test "app argument completions route each command to its own group" {
     try std.testing.expectEqual(@as(usize, 1), slashCompletionCount(registry, "/launch sc"));
     try std.testing.expectEqualStrings("/launch scout", nthSlashCompletion(registry, "/launch sc", 0).?);
 
-    try std.testing.expectEqualStrings("/mcp show", nthSlashCompletion(registry, "/mcp sh", 0).?);
-    try std.testing.expect(!nthSlashCompletionSelectsDescription(registry, "/mcp ", 0));
+    try std.testing.expectEqualStrings("/mods show", nthSlashCompletion(registry, "/mods sh", 0).?);
+    try std.testing.expect(!nthSlashCompletionSelectsDescription(registry, "/mods ", 0));
     // A command without a group, or without its space, completes nothing from the app.
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(registry, "/launchx "));
 }

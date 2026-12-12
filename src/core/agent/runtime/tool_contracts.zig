@@ -110,8 +110,6 @@ pub const ToolExecutionResult = struct {
     web_fetch_completion: ?types.WebFetchCompletion = null,
     subagent_completion: ?types.SubagentStatus = null,
     inner_usage: ?types.ToolUsage = null,
-    selected_dynamic_tools: []const @import("../../tooling/tool_mcp_runtime.zig").SelectedTool = &.{},
-    retired_dynamic_tool_names: []const []const u8 = &.{},
     tool_result_memory: ?types.ToolResultMemory = null,
     tool_result_memory_prepared: bool = false,
     committed_file_handoff: ?file_mutation.CommittedFileHandoff = null,
@@ -173,8 +171,6 @@ pub const ToolExecutionRequest = struct {
     current_turn_messages: []const ChatMessage = &.{},
     session_grants: []const PermissionGrant,
     live_authority: ?LiveToolAuthority = null,
-    expected_mcp_runtime_generation: ?u64 = null,
-    expected_mcp_binding: ?types.McpToolBinding = null,
     advertised_dynamic_tool_names: []const []const u8,
     /// The turn's settings, borrowed from its job (`QueuedPrompt.agent_settings`).
     /// The executor gives them to the tool context for this call, so a tool
@@ -184,9 +180,6 @@ pub const ToolExecutionRequest = struct {
     /// The built-in tools this agent offers through toolbox, which
     /// `toolbox {search}` finds by name and description.
     toolbox_behind: []const []const u8 = &.{},
-    /// The MCP servers the toolbox menu lists, so an open of a name that is
-    /// also a skill can ask which one is meant.
-    toolbox_mcp_servers: []const []const u8 = &.{},
     /// The owning agent loop already ran its policy-neutral idempotency and
     /// availability classifiers for this exact effective call.
     classification_complete: bool = false,
@@ -204,9 +197,7 @@ pub const ToolExecutionRequest = struct {
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;
 
-pub const ToolCallValidationWitness = struct {
-    mcp_runtime_generation: ?u64 = null,
-};
+pub const ToolCallValidationWitness = struct {};
 
 pub const ToolCallValidationResult = union(enum) {
     not_registered,

@@ -7454,7 +7454,7 @@ test "a footer surface closed after transcript growth leaves the composer on the
     }
 }
 
-test "the MCP status line that counts the servers fx connects goes from a full screen and leaves the composer on the bottom row" {
+test "a hint row status that comes and goes on a full screen leaves the composer on the bottom row" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);
     defer h.deinit();
@@ -7471,14 +7471,12 @@ test "the MCP status line that counts the servers fx connects goes from a full s
     try h.flush();
     try expectFooterBottomRow(&h, 20);
 
-    // The launch's count, then a server that keeps failing, then nothing: the
-    // hint row says each, and the footer keeps its rows. Before, an activity
-    // row above the composer said the count, and its removal left the footer
-    // two rows up with blank rows under it.
-    for ([_][]const u8{ "MCP: connecting 1", "broken keeps failing · /mcp", "" }) |status| {
+    // A status, then another, then nothing: the hint row says each, and the
+    // footer keeps its rows.
+    for ([_][]const u8{ "Preparing trace…", "Preparing the trace file…", "" }) |status| {
         var ctx = defaultFooterContext(&input);
         ctx.transcript_depth = h.shell.transcriptPresentationDepth();
-        ctx.mcp_status = status;
+        ctx.trace_status = status;
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
@@ -12696,7 +12694,7 @@ fn setupPickerClosePastToolFloor(
             .presentation_group_id = if (i == 1) null else group,
             .reconciles_provisional_call_id = null,
             .tool_name = tool_name,
-            .activity_kind = .mcp,
+            .activity_kind = .read,
         } });
         _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
             .id = id,

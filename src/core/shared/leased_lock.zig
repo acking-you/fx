@@ -5,7 +5,7 @@
 //! a live holder is never given up on however long its work, and one frozen
 //! holding the lock (ctrl+z) costs a waiter `wait_ms`. A stamp from the
 //! future, a damaged one, or none, as from an older fx, counts as the waiter's
-//! start (`tests/tla/mcp_host/StoreLockBudget.tla`).
+//! start.
 
 const std = @import("std");
 const builtin = @import("builtin");

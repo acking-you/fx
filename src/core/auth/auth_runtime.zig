@@ -14,7 +14,6 @@ const login_flow = @import("login_flow.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const pending_revocation = @import("pending_revocation.zig");
-const mcp_kept_sign_outs = @import("../mcp_host/kept_sign_outs.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth = @import("oauth.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -1513,7 +1512,7 @@ const KeptSignOutRetryTask = struct {
     /// writes them.
     outcomes: [sources.len]pending_revocation.RetryOutcome = @splat(.{}),
 
-    const sources = [_]pending_revocation.Source{ .codex, .grok, .google, .fx_login, .mcp };
+    const sources = [_]pending_revocation.Source{ .codex, .grok, .google, .fx_login };
 
     fn start(transport: oauth_transport.Provider) !*KeptSignOutRetryTask {
         const alloc = std.heap.c_allocator;
@@ -1543,12 +1542,11 @@ const KeptSignOutRetryTask = struct {
         }
         self.dropped.store(dropped, .release);
         if (revoked == 0 and !failed and dropped == 0) return;
-        debug_trace.logf("auth", "kept sign-outs retried at start codex={d} grok={d} google={d} fx_login={d} mcp={d} failed={} dropped={d}", .{
+        debug_trace.logf("auth", "kept sign-outs retried at start codex={d} grok={d} google={d} fx_login={d} failed={} dropped={d}", .{
             self.outcomes[0].revoked,
             self.outcomes[1].revoked,
             self.outcomes[2].revoked,
             self.outcomes[3].revoked,
-            self.outcomes[4].revoked,
             failed,
             dropped,
         });
@@ -1556,14 +1554,7 @@ const KeptSignOutRetryTask = struct {
         // `stop` sets the event too, so this wait ends with the TUI.
         self.told_or_stopping.waitUncancelable(io_mod.getIo());
         const end: pending_revocation.DroppedEnd = if (self.told.load(.acquire)) .told else .not_told;
-        for (sources, self.outcomes) |source, outcome| endDropped(alloc, source, outcome, end);
-    }
-
-    fn endDropped(alloc: Allocator, source: pending_revocation.Source, outcome: pending_revocation.RetryOutcome, end: pending_revocation.DroppedEnd) void {
-        switch (source) {
-            .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.endDropped(alloc, home, outcome, end),
-            else => pending_revocation.endDropped(alloc, source, outcome, end),
-        }
+        for (sources, self.outcomes) |source, outcome| pending_revocation.endDropped(alloc, source, outcome, end);
     }
 
     fn retrySource(alloc: Allocator, source: pending_revocation.Source, transport: oauth_transport.Provider) pending_revocation.RetryOutcome {
@@ -1572,7 +1563,6 @@ const KeptSignOutRetryTask = struct {
             .grok => grok_oauth.retryKeptSignOuts(alloc, transport, null),
             .google => google_oauth.retryKeptSignOuts(alloc, transport, null),
             .fx_login => login_flow.retryKeptSignOuts(alloc, transport, null),
-            .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.retry(alloc, home, transport, null) else .{},
         };
     }
 

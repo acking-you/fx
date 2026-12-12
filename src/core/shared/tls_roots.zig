@@ -2,7 +2,7 @@
 //! SSL_CERT_FILE adds its certificates to it, or stands in for it when the
 //! system store cannot load, such as a sandbox that blocks the macOS keychain.
 //! Every client that verifies a server takes its roots from here, so model
-//! requests, MCP, web_fetch, sign-in, and upgrades follow one rule.
+//! requests, web_fetch, sign-in, and upgrades follow one rule.
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
@@ -110,12 +110,6 @@ pub fn prepareClient(client: *std.http.Client, uri: std.Uri) PrepareError!void {
     if (client.now != null) return; // a concurrent request loaded it first
     client.now = now;
     std.mem.swap(Bundle, &client.ca_bundle, &bundle);
-}
-
-/// `prepareClient` as a function pointer, for a host that gives the MCP
-/// engine its hook without importing core.
-pub fn prepareAnyClient(client: *std.http.Client, uri: std.Uri) anyerror!void {
-    return prepareClient(client, uri);
 }
 
 fn addFile(gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, bundle: *Bundle, path: []const u8) LoadError!void {
@@ -518,26 +512,4 @@ test "a cancelled read of SSL_CERT_FILE ends as a cancel, not as an unusable fil
     const io = std.testing.io;
     var loading = try io.concurrent(loadFrom, .{ std.testing.allocator, io, std.Io.Timestamp.zero, &bundle, path, emptyScan });
     try std.testing.expectError(error.Canceled, loading.cancel(io));
-}
-
-test "an MCP request cancelled while it reads SSL_CERT_FILE leaves no roots error" {
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const mcp_http = @import("../../mcp/io/http.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const path = try makeFifo(&tmp, "ca.pem");
-    defer std.testing.allocator.free(path);
-    var env = std.process.Environ.Map.init(std.testing.allocator);
-    defer env.deinit();
-    try env.put(cert_file_env, path);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-
-    var c: mcp_http.Client = undefined;
-    try c.init(std.testing.io, std.testing.allocator, .{ .url = "https://127.0.0.1:1/mcp", .prepare_tls = &prepareAnyClient });
-    defer c.deinit();
-    try c.send(1, .post, "{}", &.{});
-    // The request waits in its roots load on the FIFO until this cancel ends it.
-    c.cancel(1);
-    try std.testing.expectEqual(@as(?anyerror, null), c.rootsError());
 }
