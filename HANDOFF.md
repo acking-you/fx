@@ -1,0 +1,58 @@
+# Handoff: rebuild the fx fork on latest upstream (2026-12-12)
+
+## Owner's decisions
+- Keep every byok capability (see `git show origin/byok:AGENTS.md`, "protected" list).
+- The fork serves as an SDK: drop MCP and user hooks entirely. Internal event hooks
+  (`src/core/hooks`, `src/builtins/hooks`) stay.
+- Port the other upstream sign-ins (Google/Gemini, Vercel AI Gateway, configured
+  providers) and the important upstream features (multi-agent, mods, sandbox runner,
+  session manager, ...). Upstream is the code skeleton.
+- CI must actually pass on GitHub, not only locally.
+- Keep doing code-review rounds and fixing until a round finds nothing.
+- Never overwrite `byok`; push new branches only. Merging into `byok` waits for the owner.
+- infx (acking-you/infx) moves to Zig 0.17.1 (the Zig this fx needs).
+
+## Branches (all on acking-you/fx)
+| Branch | Base | State |
+|---|---|---|
+| `sync/upstream-2026-12-12` | merge of byok 0dccefca + upstream 511ac2ffa | Backup, first version: byok code with upstream merged in, all byok behavior kept, upstream-only features (Gemini, multi-agent, mods, sandbox, session manager, MCP, hooks) NOT carried. Builds on all targets, 7608 tests pass (same 4 root-only failures as byok), infx 15/15. Details: `docs/fork-port/byok-merge-backup-DECISIONS.md`. |
+| `wip/upstream-rebuild` | upstream 511ac2ffa + C ABI commit 015417a3f | This doc + the three porting plans in `docs/fork-port/`. Starting point of the new approach. |
+| `wip/remove-mcp-hooks` | 015417a3f | MCP + user hooks removed (5 commits, ~229k lines deleted). Plan part C of `turn-compaction-removal.md`. The agent was in its final verification build when work stopped: re-run the build matrix below and compare `zig build test` with upstream. |
+| `wip/provider-port` | 015417a3f | `provider.md` implemented (14 commits): fx/provider/* ACP methods, BYOK binding (`byok` configured connection, `~/.fx/gateway-auth.json`), device-code sign-in for Codex/Grok, Codex CLI / Grok Build import, usage JSON, per-runtime env scope, embedded config fields provider/model/api_key/responses_base_url, ABI version 1, `/provider gateway <url> <key>`, `/logout gateway`, session/remove. Its final verification report was lost; re-verify. |
+
+## Remaining steps, in order
+1. Merge `wip/remove-mcp-hooks` and `wip/provider-port` into `wip/upstream-rebuild` (expect conflicts in `src/acp/server.zig`, CI files, `build.zig`).
+2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
+   (port byok's exec engine wholesale; exec_command/write_stdin; fx/unifiedExec/{writeStdin,kill};
+   fx/backgroundTerminals/list; bash-first auto|on|off + fx/toolMode/set; host tools via `_infx/tool/call`
+   with approval for read_only=false; single `web_search`; `web_fetch` bypassing permissions;
+   C ABI must allow several runtimes per process and accept infx's config fields).
+3. Port turn control + Codex compaction: `docs/fork-port/turn-compaction-removal.md` parts A and B
+   (fx/turn/steer and fx/turn/status as adapters on upstream steering, steer admission flag;
+   Codex remote compaction via `compact_with_provider`; codex headers/prompt_cache_key/FX_CODEX_BASE_URL).
+4. Bring CI in: upstream's `.github/workflows` minus MCP/hooks/TLA-for-removed-code jobs and
+   upstream-only release/CDN/signing jobs that need secrets; push and make sure the runs are green.
+5. Verify: build matrix (below), `zig build test` vs upstream baseline (in a root container upstream
+   itself fails ~20 permission/deadline tests), infx tests against the new libfx, `fx ask` and TUI smoke.
+6. Review rounds (fresh reviewer each round) until one finds nothing.
+7. Final commit = merge with `byok` as first parent and the rebuilt tree; push as a new branch;
+   ask the owner before moving `byok`.
+8. infx: `crates/infx-sys/build.rs` asserts Zig 0.16.0 -> 0.17.1; bump `vendor/fx` and
+   `native-release.json` to the new fx; update OAuth fixture env names per `provider.md`; run its tests and CI.
+
+## Build / test
+Zig 0.17.1 (`pip install ziglang==0.17.1`). Matrix:
+```
+zig build
+zig build libfx -Doptimize=ReleaseFast
+zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
+zig build -Dwasm-surface=term -Doptimize=ReleaseSmall
+zig build -Dnapi-surface=core
+zig build -Dtarget=x86_64-windows
+zig build -Dtarget=aarch64-macos
+zig build -Dtarget=x86_64-macos
+zig build test            # -Dtest-filter=<name> for a subset
+```
+infx against a local libfx: put `libfx_core.a` and `fx.h` in a dir laid out as
+`crates/infx-sys/build.rs` expects, then
+`INFX_FX_LIB_DIR=<dir> cargo test --workspace --no-default-features --exclude 'infx-native-*'`.
