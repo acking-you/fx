@@ -228,6 +228,8 @@ test {
     _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/continuation/continuation.zig");
+    _ = @import("core/embedding/byte_queue.zig");
+    _ = @import("core/embedding/runtime.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");

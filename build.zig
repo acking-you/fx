@@ -74,7 +74,8 @@ pub fn build(b: *std.Build) void {
     // full kernel; unit tests set the switches per config
     // (src/core/cli/acp_runner.zig).
     build_options.addOption(bool, "libfx_kernel", false);
-    build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
+    const google_oauth_client_secret = readGoogleOAuthClientSecret(b);
+    build_options.addOption([]const u8, "google_oauth_client_secret", google_oauth_client_secret);
 
     const fuzz_corpora = readFuzzCorpora(b);
     const fuzz_corpus = addFuzzCorpusModule(b, fuzz_corpora);
@@ -269,6 +270,9 @@ pub fn build(b: *std.Build) void {
     if (napi_surface != .none) {
         addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel, libfx_symbols);
     }
+    // fork(byok): `zig build libfx` builds libfx_core, the full kernel as a
+    // static C library for native hosts such as infx (include/fx.h).
+    addEmbeddedArtifact(b, target, git_commit, build_number, app_version, update_channel, google_oauth_client_secret);
 
     // --- file_index search benchmark ---
     const benchmark_exports_mod = b.createModule(.{
@@ -652,6 +656,66 @@ fn addNapiArtifact(
     const step = b.step("libfx-napi", "Build the libfx Node-API core addon");
     step.dependOn(&install.step);
     b.getInstallStep().dependOn(&install.step);
+}
+
+/// fork(byok): libfx_core, the full ACP kernel behind the C ABI in
+/// include/fx.h. Unlike the Node addon it keeps fx's native tools and HTTP
+/// stack; the host adds its own tools at initialize.
+fn addEmbeddedArtifact(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    git_commit: []const u8,
+    build_number: u32,
+    app_version: []const u8,
+    update_channel: UpdateChannel,
+    google_oauth_client_secret: []const u8,
+) void {
+    const options = b.addOptions();
+    options.addOption([]const u8, "git_commit", git_commit);
+    options.addOption(u32, "build_number", build_number);
+    options.addOption([]const u8, "app_version", app_version);
+    options.addOption([]const u8, "update_channel", @tagName(update_channel));
+    options.addOption(WasmSurface, "wasm_surface", .none);
+    options.addOption(bool, "libfx", true);
+    options.addOption(bool, "trace_log", true);
+    options.addOption(bool, "builtin_tools", true);
+    options.addOption(bool, "libfx_kernel", false);
+    options.addOption([]const u8, "google_oauth_client_secret", google_oauth_client_secret);
+    const root = b.createModule(.{
+        .root_source_file = b.path("src/c_api_main.zig"),
+        .target = target,
+        .optimize = .safe,
+        .link_libc = true,
+        .pic = true,
+        .stack_check = false,
+        .stack_protector = false,
+        .omit_frame_pointer = false,
+        .unwind_tables = .none,
+        .error_tracing = false,
+        .strip = b.option(bool, "embedded-strip", "Strip debug information from libfx_core") orelse false,
+    });
+    root.addImport("build_options", options.createModule());
+    _ = addSessionManager(b, root, target, .safe, null, &.{});
+    attachColdBlobs(b, root);
+    const library = b.addLibrary(.{
+        .name = "fx_core",
+        .linkage = .static,
+        .root_module = root,
+    });
+    library.bundle_compiler_rt = true;
+    const step = b.step("libfx", "Build libfx_core, the full fx kernel as a static C library");
+    if (target.result.os.tag.isDarwin()) {
+        // Zig's Mach-O archiver aligns members to two bytes, and Apple's
+        // linker ignores 64-bit objects that do not start on an eight-byte
+        // boundary. llvm-ar's Darwin writer aligns them.
+        const realign = b.addSystemCommand(&.{ b.graph.zig_exe, "ar", "--format=darwin", "qcsL" });
+        const aligned = realign.addOutputFileArg(library.out_filename);
+        realign.addArtifactArg(library);
+        step.dependOn(&b.addInstallLibFile(aligned, library.out_filename).step);
+    } else {
+        step.dependOn(&b.addInstallArtifact(library, .{}).step);
+    }
+    step.dependOn(&b.addInstallHeaderFile(b.path("include/fx.h"), "fx.h").step);
 }
 
 fn discoverNodeIncludeDir(b: *std.Build) []const u8 {

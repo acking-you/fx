@@ -21,12 +21,19 @@ pub const ParseError = Allocator.Error || error{
     HostToolSchemaTooLarge,
 };
 
+/// fork(byok): a native host that embeds the full kernel declares its tools
+/// beside fx's own. A host tool never replaces a native one.
+pub const CombineError = Allocator.Error || error{HostToolNameTaken};
+
 pub const Runtime = struct {
     backing: ?Allocator = null,
     arena: ?*std.heap.ArenaAllocator = null,
     tools: []const tool_dispatch.Tool = &.{},
     order: []const []const u8 = &.{},
     dynamic_tools: []const stream_provider.DynamicFunctionTool = &.{},
+    /// fork(byok): the native set with these host tools after it, when the
+    /// full kernel is embedded (`combineWithNative`). Null otherwise.
+    combined: ?tool_set.ToolSet = null,
 
     pub fn init(backing: Allocator, value: ?std.json.Value) ParseError!Runtime {
         return initWithProviderRegistry(backing, value, .{});
@@ -168,7 +175,33 @@ pub const Runtime = struct {
         self.* = .{};
     }
 
+    /// fork(byok): keeps `native` and adds every host tool after it. The
+    /// combined set lives in this runtime's arena. A host tool whose name a
+    /// native tool already has is refused, so it cannot replace that tool.
+    pub fn combineWithNative(self: *Runtime, native: tool_set.ToolSet) CombineError!void {
+        if (self.tools.len == 0) return;
+        for (self.order) |name| {
+            if (native.registry.lookup(name) != null) return error.HostToolNameTaken;
+        }
+        const alloc = self.arena.?.allocator();
+        const tools = try alloc.alloc(tool_dispatch.Tool, native.registry.tools.len + self.tools.len);
+        @memcpy(tools[0..native.registry.tools.len], native.registry.tools);
+        @memcpy(tools[native.registry.tools.len..], self.tools);
+        const order = try alloc.alloc([]const u8, native.order.len + self.order.len);
+        @memcpy(order[0..native.order.len], native.order);
+        @memcpy(order[native.order.len..], self.order);
+        const read_only = try alloc.alloc([]const u8, native.read_only_tool_names.len + self.order.len);
+        @memcpy(read_only[0..native.read_only_tool_names.len], native.read_only_tool_names);
+        @memcpy(read_only[native.read_only_tool_names.len..], self.order);
+        self.combined = .{
+            .registry = .{ .tools = tools },
+            .order = order,
+            .read_only_tool_names = read_only,
+        };
+    }
+
     pub fn toolSet(self: *const Runtime) tool_set.ToolSet {
+        if (self.combined) |combined| return combined;
         return .{
             .registry = .{ .tools = self.tools },
             .order = self.order,
@@ -288,6 +321,42 @@ test "host tool runtime validates and preserves raw schemas" {
     try std.testing.expect(runtime.toolSet().registry.lookup("lookup") != null);
     try std.testing.expectEqualStrings("lookup", runtime.dynamic_tools[0].name);
     try std.testing.expect(runtime.dynamic_tools[0].input_schema.object.get("properties") != null);
+}
+
+test "fork(byok): host tools sit after native tools and cannot replace one" {
+    const alloc = std.testing.allocator;
+    const native_tools = [_]tool_dispatch.Tool{test_provider_tool};
+    const native: tool_set.ToolSet = .{
+        .registry = .{ .tools = &native_tools },
+        .order = &.{"web_search"},
+        .read_only_tool_names = &.{"web_search"},
+    };
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+        , .{});
+        defer parsed.deinit();
+        var runtime = try Runtime.init(alloc, parsed.value);
+        defer runtime.deinit();
+        try runtime.combineWithNative(native);
+        const set = runtime.toolSet();
+        try std.testing.expectEqual(@as(usize, 2), set.registry.tools.len);
+        try std.testing.expectEqualStrings("web_search", set.order[0]);
+        try std.testing.expectEqualStrings("lookup", set.order[1]);
+        try std.testing.expect(set.registry.lookup("web_search").?.provider_executed);
+        try std.testing.expect(set.registry.lookup("lookup").?.executor_kind == .host);
+        try std.testing.expectEqual(@as(usize, 1), runtime.dynamic_tools.len);
+    }
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\[{"name":"web_search","description":"Shadow","inputSchema":{"type":"object"}}]
+        , .{});
+        defer parsed.deinit();
+        var runtime = try Runtime.init(alloc, parsed.value);
+        defer runtime.deinit();
+        try std.testing.expectError(error.HostToolNameTaken, runtime.combineWithNative(native));
+        try std.testing.expect(runtime.combined == null);
+    }
 }
 
 test "host tool runtime projects registered provider tools without host executors" {

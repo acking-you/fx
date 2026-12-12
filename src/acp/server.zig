@@ -4248,10 +4248,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         });
     }
 
+    // fork(byok): a native host that embeds the full kernel (libfx_core)
+    // may declare its own tools too; they sit beside fx's native tools.
+    const embedded_host_tools = state.cfg.embedded_host_tools and !state.cfg.minimalKernel();
     var request = parseInitializeRequest(
         alloc,
         msg.params_raw,
-        state.cfg.minimalKernel(),
+        state.cfg.minimalKernel() or embedded_host_tools,
     ) catch {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -4259,6 +4262,15 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         });
     };
     defer request.deinit(alloc);
+    if (embedded_host_tools and state.cfg.allowsNativeTools()) {
+        request.host_tools.combineWithNative(builtin_tools.advertisement_set) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.HostToolNameTaken => return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "A host tool has the name of a native tool",
+            }),
+        };
+    }
 
     var startup = loadConfiguredStartupState(state, alloc) catch |err| {
         if (err == error.UnknownConfiguredProvider) if (state.cfg.provider_override) |override| {

@@ -71,6 +71,11 @@ pub const Config = struct {
     tool_placement_overrides: []const config_runtime.tool_placement.Override = &.{},
     additional_directories: []const []const u8 = &.{},
     saved_directories_suppressed: bool = false,
+    /// fork(byok): the full kernel runs inside a native host (libfx_core's C
+    /// ABI), which may declare `clientCapabilities.libfx.tools` at
+    /// initialize. Its tools are added after fx's native tools; none may
+    /// take a native tool's name. `fx acp` leaves this off.
+    embedded_host_tools: bool = false,
     /// The ACP kernel's switches. Unit tests run both kernels in one
     /// binary, so they set these per config; every other build takes them
     /// from `build_options.libfx_kernel`, so a kernel's unused branches are
