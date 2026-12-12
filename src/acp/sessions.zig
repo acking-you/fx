@@ -810,7 +810,13 @@ pub fn handleRemoveSession(state: *server.ServerState, alloc: Allocator, msg: *j
     const id = session_id orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     const store = if (state.sessions_v2) |*value_store| value_store else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = "Sessions are not saved in this host" });
     if (state.active_session) |*active| {
-        if (sameSessionId(active.session_id, id)) try server.releaseActiveSession(state);
+        // As session/close: the prompt ends and the subagents stop first,
+        // so nothing writes into the folder the delete removes.
+        if (sameSessionId(active.session_id, id)) {
+            server.cancelAndReapActivePrompt(state);
+            server.stopSubagentsForSwitch(state);
+            try server.releaseActiveSession(state);
+        }
     }
     store.manager.delete(id) catch |err| return state.writer.writeError(alloc, msg.id, switch (err) {
         error.InvalidArgument, error.NotFound => .{ .code = ErrorCode.invalid_params, .message = "Session not found" },
