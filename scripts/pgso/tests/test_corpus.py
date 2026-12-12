@@ -45,11 +45,7 @@ TRAINING_E2E_TESTS = (
     "web-search-fake-gateway.test.ts",
     "vision-route-fake-gateway.test.ts",
     "acp.test.ts",
-    "mcp-http.test.ts",
-    "mcp-legacy-remote.test.ts",
-    "mcp-stdio.test.ts",
     "toolbox.test.ts",
-    "mcp-auth.test.ts",
     "session-recovery.test.ts",
     "tui-startup.test.ts",
     "permission-errors.test.ts",
@@ -73,11 +69,6 @@ VERIFICATION_E2E_TESTS = (
     "configured-providers.test.ts",
     "mods.test.ts",
     "oauth-keychain-migration.test.ts",
-    "mcp-verbs.test.ts",
-    "mcp-subagent-bridge.test.ts",
-    "hooks-cli.test.ts",
-    "hooks-ask.test.ts",
-    "tui-hooks.test.ts",
     "tui-auth-source-selection.test.ts",
     "tui-compaction-activity.test.ts",
     "tui-transcript-window.test.ts",
@@ -96,8 +87,6 @@ VERIFICATION_E2E_TESTS = (
     "tui-input-line-delete.test.ts",
     "tui-input-navigation.test.ts",
     "tui-host-switch.test.ts",
-    "tui-mcp-deny-rules.test.ts",
-    "tui-mcp-http-many-servers.test.ts",
     "tui-monitor.test.ts",
     "tui-render-replay.test.ts",
     "tui-resume.test.ts",
@@ -119,7 +108,6 @@ VERIFICATION_E2E_TESTS = (
     "tui-custom-connection-errors.test.ts",
     "sandbox-provider.test.ts",
     "runner.test.ts",
-    "mcp-shared.test.ts",
     "google-provider.test.ts",
     "google-sign-in.test.ts",
     "agent-profile-escalation.test.ts",
@@ -481,7 +469,7 @@ class PgsoCorpusTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            ("e2e-cli", "e2e-mcp-auth"),
+            ("e2e-cli",),
             tuple(
                 scenario.name
                 for scenario in corpus.scenarios

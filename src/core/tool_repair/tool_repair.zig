@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const json_depth = @import("../shared/json_depth.zig");
-const json_number = @import("../mcp/json_number.zig");
+const json_number = @import("json_number.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;

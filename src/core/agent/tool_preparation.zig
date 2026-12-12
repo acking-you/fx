@@ -583,11 +583,11 @@ const test_classifiers: Classifiers = .{
 test "advertised dynamic calls stay opaque while unsupported calls are terminal" {
     const alloc = std.testing.allocator;
     const empty_registry = tool_dispatch.Registry{ .tools = &.{} };
-    const advertised = [_][]const u8{"mcp_filesystem"};
+    const advertised = [_][]const u8{"host_filesystem"};
 
     var dynamic = try prepareReadyCall(alloc, .{
         .id = "dynamic",
-        .name = "mcp_filesystem",
+        .name = "host_filesystem",
         .arguments_json = "{not parsed by Fx",
     }, .{
         .tool_registry = empty_registry,
@@ -600,7 +600,7 @@ test "advertised dynamic calls stay opaque while unsupported calls are terminal"
     try std.testing.expectEqual(@as(usize, 0), dynamic.candidate.applicable_targets.len);
     try std.testing.expect(try ordinaryApplicableTargetsFresh(
         alloc,
-        .{ .id = "dynamic", .name = "mcp_filesystem", .arguments_json = "{not parsed by Fx" },
+        .{ .id = "dynamic", .name = "host_filesystem", .arguments_json = "{not parsed by Fx" },
         empty_registry,
         "/tmp/workspace",
         &dynamic.candidate,
@@ -623,7 +623,7 @@ test "advertised dynamic calls stay opaque while unsupported calls are terminal"
 test "live deferred dynamic calls reach dispatch while true unknown calls stay terminal" {
     const Fixture = struct {
         fn classify(_: ?*anyopaque, _: Allocator, call: ToolCall) anyerror!bool {
-            return std.mem.eql(u8, call.name, "mcp_reload_tool");
+            return std.mem.eql(u8, call.name, "host_reload_tool");
         }
     };
     var classifiers = test_classifiers;
@@ -636,7 +636,7 @@ test "live deferred dynamic calls reach dispatch while true unknown calls stay t
 
     var deferred = try prepareReadyCall(std.testing.allocator, .{
         .id = "deferred",
-        .name = "mcp_reload_tool",
+        .name = "host_reload_tool",
         .arguments_json = "{}",
     }, config);
     defer deferred.deinit(std.testing.allocator);
@@ -864,40 +864,6 @@ test "registered candidates expose only authoritative canonical targets" {
     const unchanged = try io_mod.readFileToEnd(alloc, &unchanged_file, 1024);
     defer alloc.free(unchanged);
     try std.testing.expectEqualStrings("old contents", unchanged);
-}
-
-test "a write to the hooks trust file is a terminal whose owner frees its text" {
-    const builtin_tools = @import("../../builtins/tools.zig");
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    try tmp.dir.createDirPath(std.testing.io, ".fx");
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", home);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-
-    const tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
-    const registry = tool_dispatch.Registry{ .tools = &tools };
-    var result = try prepareReadyCall(alloc, .{
-        .id = "trust",
-        .name = "write_file",
-        .arguments_json = "{\"path\":\".fx/hooks-trust.json\",\"content\":\"{}\"}",
-    }, .{ .tool_registry = registry, .workspace_root = home, .classifiers = test_classifiers });
-    defer result.deinit(alloc);
-    switch (result) {
-        .terminal => |terminal| {
-            try std.testing.expectEqual(TerminalKind.file_mutation_failure, terminal.kind);
-            try std.testing.expectEqualStrings(
-                "the hooks trust file changes only through fx hook trust",
-                terminal.model_output.?,
-            );
-        },
-        .candidate => return error.TestExpectedTerminal,
-    }
 }
 
 test "ordinary applicable target freshness detects retarget and resolution failure" {

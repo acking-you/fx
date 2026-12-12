@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createConfiguredProviderFixture } from "../e2e/fixtures/chat-completions";
 import { endPending, untilStopped } from "../e2e/fixtures/held-replies";
-import { runPaths } from "../e2e/mcp-rules-paths";
 import { startRemoteSetupFixture } from "../e2e/remote-setup-fixture";
 import { Profile } from "../e2e/shell-sessions";
 import {
@@ -27,8 +26,6 @@ import {
   runTeardownSync,
   shouldLoadDotEnv,
 } from "./eval-helpers";
-
-const MAX_MACOS_OWNER_SOCKET_PATH = 103;
 
 function evalHomes(): Set<string> {
   return new Set(
@@ -165,19 +162,19 @@ describe("eval helpers", () => {
     const previous = {
       FX_HOME: process.env.FX_HOME,
       FX_TEST_RECOVERY_RETRY_BUDGET_MS: process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS,
-      FX_TEST_MCP_IDLE_MS: process.env.FX_TEST_MCP_IDLE_MS,
+      FX_TEST_REPORT_DELIVERY_HELD: process.env.FX_TEST_REPORT_DELIVERY_HELD,
       AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY,
     };
     process.env.FX_HOME = "/Users/example/profile";
     process.env.FX_TEST_RECOVERY_RETRY_BUDGET_MS = "100";
-    process.env.FX_TEST_MCP_IDLE_MS = "50";
+    process.env.FX_TEST_REPORT_DELIVERY_HELD = "50";
     process.env.AI_GATEWAY_API_KEY = "eval-key-sentinel";
 
     try {
       const env = buildEvalProcessEnv("/tmp/fx-eval-home-test", "selected/model");
       expect(env).not.toHaveProperty("FX_HOME");
       expect(env).not.toHaveProperty("FX_TEST_RECOVERY_RETRY_BUDGET_MS");
-      expect(env).not.toHaveProperty("FX_TEST_MCP_IDLE_MS");
+      expect(env).not.toHaveProperty("FX_TEST_REPORT_DELIVERY_HELD");
       expect(env.AI_GATEWAY_API_KEY).toBe("eval-key-sentinel");
 
       const explicit = buildEvalProcessEnv("/tmp/fx-eval-home-test", "selected/model", {
@@ -306,10 +303,6 @@ describe("eval helpers", () => {
       expect(evalHomes().has(basename(evalHome))).toBe(true);
       expect(homesBefore.has(basename(evalHome))).toBe(false);
 
-      for (const home of [isolatedHome, evalHome]) {
-        const macSocketPath = join("/private/tmp", basename(home), ".fx", "run", "mcp-owner-0123456789.sock");
-        expect(macSocketPath.length).toBeLessThanOrEqual(MAX_MACOS_OWNER_SOCKET_PATH);
-      }
     } finally {
       if (isolatedHome) cleanupIsolatedTestHome(isolatedHome);
       if (evalHome) cleanupEvalHome(evalHome);
@@ -317,45 +310,6 @@ describe("eval helpers", () => {
       else process.env.TMPDIR = previousTmpdir;
       rmSync(longTmp, { recursive: true, force: true });
     }
-  });
-
-  test("runPaths removes its /tmp root and stops started servers on a setup throw", async () => {
-    const prefix = "fx-mcp-rules-setup-throw-check-";
-    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
-    const origServe = Bun.serve;
-    const ports: number[] = [];
-    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
-      const server = origServe(...args);
-      if (typeof server.port === "number") ports.push(server.port);
-      return server;
-    }) as typeof Bun.serve;
-
-    try {
-      await expect(
-        runPaths({
-          mode: "full-access",
-          rules: {},
-          label: "setup-throw-check",
-          extraServers: ["locked"],
-          parentFirst: ["bogus:step"],
-        }),
-      ).rejects.toThrow("no built-in step bogus:step");
-    } finally {
-      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
-    }
-
-    expect(ports.length).toBeGreaterThanOrEqual(2);
-    for (const port of ports) {
-      let open = false;
-      try {
-        const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
-        open = true;
-        socket.end();
-      } catch {}
-      expect(open).toBe(false);
-    }
-    const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
-    expect(leaked).toEqual([]);
   });
 
   test("runTeardown and runTeardownSync run every step and never hide an earlier error", async () => {

@@ -22,8 +22,6 @@ pub const Config = struct {
     model_prompt_overlay: ?[]const u8 = null,
     host_instructions: []const u8 = "",
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
-    /// The configured MCP servers the toolbox menu lists, by name.
-    toolbox_mcp_servers: []const []const u8 = &.{},
     /// Built-in tools the toolbox menu lists instead of fx sending them.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     skill_bindings: []const skill_invocation.ExplicitBinding = &.{},

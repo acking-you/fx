@@ -182,7 +182,7 @@ A session can be open on several connections at once, which ACP v2's [session se
 
 Joining needs no capability, so a client that knows only ACP can follow a session.
 
-While the session is open on another connection, fx keeps the session's `cwd`, `additionalDirectories`, and `mcpServers`, and doesn't use the ones in the joining client's request. The response's `_meta` gives the session's folder as `sh.fx/cwd`. A `systemPrompt` in a `session/load` or `session/resume` request that differs from the session's prompt replaces it from the next turn, for every client. Today fx reads `systemPrompt` only on `session/new`.
+While the session is open on another connection, fx keeps the session's `cwd` and `additionalDirectories`, and doesn't use the ones in the joining client's request. fx has no MCP support, so every request's `mcpServers` must be empty. The response's `_meta` gives the session's folder as `sh.fx/cwd`. A `systemPrompt` in a `session/load` or `session/resume` request that differs from the session's prompt replaces it from the next turn, for every client. Today fx reads `systemPrompt` only on `session/new`.
 
 Every client of a session may send prompts. A prompt that arrives while a turn runs follows "Steering and queued prompts", and fx keeps one order for the input of all clients.
 
@@ -242,7 +242,7 @@ After the replay, fx answers:
 
 `tests/tla/acp/AcpFollow.tla` models the joins, the folder, the position and replay rules, the close rule, a client's copy and its loss, compactions while connections have the session open, and stable message ids (a replayed message keeps the id it had when it was live). TLC checks that every connection that has the session open holds exactly its saved turns, with no gap and no repeat. Its `Today` configs show where fx breaks them now.
 
-The model leaves out these parts of this section: the `systemPrompt` rule; `additionalDirectories` and `mcpServers`, since the model has only the folder; one input order for all clients; the running turn's partial updates; `updatedAt` in `session_info_update`; and capability gating for `sh.fx/logPosition`, since every client in the model catches up.
+The model leaves out these parts of this section: the `systemPrompt` rule; `additionalDirectories`, since the model has only the folder; one input order for all clients; the running turn's partial updates; `updatedAt` in `session_info_update`; and capability gating for `sh.fx/logPosition`, since every client in the model catches up.
 
 #### Prompts from other clients
 
@@ -447,10 +447,7 @@ fx's ACP server puts its extra data under `_meta.fx.<key>` today, and it reads t
 | `_meta.fx.hooks` | `session/new`, `session/load`, `session/resume`, and `libfx/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings, such as `captureContent` |
 | `_meta.fx.permissionMode` | each value of the `mode` config option | `sh.fx/permissionMode` | `_meta` key | The permission mode that the session mode applies, with fx's original names, such as `yolo` for full access |
 | `_meta.fx.modelResponseRecovery` | `session_info_update` during a running turn | `sh.fx/modelResponseRecovery` | `_meta` key | The live retry status of a model request in a running turn: its state and attempt, plus its cause, need, and message when the status has them. Null clears it |
-| `_meta.fx.toolCall` | `tool_call` updates | `sh.fx/toolCall` | `_meta` key | Whether the call is fx's own bookkeeping step, and the server and tool name of an MCP call |
-| `_meta.fx.alwaysLoaded` | each MCP server that a client supplies | `sh.fx/alwaysLoaded` | `_meta` key | Whether the server's tools stay advertised on every turn. The default is `true` |
-| `_meta.fx.shared` | each MCP server that a client supplies in `session/new`, `session/load`, and `session/resume` params | `sh.fx/shared` | `_meta` key | Whether fx may share the server with other sessions whose launch config matches. The default is `true` |
-| `_meta.fx.profileMcpServers` | `session/new`, `session/load`, and `session/resume` params | `sh.fx/profileMcpServers` | `_meta` key | Whether fx also loads the MCP servers of the user's profile |
+| `_meta.fx.toolCall` | `tool_call` updates | `sh.fx/toolCall` | `_meta` key | Whether the call is fx's own bookkeeping step |
 | `_meta.fx.holderPid` | the `data` of the "Session is busy" error to `session/load` and `session/resume` | `sh.fx/holderPid` | `_meta` key | The PID of the fx process that has the session open, so the client can load again when it exits. Left out when fx cannot read it |
 | `_meta.fx.terminal` | `initialize` params | `sh.fx/terminalUi` | `_meta` key | Whether the client is a terminal UI, which picks fx's system prompt. The default is `true` |
 | `_meta.fx.configOptionUpdates` | `clientCapabilities` in the `initialize` request | `sh.fx/configOptionUpdates` | capability | The client applies `config_option_update`. When `true`, `session/new`, `session/load`, and `session/resume` answer before the model catalog arrives, and fx sends the catalog's options in one `config_option_update` after the reply. Absent or `false`, the replies wait for the catalog and fx sends no update |

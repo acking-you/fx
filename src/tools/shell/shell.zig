@@ -10,7 +10,6 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
 const quiet_notice = @import("../../core/execution/quiet_notice.zig");
-const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge;
 const io_mod = @import("../../core/shared/io.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
@@ -31,7 +30,6 @@ const tool_admission = @import("../../core/tooling/tool_admission.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
-const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
@@ -969,8 +967,6 @@ fn callRun(
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
-    const bridge_registration = if (bridgeServes(placed_ctx.placement)) registerWithBridge(ctx) else null;
-    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
         .execution_id = execution_id,
         .command = command,
@@ -979,8 +975,6 @@ fn callRun(
         .authority = authority,
         .sandbox = placed_ctx.sandbox,
         .identity = ctx.program_identity,
-        .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
-        .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .timeout_ms = timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
@@ -1102,82 +1096,6 @@ fn joinedNotice(alloc: Allocator, lines: []const ?[]const u8) Allocator.Error!?[
         return null;
     }
     return try out.toOwnedSlice();
-}
-
-/// Tells the bridge when a command that can use `fx mcp call` ends, so its
-/// token ends with it rather than with the shell call that started it.
-fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_execution.EndNotice {
-    return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
-}
-
-/// Whether a command placed at `placement` can reach the bridge. Its socket
-/// is a path on this machine, so only a local command is registered. A remote
-/// or isolated one gets no access, and loses any it would inherit
-/// (`child_env.bridge_socket_name`). A tty run is always local.
-fn bridgeServes(placement: command_environment.Placement) bool {
-    return placement == .local;
-}
-
-test "only a command that runs on this machine reaches the fx mcp call bridge" {
-    try std.testing.expect(bridgeServes(.local));
-    try std.testing.expect(!bridgeServes(.isolated));
-    try std.testing.expect(!bridgeServes(.remote));
-}
-
-/// Registers the command this `run` is about to start, captured or in a
-/// terminal: while it runs, it can reach the session's MCP tools with
-/// `fx mcp call`, as this agent at the moment of each call
-/// (`src/core/tool_bridge/bridge.zig`), whether or not a shell call follows it. While
-/// this call or a later `interact` follows it, their rows show here. Null
-/// where the bridge does not exist, for an agent with none, or when the
-/// bridge refuses; the command then runs without it. The caller must
-/// `unfollow` the registration when it returns.
-fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
-    if (comptime !mcp_call_bridge.supported) return null;
-    const agent = ctx.mcp_call_agent orelse return null;
-    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, ctx.program_identity.session_id) catch |err| {
-        debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
-        return null;
-    };
-}
-
-/// The bridge's variables for a terminal's shell (`StartRequest.environment`),
-/// written into `buffer`. Valid while `registration` is.
-fn terminalBridgeVariables(
-    registration: *const mcp_call_bridge.Registration,
-    buffer: *[2]terminal_contracts.EnvironmentVariable,
-) []const terminal_contracts.EnvironmentVariable {
-    const variables = registration.environment();
-    std.debug.assert(variables.len == buffer.len);
-    for (variables, buffer) |variable, *target| target.* = .{ .name = variable.name, .value = variable.value };
-    return buffer;
-}
-
-fn terminalEndNotice(registration: *const mcp_call_bridge.Registration) terminal_contracts.EndNotice {
-    return .{ .id = mcp_call_bridge.commandId(registration), .notify = mcp_call_bridge.commandEnded };
-}
-
-/// Ends the `fx mcp call` access of terminal `session_id`'s command at once, as
-/// a stop of it asks, also when the stop cannot signal the terminal, such as
-/// when its shell is already gone. Only a caller that holds the terminal's
-/// authority revokes it.
-fn revokeTerminalBridgeAccess(ctx: tool_dispatch.DispatchContext, session_id: []const u8) void {
-    var claim = reloadTerminalAuthority(ctx, session_id) catch |err| {
-        // The stop's own terminal call reports the refusal; nothing is revoked.
-        debug_trace.logf("mcp-call", "a terminal stop revokes no bridge access: no authority session={s} err={s}", .{ session_id, @errorName(err) });
-        return;
-    };
-    claim.deinit();
-    if (ctx.terminal_client) |client| client.sendEndNoticeNow(session_id);
-}
-
-/// Makes this shell call follow the command `id` names, when it has one, so
-/// the rows of the command's `fx mcp call` requests show in its group while
-/// it waits. The caller must `unfollow` what this returns.
-fn followCommand(ctx: tool_dispatch.DispatchContext, id: ?u64) ?*mcp_call_bridge.Registration {
-    if (comptime !mcp_call_bridge.supported) return null;
-    const agent = ctx.mcp_call_agent orelse return null;
-    return mcp_call_bridge.follow(id orelse return null, agent.id, ctx.mcp_call_row);
 }
 
 /// Returns a copy of the JSON object `body` with the string field `name`,
@@ -1787,10 +1705,6 @@ fn callInteract(
         return callTtyInteract(ctx, input, yield_time_ms);
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
-    // While this call waits, the rows of the command's `fx mcp call` requests
-    // show in its group. They run whether or not it follows the command.
-    const follower = followCommand(ctx, runtime.endNoticeId(session_id));
-    defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
@@ -1979,7 +1893,7 @@ fn remoteSetupRefusal(
         ctx.remote_setup.allowed,
         ctx.remote_setup.session_key,
         ctx.remote_setup.turn_id,
-        ctx.mcp_input_responder,
+        ctx.remote_setup.asker,
         ctx.cancel_flag orelse &no_cancel,
     );
     const refusal = switch (try policy.ensureRemote(setup_call)) {
@@ -2099,13 +2013,6 @@ fn callTtyRun(
     // and a separate wait, which steering can end, waits for its exit.
     // Cancelling the start itself would end the command.
     const split_wait = ctx.tool_yield_flag != null and input.yield_time_ms != 0;
-    // The terminal's command reaches the bridge as a captured one does; the
-    // terminal, not this call, tells the bridge when it ends.
-    const bridge_registration = registerWithBridge(ctx);
-    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
-    var end_notice_attached = false;
-    defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));
-    var bridge_variables: [2]terminal_contracts.EnvironmentVariable = undefined;
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,
@@ -2116,7 +2023,6 @@ fn callTtyRun(
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
         .identity = ctx.program_identity,
-        .environment = if (bridge_registration) |registration| terminalBridgeVariables(registration, &bridge_variables) else &.{},
         .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
@@ -2128,9 +2034,6 @@ fn callTtyRun(
             .start => |value| value,
             else => return runtimeFailure(ctx, error.InvalidTerminalResult),
         },
-    };
-    if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (ctx.terminal_client) |client| {
-        end_notice_attached = client.attachEndNotice(started.session.session_id, terminalEndNotice(registration));
     };
     // The terminal stays hidden from the other calls of this process until
     // this call has indexed it, or has closed it on a failure, so a sync
@@ -2195,10 +2098,6 @@ fn callTtyInteract(
     if (runtime.isTombstone(session_id)) {
         return runtimeFailure(ctx, error.ExecutionTerminal);
     }
-    // While this call waits, the rows of the terminal command's `fx mcp call`
-    // requests show in its group, as a captured command's do.
-    const follower = followCommand(ctx, if (ctx.terminal_client) |client| client.endNoticeId(session_id) else null);
-    defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
     var state: managed_execution.SnapshotState = .running;
     var accepted_bytes: ?u32 = null;
     const chars = input.chars orelse "";
@@ -2323,7 +2222,6 @@ fn callTtyStop(
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
     runtime.preemptWait(session_id);
-    revokeTerminalBridgeAccess(ctx, session_id);
     var signaled = executeAuthorizedTerminal(ctx, session_id, .{ .signal = .{
         .session_id = session_id,
         .signal = if (input.force) .kill else .terminate,
@@ -2828,14 +2726,6 @@ fn finishTerminalTtyStop(
     return finishPrepared(ctx, runtime, &prepared, .stop);
 }
 
-/// Whether the terminal behind the turn's MCP questions has hung up. The flag is set on the bridge's task
-/// by the question that found the terminal gone, so an acquire load is the only read the turn needs.
-fn mcpTerminalHungUp(ctx: tool_dispatch.DispatchContext) bool {
-    const responder = ctx.mcp_input_responder orelse return false;
-    const hung_up = responder.hung_up orelse return false;
-    return hung_up.load(.acquire);
-}
-
 fn finishPrepared(
     ctx: tool_dispatch.DispatchContext,
     runtime: *managed_execution.Runtime,
@@ -2844,12 +2734,6 @@ fn finishPrepared(
     /// a later observation of it, and `stop` the result of a stop.
     action: enum { run, command, stop },
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    if (mcpTerminalHungUp(ctx)) {
-        debug_trace.logf("shell", "command result dropped: the terminal hung up during an MCP question", .{});
-        // The turn ends with this error, so a failed release has no caller left to report it to.
-        runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
-        return error.TerminalHungUp;
-    }
     var body = formatSnapshotWithLimit(
         ctx.allocator,
         prepared.snapshot,
@@ -3537,24 +3421,21 @@ const remote_e10_text = sandbox_runner.sub_agent_text;
 
 var remote_prompt_context: u8 = 0;
 
-/// A responder that must not be asked. A test that asks it fails.
+/// An asker that must not be asked. A test that asks it fails.
 fn unexpectedRemotePrompt(
     context: *anyopaque,
     alloc: std.mem.Allocator,
-    origin: tool_mcp_runtime.InputOrigin,
-    required: tool_mcp_runtime.InputRequired,
-) anyerror![]const u8 {
+    question: sandbox_runner.RemoteSetupQuestion,
+) anyerror!sandbox_runner.RemoteSetupAnswer {
     _ = context;
     _ = alloc;
-    _ = origin;
-    _ = required;
+    _ = question;
     return error.UnexpectedRemotePrompt;
 }
 
-const form_responder: tool_mcp_runtime.InputResponder = .{
+const form_asker: sandbox_runner.RemoteSetupAsker = .{
     .context = &remote_prompt_context,
-    .capabilities = .{ .form = true },
-    .callback = unexpectedRemotePrompt,
+    .ask = unexpectedRemotePrompt,
 };
 
 /// A sandbox policy whose fx home holds `config` when it is not null. The PATH
@@ -3605,8 +3486,7 @@ test "a sub-agent call gets E10 even with a session key, and its mark is left al
         .allocator = std.testing.allocator,
         .sandbox_policy = policy,
         .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = false, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = false, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
     };
     const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqualStrings(remote_e10_text, text);
@@ -3642,8 +3522,7 @@ test "a declined mark refuses E8 in its turn, and asks nothing" {
         .allocator = std.testing.allocator,
         .sandbox_policy = policy,
         .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
     };
     const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqualStrings(remote_e8_text, text);
@@ -3661,8 +3540,7 @@ test "a missing login gives E5 with no request" {
         .allocator = std.testing.allocator,
         .sandbox_policy = policy,
         .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
     };
     const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqualStrings(remote_e5_text, text);
@@ -3688,8 +3566,7 @@ test "an expired login gives E6 with no request" {
         .allocator = alloc,
         .sandbox_policy = policy,
         .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
     };
     const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqualStrings(remote_e6_text, text);
@@ -3709,8 +3586,7 @@ test "a canceled remote setup starts nothing and ends the run canceled" {
         .sandbox_policy = policy,
         .workspace_root = "/Users/example/work",
         .cancel_flag = &cancel,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
     };
     try std.testing.expectError(error.Cancelled, remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote));
 }
@@ -3734,8 +3610,7 @@ test "a ready remote setup lets the run go on, and the run is placed with its la
         .allocator = std.testing.allocator,
         .sandbox_policy = policy,
         .workspace_root = workspace,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
     };
     try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
     var refusal: sandbox_runner.Refusal = .{};
@@ -3801,8 +3676,7 @@ test "FXC-2113: a shell placement refusal gives the plain provider reason as dis
         .allocator = arena,
         .sandbox_policy = policy,
         .workspace_root = root,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
         .display_output_sink = &display,
     };
     const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
@@ -3834,8 +3708,7 @@ test "FXC-2621: a settings read refusal fills the display sink with the plain se
         .allocator = arena,
         .sandbox_policy = policy,
         .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
         .display_output_sink = &display,
     };
     const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
@@ -3867,8 +3740,7 @@ test "FXC-2621: an ensureRemote refusal fills the display sink with the plain wo
         .allocator = arena,
         .sandbox_policy = policy,
         .workspace_root = missing_root,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
         .display_output_sink = &display,
     };
     const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
@@ -3907,8 +3779,7 @@ test "a run whose provider failed to prepare is refused, and starts nothing" {
         .allocator = arena,
         .sandbox_policy = policy,
         .workspace_root = root,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5, .asker = form_asker },
     };
     const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
     switch (start) {

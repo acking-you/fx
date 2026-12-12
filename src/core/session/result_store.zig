@@ -431,8 +431,6 @@ pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: [
 
 /// The preview that `formatStoredResultOutput` put in `output`: the first `preview_bytes` of the stored
 /// result. Null when `output` is not that block, such as a result kept in the session.
-/// (`tests/e2e/mcp-stdio.test.ts` "a project that sets max_tool_result_bytes below a refused call's error
-/// text still sees the cause")
 pub fn storedPreview(output: []const u8) ?[]const u8 {
     const start_tag = "<tool_result_preview handle=\"";
     if (!std.mem.startsWith(u8, output, start_tag)) return null;
@@ -832,7 +830,7 @@ fn validateHandle(handle: []const u8) !void {
 test "storedPreview reads back the preview that formatStoredResultOutput wrote" {
     const alloc = std.testing.allocator;
     const previews = [_][]const u8{
-        "MCP protocol error -32602: Invalid arguments: [{\"path\":[\"limit\"]}]; data={\"a\":1}",
+        "protocol error -32602: Invalid arguments: [{\"path\":[\"limit\"]}]; data={\"a\":1}",
         "",
         "first\nsecond\n",
         // A server's text can hold the tags and the tag end itself.
@@ -843,7 +841,7 @@ test "storedPreview reads back the preview that formatStoredResultOutput wrote" 
         defer alloc.free(block);
         try std.testing.expectEqualStrings(preview, storedPreview(block) orelse "(not a preview block)");
     }
-    try std.testing.expect(storedPreview("MCP protocol error -32602: not a block") == null);
+    try std.testing.expect(storedPreview("protocol error -32602: not a block") == null);
     try std.testing.expect(storedPreview("") == null);
     try std.testing.expect(storedPreview("<tool_result_preview handle=\"h\" stored_bytes=\"1\">\ncut") == null);
 }

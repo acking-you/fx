@@ -1241,7 +1241,6 @@ pub const ConversationTurnBuilder = struct {
     turn_effort: ?types.ReasoningEffort = null,
     effort_update: ?types.ReasoningEffort = null,
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
-    bridge_calls: std.ArrayList(types.BridgeCallRecord) = .empty,
     /// The call a `cancelled_command` item names: the turn's command that
     /// was cancelled with no saved output (D100). Owned.
     cancelled_command_call_id: ?[]u8 = null,
@@ -1293,8 +1292,6 @@ pub const ConversationTurnBuilder = struct {
         if (self.toolbox_menu) |menu| self.alloc.free(menu.text);
         for (self.model_calls.items) |record| types.freeModelCallRecordStrings(self.alloc, record);
         self.model_calls.deinit(self.alloc);
-        for (self.bridge_calls.items) |record| types.freeBridgeCallRecordStrings(self.alloc, record);
-        self.bridge_calls.deinit(self.alloc);
         if (self.cancelled_command_call_id) |id| self.alloc.free(id);
         if (self.cancelled_wait) |note| note.deinit(self.alloc);
         self.* = undefined;
@@ -1384,16 +1381,6 @@ pub const ConversationTurnBuilder = struct {
             record.next_try = try_number;
             return;
         }
-    }
-
-    /// Keeps the record of a call a command made through `fx mcp call` with
-    /// the turn, for the row a resume shows in its shell call's group. Like
-    /// a model call's, one before the turn's user message is left out.
-    pub fn appendBridgeCall(self: *ConversationTurnBuilder, record: types.BridgeCallRecord) !void {
-        if (self.user == null) return;
-        const owned = try types.dupeBridgeCallRecord(self.alloc, record);
-        errdefer types.freeBridgeCallRecordStrings(self.alloc, owned);
-        try self.bridge_calls.append(self.alloc, owned);
     }
 
     pub fn isIdle(self: *const ConversationTurnBuilder) bool {
@@ -1803,7 +1790,6 @@ pub const ConversationTurnBuilder = struct {
         errdefer types.freeFileEvidenceSlice(self.alloc, files);
         const model_calls = try self.model_calls.toOwnedSlice(self.alloc);
         errdefer types.freeModelCallRecords(self.alloc, model_calls);
-        const bridge_calls = try self.bridge_calls.toOwnedSlice(self.alloc);
         const runtime_context = self.runtime_context;
         self.runtime_context = null;
         const toolbox_menu = self.toolbox_menu;
@@ -1826,7 +1812,6 @@ pub const ConversationTurnBuilder = struct {
             .effort_update = effort_update,
             .turn_summary = turn_summary,
             .model_calls = model_calls,
-            .bridge_calls = bridge_calls,
         };
     }
 };

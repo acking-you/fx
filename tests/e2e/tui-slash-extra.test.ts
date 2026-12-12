@@ -16,7 +16,7 @@ import {
   HAS_API_KEY,
   REPO_ROOT,
 } from "../evals/eval-helpers";
-import { catalogMenuItemCount, catalogMenuShown, readTrace } from "./tui-render-assertions";
+import { readTrace } from "./tui-render-assertions";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -1572,62 +1572,6 @@ describe.skipIf(SKIP)("tui: extra slash commands", () => {
       await session.sendText("/credits");
       const pane = await session.waitForText(/credit|balance|error|failed/i, 10_000);
       expect(pane.length).toBeGreaterThan(0);
-    },
-    TIMEOUT,
-  );
-
-});
-
-describe.skipIf(!tmuxAvailable())("tui: MCP commands", () => {
-
-  test(
-    "/mcp opens an inline menu without changing the transcript",
-    async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-mcp-menu-empty-"));
-      const home = join(root, "home");
-      const stderrPath = join(root, "stderr.log");
-      mkdirSync(join(home, ".fx"), { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // fx never starts a server that is turned off, so nothing on the screen
-      // changes by itself, such as the activity row that counts the seconds
-      // while fx connects a server.
-      writeFileSync(
-        join(home, ".fx", "mcp.json"),
-        JSON.stringify({ mcpServers: { docs: { type: "http", url: "http://127.0.0.1:9/mcp", enabled: false } } }),
-      );
-
-      try {
-        session = await TmuxSession.create({
-          cwd: root,
-          stderrPath,
-          env: { HOME: home, FX_AUTO_UPGRADE: "0" },
-          width: 100,
-          height: 30,
-        });
-        await session.waitForComposer(10_000);
-        const before = await session.captureFullScrollback();
-
-        await session.sendText("/mcp");
-        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
-        await session.sendKeys("Enter");
-        await session.waitForText("esc back", 5_000);
-        await session.sendKeys("Escape");
-        await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
-        await session.sendKeys("Escape");
-        const closed = await session.waitForPane(
-          (pane) => !catalogMenuShown(pane, "MCP servers"),
-          5_000,
-        );
-        expect(hasEmptyComposer(closed)).toBe(true);
-        expect(await session.captureFullScrollback()).toBe(before);
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-      } finally {
-        if (session) {
-          await session.kill();
-          session = null;
-        }
-        rmSync(root, { recursive: true, force: true });
-      }
     },
     TIMEOUT,
   );

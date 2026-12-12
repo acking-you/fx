@@ -487,10 +487,8 @@ pub fn openedRecord(arena: Allocator, head: []const u8) Allocator.Error!?types.O
 }
 
 fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
-    if (types.isMcpToolName(tool)) return withTarget(.mcp, tool);
     if (toolbox.isCall(tool)) {
         const run = tool_args.optionalStringArg(args, "run") orelse return null;
-        if (types.isMcpToolName(run)) return withTarget(.mcp, run);
         // A built-in tool the toolbox ran is named as a direct call of it.
         const inner = args.get("arguments") orelse return null;
         if (inner != .object or toolbox.isCall(run)) return null;
@@ -533,8 +531,8 @@ test "a reopened record names its saved call by the argument that names it" {
         .{ .head = "T10 web_fetch: https://example.com/a\n" ++ call_head ++ "{\"url\":\"https://example.com/a\"}\n\nResult:\n", .kind = .fetch, .target = "https://example.com/a" },
         .{ .head = "T11 edit_file: src/a.rs x y\n" ++ call_head ++ "{\"path\":\"src/a.rs\",\"old_string\":\"x\",\"new_string\":\"y\"}\n\nResult:\n", .kind = .edit, .target = "src/a.rs" },
         .{ .head = "T12 write_file: src/b.rs\n" ++ call_head ++ "{\"path\":\"src/b.rs\",\"content\":\"z\"}\n\nResult:\n", .kind = .write, .target = "src/b.rs" },
-        .{ .head = "T13 mcp_slack_read_thread: C1\n" ++ call_head ++ "{\"channel\":\"C1\"}\n\nResult:\n", .kind = .mcp, .target = "mcp_slack_read_thread" },
-        .{ .head = "T14 toolbox: mcp_slack_read_thread C1\n" ++ call_head ++ "{\"run\":\"mcp_slack_read_thread\",\"arguments\":{\"channel\":\"C1\"}}\n\nResult:\n", .kind = .mcp, .target = "mcp_slack_read_thread" },
+        .{ .head = "T13 mcp_slack_read_thread: C1\n" ++ call_head ++ "{\"channel\":\"C1\"}\n\nResult:\n", .kind = null },
+        .{ .head = "T14 toolbox: mcp_slack_read_thread C1\n" ++ call_head ++ "{\"run\":\"mcp_slack_read_thread\",\"arguments\":{\"channel\":\"C1\"}}\n\nResult:\n", .kind = null },
         .{ .head = "T15 toolbox: web_fetch https://example.com\n" ++ call_head ++ "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com\"}}\n\nResult:\n", .kind = .fetch, .target = "https://example.com" },
         // Calls with nothing that names them, and heads with no call.
         .{ .head = "T16 toolbox: notes\n" ++ call_head ++ "{\"open\":\"notes\"}\n\nResult:\n", .kind = null },

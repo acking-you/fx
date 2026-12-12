@@ -846,34 +846,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             event: types.ToolLifecycleEvent,
         ) !void {
-            var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-            defer scratch.deinit();
-            const lifecycle = try withMcpToolName(app, agent, scratch.allocator(), event);
-            try pushEvent(app, agent, .{ .tool_lifecycle = &lifecycle });
-        }
-
-        /// `event`, with the MCP tool a starting call runs
-        /// (`app_session_runtime.Runtime.liveMcpToolName`); any other event
-        /// as it is. A start that already names its tool, as an `fx mcp
-        /// call` row does, keeps its names, and the session still records
-        /// them so a resume names the row before the servers connect. The
-        /// name lives in `arena`.
-        fn withMcpToolName(app: *App, agent: *AppAgent, arena: std.mem.Allocator, event: types.ToolLifecycleEvent) !types.ToolLifecycleEvent {
-            if (comptime !@hasField(App, "main_agent")) return event;
-            const Session = app_session_runtime.Runtime(App);
-            var named = event;
-            switch (named) {
-                .provisional => |*started| if (started.tool_name) |name| {
-                    const live = try Session.liveMcpToolName(app, agent, arena, name, started.arguments_json);
-                    started.mcp_tool = started.mcp_tool orelse live;
-                },
-                .authoritative_started => |*started| {
-                    const live = try Session.liveMcpToolName(app, agent, arena, started.tool_name, started.arguments_json);
-                    started.mcp_tool = started.mcp_tool orelse live;
-                },
-                else => {},
-            }
-            return named;
+            try pushEvent(app, agent, .{ .tool_lifecycle = &event });
         }
 
         pub fn pushWebSearchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebSearchProgress) !void {
@@ -985,16 +958,6 @@ pub fn Runtime(comptime App: type) type {
                 false
             else
                 agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
-            // A command's `fx mcp call` asks the person, never main, so its
-            // prompt is lent and named for the subagent even in a run main
-            // started (`app_agents_runtime` parentRoutedApproval).
-            if (comptime @hasField(@TypeOf(snapshot), "pending_permission_any_time") and
-                @hasField(@TypeOf(agent.approval_prompt), "any_time"))
-            {
-                if (!keep_lent and pending_request != null and agent.approval_prompt.isActive()) {
-                    agent.approval_prompt.any_time = snapshot.pending_permission_any_time;
-                }
-            }
             const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and
                 @hasDecl(@TypeOf(agent.worker), "copyPendingReview"))
             blk: {
@@ -1276,9 +1239,8 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Keeps frames coming while the footer shows a loading marker, such
-        /// as a server that connects in `/mcp`, so the marker blinks with or
-        /// without a turn.
+        /// Keeps frames coming while the footer shows a loading marker, so
+        /// the marker blinks with or without a turn.
         fn advanceLoadingMarkerBlink(app: *App, now_ms: i64) bool {
             if (comptime !@hasField(@TypeOf(app.shell), "loading_marker_active")) return false;
             if (!app.shell.loading_marker_active) return false;
@@ -1668,7 +1630,7 @@ pub fn Runtime(comptime App: type) type {
                                         agent,
                                         agent.worker.activeTurnId(),
                                         switch (question_snapshot.source) {
-                                            .agent_question, .mcp_elicitation => .question,
+                                            .agent_question => .question,
                                             .route_recovery => .route_recovery,
                                         },
                                     );
@@ -2105,7 +2067,6 @@ pub fn Runtime(comptime App: type) type {
                 .open => stream.open_count += 1,
                 .command => stream.command_count += 1,
                 .subagent => stream.subagent_count += 1,
-                .mcp => stream.mcp_count += 1,
                 .ask => {},
             }
         }
@@ -3801,7 +3762,7 @@ test "core.app_worker_runtime keeps frames coming for a footer loading marker wh
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    // A server loads in `/mcp`: no turn, no activity row, only the marker.
+    // Something loads: no turn, no activity row, only the marker.
     app.shell.loading_marker_active = true;
     app.shell.render_requests.animation_visible = true;
     app.shell.render_requests.animation_next_deadline_ms = 1;
@@ -4704,7 +4665,6 @@ test "core.app_worker_runtime emits question and route recovery attention only f
         expected: @import("../hooks/hooks.zig").AttentionKind,
     }{
         .{ .source = .agent_question, .expected = .question },
-        .{ .source = .mcp_elicitation, .expected = .question },
         .{ .source = .route_recovery, .expected = .route_recovery },
     };
 

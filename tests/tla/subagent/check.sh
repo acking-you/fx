@@ -367,8 +367,8 @@ QuestionRoute question-route-mutation-idle-only temporal
 # lend_routed, free_anyway, note_typed, screen_worker and flag_left_behind each
 # break the rule named on its row. screen_worker is a screen that cannot open,
 # submitting its deny through the screen's own worker instead of the request's
-# owner. flag_left_behind reads the mark that keeps a command's fx mcp call
-# with the person from the kid's own prompt, which a lend empties.
+# owner. flag_left_behind reads the mark that keeps a request with the person
+# from the kid's own prompt, which a lend empties.
 # Two defects have no config because they cannot fail: no_withdraw (one request
 # per kid) and b_note_keeps_prompt (b's free guard waits on the prompt).
 # The simulate pair runs under ideal and non-ideal conditions.

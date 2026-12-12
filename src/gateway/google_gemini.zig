@@ -2158,7 +2158,7 @@ test "traceUnsupportedThinkingLevel skips allocation when gateway scope is disab
     traceUnsupportedThinkingLevel(off_fa.allocator(), "gemini-2.5-flash", types.ReasoningEffort.literal("max"));
     try std.testing.expect(!off_fa.has_induced_failure);
 
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "clipboard");
     var filtered_fa = std.testing.FailingAllocator.init(std.testing.failing_allocator, .{ .fail_index = 0 });
     traceUnsupportedThinkingLevel(filtered_fa.allocator(), "gemini-2.5-flash", types.ReasoningEffort.literal("max"));
     try std.testing.expect(!filtered_fa.has_induced_failure);

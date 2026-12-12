@@ -21,7 +21,7 @@ pub fn ToolRegistry(comptime Tool: type) type {
 /// A completion for a command's arguments that only the running app knows,
 /// such as a server name.
 pub const ArgumentCompletion = struct {
-    /// The whole input it completes to, such as "/mcp show context7".
+    /// The whole input it completes to, such as "/launch reviewer".
     full: []const u8,
     description: ?[]const u8 = null,
     /// Selected, the whole row is drawn selected, its description included,
@@ -43,7 +43,7 @@ pub fn CommandRegistry(comptime Command: type) type {
 
         commands: []const Command = &.{},
         /// Argument completions the app supplies at run time, one group per
-        /// command, such as `/mcp`'s and `/launch`'s. An empty group is unused.
+        /// command, such as `/launch`'s. An empty group is unused.
         argument_groups: [max_argument_groups][]const ArgumentCompletion = @splat(&.{}),
 
         pub fn lookup(self: Self, command: []const u8) ?*const Command {

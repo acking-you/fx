@@ -1388,7 +1388,7 @@ test "traceRetainedTranscriptChanges skips scan without counters when frame_diff
     try std.testing.expectEqual(@as(?usize, null), traceRetainedTranscriptChanges(&surface, &movement, &no_counters_opts));
 
     // Unrelated scope and no counters: scan is skipped and nothing written.
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "clipboard");
     try std.testing.expectEqual(@as(?usize, null), traceRetainedTranscriptChanges(&surface, &movement, &no_counters_opts));
     debug_trace.shutdown();
     const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));

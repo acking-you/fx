@@ -128,16 +128,14 @@ const shell_process_properties = [_]model_tool_schema.Property{
 const packed_schemas = model_tool_schema.packMany(.{
     .toolbox = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
-            .{ .name = "open", .json_type = .string, .description = "A skill, MCP server, or tool from the toolbox list, to read its instructions, tools, or arguments." },
-            .{ .name = "kind", .json_type = .string, .shape = &.{ .enum_values = &.{ "skill", "mcp_server", "tool" } }, .description = "With open, for a name listed under more than one heading: which one to open." },
+            .{ .name = "open", .json_type = .string, .description = "A skill or tool from the toolbox list, to read its instructions or arguments." },
+            .{ .name = "kind", .json_type = .string, .shape = &.{ .enum_values = &.{ "skill", "tool" } }, .description = "With open, for a name listed under more than one heading: which one to open." },
             .{ .name = "resource", .json_type = .string, .description = "A file inside the skill you open, such as template.md." },
             .{ .name = "offset", .json_type = .integer, .description = "Where to continue a skill file whose last result gave next_offset." },
             .{ .name = "run", .json_type = .string, .description = "A tool's exact name, to run it." },
             .{ .name = "arguments", .json_type = .object, .description = "The tool's arguments, for run." },
-            .{ .name = "search", .json_type = .string, .description = "What you need, to find skills and tools, with each tool's arguments. With server, leave it empty to list that server's tools." },
-            .{ .name = "server", .json_type = .string, .description = "With search, an MCP server from the list to search alone." },
+            .{ .name = "search", .json_type = .string, .description = "What you need, to find skills and tools, with each tool's arguments." },
             .{ .name = "limit", .json_type = .integer, .description = std.fmt.comptimePrint("With search, how many matches to return, 1 to {d}. The default is {d}.", .{ capability_retrieval.max_limit, capability_retrieval.default_limit }) },
-            .{ .name = "cursor", .json_type = .string, .description = "With search and server, an earlier result's next_cursor, for its next page." },
         },
         .additional_properties = false,
     },
@@ -301,7 +299,7 @@ pub const toolbox = ToolSpec{
     .irreversible_fn = toolbox_impl.isIrreversible,
 };
 const toolbox_description =
-    "Open, run, or search the skills, MCP servers, and tools in the toolbox list. Pass exactly one of open, run, or search.";
+    "Open, run, or search the skills and tools in the toolbox list. Pass exactly one of open, run, or search.";
 const install_skill_description =
     "Install a skill into fx's skill storage when the user asks. Pass the source as given; fx checks it.";
 const ask_user_question_description = std.fmt.comptimePrint(
@@ -827,8 +825,7 @@ pub const all = [_]tool_dispatch.Tool{
 
 /// fx's own tools. libfx's Node-API addon never runs them, because its agents
 /// run only the host's tools, so it builds without their code: there, each
-/// tool keeps only its name, which is enough for an MCP tool's alias to still
-/// never take one.
+/// tool keeps only its name.
 pub const registry = tool_dispatch.Registry{ .tools = if (build_options.builtin_tools) all[0..] else names_only[0..] };
 
 const names_only = blk: {

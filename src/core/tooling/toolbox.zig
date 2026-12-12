@@ -1,17 +1,16 @@
-//! The toolbox menu: one short line for each skill, MCP server, custom tool,
-//! and built-in tool that fx keeps out of the tools list, so the model sees
-//! what it can use without fx sending all of it. The `toolbox` tool opens and
-//! runs what the menu lists.
+//! The toolbox menu: one short line for each skill, custom tool, and
+//! built-in tool that fx keeps out of the tools list, so the model sees what
+//! it can use without fx sending all of it. The `toolbox` tool opens and runs
+//! what the menu lists.
 //!
 //! fx renders the menu once for a session and sends the same bytes on every
-//! request, so a server going down, or a skill installed mid-session, never
+//! request, so a skill installed mid-session never
 //! changes what an earlier request sent (`tests/tla/toolbox/Toolbox.tla`
 //! MenuFixed and PrefixStable). Changes reach the model as notes at the end
 //! of the conversation instead.
 const std = @import("std");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const core_types = @import("../shared/types.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -50,66 +49,43 @@ pub inline fn isAdvertised(advertised_names: []const []const u8) bool {
 }
 
 /// Built-in tools whose work toolbox does: fx doesn't send them.
-pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "skill" };
+pub const replaced = [_][]const u8{ "capability_search", "skill" };
 
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
 pub const default_behind = [_][]const u8{ "install_skill", "monitor" };
 
-/// What a search that names no server looks through, as its row says it.
+/// What a search looks through, as its row says it.
 pub const all_searched = "skills and tools";
-/// What a list of one server's tools shows when its server has no name.
-pub const unnamed_server_tools = "an MCP server's tools";
 /// What an open shows when it names nothing.
 pub const unnamed_opened = "a skill or tool";
-
-/// The server a search names, without spaces around it, or null for none
-/// or only spaces.
-fn searchedServer(args: std.json.ObjectMap) ?[]const u8 {
-    const server = tool_args.optionalStringArg(args, "server") orelse return null;
-    const name = std.mem.trim(u8, server, " \t\r\n");
-    return if (name.len == 0) null else name;
-}
 
 fn searchWords(args: std.json.ObjectMap) []const u8 {
     const words = tool_args.optionalStringArg(args, "search") orelse "";
     return std.mem.trim(u8, words, " \t\r\n");
 }
 
-/// Whether a search lists one server's tools: it names a server and no words.
-pub fn listsServer(args: std.json.ObjectMap) bool {
-    return searchedServer(args) != null and searchWords(args).len == 0;
-}
-
 /// What a search's row names after its verb, in the words a person knows:
-/// "skills and tools for review", "fixture's tools for echo", or, for a
-/// list, "fixture's tools". The caller owns the result.
+/// "skills and tools for review". The caller owns the result.
 pub fn searchTarget(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]u8 {
     const words = searchWords(args);
-    const server = searchedServer(args) orelse {
-        if (words.len == 0) return alloc.dupe(u8, all_searched);
-        return std.mem.concat(alloc, u8, &.{ all_searched, " for ", words });
-    };
-    if (words.len == 0) return std.mem.concat(alloc, u8, &.{ server, "'s tools" });
-    return std.mem.concat(alloc, u8, &.{ server, "'s tools for ", words });
+    if (words.len == 0) return alloc.dupe(u8, all_searched);
+    return std.mem.concat(alloc, u8, &.{ all_searched, " for ", words });
 }
 
 /// What a toolbox open or search stands for, so the permission rules and a
 /// subagent's profile decide it as the tool it replaced: reading a skill is
-/// `skill` with the skill's name, opening an MCP server or tool is
-/// `mcp_select_tool` with its name, and searching is `capability_search`.
+/// `skill` with the skill's name, and searching is `capability_search`.
 /// Null for a run, which is admitted as the call it carries, for opening a
-/// built-in tool's definition, and for arguments that don't parse. An open
-/// with `kind` is decided as that kind. Without one it is decided in the
-/// order open reads: a skill in `locations` first, whatever other tool or
-/// server shares its name, then a built-in, an MCP tool, and one of the
-/// turn's `servers`. Any other name is taken as a skill's, since open reads
-/// it as a skill installed since the turn began. The result borrows `arena`.
+/// tool's definition, and for arguments that don't parse. An open with
+/// `kind` is decided as that kind. Without one it is decided in the order
+/// open reads: a skill in `locations` first, whatever tool shares its name,
+/// then a built-in. Any other name is taken as a skill's, since open reads it
+/// as a skill installed since the turn began. The result borrows `arena`.
 pub fn lookupOf(
     arena: Allocator,
     call: core_types.ToolCall,
     locations: ?*const skill_contract.Locations,
-    servers: []const []const u8,
     registry: tool_dispatch.Registry,
 ) Allocator.Error!?core_types.ToolboxLookup {
     if (!isCall(call.name)) return null;
@@ -128,15 +104,10 @@ pub fn lookupOf(
         null;
     if (kind) |chosen| return switch (chosen) {
         .skill => .{ .permission = "skill", .target = (try skillNamed(arena, locations, target)) orelse target },
-        .mcp_server => .{ .permission = "mcp_select_tool", .target = target },
-        .tool => if (registry.lookup(target) != null) null else .{ .permission = "mcp_select_tool", .target = target },
+        .tool => null,
     };
     if (try skillNamed(arena, locations, target)) |skill| return .{ .permission = "skill", .target = skill };
     if (registry.lookup(target) != null) return null;
-    if (core_types.isMcpToolName(target)) return .{ .permission = "mcp_select_tool", .target = target };
-    for (servers) |server| {
-        if (std.mem.eql(u8, server, target)) return .{ .permission = "mcp_select_tool", .target = target };
-    }
     return .{ .permission = "skill", .target = target };
 }
 
@@ -189,7 +160,7 @@ pub fn runArguments(arena: Allocator, value: std.json.Value) Allocator.Error!?st
 
 /// The keys toolbox reads for open and search. The tool's decode
 /// (`src/tools/capabilities/toolbox.zig`) refuses a run that has any of them.
-const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "offset", "kind", "limit", "cursor" };
+const not_run_keys = [_][]const u8{ "open", "search", "resource", "offset", "kind", "limit" };
 
 /// The call a `toolbox {run}` call carries: the tool it names and its
 /// arguments as JSON, "{}" when it gives none. Null for any other call and
@@ -220,65 +191,16 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }
 
-/// The alias of the MCP tool a call runs: its own name for a direct call,
-/// and the one a `toolbox {run}` carries. Null for any other call, an open
-/// or a search of an MCP tool included. Borrows `name` or `arena`.
-pub fn mcpToolAlias(arena: Allocator, name: []const u8, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
-    if (core_types.isMcpToolName(name)) return name;
-    const run = (try carriedCall(arena, name, arguments_json orelse return null)) orelse return null;
-    return if (core_types.isMcpToolName(run.name)) run.name else null;
-}
-
-/// `mcpToolAlias`, or the MCP tool a `toolbox {open}` opens. Null for any
-/// other call. Borrows `name` or `arena`.
-pub fn mcpToolTarget(arena: Allocator, name: []const u8, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
-    if (try mcpToolAlias(arena, name, arguments_json)) |alias| return alias;
-    if (!isCall(name)) return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json orelse return null, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (parsed != .object) return null;
-    const target = parsed.object.get("open") orelse return null;
-    if (target != .string or !core_types.isMcpToolName(target.string)) return null;
-    return target.string;
-}
-
-test "the MCP tool a call runs is its own name or the one its toolbox run carries" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const cases = [_]struct { name: []const u8, arguments: ?[]const u8, alias: ?[]const u8 }{
-        .{ .name = "mcp_slack_read_thread", .arguments = null, .alias = "mcp_slack_read_thread" },
-        .{ .name = tool_name, .arguments = "{\"run\":\"mcp_slack_read_thread\",\"arguments\":{\"ts\":\"1\"}}", .alias = "mcp_slack_read_thread" },
-        .{ .name = tool_name, .arguments = "{\"open\":\"mcp_slack_read_thread\"}", .alias = null },
-        .{ .name = tool_name, .arguments = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\"}}", .alias = null },
-        .{ .name = tool_name, .arguments = null, .alias = null },
-        .{ .name = "read_file", .arguments = "{\"path\":\"a\"}", .alias = null },
-    };
-    for (cases) |case| {
-        const alias = try mcpToolAlias(a, case.name, case.arguments);
-        if (case.alias) |expected| {
-            try std.testing.expectEqualStrings(expected, alias orelse return error.TestExpectedAlias);
-        } else try std.testing.expect(alias == null);
-    }
-    // An open of an MCP tool names it as a target, not as a run.
-    try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, tool_name, "{\"open\":\"mcp_slack_read_thread\"}")).?);
-    try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, "mcp_slack_read_thread", null)).?);
-    try std.testing.expect(try mcpToolTarget(a, tool_name, "{\"open\":\"demo-review\"}") == null);
-}
-
 /// The call a `toolbox {run}` of a built-in tool shows as on its rows: the
 /// call fx runs for it, of that tool with that tool's arguments under the
 /// toolbox call's id, so the rows read as a direct call of the tool from
 /// start to end, live and after a resume. Null for any other call, which
-/// keeps toolbox's own rows: an open or a search, a run of an MCP tool,
-/// whose row already reads as a direct call of it, and a run of a name
+/// keeps toolbox's own rows: an open or a search, and a run of a name
 /// `registry` doesn't hold or that toolbox doesn't run. The result borrows
 /// `call` and `arena`.
 pub fn shownBuiltinRun(arena: Allocator, registry: tool_dispatch.Registry, call: core_types.ToolCall) Allocator.Error!?core_types.ToolCall {
     const run = (try carriedCall(arena, call.name, call.arguments_json)) orelse return null;
-    if (isCall(run.name) or core_types.isMcpToolName(run.name)) return null;
+    if (isCall(run.name)) return null;
     const tool = registry.lookup(run.name) orelse return null;
     if (!runs(tool.*)) return null;
     var shown = call;
@@ -292,14 +214,14 @@ test "a run's arguments written as JSON text are carried as their object, and ot
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const carried = (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":\"{\\\"text\\\":\\\"hi\\\",\\\"n\\\":[1,{\\\"a\\\":null}]}\"}")).?;
-    try std.testing.expectEqualStrings("mcp_fixture_echo", carried.name);
+    const carried = (try carriedCall(arena, tool_name, "{\"run\":\"fixture_echo\",\"arguments\":\"{\\\"text\\\":\\\"hi\\\",\\\"n\\\":[1,{\\\"a\\\":null}]}\"}")).?;
+    try std.testing.expectEqualStrings("fixture_echo", carried.name);
     try std.testing.expectEqualStrings("{\"text\":\"hi\",\"n\":[1,{\"a\":null}]}", carried.arguments_json);
     try std.testing.expect(carried.arguments_from_text);
-    const empty = (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":\"{}\"}")).?;
+    const empty = (try carriedCall(arena, tool_name, "{\"run\":\"fixture_echo\",\"arguments\":\"{}\"}")).?;
     try std.testing.expectEqualStrings("{}", empty.arguments_json);
     try std.testing.expect(empty.arguments_from_text);
-    const object = (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hi\"}}")).?;
+    const object = (try carriedCall(arena, tool_name, "{\"run\":\"fixture_echo\",\"arguments\":{\"text\":\"hi\"}}")).?;
     try std.testing.expect(!object.arguments_from_text);
 
     const refused = [_][]const u8{
@@ -317,13 +239,13 @@ test "a run's arguments written as JSON text are carried as their object, and ot
         "40",
     };
     for (refused) |arguments| {
-        const call = try std.mem.concat(arena, u8, &.{ "{\"run\":\"mcp_fixture_echo\",\"arguments\":", arguments, "}" });
+        const call = try std.mem.concat(arena, u8, &.{ "{\"run\":\"fixture_echo\",\"arguments\":", arguments, "}" });
         try std.testing.expect(try carriedCall(arena, tool_name, call) == null);
     }
 
     // Text nested past what Stringify can write back is refused, not carried.
     var deep: std.Io.Writer.Allocating = .init(arena);
-    try deep.writer.writeAll("{\"run\":\"mcp_fixture_echo\",\"arguments\":\"");
+    try deep.writer.writeAll("{\"run\":\"fixture_echo\",\"arguments\":\"");
     for (0..300) |_| try deep.writer.writeAll("{\\\"a\\\":");
     try deep.writer.writeAll("1");
     for (0..300) |_| try deep.writer.writeAll("}");
@@ -358,51 +280,45 @@ test "only a call that is just a run is carried, so any other reaches the tool's
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const refused = [_][]const u8{
-        "{\"open\":\"mcp_fixture_echo\",\"run\":\"mcp_fixture_echo\"}",
-        "{\"run\":\"mcp_fixture_echo\",\"search\":\"echo\"}",
-        "{\"run\":\"mcp_fixture_echo\",\"kind\":\"tool\"}",
-        "{\"run\":\"mcp_fixture_echo\",\"arguments\":\"text\"}",
-        "{\"run\":\"mcp_fixture_echo\",\"arguments\":[1]}",
+        "{\"open\":\"fixture_echo\",\"run\":\"fixture_echo\"}",
+        "{\"run\":\"fixture_echo\",\"search\":\"echo\"}",
+        "{\"run\":\"fixture_echo\",\"kind\":\"tool\"}",
+        "{\"run\":\"fixture_echo\",\"arguments\":\"text\"}",
+        "{\"run\":\"fixture_echo\",\"arguments\":[1]}",
         "{\"run\":\"  \"}",
         "{\"run\":3}",
     };
     for (refused) |arguments| try std.testing.expect(try carriedCall(arena, tool_name, arguments) == null);
-    const carried = (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hi\"},\"note\":1}")).?;
-    try std.testing.expectEqualStrings("mcp_fixture_echo", carried.name);
+    const carried = (try carriedCall(arena, tool_name, "{\"run\":\"fixture_echo\",\"arguments\":{\"text\":\"hi\"},\"note\":1}")).?;
+    try std.testing.expectEqualStrings("fixture_echo", carried.name);
     try std.testing.expectEqualStrings("{\"text\":\"hi\"}", carried.arguments_json);
-    try std.testing.expectEqualStrings("{}", (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\"}")).?.arguments_json);
+    try std.testing.expectEqualStrings("{}", (try carriedCall(arena, tool_name, "{\"run\":\"fixture_echo\"}")).?.arguments_json);
 }
 
-test "an open of a skill named like a tool or server is decided as the skill, unless kind says otherwise" {
+test "an open of a skill named like a tool is decided as the skill, unless kind says otherwise" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const registry = @import("../../builtins/tools.zig").registry;
-    // A skill's name is any text without a slash, so it can be a built-in's,
-    // an MCP tool's, or a server's. Open reads the skill first, so its rules
-    // must decide it.
+    // A skill's name is any text without a slash, so it can be a built-in's.
+    // Open reads the skill first, so its rules must decide it.
     const skills = [_]skill_contract.Skill{
         .{ .name = "read_file", .description = "", .path = "/skills/read_file", .source = .global_fx },
-        .{ .name = "mcp_notes", .description = "", .path = "/skills/mcp_notes", .source = .global_fx },
         .{ .name = "linear", .description = "", .path = "/skills/linear", .source = .global_fx },
     };
     const locations: skill_contract.Locations = .{ .namespace = 7, .roots = &.{"/skills"}, .skills = &skills };
-    const servers = [_][]const u8{"linear"};
     const Case = struct { arguments: []const u8, permission: ?[]const u8, target: []const u8 = "" };
     const cases = [_]Case{
         .{ .arguments = "{\"open\":\"read_file\"}", .permission = "skill", .target = "read_file" },
-        .{ .arguments = "{\"open\":\"mcp_notes\"}", .permission = "skill", .target = "mcp_notes" },
-        // Open names both and opens nothing; the skill's rules still decide it.
         .{ .arguments = "{\"open\":\"linear\"}", .permission = "skill", .target = "linear" },
         .{ .arguments = "{\"open\":\"linear\",\"kind\":\"skill\"}", .permission = "skill", .target = "linear" },
-        .{ .arguments = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}", .permission = "mcp_select_tool", .target = "linear" },
-        .{ .arguments = "{\"open\":\"mcp_notes\",\"kind\":\"tool\"}", .permission = "mcp_select_tool", .target = "mcp_notes" },
+        .{ .arguments = "{\"open\":\"linear\",\"kind\":\"tool\"}", .permission = null },
         .{ .arguments = "{\"open\":\"read_file\",\"kind\":\"tool\"}", .permission = null },
         // A kind open can't place stays with the name the model gave.
         .{ .arguments = "{\"open\":\"elsewhere\",\"kind\":\"skill\"}", .permission = "skill", .target = "elsewhere" },
     };
     for (cases) |case| {
-        const lookup = try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = case.arguments }, &locations, &servers, registry);
+        const lookup = try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = case.arguments }, &locations, registry);
         if (case.permission) |permission| {
             try std.testing.expectEqualStrings(permission, lookup.?.permission);
             try std.testing.expectEqualStrings(case.target, lookup.?.target);
@@ -419,18 +335,15 @@ test "an open or search is decided as the tool it replaced" {
     // skill's own name, which its rules are written for.
     const skills = [_]skill_contract.Skill{.{ .name = "workflow", .description = "", .path = "/skills/other-folder", .source = .global_fx }};
     const locations: skill_contract.Locations = .{ .namespace = 7, .roots = &.{"/skills"}, .skills = &skills };
-    const servers = [_][]const u8{"linear"};
     const Case = struct { arguments: []const u8, permission: ?[]const u8, target: []const u8 = "" };
     const cases = [_]Case{
         .{ .arguments = "{\"open\":\"workflow\"}", .permission = "skill", .target = "workflow" },
         .{ .arguments = "{\"open\":\"/skills/other-folder\"}", .permission = "skill", .target = "workflow" },
         .{ .arguments = "{\"open\":\"skill:0000000000000007:0/other-folder\"}", .permission = "skill", .target = "workflow" },
-        .{ .arguments = "{\"open\":\"linear\"}", .permission = "mcp_select_tool", .target = "linear" },
-        .{ .arguments = "{\"open\":\"mcp_linear_search\"}", .permission = "mcp_select_tool", .target = "mcp_linear_search" },
         // Open reads a name it can't place as a skill installed since the
         // turn began.
         .{ .arguments = "{\"open\":\"installed-later\"}", .permission = "skill", .target = "installed-later" },
-        .{ .arguments = "{\"search\":\"issues\",\"server\":\"linear\"}", .permission = "capability_search", .target = "*" },
+        .{ .arguments = "{\"search\":\"issues\"}", .permission = "capability_search", .target = "*" },
         // A built-in tool's definition, a run, and arguments that don't
         // parse are decided as toolbox itself or as the call a run carries.
         .{ .arguments = "{\"open\":\"install_skill\"}", .permission = null },
@@ -438,21 +351,21 @@ test "an open or search is decided as the tool it replaced" {
         .{ .arguments = "not json", .permission = null },
     };
     for (cases) |case| {
-        const lookup = try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = case.arguments }, &locations, &servers, registry);
+        const lookup = try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = case.arguments }, &locations, registry);
         if (case.permission) |permission| {
             try std.testing.expectEqualStrings(permission, lookup.?.permission);
             try std.testing.expectEqualStrings(case.target, lookup.?.target);
         } else try std.testing.expect(lookup == null);
     }
-    try std.testing.expect(try lookupOf(arena, .{ .id = "2", .name = "read_file", .arguments_json = "{\"open\":\"workflow\"}" }, &locations, &servers, registry) == null);
+    try std.testing.expect(try lookupOf(arena, .{ .id = "2", .name = "read_file", .arguments_json = "{\"open\":\"workflow\"}" }, &locations, registry) == null);
 }
 
 test "a toolbox run carries the tool it names and that tool's arguments" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const carried = (try carriedCall(arena, "toolbox", "{\"run\":\"mcp_linear_get\",\"arguments\":{\"id\":7}}")).?;
-    try std.testing.expectEqualStrings("mcp_linear_get", carried.name);
+    const carried = (try carriedCall(arena, "toolbox", "{\"run\":\"linear_get\",\"arguments\":{\"id\":7}}")).?;
+    try std.testing.expectEqualStrings("linear_get", carried.name);
     try std.testing.expectEqualStrings("{\"id\":7}", carried.arguments_json);
     try std.testing.expectEqualStrings("{}", (try carriedCall(arena, "toolbox", "{\"run\":\"install_skill\"}")).?.arguments_json);
     try std.testing.expectEqual(@as(?Carried, null), try carriedCall(arena, "toolbox", "{\"open\":\"linear\"}"));
@@ -475,8 +388,6 @@ test "a toolbox run of a built-in tool shows as a direct call of it, and any oth
     try std.testing.expectEqualStrings("read_file", text.name);
     try std.testing.expectEqualStrings("{\"path\":\"notes.txt\"}", text.arguments_json);
     const kept = [_][]const u8{
-        // An MCP tool's run already reads as a direct call of it.
-        "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}",
         // A name fx doesn't hold keeps toolbox's own row, which names it.
         "{\"run\":\"no_such_tool\",\"arguments\":{}}",
         "{\"run\":\"toolbox\",\"arguments\":{\"open\":\"x\"}}",
@@ -498,7 +409,7 @@ pub fn isReplaced(name: []const u8) bool {
     return false;
 }
 
-pub const Kind = enum { skill, mcp_server, tool };
+pub const Kind = enum { skill, tool };
 
 pub const Entry = struct {
     kind: Kind,
@@ -506,8 +417,6 @@ pub const Entry = struct {
     name: []const u8,
     /// Free text from the entry's owner; the menu keeps its first sentence.
     description: []const u8 = "",
-    /// For an MCP server: how many tools it has, when fx knows.
-    tool_count: ?usize = null,
     /// What to open it as when `name` alone is ambiguous: the location of a
     /// skill that shares its name with another.
     open_as: ?[]const u8 = null,
@@ -565,13 +474,12 @@ pub const Limits = struct {
 
 /// The menu's opening, the same in every workspace.
 pub const intro =
-    "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
-    "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n" ++
-    "Use named skills and clearly matching skills before substantive work, and read a selected skill completely, including its required references. A listed server is not a reason to use MCP.\n";
+    "Skills and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
+    "Use toolbox with open to read a skill's instructions or see a tool's arguments; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To open a name listed under two headings, add kind.\n" ++
+    "Use named skills and clearly matching skills before substantive work, and read a selected skill completely, including its required references.\n";
 
 const sections = [_]struct { kind: Kind, title: []const u8, noun: []const u8 }{
     .{ .kind = .skill, .title = "Skills", .noun = "skills" },
-    .{ .kind = .mcp_server, .title = "MCP servers", .noun = "MCP servers" },
     .{ .kind = .tool, .title = "Tools", .noun = "tools" },
 };
 
@@ -586,22 +494,8 @@ pub fn render(alloc: Allocator, entries: []const Entry, limits: Limits) Allocato
     return out.toOwnedSlice();
 }
 
-/// How to keep a large MCP result out of the conversation, for a menu that
-/// lists MCP servers. Empty where the `fx mcp call` bridge does not exist
-/// (`mcp_call_capability.supported`), so the model is never told to use it
-/// there.
-pub const mcp_call_hint = if (mcp_call_capability.supported)
-    "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends, also after the shell call returns.\n"
-else
-    "";
-
 fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Writer.Error!void {
     try w.writeAll(intro);
-    for (entries) |entry| {
-        if (entry.kind != .mcp_server) continue;
-        try w.writeAll(mcp_call_hint);
-        break;
-    }
     try w.writeAll("<toolbox>\n");
     for (sections) |section| {
         const total = countOf(entries, section.kind);
@@ -618,9 +512,6 @@ fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Wr
                 try w.writeAll(" (open as ");
                 try model_context_encoding.writeScalar(w, key);
                 try w.writeByte(')');
-            }
-            if (entry.tool_count) |count| {
-                try w.print(" ({d} tool{s})", .{ count, if (count == 1) "" else "s" });
             }
             const line = shortLine(entry.description, limits.line_bytes);
             if (line.text.len > 0) {
@@ -762,23 +653,18 @@ test "the menu lists each kind under its own title with one short line" {
     const alloc = std.testing.allocator;
     const menu = try render(alloc, &.{
         .{ .kind = .skill, .name = "demo-review", .description = "Review one pull request and report problems with file:line cites. Then stop." },
-        .{ .kind = .mcp_server, .name = "fixture", .tool_count = 1 },
-        .{ .kind = .mcp_server, .name = "linear", .tool_count = 24, .description = "Issues and projects." },
         .{ .kind = .tool, .name = "install_skill", .description = "Install a skill into fx's skill storage when the user asks." },
     }, .{});
     defer alloc.free(menu);
-    try std.testing.expect(std.mem.startsWith(u8, menu, intro ++ mcp_call_hint));
+    try std.testing.expect(std.mem.startsWith(u8, menu, intro));
     try std.testing.expectEqualStrings(
         "<toolbox>\n" ++
             "Skills\n" ++
             "- demo-review: Review one pull request and report problems with file:line cites.\n" ++
-            "MCP servers\n" ++
-            "- fixture (1 tool)\n" ++
-            "- linear (24 tools): Issues and projects.\n" ++
             "Tools\n" ++
             "- install_skill: Install a skill into fx's skill storage when the user asks.\n" ++
             "</toolbox>\n",
-        menu[intro.len + mcp_call_hint.len ..],
+        menu[intro.len..],
     );
 }
 
@@ -786,7 +672,7 @@ test "a run names the real tool at any size, and nothing else does" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("mcp_fixture_echo", (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}")).?.name);
+    try std.testing.expectEqualStrings("fixture_echo", (try carriedCall(arena, tool_name, "{\"run\":\"fixture_echo\",\"arguments\":{}}")).?.name);
     // Arguments past any fixed buffer still name the tool that ran.
     const padding: [64 * 1024]u8 = @splat('x');
     const big = try arena.print("{{\"run\":\"shell\",\"arguments\":{{\"command\":\"{s}\"}}}}", .{&padding});
@@ -830,7 +716,7 @@ test "a menu too long for the buffer lists fewer entries of each kind" {
 test "the entries hash changes with what the toolbox holds, not with descriptions" {
     const before = [_]Entry{.{ .kind = .skill, .name = "review", .description = "Review a change." }};
     const reworded = [_]Entry{.{ .kind = .skill, .name = "review", .description = "Review one change." }};
-    const added = [_]Entry{ before[0], .{ .kind = .mcp_server, .name = "linear" } };
+    const added = [_]Entry{ before[0], .{ .kind = .tool, .name = "linear" } };
     try std.testing.expectEqual(entriesHash(&before), entriesHash(&reworded));
     try std.testing.expect(entriesHash(&before) != entriesHash(&added));
     try std.testing.expect(entriesHash(&added) != entriesHash(&.{ added[1], added[0] }));
@@ -840,13 +726,13 @@ test "the change note lists what the toolbox holds now and stays bounded" {
     const alloc = std.testing.allocator;
     const entries = [_]Entry{
         .{ .kind = .skill, .name = "review" },
-        .{ .kind = .mcp_server, .name = "linear" },
-        .{ .kind = .mcp_server, .name = "slack" },
+        .{ .kind = .tool, .name = "linear" },
+        .{ .kind = .tool, .name = "slack" },
     };
     const note = try renderChangeNote(alloc, &entries);
     defer alloc.free(note);
     try std.testing.expect(std.mem.find(u8, note, "Skills: review\n") != null);
-    try std.testing.expect(std.mem.find(u8, note, "MCP servers: linear, slack\n") != null);
+    try std.testing.expect(std.mem.find(u8, note, "Tools: linear, slack\n") != null);
 
     var many: [3000]Entry = undefined;
     for (&many) |*entry| entry.* = .{ .kind = .skill, .name = "a-skill-with-a-long-name" };
@@ -981,7 +867,6 @@ fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
             .kind = kind,
             .name = rest[0..tab],
             .description = if (tab < rest.len) rest[tab + 1 ..] else "",
-            .tool_count = if (line[0] & 0x80 != 0) line.len else null,
         };
         count += 1;
     }
@@ -1005,14 +890,14 @@ fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "<toolbox>"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "</toolbox>"));
     // Escaping at most multiplies each input byte by six. The fixed text is
-    // the intro and, when the menu lists an MCP server, the `fx mcp call` hint.
-    try std.testing.expect(first.len <= intro.len + mcp_call_hint.len + 256 + 8 * input.len);
+    // the intro.
+    try std.testing.expect(first.len <= intro.len + 256 + 8 * input.len);
 }
 
 test "the bounded menu keeps a limit smaller than its own text" {
     const entries = [_]Entry{
         .{ .kind = .skill, .name = "demo-review", .description = "Review one pull request." },
-        .{ .kind = .mcp_server, .name = "linear", .description = "" },
+        .{ .kind = .tool, .name = "linear", .description = "" },
     };
     for ([_]usize{ 0, 1, 40, intro.len }) |max_bytes| {
         const bounded = try renderBounded(std.testing.allocator, &entries, .{ .max_bytes = max_bytes });

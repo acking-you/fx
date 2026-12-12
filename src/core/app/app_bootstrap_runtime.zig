@@ -25,8 +25,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const shared_io = @import("../shared/io.zig");
-const mcp_host = @import("../mcp_host/host.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
 const permissions = @import("../permissions/permissions.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -45,12 +43,6 @@ const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
 
-const SessionAssemblyMcpServer = struct {
-    name: []const u8,
-    connection: []const u8,
-    tools: ?usize,
-};
-
 const SessionAssemblyFacts = struct {
     provider: []const u8,
     model: []const u8,
@@ -59,11 +51,9 @@ const SessionAssemblyFacts = struct {
     tool_names: []const []const u8,
     /// Null while the launch skill discovery is still running.
     skill_count: ?usize,
-    mcp_servers: []const SessionAssemblyMcpServer,
 };
 
 const session_tool_name_preview_max = 8;
-const session_mcp_server_preview_max = 10;
 
 /// Pure formatter for the full-only session assembly record. Facts in,
 /// bounded body text out; no I/O, no app state.
@@ -94,34 +84,13 @@ fn writeSessionAssemblyBody(
     }
     try writer.writeByte('\n');
     if (facts.skill_count) |count| {
-        try writer.print("skills: {d} in catalog\n", .{count});
+        try writer.print("skills: {d} in catalog", .{count});
     } else {
-        try writer.writeAll("skills: loading\n");
-    }
-    if (facts.mcp_servers.len == 0) {
-        try writer.writeAll("mcp: none");
-        return;
-    }
-    try writer.print("mcp: {d} server{s}: ", .{
-        facts.mcp_servers.len,
-        if (facts.mcp_servers.len == 1) "" else "s",
-    });
-    const shown = @min(facts.mcp_servers.len, session_mcp_server_preview_max);
-    for (facts.mcp_servers[0..shown], 0..) |server, index| {
-        if (index > 0) try writer.writeAll(", ");
-        try writer.writeAll(server.name);
-        try writer.writeAll(" (");
-        try writer.writeAll(server.connection);
-        if (server.tools) |tools| try writer.print(", {d} tools", .{tools});
-        try writer.writeAll(")");
-    }
-    if (facts.mcp_servers.len > shown) {
-        try writer.print(", +{d} more", .{facts.mcp_servers.len - shown});
+        try writer.writeAll("skills: loading");
     }
 }
 
 pub const CapabilityProviders = struct {
-    load_mcp_host: ?mcp_host.LoadFn = null,
     skill_root_policy: skill_contract.RootPolicy,
     terminal_title: host.TerminalTitle,
 };
@@ -157,7 +126,6 @@ fn BootstrapDeps(comptime App: type) type {
         bootstrap_interactive_app: BootstrapInteractiveAppFn,
         configure_session_preferences: ConfigureSessionPreferencesFn,
         initialize_persistence: InitializePersistenceFn,
-        load_mcp_host: ?mcp_host.LoadFn = null,
         load_skills: LoadSkillsFn,
         skill_root_policy: skill_contract.RootPolicy,
         welcome_message: WelcomeMessageFn,
@@ -235,7 +203,6 @@ pub fn Runtime(comptime App: type) type {
                 .bootstrap_interactive_app = bootstrapInteractiveAppDefault,
                 .configure_session_preferences = configureSessionPreferencesDefault,
                 .initialize_persistence = initializePersistenceDefault,
-                .load_mcp_host = capability_providers.load_mcp_host,
                 .load_skills = skill_loading.loadSkills,
                 .skill_root_policy = capability_providers.skill_root_policy,
                 .welcome_message = welcomeMessageDefault,
@@ -385,35 +352,9 @@ pub fn Runtime(comptime App: type) type {
 
         /// Writes one full-only record describing what this session assembled:
         /// provider/model/effort, system prompt size, advertised tools, skill
-        /// catalog size, and MCP server states. Live-session only; resume does
+        /// catalog size. Live-session only; resume does
         /// not replay it, matching other full-only startup detail.
         fn writeSessionAssemblyNotice(app: *App, agent: *AppAgent, provider_label: []const u8) !void {
-            var mcp_servers: std.ArrayList(SessionAssemblyMcpServer) = .empty;
-            // Names are duped: the statuses are released with their arena
-            // before the body is rendered.
-            defer {
-                for (mcp_servers.items) |server| app.alloc.free(server.name);
-                mcp_servers.deinit(app.alloc);
-            }
-            // Names, states and tool counts only: the first frame never waits
-            // for saved logins to be read.
-            if (comptime @hasDecl(App, "mcpHostStatusesNow")) {
-                var statuses_arena: std.heap.ArenaAllocator = .init(app.alloc);
-                defer statuses_arena.deinit();
-                const statuses = app.mcpHostStatusesNow(statuses_arena.allocator()) catch |err| blk: {
-                    debug_trace.logf("bootstrap", "session assembly mcp statuses failed err={s}", .{@errorName(err)});
-                    break :blk null;
-                };
-                if (statuses) |list| for (list) |status| {
-                    const name = try app.alloc.dupe(u8, status.name);
-                    errdefer app.alloc.free(name);
-                    try mcp_servers.append(app.alloc, .{
-                        .name = name,
-                        .connection = @tagName(status.state),
-                        .tools = status.tools,
-                    });
-                };
-            }
             const system_prompt_bytes: ?usize = if (comptime @hasDecl(App, "promptPolicy"))
                 app.promptPolicy(agent).system_prompt.len
             else
@@ -435,7 +376,6 @@ pub fn Runtime(comptime App: type) type {
                 .system_prompt_bytes = system_prompt_bytes,
                 .tool_names = tool_names,
                 .skill_count = if (app.skills.refreshActive()) null else app.skills.items.len,
-                .mcp_servers = mcp_servers.items,
             });
             try app.writeDomainNotice(.{
                 .topic = "session",
@@ -701,23 +641,10 @@ pub fn Runtime(comptime App: type) type {
                     startup.notification_max,
                 );
             }
-            if (comptime @hasField(App, "user_hooks") and !host_target.is_wasm) {
-                app.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-                    .enabled = startup.experimental_hooks,
-                    .home = shared_io.homeDir(),
-                    .workspace_root = app.workspace_root,
-                }) catch |err| blk: {
-                    debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-                    break :blk null;
-                };
-            }
             try deps.initialize_persistence(
                 app,
                 app.requested_resume != null,
             );
-            if (comptime @hasDecl(App, "loadMcpHost")) if (deps.load_mcp_host) |load_host| {
-                try app.loadMcpHost(agent, load_host);
-            };
 
             const skills_deferred = try beginStartupSkillsLoad(app);
             if (!skills_deferred) {
@@ -1688,10 +1615,6 @@ test "writeSessionAssemblyBody renders bounded facts" {
     var body: std.Io.Writer.Allocating = .init(alloc);
     defer body.deinit();
     const tool_names = [_][]const u8{ "read_file", "edit_file", "run_command" };
-    const mcp_servers = [_]SessionAssemblyMcpServer{
-        .{ .name = "linear", .connection = "ready", .tools = 12 },
-        .{ .name = "slack", .connection = "connecting", .tools = null },
-    };
     try writeSessionAssemblyBody(&body.writer, .{
         .provider = "gateway",
         .model = "kimi-k3",
@@ -1699,19 +1622,17 @@ test "writeSessionAssemblyBody renders bounded facts" {
         .system_prompt_bytes = 12345,
         .tool_names = &tool_names,
         .skill_count = 7,
-        .mcp_servers = &mcp_servers,
     });
     try std.testing.expectEqualStrings(
         "provider: gateway · model: kimi-k3 · effort: high\n" ++
             "system prompt: ready · 12345 bytes\n" ++
             "tools: 3 advertised (read_file, edit_file, run_command)\n" ++
-            "skills: 7 in catalog\n" ++
-            "mcp: 2 servers: linear (ready, 12 tools), slack (connecting)",
+            "skills: 7 in catalog",
         body.written(),
     );
 }
 
-test "writeSessionAssemblyBody caps long tool and server lists" {
+test "writeSessionAssemblyBody caps a long tool list" {
     const alloc = std.testing.allocator;
     var body: std.Io.Writer.Allocating = .init(alloc);
     defer body.deinit();
@@ -1727,11 +1648,10 @@ test "writeSessionAssemblyBody caps long tool and server lists" {
         .system_prompt_bytes = null,
         .tool_names = &tool_names,
         .skill_count = 0,
-        .mcp_servers = &.{},
     });
     try std.testing.expect(std.mem.find(u8, body.written(), "system prompt") == null);
     try std.testing.expect(std.mem.find(u8, body.written(), "+4 more") != null);
-    try std.testing.expect(std.mem.find(u8, body.written(), "mcp: none") != null);
+    try std.testing.expect(std.mem.endsWith(u8, body.written(), "skills: 0 in catalog"));
 }
 
 test "app_bootstrap_runtime records a full-only session assembly record" {
@@ -1750,7 +1670,7 @@ test "app_bootstrap_runtime records a full-only session assembly record" {
     try std.testing.expect(std.mem.endsWith(u8, record, " [full-only]\n"));
     try std.testing.expect(std.mem.find(u8, record, "model: model-x") != null);
     try std.testing.expect(std.mem.find(u8, record, "skills: 0 in catalog") != null);
-    try std.testing.expect(std.mem.find(u8, record, "mcp: none") != null);
+    try std.testing.expect(std.mem.find(u8, record, "mcp") == null);
 }
 
 test "app_bootstrap_runtime reserves welcome rows only for fresh launches" {

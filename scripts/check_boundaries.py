@@ -314,11 +314,9 @@ TRANSCRIPT_ALIAS_WRITES = (
 # The setters of src/ui/transcript/runtime.zig that change a tool detail in
 # place, each through toolDetailPtr.
 TRANSCRIPT_DETAIL_SETTERS = (
-    "attachHistoricalBridgeCall",
     "attachHistoricalCancelledCallDetail",
     "attachHistoricalCancelledCommandDetail",
     "attachHistoricalCommandOutput",
-    "attachHistoricalMcpToolName",
     "attachHistoricalToolCallWithoutResult",
     "attachHistoricalToolDetailResolved",
     "attachSubagentReportDetail",
@@ -326,7 +324,6 @@ TRANSCRIPT_DETAIL_SETTERS = (
     "commitToolPresentationGroup",
     "keepCancelledSummary",
     "keepShownToolDetail",
-    "nameMcpTool",
     "setToolCommandMetadataForEntry",
     "setToolDetailEnd",
     "settleToolDetailAfterTerminal",
@@ -411,9 +408,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/agent/runtime/request_recovery.zig", "heldWhenCloseComesFirst"),
     ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
     ("src/core/agent/worker_runtime.zig", "startQuestionAsker"),
-    ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
-    ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
-    ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),
     ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
     ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
@@ -435,8 +429,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/gateway/gateway_provider.zig", "releaseAfter"),
     ("src/core/gateway/gateway_provider.zig", "start"),
     ("src/core/indexer/scan.zig", "runMain"),
-    ("src/core/mcp_host/host.zig", "stop"),
-    ("src/core/mcp_host/runtime.zig", "startOwner"),
     ("src/core/mods/mod_pins.zig", "collectDetached"),
     ("src/core/notifications/sound.zig", "startDetachedWaiter"),
     ("src/core/permissions/direct_command.zig", "runDirectReadOnly"),
@@ -478,8 +470,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/terminal/native_session.zig", "runLauncher"),
     ("src/core/terminal/native_session.zig", "startTimeoutWatcher"),
     ("src/core/terminal/shell_snapshot.zig", "startCaptureLocked"),
-    ("src/core/tool_bridge/bridge.zig", "startCalls"),
-    ("src/core/tooling/tool_runtime.zig", "nestedBridgeStatus"),
     ("src/core/upgrade/auto_upgrade.zig", "start"),
     ("src/core/upgrade/upgrade_helpers.zig", "start"),
     ("src/core/upgrade/upgrade_runtime.zig", "runInner"),
@@ -631,43 +621,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             allowed=("src/core/config/model_capabilities.zig",),
         ),
     ),
-    "hooks": (
-        FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
-        OwnImports(
-            "src/hooks",
-            "The hooks engine may import only std, its own files, and the regex front door:",
-            paths=("src/core/regex/regex.zig",),
-        ),
-        OwnImports(
-            ("src/core/regex/regex.zig",),
-            "The regex front door that hooks import may import only std:",
-            own=False,
-        ),
-        Scan(
-            "src/hooks",
-            (
-                # The engine writes through a writer its host hands in.
-                r"std\.Io(?!\.Writer)",
-                r"std\.(?:fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
-                r"std\.crypto\.random(?![A-Za-z0-9_])",
-                r"std\.debug\.print",
-                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
-            ),
-            "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
-            globals=True,
-        ),
-        Scan(
-            ("src/core/regex/regex.zig",),
-            (
-                r"std\.(?:Io|fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
-                r"std\.crypto\.random(?![A-Za-z0-9_])",
-                r"std\.debug\.print",
-                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
-            ),
-            "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
-            globals=True,
-        ),
-    ),
     "indexer": (
         FrontDoor("src/core/indexer", "indexer.zig", "Only src/core/indexer/indexer.zig may be imported from outside the indexer:"),
         OwnImports(
@@ -728,8 +681,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 ("src/core/app/app_entry_runtime.zig", "replaceProcessDefault", "an exec of fx itself, which starts no child"),
                 ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap", "runs in the foreground supervisor's own process, not fx's"),
                 ("src/core/terminal/native_session.zig", "runLauncher", "runs in the terminal launcher's own process, not fx's"),
-                ("src/mcp/io/process.zig", "directSpawn", "the MCP engine's default for its own lab; fx hands in the door"),
-                ("src/mcp/io/process.zig", "directOutliving", "the MCP engine's default for its own lab; fx hands in the door"),
             ),
         ),
     ),
@@ -765,17 +716,11 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 # web_fetch's pinned client, which holds before each lookup
                 # and each connect.
                 "src/tools/web/http_fetch.zig",
-                # The MCP engine imports only std. Its host hands in how a
-                # request opens, and fx's hands in net_proxy.open; this is
-                # the default for the engine's own lab, and the one place the
-                # engine opens a socket.
-                "src/mcp/host.zig",
             ),
             # Test fixtures after their file's first test.
             allowed_decls=(
                 ("src/gateway/client.zig", "RequestOpenProbe"),
                 ("src/gateway/client.zig", "StuckLookupOpen"),
-                ("src/mcp/io/http.zig", "bypassingRequest"),
             ),
         ),
     ),
@@ -874,16 +819,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # string, such as a comment, is not one (#4482 deep review F4).
             view="strings",
             allowed=("src/ui/tmux_command.zig",),
-        ),
-    ),
-    "tool-bridge": (
-        FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge module:"),
-        OwnImports(
-            "src/core/tool_bridge",
-            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, the child_env front door, and the fx mcp call client that bridge.zig's tests drive:",
-            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
-            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "io", "fmt_rt", "debug_trace", "poll_once", "text_utils", "json_depth"))
-            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/child_env/child_env.zig", "src/core/mcp_host/mcp_call_client.zig"),
         ),
     ),
     "toolbox": (

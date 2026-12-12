@@ -352,8 +352,8 @@ pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Pr
 /// `ipv6_loopback.request`, so plain http to `[::1]` still opens.
 ///
 /// Every request fx sends opens here, a kept connection's too: each model
-/// request of every agent and provider, the safety reviewer's, and the MCP
-/// servers' and sign-in's around them (`scripts/check-request-door-boundary.sh`). So
+/// request of every agent and provider, the safety reviewer's, and the
+/// sign-in's around them (`scripts/check-request-door-boundary.sh`). So
 /// once a close saved the turns, no request leaves: each holds here until
 /// the closer ends fx (`tests/tla/recovery/HeadlessClose.tla`
 /// NoStepAfterClose). A request whose open runs on a job of its own holds on

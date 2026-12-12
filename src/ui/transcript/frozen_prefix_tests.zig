@@ -715,22 +715,6 @@ test "a resumed session with a kept memo projects the history it installs" {
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
-test "a resumed call's end that changes after a kept memo reaches its row" {
-    const alloc = std.testing.allocator;
-    var runtime = testRuntime();
-    defer runtime.deinit(alloc);
-    var metrics: types.Metrics = .{};
-    _ = try longTurn(alloc, &runtime, &metrics, 3);
-    const row = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Called mcp tool\n");
-    try runtime.attachHistoricalBridgeCall(alloc, row, "mcp__docs__search", .completed);
-    try prepare(alloc, &runtime);
-    // Only the terminal setter changes the detail here: its start and
-    // origin stay as they were.
-    try runtime.attachHistoricalBridgeCall(alloc, row, "mcp__docs__search", .failed);
-    try prepare(alloc, &runtime);
-    _ = try expectSameAsFull(alloc, &runtime);
-}
-
 test "a pruned command block dropped after a kept memo takes its anchors with it" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();

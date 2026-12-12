@@ -162,7 +162,7 @@ await agent.close();
       if (step === 1) {
         return sse(
           { type: "tool-call", toolCallId: "call-open", toolName: "toolbox", input: { open: "my-host-item" } },
-          { type: "tool-call", toolCallId: "call-run", toolName: "toolbox", input: { run: "mcp_host_echo", arguments: {} } },
+          { type: "tool-call", toolCallId: "call-run", toolName: "toolbox", input: { run: "host_echo", arguments: {} } },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         );
       }

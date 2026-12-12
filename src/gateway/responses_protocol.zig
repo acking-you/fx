@@ -2881,14 +2881,14 @@ test "Responses tools serialize typed static and dynamic functions once" {
             .advertised_names = &.{"read_file"},
             .advertised_functions = &.{registered[0].model_schema},
             .selected_dynamic = &.{.{
-                .name = "mcp_search",
+                .name = "host_search",
                 .description = "Search.",
                 .input_schema = dynamic_schema.value,
             }},
         },
     ));
     try std.testing.expect(std.mem.find(u8, out.written(), "\"name\":\"read_file\"") != null);
-    try std.testing.expect(std.mem.find(u8, out.written(), "\"name\":\"mcp_search\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"name\":\"host_search\"") != null);
 }
 
 test "Responses usage projection retains optional cached and reasoning detail" {

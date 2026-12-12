@@ -47,7 +47,6 @@ const entries = [
   { specifier: "libfx/durable-world", resolution: "node16", mode: "import", types: "types/durable-world.d.ts", runtime: "durable/world.mjs" },
   { specifier: "libfx/chatgpt", resolution: "node16", mode: "import", types: "types/chatgpt.d.ts", runtime: "chatgpt-sign-in.js" },
   { specifier: "libfx/grok", resolution: "node16", mode: "import", types: "types/grok.d.ts", runtime: "grok-sign-in.js" },
-  { specifier: "libfx/mcp", resolution: "node16", mode: "import", types: "types/mcp.d.ts", runtime: "mcp.js" },
   { specifier: "libfx/skills", resolution: "node16", mode: "import", types: "types/skills.d.ts", runtime: "skills.js" },
   { specifier: "libfx/skills/node", resolution: "node16", mode: "import", types: "types/skills-node.d.ts", runtime: "skills-node.js" },
 ];
@@ -237,7 +236,6 @@ if (misplacedDocs === 0) console.log("  ok   no doc comment sits above a union b
 
 // Each event note shows on hover where a consumer of `libfx` reads its member.
 const hovers = [
-  ["FxHookEvent", `{ type: "mcp.end" }`, "data.status", "The value `input_required` is deprecated"],
   ["FxHookEvent", `{ type: "tool.result" }`, "type", "not proof of durable storage"],
   ["FxHookEvent", `{ type: "permission.end" }`, "type", "without a human prompt"],
   ["FxHookEvent", `{ type: "delegation" }`, "type", "work that the subagent tool starts"],

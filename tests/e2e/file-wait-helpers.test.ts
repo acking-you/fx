@@ -1,15 +1,20 @@
 // Tests for the file waits the E2E tests share: `waitForFileState` and `shownFileState` in
-// `fixtures/shared-helpers.ts`, and `untilChange` in `hooks-helpers.ts`. A wait that opens a fifo with
+// `fixtures/shared-helpers.ts`. A wait that opens a fifo with
 // readFileSync blocks the whole Bun process, so no test time limit can end it. The fifo cases run each wait in
 // a child Bun process and kill it after CHILD_LIMIT_MS.
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { shownFileState, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
-import { makeFifo } from "./hooks-helpers";
 
 const CHILD_LIMIT_MS = 10_000;
+
+function makeFifo(path: string): void {
+  const made = spawnSync("mkfifo", [path]);
+  if (made.status !== 0) throw new Error(`mkfifo ${path} failed: ${made.stderr.toString()}`);
+}
 
 const folders: string[] = [];
 
@@ -51,14 +56,12 @@ function readsWithoutPermission(): boolean {
 const CHILD_SCRIPT = `
 import { openSync } from "node:fs";
 import { waitForFileState } from ${JSON.stringify(join(import.meta.dir, "fixtures", "shared-helpers.ts"))};
-import { untilChange } from ${JSON.stringify(join(import.meta.dir, "hooks-helpers.ts"))};
 const [wait, path, heldFifo] = process.argv.slice(2);
 if (heldFifo) openSync(heldFifo, "r+");
 try {
   let state = null;
   if (wait === "file-state-never") await waitForFileState(path, () => false, { timeoutMs: 200, describe: "a pid file" });
   else if (wait === "file-state-any") state = await waitForFileState(path, (seen) => seen !== null, { timeoutMs: 200 });
-  else if (wait === "until-change") await untilChange(path, () => false, 200, "a hook's pid file");
   else throw new Error("unknown wait " + wait);
   console.log(JSON.stringify({ ok: true, state }));
 } catch (error) {
@@ -96,12 +99,12 @@ async function runWaitInChild(wait: string, path: string, heldFifo?: string): Pr
 describe("file waits with a fifo", () => {
   test("a failed wait on a folder names a fifo with no writer and does not open it", async () => {
     const folder = tempFolder();
-    writeFileSync(join(folder, "hook.log"), "started\n");
+    writeFileSync(join(folder, "run.log"), "started\n");
     makeFifo(join(folder, "pipe"));
     const result = await runWaitInChild("file-state-never", folder);
     expect(result.ok).toBe(false);
     expect(result.message).toContain("did not show a pid file within 200 ms");
-    expect(result.message).toContain(`hook.log (8 characters): "started\\n"`);
+    expect(result.message).toContain(`run.log (8 characters): "started\\n"`);
     expect(result.message).toContain("pipe (a fifo)");
   }, CHILD_LIMIT_MS * 2);
 
@@ -121,17 +124,6 @@ describe("file waits with a fifo", () => {
     expect(await runWaitInChild("file-state-any", fifo, fifo)).toEqual({ ok: true, state: "(a fifo)" });
   }, CHILD_LIMIT_MS * 3);
 
-  test("untilChange polls its check, and its failure names the fifo in the folder and what it waited for", async () => {
-    const folder = tempFolder();
-    const fifo = join(folder, "hook.pipe");
-    makeFifo(fifo);
-    for (const heldFifo of [undefined, fifo]) {
-      const result = await runWaitInChild("until-change", folder, heldFifo);
-      expect(result.ok).toBe(false);
-      expect(result.message).toContain("did not show a hook's pid file within 200 ms");
-      expect(result.message).toContain("hook.pipe (a fifo)");
-    }
-  }, CHILD_LIMIT_MS * 3);
 });
 
 describe("shownFileState", () => {

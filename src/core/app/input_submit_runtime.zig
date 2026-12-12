@@ -27,11 +27,6 @@ pub const PendingPromptDraft = submission_state.PendingPromptDraft;
 pub const PendingSubmission = submission_state.PendingSubmission;
 pub const PromptView = submission_state.PromptView;
 pub const PendingSkillRefresh = submission_state.PendingSkillRefresh;
-pub const PendingMcpReload = submission_state.PendingMcpReload;
-
-/// What a prompt that stopped waiting for an MCP reload says, so the person
-/// knows its turn does not have the change yet.
-const mcp_reload_skipped_notice = "The MCP config is still loading, so this prompt uses the servers fx had.";
 pub const State = submission_state.State;
 
 fn buildPendingPromptDraft(
@@ -408,21 +403,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 };
                 pending = &agent.submission.pending.?;
             }
-            // A prompt that parked for a setting change's hook check continues once the check has finished. The gate
-            // clears its pending change only in `take`, and the finish applies the result before this runs (R2.1).
-            if (pending.phase == .awaiting_hook_check) {
-                if (holdsForHookCheck(app)) return;
-                pending.phase = .adopted;
-                pending.wait = null;
-                debug_trace.eventf(
-                    "input",
-                    "pending_prompt_hook_check_released",
-                    .{ .turn_id = pending.draft.turn_id },
-                    "",
-                    .{},
-                );
-                app.shell.render_requests.request(.footer);
-            }
             if (pending.phase != .adopted) return;
 
             if (!pending.credential_admitted) {
@@ -497,28 +477,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             }
 
-            // A setting change waits for its hooks (R2.1). The prompt waits with it, and nothing starts. The turn-start hold
-            // stays with the prompt, so no turn begins before the check is applied.
-            if (holdsForHookCheck(app)) {
-                pending.phase = .awaiting_hook_check;
-                debug_trace.eventf(
-                    "input",
-                    "pending_prompt_awaiting_hook_check",
-                    .{ .turn_id = pending.draft.turn_id },
-                    "",
-                    .{},
-                );
-                app.shell.render_requests.request(.footer);
-                return;
-            }
-            // Last, right before the turn starts: a changed MCP config loads off this thread, and the prompt waits for
-            // it, so its turn has the servers the config names. Past the limit it goes with the servers fx has.
-            if (comptime @hasDecl(App, "collectPendingMcpReload")) {
-                if (App.collectPendingMcpReload(app) == .pending and mcpReloadStillHolds(app, pending)) {
-                    noteWait(pending, .loading_mcp_config);
-                    return;
-                }
-            }
             if (comptime !@hasDecl(App, "finalizePendingSubmission")) {
                 finishPendingSubmissionFailure(app, agent, error.PendingFinalizationUnsupported);
                 return;
@@ -880,34 +838,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 "generation={d} waited_ms={d} limit_ms={d} reason=refresh_not_finished sent_with=current_catalog",
                 .{ pending.skill_refresh_generation orelse 0, now_ms - started_ms, submission_state.skill_refresh_wait_ms },
             );
-            return false;
-        }
-
-        /// Whether a prompt keeps waiting for the MCP reload that still runs.
-        /// Past the limit, the prompt goes with the servers fx has: the reload
-        /// changes them after its turn, and a notice says so. A reload that is
-        /// changing the host right then holds the prompt until it is done, so
-        /// no turn starts on servers that change under it.
-        fn mcpReloadStillHolds(app: *App, pending: *PendingSubmission) bool {
-            const now_ms = awakeNowMs(app);
-            // One clock for both waits: a prompt that waited for its skill refresh counts this wait from then, so the
-            // two together hold it no longer than the limit.
-            if (pending.mcp_reload_wait_started_ms == null) {
-                pending.mcp_reload_wait_started_ms = pending.skill_refresh_wait_started_ms orelse now_ms;
-            }
-            const started_ms = pending.mcp_reload_wait_started_ms.?;
-            if (submission_state.waitsForMcpReload(started_ms, now_ms)) return true;
-            if (!App.holdMcpReloadPastTurn(app)) return true;
-            debug_trace.eventf(
-                "input",
-                "pending_prompt_mcp_reload_skipped",
-                .{ .turn_id = pending.draft.turn_id },
-                "waited_ms={d} limit_ms={d} reason=reload_not_finished sent_with=current_servers",
-                .{ now_ms - started_ms, submission_state.mcp_reload_wait_ms },
-            );
-            app.writeDomainNotice(.{ .topic = "mcp", .tone = .neutral, .body = mcp_reload_skipped_notice }, true) catch |err| {
-                debug_trace.logf("input", "pending_prompt_mcp_reload_notice_failed err={s}", .{@errorName(err)});
-            };
             return false;
         }
 
@@ -1307,13 +1237,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// Whether a setting change waits for its ConfigChange check, so a submitted prompt waits too (R2.1). An App
-        /// without a hook gate never waits.
-        fn holdsForHookCheck(app: *App) bool {
-            if (comptime !@hasField(App, "hook_gate")) return false;
-            return app.hook_gate.isPending();
-        }
-
         fn preflightPrompt(app: *App, agent: *AppAgent) !bool {
             if (comptime @hasDecl(App, "ensurePromptCredential")) {
                 return App.ensurePromptCredential(app, agent);
@@ -1656,14 +1579,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
         ) !PromptAdmission {
-            // Sending a prompt starts a reload of an MCP config changed
-            // outside this session, then clears the MCP notices the user has
-            // seen. What the reload brings, such as a server that needs a
-            // login, hasn't been seen yet, so it stays on the status line.
-            const mcp_loaded = if (comptime @hasDecl(App, "refreshMcpHostForPrompt")) app.refreshMcpHostForPrompt(agent) else false;
-            if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "dismissHostStatus")) {
-                if (!mcp_loaded) app.mcp.dismissHostStatus();
-            }
             switch (try installPendingSubmission(app, agent, prompt, skill_tokens)) {
                 .installed => return .pending,
                 .held => return .held,
@@ -2632,25 +2547,6 @@ test "pending submission phase methods keep hold ownership explicit" {
     try std.testing.expectEqual(@as(usize, 1), pending.draft.skill_display_spans.len);
 }
 
-test "a prompt parked for a hook check keeps its turn-start hold and cannot queue until adopted again" {
-    const alloc = std.testing.allocator;
-    var pending = PendingSubmission.init(try buildPendingPromptDraft(alloc, 42, "wait for the check", &.{}, &.{}));
-    defer pending.deinit(alloc);
-
-    try std.testing.expect(pending.markFrameCommitted());
-    try pending.markAdopted();
-    // The runtime parks an adopted prompt in this phase while a setting change waits for its hooks.
-    pending.phase = .awaiting_hook_check;
-    try std.testing.expect(pending.ownsTurnStartHold());
-    try std.testing.expect(!pending.markQueued());
-    try std.testing.expectError(error.InvalidPendingPhase, pending.markAdopted());
-
-    // Released after the check is applied, it queues like any adopted prompt.
-    pending.phase = .adopted;
-    try std.testing.expect(pending.markQueued());
-    try std.testing.expect(!pending.ownsTurnStartHold());
-}
-
 fn checkPendingDraftConstructionAllocationFailure(alloc: std.mem.Allocator) !void {
     const draft = try buildPendingPromptDraft(
         alloc,
@@ -2973,26 +2869,12 @@ const PendingLifecycleFake = struct {
     finalization_count: usize = 0,
     finalization_error: bool = false,
     notice_count: usize = 0,
-    /// Whether an MCP reload still runs, and whether it is changing the host right now, so a prompt cannot close
-    /// its gate.
-    mcp_reload: PendingMcpReload = .current,
-    mcp_reload_changing: bool = false,
-    mcp_reload_checks: usize = 0,
-    /// How many prompts closed the reload's gate for their turn.
-    mcp_reload_held_past_turn: usize = 0,
     credential_checks: usize = 0,
     /// Whether the credential the app holds serves the agent's provider; a credential check chooses one that does.
     credential_holds: bool = true,
     /// The agent runs on a configured connection, whose passed check holds only on screen and only while the
     /// credential is its own connection's, as `app_auth_runtime.credentialCheckHolds` says.
     configured: bool = false,
-    hook_gate: struct {
-        pending: bool = false,
-
-        pub fn isPending(self: *const @This()) bool {
-            return self.pending;
-        }
-    } = .{},
     skill_refresh: enum { pending, current, failed } = .current,
     credential: CredentialReadiness = .current,
     token_pass: enum { pending, current } = .current,
@@ -3108,17 +2990,6 @@ const PendingLifecycleFake = struct {
             .current => .current,
             .failed => error.InjectedSkillRefreshFailure,
         };
-    }
-
-    pub fn collectPendingMcpReload(self: *PendingLifecycleFake) PendingMcpReload {
-        self.mcp_reload_checks += 1;
-        return self.mcp_reload;
-    }
-
-    pub fn holdMcpReloadPastTurn(self: *PendingLifecycleFake) bool {
-        if (self.mcp_reload_changing) return false;
-        self.mcp_reload_held_past_turn += 1;
-        return true;
     }
 
     pub fn takeDraftSkillRefresh(self: *PendingLifecycleFake) ?u64 {
@@ -3298,143 +3169,6 @@ test "pending submission goes with the current skill catalog when its refresh pa
         trace,
         "[input] event=pending_prompt_skill_refresh_skipped turn_id=503 generation=1 waited_ms=5000 limit_ms=5000 reason=refresh_not_finished sent_with=current_catalog\n",
     ) != null);
-}
-
-test "a waiting prompt waits for the MCP reload that runs, names the wait, and its turn starts once the reload lands" {
-    const Runtime = SubmitRuntime(PendingLifecycleFake);
-    var app = try pendingLifecycleFake(std.testing.allocator, 504);
-    defer app.deinit();
-    app.mcp_reload = .pending;
-    app.awake_now_ms = 1_000;
-
-    Runtime.noteCommittedFrame(&app, (&app).agent());
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
-    try std.testing.expect(app.agent().worker.held);
-    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
-    const waiting = app.agent().submission.wait().?;
-    try std.testing.expectEqual(wait.Name.loading_mcp_config, waiting.name);
-    try std.testing.expectEqual(@as(?i64, 1_000), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
-    // The same wait on the next tick keeps its start, so its seconds go on.
-    app.awake_now_ms = 2_000;
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(waiting, app.agent().submission.wait().?);
-
-    // The reload lands before the limit: the turn starts with its servers, and nothing is said.
-    app.mcp_reload = .current;
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
-    try std.testing.expect(!app.agent().worker.held);
-    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_held_past_turn);
-    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
-}
-
-test "a prompt that waits for an MCP reload goes with the servers fx has at the limit, says so, and waits while the reload changes them" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(tmp_path);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
-    defer alloc.free(trace_path);
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTest(alloc, trace_path);
-
-    const Runtime = SubmitRuntime(PendingLifecycleFake);
-    var app = try pendingLifecycleFake(alloc, 505);
-    defer app.deinit();
-    app.mcp_reload = .pending;
-    const started_ms: i64 = 1_000;
-    app.awake_now_ms = started_ms;
-    Runtime.noteCommittedFrame(&app, (&app).agent());
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
-
-    // One millisecond before the limit, the prompt still waits.
-    app.awake_now_ms = started_ms + submission_state.mcp_reload_wait_ms - 1;
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_held_past_turn);
-
-    // At the limit the reload is changing the host right then: the prompt waits for that, and says nothing.
-    app.awake_now_ms = started_ms + submission_state.mcp_reload_wait_ms;
-    app.mcp_reload_changing = true;
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
-    try std.testing.expect(app.agent().worker.held);
-    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
-    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
-    try std.testing.expectEqual(wait.Name.loading_mcp_config, app.agent().submission.wait().?.name);
-
-    // Then it still reads a busy pin: the prompt closes the gate for its turn, goes, and says so once.
-    app.mcp_reload_changing = false;
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
-    try std.testing.expect(!app.agent().worker.held);
-    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
-    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
-    try std.testing.expectEqualStrings(mcp_reload_skipped_notice, app.lastNotice());
-
-    debug_trace.shutdown();
-    var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
-    defer trace_file.close(std.testing.io);
-    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
-    defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(
-        u8,
-        trace,
-        "[input] event=pending_prompt_mcp_reload_skipped turn_id=505 waited_ms=5000 limit_ms=5000 reason=reload_not_finished sent_with=current_servers\n",
-    ) != null);
-}
-
-test "a prompt that waited its limit for its skill refresh does not wait for the MCP reload again" {
-    const Runtime = SubmitRuntime(PendingLifecycleFake);
-    var app = try pendingLifecycleFake(std.testing.allocator, 507);
-    defer app.deinit();
-    // The same busy pins hold both: the skill refresh and the MCP reload.
-    app.skill_refresh = .pending;
-    app.mcp_reload = .pending;
-    const started_ms: i64 = 1_000;
-    app.awake_now_ms = started_ms;
-    Runtime.noteCommittedFrame(&app, (&app).agent());
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(wait.Name.loading_skills, app.agent().submission.wait().?.name);
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_checks);
-
-    // At the limit the skill refresh is skipped, and the MCP wait counts from the same start, so the prompt goes now.
-    app.awake_now_ms = started_ms + submission_state.skill_refresh_wait_ms;
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
-    try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
-    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
-    try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
-    try std.testing.expectEqualStrings(mcp_reload_skipped_notice, app.lastNotice());
-}
-
-test "Ctrl+C while a prompt waits for an MCP reload withdraws the prompt and leaves the reload to land" {
-    const Runtime = SubmitRuntime(PendingLifecycleFake);
-    var app = try pendingLifecycleFake(std.testing.allocator, 506);
-    defer app.deinit();
-    app.mcp_reload = .pending;
-    Runtime.noteCommittedFrame(&app, (&app).agent());
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(wait.Name.loading_mcp_config, app.agent().submission.wait().?.name);
-    const checks = app.mcp_reload_checks;
-
-    // Ctrl+C cancels a waiting prompt this way, as during Loading skills. Esc does not, there as here.
-    try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent()));
-    try std.testing.expect(app.agent().submission.pending == null);
-    try std.testing.expect(!app.agent().worker.held);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
-    // No turn starts, and the gate is left as it was, so the reload changes the host while no turn runs.
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(@as(usize, 0), app.finalization_count);
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_reload_held_past_turn);
-    try std.testing.expectEqual(checks, app.mcp_reload_checks);
-    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
 }
 
 test "post-ack finalization failure leaves notice and consumes pending owner" {
@@ -4166,31 +3900,6 @@ test "off screen, a waiting prompt checks no credential and is adopted only on i
     defer awaiting_frame.deinit();
     Runtime.collectHiddenPendingSubmissionFacts(&awaiting_frame, (&awaiting_frame).agent());
     try std.testing.expectEqual(PendingPhase.awaiting_frame, awaiting_frame.agent().submission.pending.?.phase);
-}
-
-test "a prompt hidden while it waits for a hook check checks its credential again when shown" {
-    // Another agent's check chose a credential for another provider, or for another configured connection,
-    // while this prompt waited hidden; it must not go out with that credential (R4.8).
-    const Runtime = SubmitRuntime(PendingLifecycleFake);
-    for ([_]bool{ false, true }) |configured| {
-        var app = try pendingLifecycleFake(std.testing.allocator, 790);
-        defer app.deinit();
-        app.configured = configured;
-        app.hook_gate.pending = true;
-        Runtime.noteCommittedFrame(&app, (&app).agent());
-        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-        try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
-        try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
-
-        app.credential_holds = false;
-        Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
-        try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
-
-        app.hook_gate.pending = false;
-        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-        try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
-        try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
-    }
 }
 
 test "a hidden prompt held for a sign-in clears its stale check, and a cancelled sign-in drops it with the prompts behind it" {

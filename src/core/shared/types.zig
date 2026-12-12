@@ -289,31 +289,6 @@ pub const ToolOutcome = struct {
     summary: []const u8,
 };
 
-/// The MCP server a call's tool is on, by its configured name, and the tool's
-/// own name on it, before fx gives it an alias such as `mcp_slack_read`.
-pub const McpToolName = struct {
-    server: []const u8,
-    tool: []const u8,
-};
-
-/// The two names an MCP tool's rules and hooks match, and its exact
-/// identity, which its session grants match
-/// (`src/core/permissions/permissions.zig` `mcpRuleDecision`). A rule or a
-/// hook that denies or asks applies when it matches either name. One that
-/// allows applies when it matches the alias, which names only this tool, or
-/// the permission name when `unique` says no other tool could have it.
-pub const McpPermission = struct {
-    /// `mcp_<server>_<tool>` from the tool's identity
-    /// (`src/core/mcp/tool_names.zig` `permissionNameOf`), never cut or hashed.
-    name: []const u8,
-    /// The name the model calls the tool by; empty when the host has no
-    /// catalog, and then `name` is the call's own name.
-    alias: []const u8 = "",
-    /// `{server byte length}:{server}{tool}`; empty when the host does not
-    /// know the server and tool.
-    identity: []const u8 = "",
-};
-
 /// Where an admitted shell command runs: on this machine (`local`), in the
 /// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
 /// Live lifecycle events and in-memory transcript records carry it; saved
@@ -344,11 +319,6 @@ pub const ToolLifecycleEvent = union(enum) {
         /// the call waits to start; null while they still stream in.
         /// Borrowed for this push only.
         arguments_json: ?[]const u8 = null,
-        /// The MCP tool the call runs, from the session's MCP catalog or its
-        /// record of the tools it called (src/core/mcp/tool_call_identities.zig);
-        /// null for any other call, or one neither knows. Borrowed for this
-        /// push only. Only the transcript's compact rows read it.
-        mcp_tool: ?McpToolName = null,
         /// As `authoritative_started.cancelled_summary`, for a call that a
         /// cancel stops before it starts (`finishTrackedCancelled`).
         cancelled_summary: ?[]const u8 = null,
@@ -374,8 +344,6 @@ pub const ToolLifecycleEvent = union(enum) {
         /// title a call when it starts. Borrowed for this push only; copies
         /// omit it.
         resolved_display_target: ?[]const u8 = null,
-        /// As `provisional.mcp_tool`.
-        mcp_tool: ?McpToolName = null,
         /// Where an admitted shell command runs, when admission placed it.
         /// Live memory only; saved sessions never write it (R3.5).
         command_placement: ?CommandPlacement = null,
@@ -443,7 +411,6 @@ pub const StreamState = struct {
     open_count: usize = 0,
     command_count: usize = 0,
     subagent_count: usize = 0,
-    mcp_count: usize = 0,
     token_progress: TurnTokenProgress = .{},
     last_activity_kind: ?ToolActivityKind = null,
     /// When the turn started; 0 hides the elapsed counter and activity blink.
@@ -736,8 +703,6 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         // A write to fx's own stdout or stderr, which a command reports in
         // place of `WriteFailed` (`cli_surface.runIfRequested`).
         .{ "OutputWriteFailed", "couldn't write the output" },
-        // A turn that needed a new summary a PreCompact hook stopped, whether it denied or had changed since trust.
-        .{ "CompactionBlockedByHook", "a PreCompact hook stopped the summary this session needs" },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
@@ -1326,26 +1291,8 @@ pub const ToolArgumentDiagnostic = struct {
     }
 };
 
-/// Identifies the server and catalog offered to one model step.
-pub const McpToolBinding = struct {
-    runtime_generation: u64,
-    connection_generation: u64,
-    catalog_generation: u64,
-    auth_generation: u64,
-    authority_id: u64 = 0,
-    definition_digest: [32]u8 = @splat(0),
-
-    /// Transport renewal may change epochs without changing the advertised action.
-    pub fn sameDefinition(self: McpToolBinding, other: McpToolBinding) bool {
-        return self.runtime_generation == other.runtime_generation and
-            self.authority_id == other.authority_id and
-            std.mem.eql(u8, &self.definition_digest, &other.definition_digest);
-    }
-};
-
 /// A `toolbox` open or search as the tool it replaced: `skill` with the
-/// skill's name, `mcp_select_tool` with the MCP tool or server, or
-/// `capability_search` with `*`.
+/// skill's name, or `capability_search` with `*`.
 pub const ToolboxLookup = struct {
     permission: []const u8,
     target: []const u8,
@@ -1380,32 +1327,12 @@ pub const ToolCall = struct {
     /// Where an admitted shell command runs, when admission placed it.
     /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
     command_placement: ?CommandPlacement = null,
-    /// The server and tool's own name of the MCP tool this call runs or a
-    /// toolbox open opens, when a host knows them, so its lines name it in
-    /// words (`src/core/mcp/tool_words.zig`). Borrowed only for this action.
-    /// Copies and durable/provider encodings omit it.
-    mcp_tool: ?McpToolName = null,
-    /// The permission name of the MCP tool this call runs or a toolbox open
-    /// opens, set by admission from the catalog's identity of the tool
-    /// (`src/core/tooling/tool_admission.zig` `withMcpPermission`).
-    /// Borrowed only for this action. Copies and durable/provider encodings
-    /// omit it.
-    mcp_permission: ?McpPermission = null,
 
     /// The name the model called, which this call's result goes back under.
     pub fn calledName(self: ToolCall) []const u8 {
         return self.carried_by orelse self.name;
     }
 };
-
-/// The prefix of every MCP tool name fx gives the model, which
-/// `src/core/mcp/tool_names.zig` builds.
-pub const mcp_tool_prefix = "mcp_";
-
-/// Whether `name` has the shape of an MCP tool name fx gives the model.
-pub fn isMcpToolName(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, mcp_tool_prefix);
-}
 
 pub const WebSearchProgress = union(enum) {
     query_started: []const u8,
@@ -1604,7 +1531,7 @@ pub const OpenedRecord = struct {
     /// or the command it ran, as the call sent it.
     target: []const u8,
 
-    pub const Kind = enum { read, search, run, fetch, edit, write, mcp };
+    pub const Kind = enum { read, search, run, fetch, edit, write };
 
     /// The most bytes of a target fx saves; a call named by more gets no
     /// record name.
@@ -2124,79 +2051,6 @@ pub fn freeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCall
     alloc.free(records);
 }
 
-/// How a call a command made through `fx mcp call` ended.
-pub const BridgeCallOutcome = enum {
-    completed,
-    failed,
-    cancelled,
-
-    pub fn toolOutcome(self: BridgeCallOutcome) ToolOutcomeKind {
-        return switch (self) {
-            .completed => .completed,
-            .failed => .failed,
-            .cancelled => .cancelled,
-        };
-    }
-};
-
-/// A call a command made through `fx mcp call`, which the TUI showed as a
-/// row in its shell call's group. The session keeps it so a resume shows
-/// that row again: the tool's name and how the call ended, never its
-/// arguments or its result. Display data, never sent to the model.
-pub const BridgeCallRecord = struct {
-    /// The shell call whose command made the call.
-    call_id: []const u8,
-    /// The bridge's id for the call.
-    request_id: []const u8,
-    tool: []const u8,
-    outcome: BridgeCallOutcome,
-};
-
-/// Whether a record may be saved and shown: each string short, valid UTF-8
-/// and free of control characters, as a model call record's are
-/// (`validModelCallText`).
-pub fn validBridgeCallRecord(record: BridgeCallRecord) bool {
-    inline for (.{ record.call_id, record.request_id, record.tool }) |text| {
-        if (!validModelCallText(text)) return false;
-    }
-    return true;
-}
-
-/// Caller owns the copy's strings; free them with `freeBridgeCallRecordStrings`.
-pub fn dupeBridgeCallRecord(alloc: std.mem.Allocator, record: BridgeCallRecord) !BridgeCallRecord {
-    const call_id = try alloc.dupe(u8, record.call_id);
-    errdefer alloc.free(call_id);
-    const request_id = try alloc.dupe(u8, record.request_id);
-    errdefer alloc.free(request_id);
-    return .{ .call_id = call_id, .request_id = request_id, .tool = try alloc.dupe(u8, record.tool), .outcome = record.outcome };
-}
-
-pub fn freeBridgeCallRecordStrings(alloc: std.mem.Allocator, record: BridgeCallRecord) void {
-    alloc.free(record.call_id);
-    alloc.free(record.request_id);
-    alloc.free(record.tool);
-}
-
-/// Caller owns the copy; free it with `freeBridgeCallRecords`.
-pub fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
-    const copies = try alloc.alloc(BridgeCallRecord, records.len);
-    var done: usize = 0;
-    errdefer {
-        for (copies[0..done]) |copy| freeBridgeCallRecordStrings(alloc, copy);
-        alloc.free(copies);
-    }
-    for (records, copies) |record, *copy| {
-        copy.* = try dupeBridgeCallRecord(alloc, record);
-        done += 1;
-    }
-    return copies;
-}
-
-pub fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
-    for (records) |record| freeBridgeCallRecordStrings(alloc, record);
-    alloc.free(records);
-}
-
 pub const SteeringDelivery = enum(u8) { queued, applied, not_applied };
 
 pub const FileEvidence = struct {
@@ -2259,11 +2113,6 @@ pub const ExecutionMemory = struct {
     /// The turn's settled model calls, in order, for Ctrl+O. Display data:
     /// never part of what the model is sent.
     model_calls: []ModelCallRecord = &.{},
-    /// The calls the turn's commands made through `fx mcp call`, in the
-    /// order they ended, each naming its shell call. Only a resumed turn
-    /// holds them, for the rows its replay shows; display data, never part
-    /// of what the model is sent.
-    bridge_calls: []BridgeCallRecord = &.{},
 
     pub fn isEmpty(self: ExecutionMemory) bool {
         return self.tool_steps.len == 0 and self.files.len == 0 and self.steering.len == 0 and self.context_notes.len == 0;
@@ -4055,8 +3904,6 @@ pub const ToolActivityKind = enum {
     command,
     subagent,
     ask,
-    /// A call to an MCP server's tool.
-    mcp,
 };
 
 pub const QuestionOption = struct {
@@ -4360,7 +4207,6 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
     errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
     const model_calls = try dupeModelCallRecords(alloc, memory.model_calls);
     errdefer freeModelCallRecords(alloc, model_calls);
-    const bridge_calls = try dupeBridgeCallRecords(alloc, memory.bridge_calls);
     return .{
         .tool_steps = tool_steps,
         .files = files,
@@ -4373,12 +4219,10 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .effort_update = memory.effort_update,
         .turn_summary = memory.turn_summary,
         .model_calls = model_calls,
-        .bridge_calls = bridge_calls,
     };
 }
 
 pub fn freeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) void {
-    freeBridgeCallRecords(alloc, memory.bridge_calls);
     freeModelCallRecords(alloc, memory.model_calls);
     freeToolExecutionSteps(alloc, memory.tool_steps);
     freeFileEvidenceSlice(alloc, memory.files);
@@ -4929,14 +4773,12 @@ test "dupeToolCall drops action scoped bindings" {
         .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
         .resolved_display_target = "more output from zig build test",
         .command_placement = .remote,
-        .mcp_tool = .{ .server = "fixture", .tool = "echo" },
     };
     const copy = try dupeToolCall(std.testing.allocator, source);
     defer freeToolCall(std.testing.allocator, copy);
     try std.testing.expect(copy.toolbox_lookup == null);
     try std.testing.expect(copy.resolved_display_target == null);
     try std.testing.expect(copy.command_placement == null);
-    try std.testing.expect(copy.mcp_tool == null);
     try std.testing.expectEqualStrings(source.arguments_json, copy.arguments_json);
 }
 

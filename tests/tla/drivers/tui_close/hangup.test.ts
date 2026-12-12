@@ -16,7 +16,7 @@
 // watchdog, breaks ExitWithinBudget. The real run closes the window while no
 // turn runs and checks that fx ends within the budget (ExitWithinBudget),
 // that the turn it had finished stays committed (IdleCloseIsGraceful), and
-// that its MCP server is gone (ChildrenStopped).
+// that the background command its turn left running is gone (ChildrenStopped).
 //
 // A process counts as ended once it is a zombie: the parent that adopts it
 // may never read its status.
@@ -40,7 +40,6 @@ const RESUMED_TEXT = "INSTANCE_TURN_RESUMED";
 // closer.zig exit_budget_ms, and the time the scheduler may add.
 const BUDGET_MS = 2000;
 const MARGIN_MS = 500;
-const MCP_FIXTURE = join(import.meta.dirname, "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 const BLOCK_SIGHUP =
   "python3 -c 'import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); os.execvp(sys.argv[1], sys.argv[1:])'";
 
@@ -316,17 +315,17 @@ test.skipIf(!canRun())("a window closed with no turn running takes the bounded e
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-idle-hangup-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
-  const mcpPid = join(root, "mcp.pid");
+  const childPid = join(root, "child.pid");
   const trace = join(root, "trace.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
-  writeFileSync(
-    join(home, ".fx", "mcp.json"),
-    JSON.stringify({ mcp: { fixture: { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: true, environment: { FX_MCP_PID_PATH: mcpPid } } } }),
-  );
   const reply = "IDLE_TURN_FINISHED";
-  const gateway = helpers.startDynamicFakeGateway(async () => helpers.fakeGatewayFinalText(reply));
+  // The turn starts a background command that outlives it, then finishes.
+  const gateway = helpers.startDynamicFakeGateway(async (body: string) =>
+    body.includes("call_background")
+      ? helpers.fakeGatewayFinalText(reply)
+      : helpers.fakeShellRun("call_background", `echo $$ > ${shellQuote(childPid)}; exec sleep 60`, { yield_time_ms: 250 }));
   const env = {
     HOME: home,
     AI_GATEWAY_API_KEY: "fake-tui-idle-hangup-key",
@@ -364,11 +363,12 @@ test.skipIf(!canRun())("a window closed with no turn running takes the bounded e
       height: 32,
     });
     await session.waitForComposer(TIMEOUT);
-    await until(() => existsSync(mcpPid), "the MCP server to start");
-    const server = Number(readFileSync(mcpPid, "utf8").trim());
-    // One turn finishes first, so the exit has a committed turn to keep.
+    // One turn finishes first, so the exit has a committed turn to keep, and
+    // leaves its background command running.
     await session.sendText("A turn that finishes before the window closes.");
     await session.waitForText(reply, TIMEOUT);
+    await until(() => existsSync(childPid) && readFileSync(childPid, "utf8").trim() !== "", "the background command to start");
+    const server = Number(readFileSync(childPid, "utf8").trim());
     await until(() => lastTurn(saved, home) === "committed", "the finished turn's end to be saved");
     const pid = session.processPid();
     const closedAt = Date.now();
@@ -376,7 +376,7 @@ test.skipIf(!canRun())("a window closed with no turn running takes the bounded e
     session = null;
     const endedAt = await within(ended(pid), "fx to exit after its window closed");
     const exitBegan = existsSync(trace) && /\[app\] event=exit_begun/.test(readFileSync(trace, "utf8"));
-    await until(() => !alive(server), "the MCP server to stop (ChildrenStopped)").catch(() => {});
+    await until(() => !alive(server), "the background command to stop (ChildrenStopped)").catch(() => {});
     expect({
       exitBegan,
       withinBudget: endedAt - closedAt <= BUDGET_MS + MARGIN_MS,

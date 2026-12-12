@@ -79,9 +79,8 @@ pub const Config = struct {
     /// The ACP kernel's switches. Unit tests run both kernels in one
     /// binary, so they set these per config; every other build takes them
     /// from `build_options.libfx_kernel`, so a kernel's unused branches are
-    /// not compiled in. Read them through `minimalKernel`, `allowsAcpMcp`
-    /// and `allowsNativeTools`.
-    allow_acp_mcp: KernelSwitch = kernelSwitch(true),
+    /// not compiled in. Read them through `minimalKernel` and
+    /// `allowsNativeTools`.
     allow_native_tools: KernelSwitch = kernelSwitch(true),
     minimal_kernel: KernelSwitch = kernelSwitch(false),
     /// Raw prompt image and checkpoint bytes from a libfx host. Null for
@@ -100,11 +99,6 @@ pub const Config = struct {
     pub inline fn minimalKernel(self: *const Config) bool {
         if (comptime builtin.is_test) return self.minimal_kernel;
         return build_options.libfx_kernel;
-    }
-
-    pub inline fn allowsAcpMcp(self: *const Config) bool {
-        if (comptime builtin.is_test) return self.allow_acp_mcp;
-        return !build_options.libfx_kernel;
     }
 
     pub inline fn allowsNativeTools(self: *const Config) bool {

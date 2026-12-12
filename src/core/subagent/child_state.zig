@@ -208,8 +208,7 @@ pub const Child = struct {
     /// The agent profile the child started in, or null for fx's `agent`.
     /// Fixed when the child is created. Owned.
     profile: ?[]u8 = null,
-    /// What that profile set when the child started: its tools, MCP servers,
-    /// and mode. Fixed when the child is created, and recorded on each spawn
+    /// What that profile set when the child started: its tools and mode. Fixed when the child is created, and recorded on each spawn
     /// line, so the child keeps them across a restart, a resume elsewhere,
     /// and an edit of the profile. Null for a child that started in no
     /// profile, one from before it was saved, and one whose profile did not
@@ -3473,7 +3472,7 @@ const fuzz_finish_bytes = 512;
 /// its child fx wrote from it, so each run reads them back (`savedAdmission`,
 /// `savedStartedWith`).
 fn fuzzFullSpawn(comptime agent: []const u8) []const u8 {
-    return "{\"agent\":\"" ++ agent ++ "\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"profile\":\"" ++ agent ++ "-profile\",\"report\":\"every_turn\",\"by\":null,\"purpose\":\"Review src/stats.js.\",\"permission_mode\":\"ask\",\"root_user_intent_context\":\"The user wants a review.\",\"root_user_messages\":[\"Review the parser.\"],\"root_user_evidence_complete\":true,\"started_with\":{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"!shell\"],\"mcp_servers\":[\"github\"]}}";
+    return "{\"agent\":\"" ++ agent ++ "\",\"fingerprint\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"profile\":\"" ++ agent ++ "-profile\",\"report\":\"every_turn\",\"by\":null,\"purpose\":\"Review src/stats.js.\",\"permission_mode\":\"ask\",\"root_user_intent_context\":\"The user wants a review.\",\"root_user_messages\":[\"Review the parser.\"],\"root_user_evidence_complete\":true,\"started_with\":{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"!shell\"]}}";
 }
 
 /// The outcome a listed child shows for each saved one, written out here so
@@ -3525,8 +3524,6 @@ fn fuzzFoldedChild(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@as(usize, 2), started.tools.?.len);
     try std.testing.expectEqualStrings("read_file", started.tools.?[0]);
     try std.testing.expectEqualStrings("!shell", started.tools.?[1]);
-    try std.testing.expectEqual(@as(usize, 1), started.mcp_servers.?.len);
-    try std.testing.expectEqualStrings("github", started.mcp_servers.?[0]);
     if (foldedClosed(fuzzed)) {
         try std.testing.expectEqual(@as(usize, 1), registry.children.len);
         try std.testing.expectEqual(@as(usize, 0), unread.items.len);
@@ -3605,7 +3602,7 @@ test "the full spawn line of the folded child fuzz target is the line fx writes"
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const started: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" }, .mcp_servers = &.{"github"} };
+    const started: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" } };
     var requests = [_][]u8{try arena.dupe(u8, "Review the parser.")};
     const work: ActiveWork = .{ .id = @constCast("w1"), .message = @constCast("m"), .root_user_intent_context = try arena.dupe(u8, "The user wants a review."), .root_user_messages = &requests, .root_user_evidence_complete = true, .permission_mode = .ask, .created_at_ms = 1 };
     try std.testing.expectEqualStrings(fuzzFullSpawn("writer"), try spawnData(arena, "writer", text_utils.repeat("ab", 32), "writer-profile", .every_turn, .parent, "Review src/stats.js.", started, work));
@@ -4183,14 +4180,14 @@ test "a spawn line saves what the profile set only when there is something to sa
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fingerprint = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
-    const started: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" }, .mcp_servers = &.{"github"} };
+    const started: started_with_mod.StartedWith = .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" } };
 
     // A spawn without a block is written as it was before blocks.
     const plain = try spawnData(arena, "reviewer", &fingerprint, "main", .final, .parent, null, null, null);
     try std.testing.expect(std.mem.find(u8, plain, started_with_mod.key) == null);
     // One with a block ends with it, and nothing else of the line changes.
     const saved = try spawnData(arena, "reviewer", &fingerprint, "reviewer", .final, .parent, null, started, null);
-    try std.testing.expect(std.mem.endsWith(u8, saved, ",\"started_with\":{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"!shell\"],\"mcp_servers\":[\"github\"]}}"));
+    try std.testing.expect(std.mem.endsWith(u8, saved, ",\"started_with\":{\"v\":1,\"from\":\"home\",\"permission_mode\":\"auto\",\"tools\":[\"read_file\",\"!shell\"]}}"));
     // The line stays JSON that a reader built before blocks takes, and the
     // fingerprint and name it needs are where they were.
     const Older = struct { agent: ?[]const u8 = null, fingerprint: []const u8, profile: ?[]const u8 = null, report: ?[]const u8 = null };

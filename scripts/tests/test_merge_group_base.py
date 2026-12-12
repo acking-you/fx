@@ -29,7 +29,7 @@ DETECTORS = {
         "ci.yml",
         "      - name: Decide which model checks this change needs\n",
         {"CI_NEED_REQUESTED": ""},
-        "mcp=true",
+        "subagent=true",
     ),
     "macos": (
         "macos.yml",
@@ -46,7 +46,7 @@ DETECTORS = {
 }
 
 # One change that every detector above acts on.
-WATCHED = ("src/mcp/engine.zig", "src/tools/shell/shell.zig", "build.zig")
+WATCHED = ("src/core/subagent/domain.zig", "src/tools/shell/shell.zig", "build.zig")
 
 
 def run_block(workflow: str, name_line: str) -> str:

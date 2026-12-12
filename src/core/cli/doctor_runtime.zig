@@ -14,10 +14,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const settings_messages = @import("settings_messages.zig");
 const host = @import("../hosts/host.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
-const mcp_health = @import("../mcp/health.zig");
-const config_file = @import("../mcp_host/config_file.zig");
-const project_config = @import("../mcp/project_config.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const types = @import("../shared/types.zig");
@@ -28,8 +24,6 @@ const command_lex = @import("../shell_command/command_lex.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const skill_loading = @import("../skills/skill_loading.zig");
-const hook_verbs = @import("hook_verbs.zig");
-const output_contracts = @import("../output/output_contracts.zig");
 const doctor_areas = @import("doctor_areas.zig");
 
 const Allocator = std.mem.Allocator;
@@ -49,14 +43,11 @@ pub const CheckName = enum {
     install,
     config,
     env,
-    hooks,
     startup,
     profiles,
     auth,
     provider,
     model,
-    mcp_config,
-    mcp,
     state,
     session,
     sessions,
@@ -68,9 +59,8 @@ pub const CheckName = enum {
     pub fn area(name: CheckName) Area {
         return switch (name) {
             .workspace, .install => .install,
-            .config, .env, .hooks, .startup, .profiles => .config,
+            .config, .env, .startup, .profiles => .config,
             .auth, .provider, .model => .auth,
-            .mcp_config, .mcp => .mcp,
             .state, .session, .sessions => .sessions,
             .git, .gh => .git,
             .skills => .skills,
@@ -123,14 +113,10 @@ pub const Snapshot = struct {
     }
 };
 
-/// Reads the hooks of a workspace for doctor's hooks check. Tests stand in for it, so they never read a real profile.
-pub const HookSummaryFn = *const fn (Allocator, bool, []const u8, []const u8) anyerror!output_contracts.HooksSummary;
-
 const CollectOptions = struct {
     version: []const u8 = "",
     channel: []const u8 = "",
     skill_root_policy: skill_contract.RootPolicy = .{ .managed_root_source = null },
-    summarize_hooks: HookSummaryFn = hook_verbs.loadSummary,
     /// The areas whose checks run. The header's fields load either way.
     areas: Selection = .full,
 };
@@ -143,8 +129,6 @@ pub fn collect(
     secret_store: host.SecretStore,
     default_model: []const u8,
     default_agent_step_limit: usize,
-    mcp_config_diagnostic: mcp_contract.ProfileConfigDiagnostic,
-    mcp_issues: []const mcp_health.ConfigurationIssue,
     options: CollectOptions,
 ) !Snapshot {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
@@ -186,20 +170,8 @@ pub fn collect(
         // Settings are unreadable, so no remembered choice is available to honour.
         snapshot.auth = try auth_runtime.loadStatusSnapshot(alloc, secret_store, null);
         if (areas.contains(.config)) try appendConfigLoadFailureCheck(&checks, alloc, .config, "failed to load config", err);
-        if (areas.contains(.mcp)) {
-            try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
-            try appendMcpIssueChecks(&checks, alloc, mcp_issues);
-        }
         if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, null);
         if (areas.contains(.config)) {
-            try appendCheckOwnedStaticFix(
-                &checks,
-                alloc,
-                .hooks,
-                .warn,
-                try alloc.dupe(u8, "not checked: the settings could not be read, so whether hooks run is unknown"),
-                profile_paths.displayText("fix ~/.fx/settings.json, then " ++ Area.again(.config)),
-            );
             try appendConfigLoadFailureCheck(&checks, alloc, .startup, "failed to resolve startup settings", err);
         }
         try appendWorkspaceChecks(&snapshot, &checks, alloc, paths.home_fx_dir, options);
@@ -222,12 +194,7 @@ pub fn collect(
         try appendConfigDiagnosticChecks(&checks, alloc, detailed.diagnostics);
         try appendUnknownSettingChecks(&checks, alloc, paths);
     }
-    if (areas.contains(.mcp)) {
-        try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
-        try appendMcpIssueChecks(&checks, alloc, mcp_issues);
-    }
     if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
-    if (areas.contains(.config)) try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
     const selection = config_runtime.selectProviderModel(
         default_model,
         &detailed.settings,
@@ -937,8 +904,8 @@ fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnos
     return alloc.dupe(u8, diagnostic.path);
 }
 
-/// Broken theme files, and profile, theme, and MCP server names that two or
-/// more enabled mods define, for the areas in `areas`.
+/// Broken theme files, and profile and theme names that two or more enabled
+/// mods define, for the areas in `areas`.
 fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx_dir: ?[]const u8, areas: Selection) !void {
     if (comptime build_options.libfx) return;
     // While mods are off, only the user's own theme files are checked.
@@ -968,30 +935,6 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
     }
 
     if (areas.contains(.themes)) try appendThemeChecks(checks, alloc, user_themes, if (mods_on) mods_dir else null);
-
-    if (!mods_on or !areas.contains(.mcp)) return;
-    var profile_mcp: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
-    defer project_config.deinitConfigs(alloc, &profile_mcp);
-    const mcp_path = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mcp.json" });
-    defer alloc.free(mcp_path);
-    if (config_file.read(alloc, mcp_path) catch null) |json_text| {
-        defer alloc.free(json_text);
-        var skipped: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
-        defer {
-            for (skipped.items) |*d| d.deinit(alloc);
-            skipped.deinit(alloc);
-        }
-        profile_mcp = project_config.parseProfileServers(alloc, json_text, &skipped) catch .empty;
-    }
-
-    const mcp_clashes = try mods_mod.findModMcpClashes(alloc, mods_dir, profile_mcp.items);
-    defer {
-        for (mcp_clashes) |*c| c.deinit(alloc);
-        alloc.free(mcp_clashes);
-    }
-    for (mcp_clashes) |clash| {
-        try appendModClashCheck(checks, alloc, .mcp, "MCP server", clash.server, clash.mods, "disable or remove one of those mods, or define the server in ~/.fx/mcp.json");
-    }
 }
 
 /// The theme files /theme cannot use, or one line that says they all load.
@@ -1099,118 +1042,6 @@ fn appendCheckOwned(checks: *std.ArrayList(Check), alloc: Allocator, name: Check
         .detail = detail,
         .owned_detail = detail,
     });
-}
-
-const hook_list_hint = "Run fx hook list for details.";
-
-/// The `hooks` check: ok when hooks are off, or when the hook files load with no problem and the
-/// trust file is not refused. Otherwise it warns and names each problem. It never fails doctor.
-fn appendHooksCheck(
-    checks: *std.ArrayList(Check),
-    alloc: Allocator,
-    enabled: bool,
-    workspace_root: []const u8,
-    summarize: HookSummaryFn,
-) !void {
-    if (!enabled) return appendCheck(checks, alloc, .hooks, .ok, "experimental.hooks is off, so no hook runs");
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const home = io_mod.homeDir() orelse {
-        return appendCheckOwnedStaticFix(checks, alloc, .hooks, .warn, try alloc.dupe(u8, "could not read the hook files: no home folder"), hook_list_hint);
-    };
-    const summary = summarize(arena, enabled, home, workspace_root) catch |err| {
-        debug_trace.logf("hooks", "doctor did not read the hooks: {s}", .{@errorName(err)});
-        const detail = try fmt_rt.allocPrint(alloc, "could not read the hook files: {s}", .{@errorName(err)});
-        return appendCheckOwnedStaticFix(checks, alloc, .hooks, .warn, detail, hook_list_hint);
-    };
-    if (!summary.trust_refused and summary.problems.len == 0) {
-        const detail = if (summary.count == 0)
-            try alloc.dupe(u8, "no hooks for this workspace")
-        else if (summary.changed == 0)
-            try fmt_rt.allocPrint(alloc, "{d} hook{s}: {d} trusted, {d} waiting for trust", .{
-                summary.count,
-                if (summary.count == 1) "" else "s",
-                summary.trusted,
-                summary.waiting,
-            })
-        else
-            try fmt_rt.allocPrint(alloc, "{d} hook{s}: {d} trusted, {d} waiting for trust, {d} changed since trusted", .{
-                summary.count,
-                if (summary.count == 1) "" else "s",
-                summary.trusted,
-                summary.waiting,
-                summary.changed,
-            });
-        return appendCheckOwned(checks, alloc, .hooks, .ok, detail);
-    }
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    if (summary.trust_refused) try out.writer.writeAll("the trust file was refused, so no hook runs");
-    for (summary.problems) |problem| {
-        if (out.written().len > 0) try out.writer.writeAll("; ");
-        if (problem.where.len == 0) {
-            try fmt_rt.print(&out.writer, "{s}: {s}", .{ problem.file, problem.message });
-        } else {
-            try fmt_rt.print(&out.writer, "{s} ({s}): {s}", .{ problem.file, problem.where, problem.message });
-        }
-    }
-    return appendCheckOwnedStaticFix(checks, alloc, .hooks, .warn, try out.toOwnedSlice(), hook_list_hint);
-}
-
-fn appendMcpConfigCheck(
-    checks: *std.ArrayList(Check),
-    alloc: Allocator,
-    diagnostic: mcp_contract.ProfileConfigDiagnostic,
-) !void {
-    switch (diagnostic) {
-        .clear => return,
-        .warning => |warning| {
-            var out: std.Io.Writer.Allocating = .init(alloc);
-            defer out.deinit();
-            try fmt_rt.print(
-                &out.writer,
-                "{s}/mcp.json warning: {s}",
-                .{ profile_paths.displayRoot(), @tagName(warning.cause) },
-            );
-            if (warning.key()) |key| try fmt_rt.print(&out.writer, " key={s}", .{key});
-            try fmt_rt.print(
-                &out.writer,
-                " additional_matches={d}",
-                .{warning.additional_matches},
-            );
-            const fix = switch (warning.cause) {
-                .ignored_mcp_servers_alias, .suspicious_server_key => profile_paths.displayText("put each server under \"mcp\" in ~/.fx/mcp.json"),
-                .suspicious_key_scan_indeterminate => profile_paths.displayText("check the keys in ~/.fx/mcp.json"),
-            };
-            try appendCheckOwnedStaticFix(checks, alloc, .mcp_config, .warn, try out.toOwnedSlice(), fix);
-            return;
-        },
-        .failed => |err| {
-            const detail = try fmt_rt.allocPrint(
-                alloc,
-                "failed to load {s}/mcp.json: {s}",
-                .{ profile_paths.displayRoot(), @errorName(err) },
-            );
-            try appendCheckOwnedStaticFix(checks, alloc, .mcp_config, .fail, detail, profile_paths.displayText("fix or remove ~/.fx/mcp.json, then " ++ Area.again(.mcp)));
-            return;
-        },
-    }
-}
-
-/// One failure for each issue the MCP config inspection found: a server of
-/// `~/.fx/mcp.json` or of the project's `.mcp.json` that does not load
-/// (`builtin_mcp.inspectLocalConfig`), which reads the profile as the runtime
-/// does, so one bad entry never fails the file (`appendMcpConfigCheck`).
-fn appendMcpIssueChecks(checks: *std.ArrayList(Check), alloc: Allocator, issues: []const mcp_health.ConfigurationIssue) !void {
-    for (issues) |issue| {
-        if (issue.mod_name) |mod_name| {
-            try appendCheckPrintedFix(checks, alloc, .mcp_config, .fail, try alloc.dupe(u8, issue.message), "fix {s}/mods/{s}/mod.json, then " ++ Area.again(.mcp), .{ profile_paths.displayRoot(), mod_name });
-        } else {
-            const fix = if (issue.profile) profile_paths.displayText("fix ~/.fx/mcp.json, then " ++ Area.again(.mcp)) else "fix .mcp.json, then " ++ Area.again(.mcp);
-            try appendCheckOwnedStaticFix(checks, alloc, .mcp_config, .fail, try alloc.dupe(u8, issue.message), fix);
-        }
-    }
 }
 
 fn formatConfigPresence(alloc: Allocator, user_exists: bool, repo_exists: bool) ![]u8 {
@@ -1374,31 +1205,6 @@ test "format config presence names existing layers" {
     try std.testing.expectEqualStrings("loaded config from ~/.fx/settings.json", detail);
 }
 
-test "MCP config diagnostic maps only failures to one doctor check" {
-    const alloc = std.testing.allocator;
-    var checks: std.ArrayList(Check) = .empty;
-    defer {
-        for (checks.items) |*entry| entry.deinit(alloc);
-        checks.deinit(alloc);
-    }
-
-    try appendMcpConfigCheck(&checks, alloc, .clear);
-    try std.testing.expectEqual(@as(usize, 0), checks.items.len);
-
-    try appendMcpConfigCheck(
-        &checks,
-        alloc,
-        .{ .failed = error.McpConfigInvalidJson },
-    );
-    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
-    try std.testing.expectEqual(CheckName.mcp_config, checks.items[0].name);
-    try std.testing.expectEqual(CheckStatus.fail, checks.items[0].status);
-    try std.testing.expectEqualStrings(
-        "failed to load ~/.fx/mcp.json: McpConfigInvalidJson",
-        checks.items[0].detail,
-    );
-}
-
 test "config check handles user and workspace config files together" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1489,64 +1295,6 @@ test "session count check preserves empty and latest details" {
     try std.testing.expectEqualStrings("2 saved session(s); latest=session-2", checks.items[1].detail);
 }
 
-/// Runs the hooks check, with hooks on, in a workspace whose `.fx/hooks.json` is `hooks_text`.
-/// The HOME folder is a temporary one, with no hook file of its own.
-fn runHooksCheck(alloc: Allocator, hooks_text: []const u8) !std.ArrayList(Check) {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    var environ = std.process.Environ.Map.init(alloc);
-    defer environ.deinit();
-    try environ.put("HOME", home);
-    io_mod.setEnvironMap(&environ);
-    defer io_mod.resetEnvironForTest();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const hooks_file = try std.Io.Dir.path.join(alloc, &.{ workspace, ".fx", "hooks.json" });
-    defer alloc.free(hooks_file);
-    try io_mod.writeFileAtomic(alloc, hooks_file, hooks_text);
-
-    var checks: std.ArrayList(Check) = .empty;
-    errdefer {
-        for (checks.items) |*entry| entry.deinit(alloc);
-        checks.deinit(alloc);
-    }
-    try appendHooksCheck(&checks, alloc, true, workspace, hook_verbs.loadSummary);
-    return checks;
-}
-
-test "doctor's hooks check is ok with hooks that load and have no problem" {
-    const alloc = std.testing.allocator;
-    var checks = try runHooksCheck(
-        alloc,
-        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"guard\"}]}]}}",
-    );
-    defer {
-        for (checks.items) |*entry| entry.deinit(alloc);
-        checks.deinit(alloc);
-    }
-    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
-    try std.testing.expectEqual(CheckName.hooks, checks.items[0].name);
-    try std.testing.expectEqual(CheckStatus.ok, checks.items[0].status);
-    try std.testing.expectEqualStrings("1 hook: 0 trusted, 1 waiting for trust", checks.items[0].detail);
-}
-
-test "doctor's hooks check warns with each problem and its file, and gives the hint" {
-    const alloc = std.testing.allocator;
-    var checks = try runHooksCheck(alloc, "{\"hooks\":{\"Nope\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"true\"}]}]}}");
-    defer {
-        for (checks.items) |*entry| entry.deinit(alloc);
-        checks.deinit(alloc);
-    }
-    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
-    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
-    try std.testing.expect(std.mem.find(u8, checks.items[0].detail, "(hooks.Nope): unknown event \"Nope\"") != null);
-    try std.testing.expectEqualStrings("Run fx hook list for details.", checks.items[0].fix.?);
-}
-
 test "doctor startup check fails when the provider has no model to run" {
     const alloc = std.testing.allocator;
     var checks: std.ArrayList(Check) = .empty;
@@ -1609,39 +1357,6 @@ test "has git metadata detects .git file or directory" {
     defer std.testing.allocator.free(workspace_root);
 
     try std.testing.expect(try hasGitMetadata(std.testing.allocator, workspace_root));
-}
-
-test "each MCP config issue is a failure with a fix" {
-    const alloc = std.testing.allocator;
-    var checks: std.ArrayList(Check) = .empty;
-    defer {
-        for (checks.items) |*entry| entry.deinit(alloc);
-        checks.deinit(alloc);
-    }
-    const issues = [_]mcp_health.ConfigurationIssue{
-        .{ .message = @constCast(".mcp.json server 'unknown' was skipped: invalid_json.") },
-        .{ .message = @constCast(".mcp.json server 'odd' was skipped: its \"type\" isn't valid.") },
-    };
-    try appendMcpIssueChecks(&checks, alloc, &issues);
-    try std.testing.expectEqual(issues.len, checks.items.len);
-    for (issues, checks.items) |issue, check| {
-        try std.testing.expectEqual(CheckName.mcp_config, check.name);
-        try std.testing.expectEqual(CheckStatus.fail, check.status);
-        try std.testing.expectEqualStrings(issue.message, check.detail);
-        try std.testing.expectEqualStrings("fix .mcp.json, then run fx doctor mcp again", check.fix.?);
-    }
-
-    var mod_checks: std.ArrayList(Check) = .empty;
-    defer {
-        for (mod_checks.items) |*entry| entry.deinit(alloc);
-        mod_checks.deinit(alloc);
-    }
-    const mod_issues = [_]mcp_health.ConfigurationIssue{
-        .{ .message = @constCast("~/.fx/mods/alpha/mod.json server 'web' was skipped: fx won't send its Authorization header."), .profile = true, .mod_name = @constCast("alpha") },
-    };
-    try appendMcpIssueChecks(&mod_checks, alloc, &mod_issues);
-    try std.testing.expectEqual(@as(usize, 1), mod_checks.items.len);
-    try std.testing.expectEqualStrings("fix ~/.fx/mods/alpha/mod.json, then run fx doctor mcp again", mod_checks.items[0].fix.?);
 }
 
 fn releaseChecks(alloc: Allocator, checks: *std.ArrayList(Check)) void {
@@ -1891,38 +1606,13 @@ fn checkEveryModClash(alloc: Allocator) !void {
     var mods = [_][]u8{ &alpha, &beta };
     appendModClashCheck(&checks, alloc, .profiles, "profile", "dev", &mods, "disable or remove one of those mods, or define the profile in ~/.fx/agents") catch |err| return outOfMemory(err);
     appendModClashCheck(&checks, alloc, .themes, "theme", "dusk", &mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes") catch |err| return outOfMemory(err);
-    appendModClashCheck(&checks, alloc, .mcp, "MCP server", "web", mods[0..1], "disable or remove one of those mods, or define the server in ~/.fx/mcp.json") catch |err| return outOfMemory(err);
-    try std.testing.expectEqual(@as(usize, 3), checks.items.len);
+    try std.testing.expectEqual(@as(usize, 2), checks.items.len);
     try std.testing.expectEqualStrings("profile 'dev' is defined by multiple mods (alpha, beta), so neither loads", checks.items[0].detail);
     try std.testing.expectEqualStrings("disable or remove one of those mods, or place the theme in ~/.fx/themes", checks.items[1].fix.?);
-    try std.testing.expectEqualStrings("MCP server 'web' is defined by multiple mods (alpha), so neither loads", checks.items[2].detail);
 }
 
 test "the mod clash checks that run out of memory at any allocation leak nothing, whatever the kind" {
     try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryModClash, .{});
-}
-
-fn checkEveryMcpIssue(alloc: Allocator) !void {
-    var checks: std.ArrayList(Check) = .empty;
-    defer releaseChecks(alloc, &checks);
-    var plain = ".mcp.json server 'odd' was skipped: its \"type\" isn't valid.".*;
-    var profile = "~/.fx/mcp.json server 'odd' was skipped: invalid_json.".*;
-    var in_mod = "~/.fx/mods/alpha/mod.json server 'web' was skipped: fx won't send its Authorization header.".*;
-    var mod_name = "alpha".*;
-    const issues = [_]mcp_health.ConfigurationIssue{
-        .{ .message = &plain },
-        .{ .message = &profile, .profile = true },
-        .{ .message = &in_mod, .profile = true, .mod_name = &mod_name },
-    };
-    try appendMcpIssueChecks(&checks, alloc, &issues);
-    try std.testing.expectEqual(issues.len, checks.items.len);
-    try std.testing.expectEqualStrings(&in_mod, checks.items[2].detail);
-    try std.testing.expectEqualStrings("fix .mcp.json, then run fx doctor mcp again", checks.items[0].fix.?);
-    try std.testing.expectEqualStrings("fix ~/.fx/mods/alpha/mod.json, then run fx doctor mcp again", checks.items[2].fix.?);
-}
-
-test "the MCP issue checks that run out of memory at any allocation leak nothing, for a mod or not" {
-    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryMcpIssue, .{});
 }
 
 test "doctor reports command auth program resolution without running it" {
@@ -2055,54 +1745,6 @@ test "a mod skill diagnostic names its mod in doctor" {
     try std.testing.expectEqualStrings("mod glm: /h/.fx/mods/.store/glm-0123456789abcdef/skills/bad", place);
 }
 
-test "appendModAssetChecks warns on mod MCP clashes and skips profile-shadowed names" {
-    if (comptime build_options.libfx) return;
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "fx/mods");
-    try tmp.dir.createDirPath(io, "alpha");
-    try tmp.dir.createDirPath(io, "beta");
-    const fx_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx");
-    defer alloc.free(fx_dir);
-    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx/mods");
-    defer alloc.free(mods_dir);
-    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "alpha");
-    defer alloc.free(alpha_src);
-    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "beta");
-    defer alloc.free(beta_src);
-
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "fx/mcp.json",
-        .data = "{\"mcp\":{\"prof_win\":{\"command\":\"node\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "alpha/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/a\"},\"prof_win\":{\"command\":\"bin/pa\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "beta/mod.json",
-        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/b\"},\"prof_win\":{\"command\":\"bin/pb\"}}}",
-    });
-
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
-
-    var checks: std.ArrayList(Check) = .empty;
-    defer {
-        for (checks.items) |*entry| entry.deinit(alloc);
-        checks.deinit(alloc);
-    }
-    try appendModAssetChecks(&checks, alloc, fx_dir, .initOne(.mcp));
-    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
-    try std.testing.expectEqual(CheckName.mcp, checks.items[0].name);
-    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
-    try std.testing.expectEqualStrings("MCP server 'clash' is defined by multiple mods (alpha, beta), so neither loads", checks.items[0].detail);
-    try std.testing.expectEqualStrings("disable or remove one of those mods, or define the server in ~/.fx/mcp.json", checks.items[0].fix.?);
-}
-
 test "golden byte-exact doctor_runtime check details and fixes" {
     const alloc = std.testing.allocator;
     var checks: std.ArrayList(Check) = .empty;
@@ -2122,7 +1764,6 @@ test "golden byte-exact doctor_runtime check details and fixes" {
     try appendSessionsCountCheck(&checks, alloc, 4, "latest-9", false);
     try appendOtherFxCheck(&checks, alloc, "/usr/local/bin/fx");
     try appendModClashCheck(&checks, alloc, .themes, "Theme", "ocean", &.{ "a", "b" }, "fix it");
-    try appendMcpConfigCheck(&checks, alloc, .{ .failed = error.AccessDenied });
 
     const kept = try keptFoldersDetail(alloc, 2);
     defer alloc.free(kept);
@@ -2140,7 +1781,6 @@ test "golden byte-exact doctor_runtime check details and fixes" {
         .{ .name = .sessions, .detail = "4 saved session(s); latest=latest-9", .fix = null },
         .{ .name = .install, .detail = "another fx at /usr/local/bin/fx is on PATH; a shell may run it instead of this one", .fix = "remove the copy you do not use, so one fx is on PATH" },
         .{ .name = .themes, .detail = "Theme 'ocean' is defined by multiple mods (a, b), so neither loads", .fix = "fix it" },
-        .{ .name = .mcp_config, .detail = "failed to load ~/.fx/mcp.json: AccessDenied", .fix = "fix or remove ~/.fx/mcp.json, then run fx doctor mcp again" },
     };
     try std.testing.expectEqual(expected.len, checks.items.len);
     for (expected, checks.items) |want, got| {

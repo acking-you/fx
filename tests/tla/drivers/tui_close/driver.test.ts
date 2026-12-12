@@ -26,8 +26,9 @@
 // and the exit status: 128 + the signal for a signal, 0 for main's end and a
 // deadline cut. It also checks two rules no end state shows: the time from the
 // exit's start (the trace's `event=exit_begun`, or the signal for a close) to
-// fx's end is within the budget (ExitWithinBudget), and the MCP server fx runs
-// as a child is gone once fx ended (ChildrenStopped).
+// fx's end is within the budget (ExitWithinBudget). The runs start no child,
+// so ChildrenStopped holds trivially here; the hang-up driver (hangup.test.ts)
+// and close_stops_processes.test.ts drive children.
 //
 // Every reachable model state must be a run's start, a run's end, a state
 // between them, or listed with the reason the driver cannot reach it. A state
@@ -44,7 +45,6 @@ import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
-import { processRuns } from "../../../e2e/tmux-helpers";
 import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
 import { artifacts, binary, shellQuote, targetHelpers, targetModule } from "../lib/context";
 
@@ -57,16 +57,12 @@ const SIGNUM: Record<string, number> = { INT: 2, TERM: 15, HUP: 1 };
 // add before the status file shows fx's end.
 const BUDGET_MS = 2000;
 const MARGIN_MS = 500;
-// A shared MCP owner stops the servers of a connection that ended once it
-// reads the end, so the server may outlive fx by a moment.
-const CHILD_GRACE_MS = 2000;
 const CLOSE_PHASES = ["idle", "turn", "alt", "turnalt"] as const;
 const EXIT_PHASES = ["shut_idle", "shut_turn"] as const;
 // The failed start's teardown, which begins no exit.
 const START_ERROR = "err_shut";
 const HOWS = ["INT", "TERM", "HUP", "DEADLINE", "EXIT"] as const;
 const PHASE_PROMPT = (how: string, phase: string) => `Close ${how} during ${phase}.`;
-const MCP_FIXTURE = join(import.meta.dirname, "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 
 type Model = Record<string, any>;
 type Edge = { from: string; to: string; label: string };
@@ -85,7 +81,7 @@ const SIGNAL_LABELS = new Set(["SigKill", "CloseNow", "CloseStart", "CloseFinish
 // The close-first runs start in the steady event loop, with the closer thread
 // running and idle.
 function closePhase(s: Model): ClosePhase | null {
-  if (s.phase !== "run" || s.setup !== "ready" || s.closing || s.closeRuns !== 0 || !s.closerUp || s.loopBlocked) return null;
+  if (s.phase !== "run" || s.setup !== "ready" || s.closing || s.closeRuns !== 0 || !s.closerUp || s.loopBlocked || s.kids !== "none") return null;
   const turn = s.req === "running";
   const alt = s.screen === "alt";
   if (turn) return alt ? "turnalt" : "turn";
@@ -97,7 +93,7 @@ function closePhase(s: Model): ClosePhase | null {
 function exitPhase(s: Model): ExitPhase | null {
   if (s.phase !== "exit" || s.stage !== "c_release" || s.claim !== "running" || s.cstage !== "none" || s.blocked) return null;
   if (s.screen !== "normal" || !s.closerUp) return null;
-  if (s.endCause !== "user" || s.kids !== "running") return null;
+  if (s.endCause !== "user" || s.kids !== "none") return null;
   if (s.worker === "running" && s.req === "running") return "shut_turn";
   if (s.worker === "none" && s.req === "none") return "shut_idle";
   return null;
@@ -177,8 +173,7 @@ function modelRuns(graph: Graph): Map<string, RunPaths> {
     if (!startsOf.has(phase)) startsOf.set(phase, []);
     startsOf.get(phase)!.push(id);
   }
-  // The MCP server never ends on its own, and the held request keeps the
-  // turn's worker running while main is held.
+  // The held request keeps the turn's worker running while main is held.
   const held = (edge: Edge) => ["Tick", "Watchdog", "CutSave", "CutEnd"].includes(edge.label);
   for (const phase of CLOSE_PHASES) {
     const starts = startsOf.get(phase) ?? [];
@@ -210,9 +205,8 @@ function ownReason(s: Model): string | null {
   if (s.phase === "setup" || s.setup !== "ready") return "startup before the first frame: the handlers and raw mode are not both in place, and no signal can be timed there";
   if (!s.closerUp) return "the closer thread did not start; design c needs it, and only a failed thread creation leaves it out";
   if (s.loopBlocked) return "the event loop is blocked; the flag is not visible from outside, and design c's exit never waits on the loop";
-  if (s.kids === "ended") return "the MCP server ended on its own; the runs' server never does";
+  if (s.kids !== "none") return "a child fx started; the driver's runs start none";
   if (s.exitOn && s.endCause === "error") return "a run error in the event loop; no run makes the loop fail without a test-only hook, and a failed start begins no exit";
-  if (s.exitOn && s.endCause === "user" && s.kids === "none") return "an exit with no child running; the driver's runs keep an MCP server running";
   if (s.phase === "exit" && s.stage === "c_release" && s.screen === "alt") return "an exit from the full-transcript screen; the driver types /exit at the composer";
   if (s.exitOn && s.stage === "c_release" && s.worker === "ended") return "the turn's worker ended while main was held; the gateway holds the request, so it cannot end before main stops it";
   if (s.exitOn && s.closeSig !== "none" && s.stage !== "c_release") return `a close signal after main passed the hold, at its step "${s.stage}", where no test hold pauses it`;
@@ -246,35 +240,6 @@ async function waitForFile(path: string): Promise<void> {
   if (!(await waitForCondition(() => existsSync(path), TIMEOUT))) {
     throw new Error(`timed out after ${TIMEOUT} ms waiting for ${path} (exists=${existsSync(path)})`);
   }
-}
-
-// Whether a process still runs. A zombie has ended: its parent has not read
-// its status yet, which a parent that adopts orphans may never do.
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  if (existsSync("/proc")) {
-    try {
-      return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
-    } catch {
-      return false;
-    }
-  }
-  // No /proc, as on macOS: ask ps, with a deadline. A ps that does not
-  // answer says nothing about the process, so it throws.
-  return processRuns(pid);
-}
-
-async function gone(pid: number, ms: number): Promise<boolean> {
-  const until = Date.now() + ms;
-  while (alive(pid)) {
-    if (Date.now() > until) return false;
-    await Bun.sleep(20);
-  }
-  return true;
 }
 
 // The last clean-close flag saved in any session of `home`. A record that a
@@ -320,7 +285,7 @@ function exitBegun(trace: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-type Real = Observed & { elapsedMs: number | null; child: "none" | "stopped" | "left"; ttyText: string };
+type Real = Observed & { elapsedMs: number | null; ttyText: string };
 
 // One real run: fx under a wrapper that records the tty mode and the exit status
 // once fx has ended. The pane stays open so the screen can be read afterwards.
@@ -331,11 +296,6 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
-  const mcpPid = join(root, "mcp.pid");
-  writeFileSync(
-    join(home, ".fx", "mcp.json"),
-    JSON.stringify({ mcp: { fixture: { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: true, environment: { FX_MCP_PID_PATH: mcpPid } } } }),
-  );
   const prompt = PHASE_PROMPT(how, phase);
   let heldNow = () => {};
   const held = new Promise<void>((resolve) => (heldNow = resolve));
@@ -402,7 +362,6 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
   try {
     if (phase !== START_ERROR) {
       await session.waitForComposer(TIMEOUT);
-      await waitForFile(mcpPid);
     }
     if (phase === "turn" || phase === "turnalt" || phase === "shut_turn") {
       await session.sendText(prompt);
@@ -430,8 +389,6 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
     ]);
     const endedAt = statSync(statusPath).mtimeMs;
     const begun = isExit ? exitBegun(trace) : sentAt;
-    let child: Real["child"] = "none";
-    if (existsSync(mcpPid)) child = (await gone(Number(readFileSync(mcpPid, "utf8").trim()), CHILD_GRACE_MS)) ? "stopped" : "left";
     const ttyText = readFileSync(ttyAfter, "utf8");
     return {
       tty: enabledTtyFlags(ttyText).length === 3 ? "cooked" : "raw",
@@ -440,7 +397,6 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
       turn: lastTurn(home, saved),
       status: Number(readFileSync(statusPath, "utf8").trim()),
       elapsedMs: begun === null ? null : Math.round(endedAt - begun),
-      child,
       ttyText,
     };
   } finally {
@@ -509,17 +465,13 @@ test.skipIf(!isTmux())("every reachable close and exit of design-c is run or lis
     const [how, phase] = key.split(" ") as [How, Phase];
     const real = await realRun(helpers, saved, how, phase);
     const got: Observed = { tty: real.tty, screen: real.screen, rec: real.rec, turn: real.turn, status: real.status };
-    results[key] = { real: got, elapsedMs: real.elapsedMs, child: real.child, allowed: [...allowed.values()], tty: real.ttyText };
-    console.log(`${key}: ${JSON.stringify(got)} in ${real.elapsedMs} ms, child ${real.child}`);
+    results[key] = { real: got, elapsedMs: real.elapsedMs, allowed: [...allowed.values()], tty: real.ttyText };
+    console.log(`${key}: ${JSON.stringify(got)} in ${real.elapsedMs} ms`);
     if (!allowed.has(JSON.stringify(got))) failures.push(`${key}: fx ${JSON.stringify(got)}, model allows ${JSON.stringify([...allowed.values()])}`);
     // ExitWithinBudget: from the exit's start, or the signal of a close, which
     // sets its own deadline, fx ends by the deadline.
     if (real.elapsedMs === null) failures.push(`${key}: the trace has no exit_begun line`);
     else if (real.elapsedMs > BUDGET_MS + MARGIN_MS) failures.push(`${key}: fx ended ${real.elapsedMs} ms after the exit began (ExitWithinBudget, ${BUDGET_MS} ms)`);
-    // ChildrenStopped.
-    // A failed start starts no server.
-    const wantChild = phase === START_ERROR ? "none" : "stopped";
-    if (real.child !== wantChild) failures.push(`${key}: the MCP server is ${real.child}, want ${wantChild} (ChildrenStopped)`);
   }
 
   const listed = [...verdicts].filter(([, verdict]) => verdict.kind === "listed").map(([id, verdict]) => ({ id, reason: (verdict as any).reason, vars: state(id) }));

@@ -2483,111 +2483,6 @@ test "parallel streamed cancellation closes every concrete tool action" {
     }
 }
 
-test "selected dynamic MCP allow returned after cancellation never executes" {
-    const alloc = std.testing.allocator;
-    const select_calls = [_]ToolCall{
-        toolCall("select", "read_file", "{\"path\":\"README.md\"}"),
-    };
-    const dynamic_calls = [_]ToolCall{
-        toolCall("dynamic", "mcp_fixture_echo", "{}"),
-    };
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &select_calls },
-        .{ .tool_calls = &dynamic_calls },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.permission_decisions = &.{ .once, .once };
-    hooks.exec_plans = &.{
-        .{ .result = .{
-            .model_output = "selected",
-            .selected_dynamic_tools = &.{.{ .name = "mcp_fixture_echo", .schema_json = "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" }},
-        } },
-        .{ .result = .{ .model_output = "must not execute" } },
-    };
-    var fixture = PromptFixture{};
-    hooks.cancel_on_permission = &fixture.cancel_flag;
-    hooks.cancel_on_permission_name = "mcp_fixture_echo";
-    var job = fixture.job();
-    job.permission_mode = .auto;
-
-    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
-
-    try std.testing.expectEqual(@as(usize, 2), gateway.index);
-    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
-    try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
-    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
-    try std.testing.expectEqual(@as(usize, 0), hooks.rejected_names.items.len);
-}
-
-test "selected dynamic MCP execution carries its validation generation" {
-    const alloc = std.testing.allocator;
-    const select_calls = [_]ToolCall{
-        toolCall("select", "read_file", "{\"path\":\"README.md\"}"),
-    };
-    const dynamic_calls = [_]ToolCall{
-        toolCall("dynamic", "mcp_fixture_echo", "{}"),
-    };
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &select_calls },
-        .{ .tool_calls = &dynamic_calls },
-        .{ .content = "Final" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.permission_decisions = &.{ .once, .once };
-    hooks.validation_mcp_tool_name = "mcp_fixture_echo";
-    hooks.validation_mcp_runtime_generation = 41;
-    hooks.exec_plans = &.{
-        .{ .result = .{
-            .model_output = "selected",
-            .selected_dynamic_tools = &.{.{ .name = "mcp_fixture_echo", .schema_json = "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" }},
-        } },
-        .{ .result = .{ .model_output = "called" } },
-    };
-    var fixture = PromptFixture{};
-    var job = fixture.job();
-    job.permission_mode = .auto;
-
-    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
-
-    try std.testing.expectEqualSlices(
-        ?u64,
-        &.{ null, 41 },
-        hooks.execution_mcp_runtime_generations.items,
-    );
-}
-
-test "with toolbox sent, a schema a call loads never joins the tools" {
-    const alloc = std.testing.allocator;
-    const calls = [_]ToolCall{toolCall("search", "toolbox", "{\"search\":\"echo\"}")};
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &calls },
-        .{ .content = "Final" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.exec_plans = &.{.{ .result = .{
-        .model_output = "found",
-        .selected_dynamic_tools = &.{.{ .name = "mcp_fixture_echo", .schema_json = "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}" }},
-    } }};
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.advertised_tool_names = &.{ "read_file", "toolbox" };
-    config.advertised_functions = &.{ builtin_tools.read_file.model_schema, builtin_tools.toolbox.model_schema };
-
-    try runFakePrompt(&gateway, &hooks, config, fixture.job());
-
-    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-    try expectBodyNotContains(&gateway, 1, "\"name\":\"mcp_fixture_echo\"");
-}
-
 test "a resumed persistent child's review trusts only the user's words its parent passed down" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"README.md\"}")};
@@ -7203,7 +7098,6 @@ test "initial session grants follow active registry metadata" {
         &local_grants,
         "/tmp/workspace",
         .{ .id = "provider-glob", .name = "provider_glob", .arguments_json = "{\"pattern\":\"*\"}" },
-        null,
         "/tmp/workspace/src",
         shell_snapshot.processOwner().approvalEpoch(),
     );
@@ -8870,7 +8764,7 @@ test "child live authority refresh denies the next tool action before execution"
     const LiveProvider = struct {
         calls: usize = 0,
         const allowed_tools = [_][]const u8{"read_file"};
-        const integrations = [_][]const u8{"mcp_fixture"};
+        const integrations = [_][]const u8{"fixture"};
         var grants = [_]PermissionGrant{.{
             .shell_epoch = 0,
             .tool_name = @constCast("read_file"),
@@ -9581,7 +9475,6 @@ test "child live authority keeps exact write_file approval across two generation
                 .tool_registry = .{ .tools = self.tools },
                 .worker = self.worker,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
-                .mcp_runtime = .{},
                 .auto_classifier = permission_auto_classifier.Classifier.disabled(),
                 .permission_prompter = self.prompter.prompter(),
                 .permission_review_turn = review_turn,
@@ -9750,7 +9643,6 @@ test "child live authority reprompts and refuses write_file when symlink target 
                 .tool_registry = .{ .tools = self.tools },
                 .worker = self.worker,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
-                .mcp_runtime = .{},
                 .auto_classifier = permission_auto_classifier.Classifier.disabled(),
                 .permission_prompter = self.prompter.prompter(),
                 .permission_review_turn = review_turn,
@@ -9897,7 +9789,6 @@ const FileRevalidationAdmission = struct {
             .tool_registry = .{ .tools = self.tools },
             .worker = self.worker,
             .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
-            .mcp_runtime = .{},
             .auto_classifier = self.auto_classifier orelse permission_auto_classifier.Classifier.disabled(),
             .permission_prompter = self.prompter.prompter(),
             .permission_review_turn = turn,
@@ -11347,7 +11238,6 @@ test "2019_T3: applyInitialSessionGrants stores terminal grant for shell interac
             .name = "shell",
             .arguments_json = "{\"action\":\"interact\",\"session_id\":\"sh-1\",\"chars\":\"hi\\n\"}",
         },
-        null,
         workspace,
         0,
     );
@@ -12124,7 +12014,6 @@ test "FXC-2245: read_file failure with quote shows plain text in TUI row and det
                 .tool_registry = .{ .tools = self.tools },
                 .worker = self.worker,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
-                .mcp_runtime = .{},
                 .auto_classifier = permission_auto_classifier.Classifier.disabled(),
                 .permission_review_turn = review_turn,
             }, arena, call, permission_mode, local_grants);
@@ -12708,7 +12597,7 @@ test "pushContextNotice drops only the line breaks that end a notice, with or wi
     }
 }
 
-test "a turn with no user hooks never looks up a child's live permission mode" {
+test "a turn never looks up a child's live permission mode" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("live_mode_1", "read_file", "{\"path\":\"first\"}")};
     const completions = [_]FakeCompletion{

@@ -12,8 +12,6 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const host_target = @import("../core/hosts/target.zig");
 const types = @import("../core/shared/types.zig");
-const mcp_tool_words = @import("../core/mcp/tool_words.zig");
-const catalog_state = @import("../core/mcp/catalog_state.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
@@ -59,15 +57,6 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
     if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
         return arena.print("{s}", .{presentation.action_label});
     }
-    // A toolbox run (`shownCall` keeps the call it came from in
-    // `carried_by`) runs an MCP tool, so its alias never shows, even one no
-    // catalog or record knows. A direct call's name the session's catalog
-    // does not know is only what the model sent: it reads in words when its
-    // alias does, and as typed otherwise, since it may be no tool fx has.
-    if (types.isMcpToolName(call.name)) {
-        if (call.carried_by != null) return mcp_tool_words.words(arena, call.name, call.mcp_tool, "");
-        if (try mcp_tool_words.guess(arena, call.name, "")) |words| return words;
-    }
     return arena.print("{s}", .{call.name});
 }
 
@@ -90,38 +79,17 @@ pub const ToolCallPresentation = struct {
     meta: acp_types.ToolCallMeta,
 };
 
-/// The MCP tool whose names in the session's catalog an editor's card of
-/// `shown` takes (`describeToolCall`): the one a call outside the registry
-/// runs, or the one a toolbox open opens. Null for any other call. Borrows
-/// `shown` or lives in `arena`.
-pub fn mcpTarget(registry: tool_dispatch.Registry, arena: Allocator, shown: ToolCall) Allocator.Error!?[]const u8 {
-    if (registry.lookup(shown.name) == null) return shown.name;
-    return toolbox.mcpToolTarget(arena, shown.name, shown.arguments_json);
-}
-
-/// Title and host metadata for one tool call. `mcp_identity`, resolved from
-/// the session's MCP catalog for `mcpTarget`, gives MCP calls the server's
-/// display title or the tool's own name, and a toolbox open the tool it
-/// opens in words. Out of memory reaches the caller; other title failures
-/// show the generic "Tool call".
+/// Title and host metadata for one tool call. Out of memory reaches the
+/// caller; other title failures show the generic "Tool call".
 pub fn describeToolCall(
     registry: tool_dispatch.Registry,
     arena: Allocator,
     call: ToolCall,
-    mcp_identity: ?catalog_state.ToolIdentity,
 ) Allocator.Error!ToolCallPresentation {
     if (registry.lookup(call.name)) |tool| {
-        var named = call;
-        if (mcp_identity) |identity| named.mcp_tool = .{ .server = identity.server, .tool = identity.tool };
         return .{
-            .title = try describeTitleOrGeneric(registry, arena, named),
+            .title = try describeTitleOrGeneric(registry, arena, call),
             .meta = .{ .internal = tool.internal },
-        };
-    }
-    if (mcp_identity) |identity| {
-        return .{
-            .title = identity.title orelse identity.tool,
-            .meta = .{ .mcp = .{ .server = identity.server, .tool = identity.tool } },
         };
     }
     return .{ .title = try describeTitleOrGeneric(registry, arena, call), .meta = .{} };
@@ -215,67 +183,22 @@ pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
     return text_utils.utf8PrefixByBytes(output, 200);
 }
 
-test "a toolbox run of an alias no catalog knows reads as an MCP tool, and a direct call keeps its name" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const registry = builtin_tools.registry;
-    for ([_][]const u8{ "mcp___n___echo", "mcp__x__y" }) |alias| {
-        errdefer std.debug.print("alias: {s}\n", .{alias});
-        const arguments = try arena.print("{{\"run\":\"{s}\",\"arguments\":{{}}}}", .{alias});
-        const shown = try shownCall(arena, .{ .id = "run", .name = "toolbox", .arguments_json = arguments });
-        try std.testing.expectEqualStrings(alias, shown.name);
-        try std.testing.expectEqualStrings("toolbox", shown.carried_by.?);
-        try std.testing.expectEqualStrings(mcp_tool_words.unnamed, (try describeToolCall(registry, arena, shown, null)).title);
-    }
-    // A direct call no host named is only the name the model sent.
-    try std.testing.expectEqualStrings("mcp__x__y", (try describeToolCall(registry, arena, .{ .id = "direct", .name = "mcp__x__y", .arguments_json = "{}" }, null)).title);
-}
-
-test "describeToolCall flags internal discovery and names MCP identity" {
+test "describeToolCall flags internal discovery" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const registry = builtin_tools.registry;
 
-    const search = try describeToolCall(registry, arena, .{ .id = "a", .name = "toolbox", .arguments_json = "{\"search\":\"echo\"}" }, null);
+    const search = try describeToolCall(registry, arena, .{ .id = "a", .name = "toolbox", .arguments_json = "{\"search\":\"echo\"}" });
     try std.testing.expect(search.meta.internal);
     try std.testing.expectEqualStrings("Searching skills and tools for echo", search.title);
-    const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }, null);
+    const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" });
     try std.testing.expect(open.meta.internal);
     try std.testing.expectEqualStrings("Opening demo-review", open.title);
-    // An open of an MCP tool names it by the catalog's names, which only
-    // they know for a server whose name has a "_" or is not ASCII.
-    const open_mcp: ToolCall = .{ .id = "g", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" };
-    try std.testing.expectEqualStrings("mcp___n___echo", (try mcpTarget(registry, arena, open_mcp)).?);
-    var unicode_server = "\u{00fc}n\u{00ef}".*;
-    var echo_tool = "echo".*;
-    try std.testing.expectEqualStrings("Opening \u{00fc}n\u{00ef} to echo", (try describeToolCall(registry, arena, open_mcp, .{ .server = &unicode_server, .tool = &echo_tool })).title);
-    try std.testing.expectEqualStrings("Opening an MCP tool", (try describeToolCall(registry, arena, open_mcp, null)).title);
-    try std.testing.expect(try mcpTarget(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }) == null);
-    // An MCP tool the catalog does not know reads in words, never its alias.
-    const unknown = try describeToolCall(registry, arena, .{ .id = "f", .name = "mcp_fixture_nosuch", .arguments_json = "{}" }, null);
-    try std.testing.expectEqualStrings("Fixture to nosuch", unknown.title);
-    const read = try describeToolCall(registry, arena, .{ .id = "c", .name = "read_file", .arguments_json = "{}" }, null);
+    const read = try describeToolCall(registry, arena, .{ .id = "c", .name = "read_file", .arguments_json = "{}" });
     try std.testing.expect(!read.meta.internal);
-    try std.testing.expect(read.meta.mcp == null);
-
-    var server_name = "mini".*;
-    var tool_name = "browser_eval".*;
-    const untitled = try describeToolCall(registry, arena, .{ .id = "d", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
-        .server = &server_name,
-        .tool = &tool_name,
-    });
-    try std.testing.expectEqualStrings("browser_eval", untitled.title);
-    try std.testing.expectEqualStrings("mini", untitled.meta.mcp.?.server);
-    var title = "Evaluate JavaScript".*;
-    const titled = try describeToolCall(registry, arena, .{ .id = "e", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
-        .server = &server_name,
-        .tool = &tool_name,
-        .title = &title,
-    });
-    try std.testing.expectEqualStrings("Evaluate JavaScript", titled.title);
-    try std.testing.expect(!titled.meta.internal);
+    // A call no registry knows is only the name the model sent.
+    try std.testing.expectEqualStrings("x_y", (try describeToolCall(registry, arena, .{ .id = "direct", .name = "x_y", .arguments_json = "{}" })).title);
 }
 
 test "read titles say what they read while other tools keep their verb" {
@@ -289,34 +212,23 @@ test "read titles say what they read while other tools keep their verb" {
         .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-0123.bin\",\"query\":\"error:\"}}",
         .resolved_display_target = "zig build test output for \"error:\"",
     };
-    try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", (try describeToolCall(registry, arena, read, null)).title);
+    try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", (try describeToolCall(registry, arena, read)).title);
     var unresolved = read;
     unresolved.resolved_display_target = null;
-    try std.testing.expectEqualStrings("Searching command output", (try describeToolCall(registry, arena, unresolved, null)).title);
+    try std.testing.expectEqualStrings("Searching command output", (try describeToolCall(registry, arena, unresolved)).title);
     const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectEqualStrings("Reading", (try describeToolCall(registry, arena, file, null)).title);
+    try std.testing.expectEqualStrings("Reading", (try describeToolCall(registry, arena, file)).title);
 }
 
 test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic title" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
-    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing.allocator(), file, null));
+    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing.allocator(), file));
 
-    // An unregistered tool with no MCP identity takes the second title site.
+    // An unregistered tool takes the second title site.
     var failing_unregistered = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    const unregistered: ToolCall = .{ .id = "unregistered", .name = "mcp_fake_echo", .arguments_json = "{}" };
-    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing_unregistered.allocator(), unregistered, null));
-
-    // With an MCP identity, the title comes from the identity and nothing allocates.
-    var failing_identified = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    var server_name = "fake".*;
-    var tool_name = "echo".*;
-    const identified = try describeToolCall(builtin_tools.registry, failing_identified.allocator(), unregistered, .{
-        .server = &server_name,
-        .tool = &tool_name,
-    });
-    try std.testing.expectEqualStrings("echo", identified.title);
-    try std.testing.expectEqualStrings("fake", identified.meta.mcp.?.server);
+    const unregistered: ToolCall = .{ .id = "unregistered", .name = "fake_echo", .arguments_json = "{}" };
+    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing_unregistered.allocator(), unregistered));
 }
 
 test "toolUpdateContentText clips long output and guards unsafe bytes" {

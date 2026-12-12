@@ -229,7 +229,7 @@ pub fn toolReviewHeldJson(
 }
 
 /// The one-line text form of a denied or held tool result, for callers that
-/// print a message instead of returning JSON, such as `fx mcp call`. It says
+/// print a message instead of returning JSON. It says
 /// what the agent would read in the JSON form: why the tool did not run, the
 /// reviewer's advice when there is any, and what to do next. Caller owns the
 /// returned slice.
@@ -419,26 +419,9 @@ pub fn formatToolExecutionErrorJson(
     };
     return toolExecutionFailureJson(alloc, .{
         .tool_name = tool_name,
-        .message = executionErrorMessage(err) orelse "Tool execution failed",
+        .message = "Tool execution failed",
         .details = &details,
-        .suggestion = executionErrorSuggestion(err),
     });
-}
-
-pub fn executionErrorMessage(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.McpInputTimedOut => "MCP elicitation timed out while user input was pending",
-        error.McpAuthorityChanged => "MCP configuration or authority changed before execution",
-        else => null,
-    };
-}
-
-pub fn executionErrorSuggestion(err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.McpInputTimedOut => "Tell the user the form timed out with input pending, then retry only if they want to complete it again.",
-        error.McpAuthorityChanged => "Retry the tool on the next model step so fx can validate it against the current MCP runtime.",
-        else => null,
-    };
 }
 
 pub fn isFilesystemAccessDenied(err: anyerror) bool {
@@ -771,7 +754,7 @@ test "denial text says why a tool did not run and what to change" {
         },
     };
     for (cases) |case| {
-        const text = try permissionDenialText(alloc, "mcp_kit_execute", case.reason, case.advice, case.cause);
+        const text = try permissionDenialText(alloc, "kit_execute", case.reason, case.advice, case.cause);
         defer alloc.free(text);
         try std.testing.expectEqualStrings(case.expected, text);
     }
@@ -870,32 +853,6 @@ test "tool execution error JSON carries the runtime error name" {
     try std.testing.expectEqualStrings("read_file", error_obj.get("tool_name").?.string);
     try std.testing.expectEqualStrings("Tool execution failed", error_obj.get("message").?.string);
     try std.testing.expectEqualStrings("FileNotFound", error_obj.get("details").?.object.get("error").?.string);
-}
-
-test "MCP input timeout tells the model that user input was pending" {
-    const alloc = std.testing.allocator;
-    const payload = try formatToolExecutionErrorJson(
-        alloc,
-        "mcp_server_tool",
-        error.McpInputTimedOut,
-    );
-    defer alloc.free(payload);
-
-    try std.testing.expect(std.mem.find(u8, payload, "user input was pending") != null);
-    try std.testing.expect(std.mem.find(u8, payload, "form timed out with input pending") != null);
-}
-
-test "MCP authority change tells the model to retry on the next step" {
-    const alloc = std.testing.allocator;
-    const payload = try formatToolExecutionErrorJson(
-        alloc,
-        "mcp_server_tool",
-        error.McpAuthorityChanged,
-    );
-    defer alloc.free(payload);
-
-    try std.testing.expect(std.mem.find(u8, payload, "MCP configuration or authority changed before execution") != null);
-    try std.testing.expect(std.mem.find(u8, payload, "next model step") != null);
 }
 
 test "filesystem access denial JSON preserves recovery details" {

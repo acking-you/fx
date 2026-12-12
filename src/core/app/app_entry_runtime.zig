@@ -31,10 +31,6 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
-const mcp_health = @import("../mcp/health.zig");
-const mcp_host = @import("../mcp_host/host.zig");
-const mcp_verbs = @import("../mcp_host/verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
@@ -82,12 +78,6 @@ pub const Config = struct {
     context_registry: context_contract.Registry,
     mode_registry: mode_registry.Registry,
     tool_set: tool_set_contract.ToolSet,
-    inspect_mcp_profile_config: mcp_contract.InspectProfileConfigFn,
-    inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
-        mcp_health.inspectLocalConfigUnavailable,
-    load_mcp_host: ?mcp_host.LoadFn = null,
-    /// For the warnings `fx permissions` gives about rules that name MCP tools.
-    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -648,8 +638,8 @@ test "a relaunch keeps only the key pipe's read end across the exec" {
 
 /// Starts fx again as `fx <launch flags> --resume <id>` in the session's
 /// folder, which the picker's folder question chose (D112). The launch then
-/// reads that folder's settings, instructions, skills, hooks, and MCP
-/// servers, as any launch there does, but keeps this launch's flags and the
+/// reads that folder's settings, instructions and skills, as any launch
+/// there does, but keeps this launch's flags and the
 /// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
 /// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
@@ -795,10 +785,6 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .context_registry = cfg.context_registry,
         .mode_registry = cfg.mode_registry,
         .tool_set = cfg.tool_set,
-        .inspect_mcp_profile_config = cfg.inspect_mcp_profile_config,
-        .inspect_mcp_local_config = cfg.inspect_mcp_local_config,
-        .load_mcp_host = cfg.load_mcp_host,
-        .mcp_server_names = cfg.mcp_server_names,
         .acp_runner = cfg.acp_runner,
     };
 }
@@ -845,7 +831,6 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
     var words: [128]u8 = undefined;
     const message = terminalWriteMessage(err) orelse
         config_runtime.modelNotSelectedMessage(err) orelse
-        mcp_verbs.profileConfigNotice(err) orelse
         types.plainErrorText(@errorName(err), &words);
     return std.mem.print(buffer, "fx: {s}\n", .{message});
 }
@@ -1049,12 +1034,6 @@ const test_entry_context_registry = context_contract.Registry{ .default_provider
     .append_transient_fn = appendNoopTransientContextForTest,
 } };
 
-fn noMcpConfigInspectionForTest(
-    _: Allocator,
-) error{OutOfMemory}!mcp_contract.ProfileConfigDiagnostic {
-    return .clear;
-}
-
 fn unexpectedAcpRunForTest(_: ?*anyopaque, _: Allocator, _: acp_runner.Config) anyerror!void {
     return error.TestUnexpectedAcpRun;
 }
@@ -1084,7 +1063,6 @@ fn testConfig() Config {
         .max_history_turns = 32,
         .context_registry = test_entry_context_registry,
         .mode_registry = .{ .default_mode_id = "entry" },
-        .inspect_mcp_profile_config = noMcpConfigInspectionForTest,
         .acp_runner = .{ .run_fn = unexpectedAcpRunForTest },
         .tool_set = .{
             .registry = .{ .tools = &.{} },
@@ -1486,7 +1464,6 @@ test "app entry returns after handled CLI success without initializing app" {
     try std.testing.expect(capture.seen_config.?.url_opener.open_fn == cfg.url_opener.open_fn);
     try std.testing.expect(capture.seen_config.?.secret_store.context == cfg.secret_store.context);
     try std.testing.expect(capture.seen_config.?.secret_store.load_fn == cfg.secret_store.load_fn);
-    try std.testing.expect(capture.seen_config.?.inspect_mcp_profile_config == noMcpConfigInspectionForTest);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
@@ -2211,20 +2188,6 @@ test "a launch in a terminal fx cannot draw says what fits and ends as the too-s
         try std.testing.expectEqual(RunOutcome.returned, outcome);
         try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
     }
-}
-
-test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the error" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.init_error = error.McpConfigLinkLoop;
-
-    try std.testing.expectError(error.McpConfigLinkLoop, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings(
-        profile_paths.displayText("fx: ~/.fx/mcp.json is a link that loops or passes through too many links; replace it with a plain file\n"),
-        capture.stderr.written(),
-    );
-    try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
 }
 
 test "app entry releases terminal before reporting worker start errors" {

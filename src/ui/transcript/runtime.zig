@@ -40,7 +40,6 @@ const transcript_viewport_runtime = @import("viewport_runtime.zig");
 const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
 const types = @import("../../core/shared/types.zig");
-const mcp_tool_words = @import("../../core/mcp/tool_words.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -1210,28 +1209,11 @@ fn traceLateLifecycleEvent(id: types.ToolLifecycleId, event_kind: []const u8) vo
 }
 
 /// A call's line until core's own line arrives, which can wait on an
-/// approval. An MCP tool's call names it in words: from `mcp_tool`, the names
-/// a host gave the start, which say it runs an MCP tool, so its alias never
-/// shows (`tool_words.words`). With no names the name is only what the model
-/// sent, which may be no tool fx has, so one that reads as no alias shows as
-/// typed (`tool_words.guess`). The activity kind can't tell them apart: any
-/// `mcp_` name fx doesn't hold has the MCP kind.
+/// approval.
 fn lifecycleStartLine(
     alloc: Allocator,
     tool_name: ?[]const u8,
-    mcp_tool: ?types.McpToolName,
 ) ![]u8 {
-    if (tool_name) |name| if (types.isMcpToolName(name)) {
-        var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
-        const shown = if (mcp_tool != null)
-            try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "")
-        else
-            try mcp_tool_words.guess(scratch.allocator(), name, "");
-        if (shown) |words| {
-            return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
-        }
-    };
     var label_buf: [512]u8 = undefined;
     const label = std.mem.print(
         &label_buf,
@@ -1242,72 +1224,6 @@ fn lifecycleStartLine(
         "{s}{s}\n",
         .{ label, ui_render.reset_style },
     );
-}
-
-test "an MCP call's line names its tool in words before core's line arrives" {
-    const alloc = std.testing.allocator;
-    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo", null);
-    defer alloc.free(mcp);
-    try std.testing.expect(std.mem.startsWith(u8, mcp, "● Using Fixture to echo"));
-    // Names a host gave the start say it runs an MCP tool, so even an alias
-    // that spells no server, as a unicode server's does, never shows.
-    const named = try lifecycleStartLine(alloc, "mcp___n___echo", .{ .server = "ünï", .tool = "echo" });
-    defer alloc.free(named);
-    try std.testing.expect(std.mem.startsWith(u8, named, "● Using ünï to echo"));
-    const unsure = try lifecycleStartLine(alloc, "mcp___n___echo", .{ .server = "", .tool = "echo" });
-    defer alloc.free(unsure);
-    try std.testing.expect(std.mem.startsWith(u8, unsure, "● Using an MCP tool"));
-    // With no names the name is only what the model sent: one that reads as
-    // no alias, as another program's mcp__server__tool, may be no tool fx
-    // has, so it shows as typed until core's line, which knows, arrives.
-    const unknown = try lifecycleStartLine(alloc, "mcp__x__y", null);
-    defer alloc.free(unknown);
-    try std.testing.expect(std.mem.startsWith(u8, unknown, "● mcp__x__y"));
-    const builtin_line = try lifecycleStartLine(alloc, "read_file", null);
-    defer alloc.free(builtin_line);
-    try std.testing.expect(std.mem.startsWith(u8, builtin_line, "● read_file"));
-}
-
-test "a direct MCP call's start names its tool by the names its event carries, and keeps a name fx doesn't know" {
-    const alloc = std.testing.allocator;
-    const Case = struct { provisional: bool, tool: []const u8, mcp_tool: ?types.McpToolName, line: []const u8 };
-    const cases = [_]Case{
-        .{ .provisional = false, .tool = "mcp___n___echo", .mcp_tool = .{ .server = "ünï", .tool = "echo" }, .line = "● Using ünï to echo" },
-        .{ .provisional = true, .tool = "mcp___n___echo", .mcp_tool = .{ .server = "ünï", .tool = "echo" }, .line = "● Using ünï to echo" },
-        // Any mcp_ name fx doesn't hold has the MCP kind, so only names say
-        // fx knows the tool.
-        .{ .provisional = false, .tool = "mcp__x__y", .mcp_tool = null, .line = "● mcp__x__y" },
-    };
-    for (cases) |case| {
-        errdefer std.debug.print("tool: {s} provisional: {}\n", .{ case.tool, case.provisional });
-        var runtime = TranscriptRuntime{ .layout = .{
-            .rows = 24,
-            .cols = 80,
-            .content_bottom = 20,
-            .divider_top_row = 21,
-            .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
-        } };
-        defer runtime.deinit(alloc);
-        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "mcp-1" };
-        if (case.provisional) {
-            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .tool_name = case.tool, .activity_kind = .mcp, .mcp_tool = case.mcp_tool } });
-        } else {
-            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
-                .id = id,
-                .reconciles_provisional_call_id = null,
-                .tool_name = case.tool,
-                .activity_kind = .mcp,
-                .arguments_json = "{}",
-                .mcp_tool = case.mcp_tool,
-            } });
-        }
-        const entries = runtime.notebook.entries.items;
-        const line = entries[entries.len - 1].raw_bytes.bytes;
-        try std.testing.expect(std.mem.startsWith(u8, line, case.line));
-        if (case.mcp_tool != null) try std.testing.expect(std.mem.find(u8, line, case.tool) == null);
-    }
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
@@ -4001,64 +3917,6 @@ test "only a subagent report's detail carries the report mark" {
     try std.testing.expectEqual(types.ToolActivityKind.subagent, report.activity_kind.?);
     try std.testing.expectEqualStrings("Reviewed.", report.result.?);
     try std.testing.expect(!runtime.toolDetailForEntry(call_id).?.subagent_report);
-}
-
-test "an MCP call's detail keeps the server and tool core named, live and after a resume" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{};
-    defer runtime.deinit(alloc);
-
-    // Live: the names come with the call's start, while its arguments wait
-    // and once it runs.
-    const waiting = types.ToolLifecycleId{ .turn_id = 1, .call_id = "waiting" };
-    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
-        .id = waiting,
-        .tool_name = "toolbox",
-        .activity_kind = .mcp,
-        .arguments_json = "{\"run\":\"mcp_Team_notes_echo\"}",
-        .mcp_tool = .{ .server = "Team notes", .tool = "echo" },
-    } });
-    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
-    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
-        .id = running,
-        .reconciles_provisional_call_id = null,
-        .tool_name = "toolbox",
-        .activity_kind = .mcp,
-        .arguments_json = "{\"run\":\"mcp_my_srv_echo\"}",
-        .mcp_tool = .{ .server = "my_srv", .tool = "echo" },
-    } });
-    const read = types.ToolLifecycleId{ .turn_id = 1, .call_id = "read" };
-    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
-        .id = read,
-        .reconciles_provisional_call_id = null,
-        .tool_name = "read_file",
-        .activity_kind = .read,
-        .arguments_json = "{\"path\":\"a\"}",
-    } });
-    const named = runtime.toolDetailForEntry(runtime.toolActivityRecord(running).?.entry_id).?;
-    try std.testing.expectEqualStrings("my_srv", named.mcp_server.?);
-    try std.testing.expectEqualStrings("echo", named.mcp_tool.?);
-    const streaming = runtime.toolDetailForEntry(runtime.toolActivityRecord(waiting).?.entry_id).?;
-    try std.testing.expectEqualStrings("Team notes", streaming.mcp_server.?);
-    const plain = runtime.toolDetailForEntry(runtime.toolActivityRecord(read).?.entry_id).?;
-    try std.testing.expect(plain.mcp_server == null and plain.mcp_tool == null);
-
-    // After a resume: the names the session recorded for the saved call.
-    var metrics: Metrics = .{};
-    const held = "{\"error\":{\"type\":\"tool_review_held\",\"reason\":\"review_caution\"}}";
-    const entry_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .denied, "Safety caution mcp___n___echo", true);
-    try runtime.attachHistoricalToolDetail(alloc, entry_id, .{ .id = "held", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\"}" }, .mcp, .{
-        .tool_call_id = @constCast("held"),
-        .tool_name = @constCast("toolbox"),
-        .status = .failure,
-        .output = @constCast(held),
-        .output_bytes = held.len,
-        .stored_output_bytes = held.len,
-    });
-    try runtime.attachHistoricalMcpToolName(alloc, entry_id, .{ .server = "ünï", .tool = "echo" });
-    const resumed = runtime.toolDetailForEntry(entry_id).?;
-    try std.testing.expectEqualStrings("ünï", resumed.mcp_server.?);
-    try std.testing.expectEqualStrings("echo", resumed.mcp_tool.?);
 }
 
 test "a resumed shell check keeps whether it found its command ended" {
@@ -6871,7 +6729,6 @@ pub const TranscriptRuntime = struct {
                 provisional.tool_name,
                 provisional.activity_kind,
                 provisional.arguments_json,
-                provisional.mcp_tool,
             ),
             .authoritative_started => |started| self.applyAuthoritativeLifecycle(
                 alloc,
@@ -6886,7 +6743,6 @@ pub const TranscriptRuntime = struct {
                 started.own_arguments_json orelse started.arguments_json,
                 started.place_after_current_transcript,
                 started.command_placement,
-                started.mcp_tool,
             ),
             .progress => |progress| self.applyProgressLifecycle(
                 alloc,
@@ -6918,11 +6774,9 @@ pub const TranscriptRuntime = struct {
         };
         switch (event) {
             .provisional => |provisional| {
-                try self.nameMcpTool(alloc, provisional.id, provisional.mcp_tool);
                 try self.keepCancelledSummary(alloc, provisional.id, provisional.cancelled_summary);
             },
             .authoritative_started => |started| {
-                try self.nameMcpTool(alloc, started.id, started.mcp_tool);
                 try self.keepCancelledSummary(alloc, started.id, started.cancelled_summary);
             },
             else => {},
@@ -7357,7 +7211,6 @@ pub const TranscriptRuntime = struct {
         tool_name: ?[]const u8,
         activity_kind: types.ToolActivityKind,
         arguments_json: ?[]const u8,
-        mcp_tool: ?types.McpToolName,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
@@ -7378,7 +7231,7 @@ pub const TranscriptRuntime = struct {
             detail_start.streaming = true;
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
-            const line = try lifecycleStartLine(alloc, name, mcp_tool);
+            const line = try lifecycleStartLine(alloc, name);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7413,7 +7266,6 @@ pub const TranscriptRuntime = struct {
             tool_name,
             activity_kind,
             .provisional,
-            mcp_tool,
         );
         self.commitLifecycleToolDetailStart(alloc, id, entry_id, &detail_start);
         self.commitToolPresentationGroup(entry_id, id, presentation_group_id);
@@ -7431,7 +7283,6 @@ pub const TranscriptRuntime = struct {
         arguments_json: ?[]const u8,
         place_after_current_transcript: bool,
         command_placement: ?types.CommandPlacement,
-        mcp_tool: ?types.McpToolName,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
 
@@ -7482,7 +7333,7 @@ pub const TranscriptRuntime = struct {
                 if (keeps_row) {
                     traceLateLifecycleEvent(alias, "authoritative_started");
                 } else {
-                    const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
+                    const line = try lifecycleStartLine(alloc, tool_name);
                     defer alloc.free(line);
                     if (!try self.replacePinnedLifecycleStatus(
                         alloc,
@@ -7527,7 +7378,7 @@ pub const TranscriptRuntime = struct {
             detail_start.command_placement = command_placement;
             const owned_tool_name = try alloc.dupe(u8, tool_name);
             errdefer alloc.free(owned_tool_name);
-            const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
+            const line = try lifecycleStartLine(alloc, tool_name);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7570,7 +7421,6 @@ pub const TranscriptRuntime = struct {
             tool_name,
             activity_kind,
             .authoritative,
-            mcp_tool,
         );
         self.commitLifecycleToolDetailStart(alloc, id, entry_id, &detail_start);
         self.commitToolPresentationGroup(entry_id, id, presentation_group_id);
@@ -7960,7 +7810,6 @@ pub const TranscriptRuntime = struct {
         tool_name: ?[]const u8,
         activity_kind: types.ToolActivityKind,
         phase: activity_runtime.ToolLifecyclePhase,
-        mcp_tool: ?types.McpToolName,
     ) !u32 {
         try self.notebook.lifecycle_state.ensureRecordCapacity(alloc);
         const owned_call_id = try alloc.dupe(u8, id.call_id);
@@ -7970,7 +7819,7 @@ pub const TranscriptRuntime = struct {
         else
             null;
         errdefer if (owned_tool_name) |name| alloc.free(name);
-        const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
+        const line = try lifecycleStartLine(alloc, tool_name);
         defer alloc.free(line);
         const entry_id = try transcript_store.appendPinnedToolStatusAtomic(
             self,
@@ -8282,18 +8131,6 @@ pub const TranscriptRuntime = struct {
         }
     }
 
-    /// Gives a starting call's detail the MCP tool core named for it.
-    fn nameMcpTool(self: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, name: ?types.McpToolName) !void {
-        const value = name orelse return;
-        const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
-        // A row that shows its end keeps the name it shows.
-        if (record.showsEnd()) return;
-        const detail = self.toolDetailPtr(record.entry_id) orelse return;
-        const detail_before = toolDetailContent(detail);
-        defer self.noteToolDetailChange(detail, detail_before);
-        try setMcpToolName(alloc, detail, value);
-    }
-
     /// Keeps the words a starting call's row reads if a cancel stops it,
     /// for `presentActiveToolCancellation`.
     fn keepCancelledSummary(self: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, summary: ?[]const u8) !void {
@@ -8340,45 +8177,6 @@ pub const TranscriptRuntime = struct {
             if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return alloc.dupe(u8, entry.raw_bytes.bytes);
         }
         return error.MissingLifecycleTranscriptEntry;
-    }
-
-    /// Gives a resumed MCP call's detail the server and tool its session
-    /// recorded for it, or the live catalog knows.
-    pub fn attachHistoricalMcpToolName(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32, name: types.McpToolName) !void {
-        const detail = self.toolDetailPtr(entry_id) orelse return;
-        const detail_before = toolDetailContent(detail);
-        defer self.noteToolDetailChange(detail, detail_before);
-        try setMcpToolName(alloc, detail, name);
-    }
-
-    fn setMcpToolName(alloc: Allocator, detail: *ToolDetailRecord, name: types.McpToolName) Allocator.Error!void {
-        const server = try alloc.dupe(u8, name.server);
-        errdefer alloc.free(server);
-        const tool = try alloc.dupe(u8, name.tool);
-        if (detail.mcp_server) |old| alloc.free(old);
-        if (detail.mcp_tool) |old| alloc.free(old);
-        detail.mcp_server = server;
-        detail.mcp_tool = tool;
-    }
-
-    /// Gives a resumed row of a call made through `fx mcp call` the detail
-    /// its live row had once the call ended: the MCP tool and how the call
-    /// ended. The session keeps neither its arguments nor its result, so
-    /// Ctrl+O shows the row alone.
-    pub fn attachHistoricalBridgeCall(
-        self: *TranscriptRuntime,
-        alloc: Allocator,
-        entry_id: u32,
-        tool: []const u8,
-        outcome: types.ToolOutcomeKind,
-    ) !void {
-        try self.upsertToolDetailStart(alloc, entry_id, null, tool, .mcp, null);
-        try self.updateToolDetailTerminal(alloc, entry_id, null, tool, .mcp, outcome, null, null, null, null);
-        if (self.toolDetailPtr(entry_id)) |detail| {
-            const detail_before = toolDetailContent(detail);
-            defer self.noteToolDetailChange(detail, detail_before);
-            detail.origin = .recorded;
-        }
     }
 
     pub fn attachHistoricalToolCallWithoutResult(

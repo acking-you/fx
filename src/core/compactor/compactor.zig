@@ -169,7 +169,7 @@ pub const Request = struct {
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
     /// The name a call has when it is fx's toolbox tool, whose calls open and
-    /// run skills and MCP tools (`toolbox.call_name`), or null in a build
+    /// run skills and custom tools (`toolbox.call_name`), or null in a build
     /// without it, where a host's own tool may have the name: its calls are
     /// that tool's, and open or run nothing.
     toolbox_name: ?[]const u8,

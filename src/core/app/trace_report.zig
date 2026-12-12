@@ -69,14 +69,9 @@
 //!   calls, with `call` holding the `network_call` fields; `os_error`, for
 //!   the newest 3, with the `os_error` fields; `tool_call`, for
 //!   the newest 5 calls that did not succeed, with `call` {`at`, `name`,
-//!   `outcome`, `duration_ms`, `source`, `cause`, `call_id`}, from the kept
+//!   `outcome`, `duration_ms`, `source`, `call_id`}, from the kept
 //!   failures that later successful calls do not remove; `compaction` {`event`,
-//!   `turn_id`, `detail`}, for the newest 3 failures; `mcp_server` {`issue`
-//!   (`failed`, `retrying`, `missing_env`, `invalid_env`, or `needs_login`,
-//!   raised only once fx read the saved logins),
-//!   `name`, `variable`, `error` (masked), `reason`, for `needs_login` only:
-//!   the newest reason in the `mcp_sign_in_event` records, left out when none
-//!   is kept}; `model_catalog` {`event`,
+//!   `turn_id`, `detail`}, for the newest 3 failures; `model_catalog` {`event`,
 //!   `detail`}, for the newest 3 failures; `sign_in` {`at`, `event`,
 //!   `detail`}, for the newest 3 failed `sign_in_event` records;
 //!   `worker_unavailable` {`reason`: `lock_busy`}, in place of `active_turn`
@@ -249,9 +244,7 @@
 //!   `failed_complete`, whether they hold every call this session that did
 //!   not succeed.
 //!   Then a `tool_call` per retained local call, oldest first: `at`, `name`,
-//!   `outcome`, `duration_ms`, `source`, `cause` (only for a call that did not
-//!   succeed because an MCP server refused its parameters: which arguments it
-//!   rejected, masked), `args` (masked), `args_bytes`, `args_omitted_bytes`; a call that succeeded has `result_preview` (masked,
+//!   `outcome`, `duration_ms`, `source`, `args` (masked), `args_bytes`, `args_omitted_bytes`; a call that succeeded has `result_preview` (masked,
 //!   its first useful line, at most 180 bytes) and `result_bytes`, and any
 //!   other call has `result` (masked), `result_bytes`, and
 //!   `result_omitted_bytes`. A `web_fetch` call has no arguments or result.
@@ -333,26 +326,7 @@
 //!   Every git line, setting key and value, skill name, and path is cut to
 //!   400 bytes; a cut one ends in ` ... (<n> bytes)` with its full size.
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
-//!   unset), `tmux`, `cmux`, `mcp_servers`, `mcp_saved_logins` (`read` or
-//!   `not_read`, left out with no MCP host); then an `mcp_server` per server:
-//!   `name`, `state`, `transport`, `tools`, `signed_in`, `needs_login`,
-//!   `error` (masked). A report does not wait for fx to read the saved MCP
-//!   logins. Until it has, `mcp_saved_logins` is `not_read`, every
-//!   `mcp_server` leaves out `signed_in` and `needs_login`, which are not
-//!   known yet, and no `mcp_server` problem says a server needs a login.
-//! - `mcp_sign_ins`: `retained`, `dropped`, and `capacity`: how MCP sign-ins
-//!   ended in this process, kept in a bounded ring that drops the oldest event
-//!   and counts it. Then an `mcp_sign_in_event` per retained event, oldest
-//!   first: `at`, `sequence`, `server`, `kind` (`signed_in`,
-//!   `signed_in_unchecked`, `sign_in_failed`, `needs_login`, or `not_saved`),
-//!   and `reason`, a fixed word: `none`, why a login is needed (`no_login`,
-//!   `login_refused`, `refresh_refused`, `more_scopes`), why a sign-in ended
-//!   without a token (`discovery`, `registration`, `response`, `mismatch`,
-//!   `redemption`, `cancelled`, `refused`, `insecure_endpoint`,
-//!   `internal_endpoint`, or `metadata_not_json`), or what fx itself did
-//!   (`browser_timeout`, `signed_out`, `config_changed`, `store_unreadable`,
-//!   or `store_write_failed`). These are recorded even when `FX_TRACE` is
-//!   off, and hold no text a server sent.
+//!   unset), `tmux`, and `cmux`.
 //! - `shell`: how fx starts the agent's shell commands in the user's own
 //!   environment, and what the user's startup files change in them.
 //!   `login_shell`, the configured login shell, left out when unknown;
@@ -421,7 +395,6 @@ const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const local_time = @import("../shared/local_time.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
-const mcp_tool_result = @import("../mcp/tool_result.zig");
 const permissions = @import("../permissions/permissions.zig");
 const cli_config = @import("../cli/cli_config.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -1095,15 +1068,13 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
-    // Read once, so the problems and the runtime context say the same of each server and of its login.
-    const mcp = if (comptime @hasDecl(App, "mcpHostStatusesForReport")) try mcpStatusesForReport(app, arena) else null;
     var holes: Holes = .{ .records = r };
 
     try writeHeader(r, App.app_version, io_mod.milliTimestamp());
     if (fatal) |err| try writeFatalError(r, err);
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
     holes.addSpan(.process, try writeCurrentState(r, app));
-    try writeProblems(r, app, mcp);
+    try writeProblems(r, app);
     holes.add(.last_shutdown);
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) holes.add(.last_crash);
@@ -1120,8 +1091,7 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     holes.add(.git);
     holes.add(.settings);
     try writeSkills(r, app);
-    try writeRuntimeContext(r, mcp);
-    try writeMcpSignIns(r, app);
+    try writeTerminalContext(r);
     holes.add(.shell);
     // Prepared first: masking the transcript collects the secrets the visible rows need.
     const notebook = &app.shell.notebook;
@@ -1475,8 +1445,7 @@ fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
 }
 
 /// Writes the `problems` record and a `problem` record for each problem.
-/// `mcp` is the MCP servers' statuses the report read once (`mcpStatusesForReport`), or null with no MCP host.
-noinline fn writeProblems(r: *Records, app: anytype, mcp: anytype) !void {
+noinline fn writeProblems(r: *Records, app: anytype) !void {
     const later = try Buffer.create(r.arena);
     const p = &later.records;
     try writeActiveTurnProblem(p, app);
@@ -1486,7 +1455,6 @@ noinline fn writeProblems(r: *Records, app: anytype, mcp: anytype) !void {
     try writeOsErrorProblems(p);
     try writeToolProblems(p);
     try writeCompactionProblems(p);
-    try writeMcpHostProblems(p, app, mcp);
     try writeModelCatalogProblems(p);
     try writeSignInProblems(p);
     try writeOutputLimitProblems(p);
@@ -1619,56 +1587,6 @@ fn writeCompactionProblems(p: *Records) !void {
             .detail = maybeText(if (event.detail_len > 0) try neutralized(p.arena, event.detail()) else null),
         });
     }
-}
-
-/// The MCP servers' statuses for the report, or null with no MCP host, and
-/// whether fx had read the saved logins. It does not wait for that read,
-/// which can wait on the Keychain (`RULES.md` R2.1, R2.3). Until it ends,
-/// every server reads as signed out, so the report says the logins were not
-/// read and states no server's login.
-fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator) @TypeOf(app.mcpHostStatusesForReport(alloc)) {
-    if (comptime builtin.is_test) mcp_report_reads_for_test += 1;
-    return app.mcpHostStatusesForReport(alloc);
-}
-
-/// Test-only: how many times a report read the MCP servers' statuses. Only the terminal's thread reads them.
-pub var mcp_report_reads_for_test: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
-
-/// The MCP servers that need someone to act: down, retrying, missing a
-/// variable, or, once fx read the saved logins, waiting for a login.
-fn writeMcpHostProblems(p: *Records, app: anytype, mcp: anytype) !void {
-    if (comptime @TypeOf(mcp) == @TypeOf(null)) return;
-    const report = mcp orelse return;
-    for (report.statuses) |s| {
-        const issue: McpIssue = switch (s.state) {
-            .failed => .failed,
-            .retrying => .retrying,
-            .missing_env => .missing_env,
-            .invalid_env => .invalid_env,
-            else => if (report.saved_logins_read and s.needs_login) .needs_login else continue,
-        };
-        try p.writeProblem("mcp_server", .{
-            .issue = @tagName(issue),
-            .name = s.name,
-            .variable = s.missing,
-            .@"error" = maybeMasked(s.last_error),
-            .reason = if (issue == .needs_login) try signInReason(p.arena, app, s) else null,
-        });
-    }
-}
-
-const McpIssue = enum { failed, retrying, missing_env, invalid_env, needs_login };
-
-/// Why server `s` needs a login, as the newest sign-in event says it, else
-/// as its status says it, such as a reason another fx's record of a drop
-/// gave a new process; null when neither knows.
-fn signInReason(arena: std.mem.Allocator, app: anytype, s: anytype) !?[]const u8 {
-    if (comptime @hasDecl(@TypeOf(app.*), "mcpHostSignInEvents")) {
-        const snap = try app.mcpHostSignInEvents(arena);
-        if (snap.latestWhy(s.name)) |event| return event.reason.name();
-    }
-    if (comptime !@hasField(@TypeOf(s), "reason")) return null;
-    return if (s.reason.kind == .none) null else @tagName(s.reason.kind);
 }
 
 /// Failed model-catalog loads, capability lookup misses, and image gate
@@ -2636,15 +2554,8 @@ fn writeFailedToolCallFields(r: *Records, call: *const diagnostics.FailedToolCal
     });
 }
 
-/// The fields of a window or a kept call. `call.result` is the start of its
-/// result, where an MCP refusal names its cause.
+/// The fields of a window or a kept call.
 noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
-    // Why an MCP server refused the call's parameters, so the call doesn't
-    // read as a limit or a crash. `invalidParamsCause` masks it.
-    const cause: ?[]const u8 = if (call.outcome != .succeeded)
-        try mcp_tool_result.invalidParamsCause(r.arena, call.result)
-    else
-        null;
     // The provider's ID, the `call_id` of the call's session-log records.
     try r.writeFields(.{
         .at = timeMs(call.started_at_ms),
@@ -2652,7 +2563,6 @@ noinline fn writeCallFields(r: *Records, call: CallSummary) !void {
         .outcome = @tagName(call.outcome),
         .duration_ms = call.duration_ms,
         .source = sourceId(call.subagent_id),
-        .cause = cause,
         .call_id = optText(call.call_id),
     });
 }
@@ -3289,68 +3199,15 @@ fn writeSkillRecords(
     }
 }
 
-/// `mcp` as `writeProblems` takes it.
-fn writeRuntimeContext(r: *Records, mcp: anytype) !void {
-    if (comptime @TypeOf(mcp) == @TypeOf(null)) return writeTerminalContext(r, 0, null);
-    const report = mcp orelse return writeTerminalContext(r, 0, null);
-    try writeTerminalContext(r, report.statuses.len, if (report.saved_logins_read) "read" else "not_read");
-    for (report.statuses) |s| {
-        if (report.saved_logins_read) {
-            try r.writeRecord("mcp_server", .{
-                .name = s.name,
-                .state = @tagName(s.state),
-                .transport = @tagName(s.transport),
-                .tools = s.tools,
-                .signed_in = s.signed_in,
-                .needs_login = s.needs_login,
-                .@"error" = maybeMasked(s.last_error),
-            });
-        } else {
-            // Not known until the saved logins are read.
-            try r.writeRecord("mcp_server", .{
-                .name = s.name,
-                .state = @tagName(s.state),
-                .transport = @tagName(s.transport),
-                .tools = s.tools,
-                .@"error" = maybeMasked(s.last_error),
-            });
-        }
-    }
-}
-
-/// The `runtime_context` record: the terminal, the MCP server count, and
-/// `mcp_saved_logins`, left out with no MCP host.
-fn writeTerminalContext(r: *Records, mcp_servers: usize, saved_logins: ?[]const u8) !void {
+/// The `runtime_context` record: the terminal fx runs in.
+fn writeTerminalContext(r: *Records) !void {
     try r.writeRecord("runtime_context", .{
         .term = io_mod.getenv("TERM"),
         .term_program = io_mod.getenv("TERM_PROGRAM"),
         .lang = io_mod.getenv("LANG"),
         .tmux = io_mod.getenv("TMUX") != null,
         .cmux = io_mod.getenv("CMUX_WORKSPACE_ID") != null,
-        .mcp_servers = u64Val(mcp_servers),
-        .mcp_saved_logins = saved_logins,
     });
-}
-
-/// The `mcp_sign_ins` record and its events: how this process's MCP sign-ins
-/// ended, from a ring that is kept whether or not `FX_TRACE` is on.
-fn writeMcpSignIns(r: *Records, app: anytype) !void {
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostSignInEvents")) return;
-    const snap = try app.mcpHostSignInEvents(r.arena);
-    try r.writeRecord("mcp_sign_ins", .{
-        .retained = snap.events.len,
-        .dropped = snap.dropped,
-        .capacity = snap.capacity,
-    });
-    for (snap.events) |*event| {
-        try r.writeRecord("mcp_sign_in_event", .{
-            .at = timeMs(event.at_ms),
-            .sequence = event.sequence,
-            .server = event.server(),
-            .kind = @tagName(event.kind),
-            .reason = event.reason.name(),
-        });
-    }
 }
 
 /// How a `user` profile shell command starts, by the snapshot's state.
@@ -7063,50 +6920,6 @@ test "every saved input of the subagent_task_line fuzz target starts with the le
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_task_line, subagent_task_line_buffer_bytes);
 }
 
-test "trace tool calls name why an MCP server refused the parameters" {
-    diagnostics.resetForTest();
-    defer diagnostics.resetForTest();
-    const refusal = "MCP protocol error -32602: validating /properties/limit: type: \"40\" has type \"string\", want \"number\"";
-    const fixtures = [_]struct { outcome: diagnostics.ToolCallOutcome, result: []const u8 }{
-        .{ .outcome = .tool_failed, .result = refusal },
-        // Another failure, and a success with the same text, have no cause.
-        .{ .outcome = .tool_failed, .result = "connection closed" },
-        .{ .outcome = .succeeded, .result = refusal },
-    };
-    for (fixtures) |fixture| {
-        diagnostics.recordToolCallResult(.{
-            .name = "mcp__fixture__search",
-            .arguments_json = "{\"limit\":\"40\"}",
-            .model_output = fixture.result,
-            .outcome = fixture.outcome,
-            .started_at_ms = io_mod.milliTimestamp(),
-        });
-    }
-
-    const w = try TestWriter.create();
-    defer w.destroy();
-    try writeToolCalls(&w.records, &.{}, null);
-    try writeToolProblems(&w.records);
-    var trace = try w.trace();
-    defer trace.deinit();
-
-    const cause = "arguments rejected: limit is a string, the schema wants a number";
-    try std.testing.expectEqualStrings(cause, try testString(try trace.nth("tool_call", 0), "cause"));
-    try std.testing.expect((try trace.nth("tool_call", 1)).get("cause") == null);
-    try std.testing.expect((try trace.nth("tool_call", 2)).get("cause") == null);
-    // The two failures are problems, and only the refused call's names a cause.
-    try std.testing.expectEqual(@as(usize, 2), trace.count("problem"));
-    var causes: usize = 0;
-    for (0..2) |index| {
-        const call = try testObject(try trace.nth("problem", index), "call");
-        if (call.get("cause") != null) {
-            causes += 1;
-            try std.testing.expectEqualStrings(cause, try testString(call, "cause"));
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 1), causes);
-}
-
 test "trace tool calls keep outcomes and mask obvious secrets" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -8348,87 +8161,7 @@ test "trace interrupted web_fetch call carries no URL, as a finished web_fetch c
     }
 }
 
-test "a report does not say an MCP server is signed out before fx has read the saved logins" {
-    const Status = struct {
-        name: []const u8,
-        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
-        transport: enum { http, stdio },
-        tools: usize,
-        signed_in: bool,
-        needs_login: bool,
-        last_error: ?[]const u8 = null,
-        missing: ?[]const u8 = null,
-    };
-    const Statuses = struct { statuses: []const Status, saved_logins_read: bool };
-    const StubApp = struct {
-        statuses: []const Status,
-        logins_read: bool,
-        pub fn mcpHostStatusesForReport(self: *@This(), _: std.mem.Allocator) !?Statuses {
-            return .{ .statuses = self.statuses, .saved_logins_read = self.logins_read };
-        }
-        /// The read that does not say whether the logins were read.
-        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
-            return self.statuses;
-        }
-    };
-    // Before the logins are read, the host knows no login: every server reads as signed out.
-    var stub: StubApp = .{ .logins_read = false, .statuses = &.{
-        .{ .name = "remote", .state = .idle, .transport = .http, .tools = 0, .signed_in = false, .needs_login = true },
-        .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
-    } };
-    const before = try TestWriter.create();
-    defer before.destroy();
-    try writeRuntimeContext(&before.records, try mcpStatusesForReport(&stub, (&before.records).arena));
-    try writeMcpHostProblems(&before.records, &stub, try mcpStatusesForReport(&stub, (&before.records).arena));
-    var unread = try before.trace();
-    defer unread.deinit();
-    try std.testing.expectEqualStrings("not_read", try testString(try unread.one("runtime_context"), "mcp_saved_logins"));
-    const remote = try unread.nth("mcp_server", 0);
-    try std.testing.expectEqualStrings("remote", try testString(remote, "name"));
-    try expectAbsent(remote, "signed_in");
-    try expectAbsent(remote, "needs_login");
-    // A server that is down is down whatever its login.
-    try std.testing.expectEqual(@as(usize, 1), unread.count("problem"));
-    try std.testing.expectEqualStrings("failed", try testString(try unread.one("problem"), "issue"));
-
-    stub.logins_read = true;
-    const after = try TestWriter.create();
-    defer after.destroy();
-    try writeRuntimeContext(&after.records, try mcpStatusesForReport(&stub, (&after.records).arena));
-    try writeMcpHostProblems(&after.records, &stub, try mcpStatusesForReport(&stub, (&after.records).arena));
-    var read = try after.trace();
-    defer read.deinit();
-    try std.testing.expectEqualStrings("read", try testString(try read.one("runtime_context"), "mcp_saved_logins"));
-    try std.testing.expect(!try testBool(try read.nth("mcp_server", 0), "signed_in"));
-    try std.testing.expect(try testBool(try read.nth("mcp_server", 0), "needs_login"));
-    try std.testing.expectEqual(@as(usize, 2), read.count("problem"));
-    try std.testing.expectEqualStrings("needs_login", try testString(try read.nth("problem", 0), "issue"));
-}
-
-test "trace permissions and MCP servers become records with errors masked" {
-    const Status = struct {
-        name: []const u8,
-        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
-        transport: enum { http, stdio },
-        tools: usize,
-        signed_in: bool,
-        needs_login: bool,
-        last_error: ?[]const u8 = null,
-        missing: ?[]const u8 = null,
-    };
-    const Statuses = struct { statuses: []const Status, saved_logins_read: bool };
-    const StubApp = struct {
-        statuses: []const Status,
-        pub fn mcpHostStatusesForReport(self: *@This(), _: std.mem.Allocator) !?Statuses {
-            return .{ .statuses = self.statuses, .saved_logins_read = true };
-        }
-    };
-    var stub: StubApp = .{ .statuses = &.{
-        .{ .name = "ok", .state = .ready, .transport = .http, .tools = 3, .signed_in = true, .needs_login = false },
-        .{ .name = "login", .state = .idle, .transport = .http, .tools = 0, .signed_in = false, .needs_login = true },
-        .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "token=abcdefghijklmnop refused" },
-        .{ .name = "env", .state = .missing_env, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .missing = "API_TOKEN" },
-    } };
+test "trace permissions and the terminal become records" {
     const grants = [_]types.PermissionGrant{
         .{ .tool_name = @constCast("exa_search"), .target_path = @constCast("*"), .shell_epoch = 0 },
         .{ .tool_name = @constCast("shell"), .target_path = @constCast("zig build"), .shell_epoch = 0 },
@@ -8436,11 +8169,9 @@ test "trace permissions and MCP servers become records with errors masked" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writePermissions(&w.records, &grants);
-    try writeRuntimeContext(&w.records, try mcpStatusesForReport(&stub, (&w.records).arena));
-    try writeMcpHostProblems(&w.records, &stub, try mcpStatusesForReport(&stub, (&w.records).arena));
+    try writeTerminalContext(&w.records);
     var trace = try w.trace();
     defer trace.deinit();
-    try expectNotIn(w.out.written(), "abcdefghijklmnop");
 
     try std.testing.expectEqual(@as(i64, 2), try testInt(try trace.one("permissions"), "grants"));
     const first_grant = try trace.nth("permission_grant", 0);
@@ -8449,38 +8180,9 @@ test "trace permissions and MCP servers become records with errors masked" {
     try std.testing.expectEqualStrings("zig build", try testString(try trace.nth("permission_grant", 1), "target"));
 
     const context = try trace.one("runtime_context");
-    try std.testing.expectEqual(@as(i64, 4), try testInt(context, "mcp_servers"));
-    try std.testing.expectEqualStrings("read", try testString(context, "mcp_saved_logins"));
     _ = try testBool(context, "tmux");
     _ = try testBool(context, "cmux");
-    const ready = try trace.nth("mcp_server", 0);
-    try std.testing.expectEqualStrings("ok", try testString(ready, "name"));
-    try std.testing.expectEqualStrings("ready", try testString(ready, "state"));
-    try std.testing.expectEqualStrings("http", try testString(ready, "transport"));
-    try std.testing.expectEqual(@as(i64, 3), try testInt(ready, "tools"));
-    try std.testing.expect(try testBool(ready, "signed_in"));
-    try expectAbsent(ready, "error");
-    try std.testing.expectEqualStrings("token=[redacted] refused", try testString(try trace.nth("mcp_server", 2), "error"));
-
-    try std.testing.expectEqual(@as(usize, 3), trace.count("problem"));
-    const login = try trace.nth("problem", 0);
-    try std.testing.expectEqualStrings("mcp_server", try testString(login, "kind"));
-    try std.testing.expectEqualStrings("needs_login", try testString(login, "issue"));
-    try std.testing.expectEqualStrings("login", try testString(login, "name"));
-    const down = try trace.nth("problem", 1);
-    try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
-    try std.testing.expectEqualStrings("token=[redacted] refused", try testString(down, "error"));
-    const env = try trace.nth("problem", 2);
-    try std.testing.expectEqualStrings("missing_env", try testString(env, "issue"));
-    try std.testing.expectEqualStrings("API_TOKEN", try testString(env, "variable"));
-
-    // An app with no MCP host gives the report no statuses.
-    const bare = try TestWriter.create();
-    defer bare.destroy();
-    try writeRuntimeContext(&bare.records, null);
-    var bare_trace = try bare.trace();
-    defer bare_trace.deinit();
-    try std.testing.expectEqual(@as(i64, 0), try testInt(try bare_trace.one("runtime_context"), "mcp_servers"));
+    try expectAbsent(context, "mcp_servers");
 }
 
 test "trace permission grants mask the secrets in an always-approved command" {
@@ -8504,84 +8206,6 @@ test "trace permission grants mask the secrets in an always-approved command" {
         "curl -H 'Authorization: [redacted]' -H 'x-api-key: [redacted]' https://example.com",
         try testString(grant, "target"),
     );
-}
-
-test "trace lists how MCP sign-ins ended and names the newest reason for a server that needs a login" {
-    const sign_in_events = @import("../mcp_host/sign_in_events.zig");
-    const login_words = @import("../mcp_host/login_words.zig");
-    const Status = struct {
-        name: []const u8,
-        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
-        needs_login: bool,
-        last_error: ?[]const u8 = null,
-        missing: ?[]const u8 = null,
-        reason: login_words.Reason = .{},
-    };
-    const Statuses = struct { statuses: []const Status, saved_logins_read: bool };
-    const StubApp = struct {
-        statuses: []const Status,
-        events: sign_in_events.Snapshot,
-        pub fn mcpHostStatusesForReport(self: *@This(), _: std.mem.Allocator) !?Statuses {
-            return .{ .statuses = self.statuses, .saved_logins_read = true };
-        }
-        pub fn mcpHostSignInEvents(self: *@This(), _: std.mem.Allocator) !sign_in_events.Snapshot {
-            return self.events;
-        }
-    };
-    var log: sign_in_events.Log = .{};
-    log.push("login", .needs_login, .{ .login = .login_refused }, 1_700_000_000_000);
-    log.push("bad\x1b[31m\nname", .sign_in_failed, .{ .failure = .registration }, 1_700_000_001_000);
-    log.push("login", .sign_in_failed, .{ .failure = .discovery }, 1_700_000_002_000);
-    log.push("ok", .signed_in, .none, 1_700_000_003_000);
-    var kept: [sign_in_events.capacity]sign_in_events.Event = undefined;
-    const count = log.snapshot(&kept);
-    var stub: StubApp = .{
-        .statuses = &.{
-            .{ .name = "ok", .state = .ready, .needs_login = false },
-            .{ .name = "login", .state = .idle, .needs_login = true },
-            .{ .name = "silent", .state = .idle, .needs_login = true },
-            // Restored from another fx's record of the drop: no event here, the status says why.
-            .{ .name = "restored", .state = .idle, .needs_login = true, .reason = .{ .kind = .refresh_refused, .code = "invalid_grant" } },
-            .{ .name = "down", .state = .failed, .needs_login = false, .last_error = "it fell over" },
-        },
-        .events = .{ .events = kept[0..count], .dropped = 3 },
-    };
-    const w = try TestWriter.create();
-    defer w.destroy();
-    try writeMcpSignIns(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub, try mcpStatusesForReport(&stub, (&w.records).arena));
-    try std.testing.expect(std.mem.find(u8, w.out.written(), "\x1b") == null);
-    var trace = try w.trace();
-    defer trace.deinit();
-
-    const summary = try trace.one("mcp_sign_ins");
-    try std.testing.expectEqual(@as(i64, 4), try testInt(summary, "retained"));
-    try std.testing.expectEqual(@as(i64, 3), try testInt(summary, "dropped"));
-    try std.testing.expectEqual(@as(i64, sign_in_events.capacity), try testInt(summary, "capacity"));
-    try std.testing.expectEqual(@as(usize, 4), trace.count("mcp_sign_in_event"));
-    const first = try trace.nth("mcp_sign_in_event", 0);
-    try std.testing.expectEqualStrings("login", try testString(first, "server"));
-    try std.testing.expectEqualStrings("needs_login", try testString(first, "kind"));
-    try std.testing.expectEqualStrings("login_refused", try testString(first, "reason"));
-    try std.testing.expectEqual(@as(i64, 1), try testInt(first, "sequence"));
-    try std.testing.expectEqualStrings("2023-11-14T22:13:20.000Z", try testString(first, "at"));
-    try std.testing.expectEqualStrings("bad\x1b[31m\nname", try testString(try trace.nth("mcp_sign_in_event", 1), "server"));
-    try std.testing.expectEqualStrings("registration", try testString(try trace.nth("mcp_sign_in_event", 1), "reason"));
-    try std.testing.expectEqualStrings("none", try testString(try trace.nth("mcp_sign_in_event", 3), "reason"));
-
-    try std.testing.expectEqual(@as(usize, 4), trace.count("problem"));
-    const login = try trace.nth("problem", 0);
-    try std.testing.expectEqualStrings("login", try testString(login, "name"));
-    try std.testing.expectEqualStrings("discovery", try testString(login, "reason"));
-    const silent = try trace.nth("problem", 1);
-    try std.testing.expectEqualStrings("silent", try testString(silent, "name"));
-    try expectAbsent(silent, "reason");
-    const restored = try trace.nth("problem", 2);
-    try std.testing.expectEqualStrings("restored", try testString(restored, "name"));
-    try std.testing.expectEqualStrings("refresh_refused", try testString(restored, "reason"));
-    const down = try trace.nth("problem", 3);
-    try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
-    try expectAbsent(down, "reason");
 }
 
 fn testAutoReview(outcome: diagnostics.AutoReviewOutcome, call_id: []const u8, action: []const u8, rationale: []const u8) diagnostics.AutoReview {
@@ -9344,7 +8968,7 @@ test "trace stays well formed with every ring full and a long transcript" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writeHeader(&w.records, "stress", started);
-    try writeProblems(&w.records, &app, null);
+    try writeProblems(&w.records, &app);
     try writeCompaction(&w.records);
     try writeNetwork(&w.records);
     try writeModelCatalog(&w.records, &struct {}{});
@@ -9434,7 +9058,7 @@ test "crash-mode problems do not wait while a worker holds its lock" {
             try r.begin("current_state");
             try writeWorkerState(r, &self.app.main_agent.worker);
             try r.end();
-            try writeProblems(r, self.app, null);
+            try writeProblems(r, self.app);
         }
     };
     const w = try TestWriter.create();
@@ -9460,137 +9084,6 @@ test "crash-mode problems do not wait while a worker holds its lock" {
     try std.testing.expect(problemOfKind(&trace, "active_turn") == null);
     const busy = problemOfKind(&trace, "worker_unavailable") orelse return error.TestExpectedWorkerUnavailable;
     try std.testing.expectEqualStrings("lock_busy", try testString(busy, "reason"));
-}
-
-test "MCP records do not wait for saved logins to be read" {
-    const Status = struct {
-        name: []const u8,
-        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
-        transport: enum { http, stdio },
-        tools: usize,
-        signed_in: bool,
-        needs_login: bool,
-        last_error: ?[]const u8 = null,
-        missing: ?[]const u8 = null,
-    };
-    const FakeApp = struct {
-        main_agent: struct {
-            worker: worker_runtime.WorkerRuntime = .{},
-            stream: struct { active: bool = false } = .{},
-            session: struct { agent: struct { history: std.ArrayList(types.HistoryTurn) = .empty } = .{} } = .{},
-        } = .{},
-        statuses: []const Status = &.{
-            .{ .name = "remote", .state = .idle, .transport = .http, .tools = 0, .signed_in = false, .needs_login = false },
-            .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
-        },
-        /// Set once the saved logins are read, as the MCP host's owner sets
-        /// `credentials_restored`.
-        credentials_restored: std.Io.Event = .unset,
-        waiting_reads: std.atomic.Value(u32) = .init(0),
-        immediate_reads: std.atomic.Value(u32) = .init(0),
-
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-            return &self.main_agent;
-        }
-
-        /// Waits for the saved logins, as `mcp_host.Runtime.statuses` does. No
-        /// report calls it.
-        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?[]const Status {
-            _ = self.waiting_reads.fetchAdd(1, .monotonic);
-            self.credentials_restored.waitUncancelable(io_mod.getIo());
-            return self.statuses;
-        }
-
-        /// Says whether the saved logins were read without waiting for them,
-        /// as `app_mcp_runtime.State.hostStatusesForReport` does.
-        pub fn mcpHostStatusesForReport(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?struct { statuses: []const Status, saved_logins_read: bool } {
-            _ = self.immediate_reads.fetchAdd(1, .monotonic);
-            return .{ .statuses = self.statuses, .saved_logins_read = self.credentials_restored.isSet() };
-        }
-    };
-    var app: FakeApp = .{};
-    defer app.agent().worker.deinit(std.testing.allocator);
-    const Probe = struct {
-        app: *FakeApp,
-        records: *TestWriter,
-        finished: std.Io.Event = .unset,
-        failure: ?anyerror = null,
-
-        fn report(self: *@This()) void {
-            defer self.finished.set(io_mod.getIo());
-            const r = &self.records.records;
-            const mcp = mcpStatusesForReport(self.app, r.arena) catch |err| {
-                self.failure = err;
-                return;
-            };
-            writeProblems(r, self.app, mcp) catch |err| {
-                self.failure = err;
-                return;
-            };
-            writeRuntimeContext(r, mcp) catch |err| {
-                self.failure = err;
-            };
-        }
-    };
-    const w = try TestWriter.create();
-    defer w.destroy();
-    var probe: Probe = .{ .app = &app, .records = w };
-    const reporter = try std.Thread.spawn(.{}, Probe.report, .{&probe});
-    const finished = testing_event.setInTime(&probe.finished);
-    app.credentials_restored.set(io_mod.getIo());
-    reporter.join();
-    if (!finished) return error.CrashReportWaitedForMcpLogins;
-    try std.testing.expect(probe.failure == null);
-    try std.testing.expectEqual(@as(u32, 0), app.waiting_reads.load(.monotonic));
-    // One read serves the problems and the runtime context.
-    try std.testing.expectEqual(@as(u32, 1), app.immediate_reads.load(.monotonic));
-
-    var trace = try w.trace();
-    defer trace.deinit();
-    try std.testing.expectEqual(@as(i64, 2), try testInt(try trace.one("runtime_context"), "mcp_servers"));
-    // Taken before the logins were read, the report says so and states no login.
-    try std.testing.expectEqualStrings("not_read", try testString(try trace.one("runtime_context"), "mcp_saved_logins"));
-    try expectAbsent(try trace.nth("mcp_server", 0), "signed_in");
-    const down = problemOfKind(&trace, "mcp_server") orelse return error.TestExpectedMcpProblem;
-    try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
-    try std.testing.expectEqualStrings("down", try testString(down, "name"));
-}
-
-test "a report lists no MCP server for an app with only the status read that waits" {
-    const Status = struct {
-        name: []const u8,
-        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
-        transport: enum { http, stdio },
-        tools: usize,
-        signed_in: bool,
-        needs_login: bool,
-        last_error: ?[]const u8 = null,
-        missing: ?[]const u8 = null,
-    };
-    // An app with no `mcpHostStatusesForReport`: every report needs the read that never waits.
-    const StubApp = struct {
-        statuses: []const Status,
-        reads: usize = 0,
-
-        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
-            self.reads += 1;
-            return self.statuses;
-        }
-    };
-    var stub: StubApp = .{ .statuses = &.{
-        .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
-    } };
-    const w = try TestWriter.create();
-    defer w.destroy();
-    // `takeSnapshot` gives such an app's report no statuses.
-    try writeRuntimeContext(&w.records, null);
-    try writeMcpHostProblems(&w.records, &stub, null);
-    var trace = try w.trace();
-    defer trace.deinit();
-    try std.testing.expectEqual(@as(i64, 0), try testInt(try trace.one("runtime_context"), "mcp_servers"));
-    try std.testing.expectEqual(@as(usize, 0), trace.count("mcp_server"));
-    try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
-    try std.testing.expectEqual(@as(usize, 0), stub.reads);
 }
 
 test "crash-mode git record is skipped and runs no git" {

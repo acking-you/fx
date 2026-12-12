@@ -212,97 +212,6 @@ const replay_option_docs = [_]command_specs.OptionDoc{
     json_option,
 };
 
-/// `fx hook` options for list, show, enable, and disable: `--json` only.
-const hook_option_docs = [_]command_specs.OptionDoc{json_option};
-
-/// `--match <value>` for `fx hook test`: the tool name, trigger, or other value hooks match on.
-const hook_match_option = command_specs.OptionDoc{ .flag = "--match <value>", .description = "Tool name, trigger, or other value the hooks match on" };
-
-/// `--input <json>` for `fx hook test`: a JSON object whose keys become the event's fields.
-const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .description = "JSON object whose keys become the event's fields" };
-
-/// `fx hook test` options.
-const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
-
-/// How many recent runs `fx hook log` shows when `--limit` is not given. Its
-/// help and its parser read it from here.
-pub const hook_log_default_limit = 20;
-/// `--limit <n>` for `fx hook log`: how many recent runs to show.
-const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = std.fmt.comptimePrint("Most recent runs to show, at least 1 (default {d})", .{hook_log_default_limit}) };
-
-/// `fx hook log` options.
-const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
-
-/// Every flag the `fx hook` parser reads. Each subcommand offers only its own.
-const hook_parse_option_docs = [_]command_specs.OptionDoc{ json_option, hook_match_option, hook_input_option, hook_limit_option };
-
-/// `fx hook` subcommands. `ls` names the list action and is not listed.
-const hook_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_option_docs },
-    .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_option_docs },
-    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_option_docs },
-    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_option_docs },
-    .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_option_docs },
-    .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_option_docs },
-    .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
-    .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
-};
-
-/// The `fx mcp` subcommands.
-const mcp_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List configured servers; starts none", .options = &mcp_list_option_docs },
-    .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_option_docs },
-    .{
-        .usage = "add NAME URL",
-        .description = "Add an HTTP server, or a command after --",
-        .subcommands = &.{.{ .usage = "slack", .description = "Add Slack's server" }},
-        .options = &mcp_add_option_docs,
-    },
-    .{ .usage = "remove NAME", .description = "Remove a server and its login", .options = &mcp_scope_option_docs },
-    .{ .usage = "login NAME", .description = "Sign in to an HTTP server", .options = &mcp_login_option_docs },
-    .{ .usage = "logout NAME", .description = "Sign out and delete the login" },
-    .{ .usage = "approve NAME", .description = "Approve a project server from .mcp.json", .options = &mcp_approve_option_docs },
-    .{ .usage = "reject NAME", .description = "Reject a project server" },
-    .{
-        .usage = "call TOOL [JSON | -]",
-        .description = "Run an MCP tool from a command fx's shell tool runs",
-        .subcommands = &.{
-            .{ .usage = "list SERVER", .description = "List a server's tools" },
-            .{ .usage = "search QUERY...", .description = "Find the tools that match QUERY" },
-            .{ .usage = "help TOOL", .description = "Show a tool's arguments" },
-        },
-    },
-};
-
-// The flags of the `fx mcp` and `/mcp` verbs, which `src/core/mcp_host/verbs.zig`
-// parses and completion offers.
-
-/// `--global` names ~/.fx/mcp.json, the default, and `--project` the
-/// project's .mcp.json.
-const mcp_scope_option_docs = [_]command_specs.OptionDoc{
-    .{ .flag = "--global", .description = "Use mcp.json in the fx profile (~/.fx, or $FX_HOME), the default" },
-    .{ .flag = "--profile", .description = "", .replacement = "use --global" },
-    .{ .flag = "--project", .description = "Use the project's .mcp.json" },
-};
-const mcp_add_option_docs = mcp_scope_option_docs ++ [_]command_specs.OptionDoc{
-    .{ .flag = "--env <KEY=VALUE>", .description = "Set an environment variable for a command server" },
-    .{ .flag = "--header <KEY=VALUE>", .description = "Send a header to an HTTP server" },
-    .{ .flag = "--no-login", .description = "Don't sign in to an HTTP server that needs a login" },
-};
-/// `list --connect` moved to `show NAME`; it is read to say so.
-const mcp_connect_option: command_specs.OptionDoc = .{ .flag = "--connect", .description = "Moved to show NAME", .hidden = true };
-/// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
-const mcp_list_option_docs = [_]command_specs.OptionDoc{ json_option, mcp_connect_option };
-/// `/mcp list` in a session prints no JSON.
-const mcp_list_shell_option_docs = [_]command_specs.OptionDoc{mcp_connect_option};
-const mcp_show_option_docs = [_]command_specs.OptionDoc{json_option};
-const mcp_login_option_docs = [_]command_specs.OptionDoc{
-    .{ .flag = "--no-browser", .description = "Print the sign-in address instead of opening it" },
-};
-const mcp_approve_option_docs = [_]command_specs.OptionDoc{
-    .{ .flag = "--all", .description = "Approve every project server" },
-};
-
 const mod_add_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--yes", .description = "Skip the install or update confirmation prompt" },
 };
@@ -473,27 +382,6 @@ const top_level_specs_src = [_]TopLevelSpec{
         },
     },
     .{
-        .kind = .mcp,
-        .token = "mcp",
-        .usage = "mcp <command> ...",
-        // `fx mcp -h` is the verbs' own help (`mcp_host/verbs.zig` writeUsage).
-        .summary = "Manage MCP servers without opening the interactive shell",
-        .subcommands = &mcp_subcommands,
-    },
-    .{
-        .kind = .hook,
-        .token = "hook",
-        .aliases = &.{"hooks"},
-        .usage = "hook <command> ...",
-        .summary = "List, show, trust, enable, and disable hooks without opening the interactive shell",
-        .subcommands = &hook_subcommands,
-        .details = &.{
-            "A folder's hooks run only after you trust the folder, and your own hook files only after you approve them.",
-            "A change to a hook file stops its hooks until you trust them again.",
-            "A folder's trust covers the scripts its hooks run: a changed script runs without asking again.",
-        },
-    },
-    .{
         .kind = .mod,
         .token = "mod",
         .aliases = &.{"mods"},
@@ -525,7 +413,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &doctor_option_docs,
         .details = &.{
             "Doctor checks only the areas you name, so it waits only on what you asked about:",
-            "fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server.",
+            "fx doctor auth sessions. auth and git ask a server.",
         },
     },
     .{
@@ -704,8 +592,6 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
     .{ .entries = &.{
         .{ .kind = .status, .usage = "status" },
         .{ .kind = .doctor, .usage = "doctor <area...|--all>" },
-        .{ .kind = .mcp, .usage = "mcp <command> ..." },
-        .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },
         .{ .kind = .slack, .usage = "slack <install|status|refresh>" },
         .{ .kind = .permissions, .usage = "permissions" },
@@ -904,15 +790,6 @@ const top_level_packed = command_specs.packCatalog(.{
     .acp = &acp_option_docs,
     .pr = &pr_option_docs,
     .replay = &replay_option_docs,
-    .hook = &hook_option_docs,
-    .hook_parse = &hook_parse_option_docs,
-    .mcp_scope = &mcp_scope_option_docs,
-    .mcp_add = &mcp_add_option_docs,
-    .mcp_list = &mcp_list_option_docs,
-    .mcp_list_shell = &mcp_list_shell_option_docs,
-    .mcp_show = &mcp_show_option_docs,
-    .mcp_login = &mcp_login_option_docs,
-    .mcp_approve = &mcp_approve_option_docs,
     .mod_add = &mod_add_option_docs,
     .mod_list = &mod_list_option_docs,
     .mod_show = &mod_show_option_docs,
@@ -939,15 +816,6 @@ pub const session_fork_options = top_level_registry.optionRange(top_level_packed
 pub const acp_options = top_level_registry.optionRange(top_level_packed.extra.acp);
 pub const pr_options = top_level_registry.optionRange(top_level_packed.extra.pr);
 pub const replay_options = top_level_registry.optionRange(top_level_packed.extra.replay);
-pub const hook_options = top_level_registry.optionRange(top_level_packed.extra.hook);
-pub const hook_parse_options = top_level_registry.optionRange(top_level_packed.extra.hook_parse);
-pub const mcp_scope_options = top_level_registry.optionRange(top_level_packed.extra.mcp_scope);
-pub const mcp_add_options = top_level_registry.optionRange(top_level_packed.extra.mcp_add);
-pub const mcp_list_options = top_level_registry.optionRange(top_level_packed.extra.mcp_list);
-pub const mcp_list_shell_options = top_level_registry.optionRange(top_level_packed.extra.mcp_list_shell);
-pub const mcp_show_options = top_level_registry.optionRange(top_level_packed.extra.mcp_show);
-pub const mcp_login_options = top_level_registry.optionRange(top_level_packed.extra.mcp_login);
-pub const mcp_approve_options = top_level_registry.optionRange(top_level_packed.extra.mcp_approve);
 pub const mod_add_options = top_level_registry.optionRange(top_level_packed.extra.mod_add);
 pub const mod_list_options = top_level_registry.optionRange(top_level_packed.extra.mod_list);
 pub const mod_show_options = top_level_registry.optionRange(top_level_packed.extra.mod_show);
@@ -1012,8 +880,6 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .permissions, .command = "/permissions", .help_entry = "/permissions [ask|auto|full-access|reset]", .completion_description = "choose what fx is allowed to do", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
-    .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|untrust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
@@ -1031,7 +897,6 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
-    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust [yes]", .completion_description = "trust this folder's hooks and .mcp.json servers, after a list of each", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
 };
@@ -1145,8 +1010,6 @@ test "built-in slash commands register exact active order" {
         "/permissions",
         "/allowlist",
         "/undo",
-        "/mcp",
-        "/hook",
         "/mods",
         "/skills",
         "/copy",
@@ -1164,7 +1027,6 @@ test "built-in slash commands register exact active order" {
         "/workspace",
         "/shell",
         "/sandbox",
-        "/trust",
         "/version",
         "/quit",
     };
@@ -1182,8 +1044,8 @@ test "built-in slash registry resolves primary commands and aliases" {
     const usage = slash_registry.lookup("/usage") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.usage, usage.kind);
 
-    const trust = slash_registry.lookup("/trust") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(SlashKind.trust, trust.kind);
+    const sandbox = slash_registry.lookup("/sandbox") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(SlashKind.sandbox, sandbox.kind);
 
     const quit = slash_registry.matchExact("/exit\t") orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(SlashKind.quit, quit.command.kind);
@@ -1215,7 +1077,6 @@ test "with experimental.mods off, /mods is an unknown slash command and leaves /
     try std.testing.expectEqual(@as(usize, 0), command_specs.helpCatalogCount(dark, "mods"));
     for (dark.commands) |spec| if (!dark.skips(spec)) try std.testing.expect(spec.kind != .mods);
     try std.testing.expect(dark.lookup("/mods") == null);
-    try std.testing.expect(command_router.parse(dark, "/mcp list") == .mcp);
 }
 
 test "retired appearance slash commands are not registered" {
@@ -1397,8 +1258,6 @@ test "packed command registries match source tables entry by entry" {
     try expectPackedOptionsEqual(&launch_option_docs, launch_options);
     try expectPackedOptionsEqual(&launch_wide_option_docs, launch_wide_options);
     try expectPackedOptionsEqual(&config_parse_option_docs, config_parse_options);
-    try expectPackedOptionsEqual(&hook_parse_option_docs, hook_parse_options);
-    try expectPackedOptionsEqual(&mcp_add_option_docs, mcp_add_options);
     try expectPackedOptionsEqual(&mod_option_docs, mod_options);
 
     try std.testing.expectEqual(slash_specs_src.len, slash_registry.commands.len);

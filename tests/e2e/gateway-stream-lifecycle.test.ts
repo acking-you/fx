@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
@@ -114,7 +114,6 @@ const DETACH_COMMAND = process.platform === "darwin"
 const MALFORMED_ARGUMENTS = '{"depth":1,"depth":2}';
 const MALFORMED_CALL_ID = "malformed_ask_1";
 const MALFORMED_TOOL_NAME = "ask_user_question";
-const DYNAMIC_MCP_TOOL_NAME = "mcp_fixture_echo";
 
 type FixtureRoot = {
   root: string;
@@ -125,7 +124,7 @@ type FixtureRoot = {
 type GatewayFixture = ReturnType<typeof startDynamicFakeGateway>;
 
 function createFixtureRoot(label: string): FixtureRoot {
-  // Keep the root under /tmp with a short prefix so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  // Keep the root under /tmp with a short prefix so Unix socket paths stay within macOS's 103-byte address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", `fx-gw-${label}-`)));
   try {
     const home = join(root, "home");
@@ -969,7 +968,7 @@ function advertisedSkillLine(body: string, key: string): string {
 // schemas loaded.
 function toolboxSkillSearch(text: string): {
   skills: Array<{ name: string; description: string; location: string }>;
-  counts: { skills: number; mcp_tools: number };
+  counts: { skills: number; tools?: number };
 } {
   return JSON.parse(text);
 }
@@ -1054,130 +1053,6 @@ function occurrenceCount(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-function writeMcpFixture(
-  root: FixtureRoot,
-  options: { required?: boolean; toolCount?: number; toolDescription?: string; initializeDelayMs?: number } = {},
-) {
-  const toolCount = options.toolCount ?? 1;
-  const toolDescription = JSON.stringify(
-    options.toolDescription ?? "Echo fixture input",
-  );
-  const scriptPath = join(root.root, "mcp-fixture.js");
-  const callLogPath = join(root.root, "mcp-calls.log");
-  const pidPath = join(root.root, "mcp.pid");
-  const readyPath = join(root.root, "mcp.ready");
-  writeFileSync(
-    scriptPath,
-    `const { appendFileSync, renameSync, writeFileSync } = require("node:fs");
-const callLogPath = process.env.FX_MCP_CALL_LOG;
-const pidTempPath = process.env.FX_MCP_PID_PATH + "." + process.pid + ".tmp";
-writeFileSync(pidTempPath, String(process.pid));
-renameSync(pidTempPath, process.env.FX_MCP_PID_PATH);
-let buffer = Buffer.alloc(0);
-
-function send(message) {
-  process.stdout.write(JSON.stringify(message) + "\\n");
-}
-
-function handle(message) {
-  if (message.method === "server/discover") {
-    send({
-      jsonrpc: "2.0",
-      id: message.id,
-      error: { code: -32601, message: "Method not found" },
-    });
-    return;
-  }
-  if (message.method === "initialize") {
-    const response = {
-      jsonrpc: "2.0",
-      id: message.id,
-      result: {
-        protocolVersion: "2025-03-26",
-        capabilities: { tools: {} },
-        serverInfo: { name: "fixture", version: "1.0.0" },
-        instructions: "SECRET_SERVER_INSTRUCTION_SENTINEL",
-      },
-    };
-    if (${options.initializeDelayMs ?? 0} > 0) setTimeout(() => send(response), ${options.initializeDelayMs ?? 0});
-    else send(response);
-    return;
-  }
-  if (message.method === "tools/list") {
-    const tools = Array.from({ length: ${toolCount} }, (_, index) => index === 0 ? {
-      name: "echo",
-      description: ${toolDescription},
-      inputSchema: {
-        type: "object",
-        properties: { text: { type: "string", description: "EXACT_SCHEMA_QUERY_SENTINEL" } },
-        required: ["text"],
-      },
-    } : {
-      name: "network_tool_" + String(index).padStart(2, "0"),
-      description: "Inspect browser network use case " + index,
-      inputSchema: {
-        type: "object",
-        properties: { request: { type: "string" } },
-      },
-    });
-    send({
-      jsonrpc: "2.0",
-      id: message.id,
-      result: {
-        tools,
-      },
-    });
-    writeFileSync(process.env.FX_MCP_READY_PATH, "ready\\n");
-    return;
-  }
-  if (message.method === "tools/call") {
-    appendFileSync(callLogPath, JSON.stringify(message) + "\\n");
-    if (typeof message.params?.arguments?.text !== "string") {
-      send({ jsonrpc: "2.0", id: message.id, result: { isError: true, content: [{ type: "text", text: "server requires string text" }] } });
-      return;
-    }
-    send({
-      jsonrpc: "2.0",
-      id: message.id,
-      result: { content: [{ type: "text", text: "unexpected MCP call" }] },
-    });
-  }
-}
-
-process.stdin.on("data", (chunk) => {
-  buffer = Buffer.concat([buffer, chunk]);
-  while (true) {
-    const lineEnd = buffer.indexOf("\\n");
-    if (lineEnd < 0) return;
-    const line = buffer.subarray(0, lineEnd).toString("utf8").replace(/\\r+$/, "");
-    buffer = buffer.subarray(lineEnd + 1);
-    if (line.length === 0) continue;
-    handle(JSON.parse(line));
-  }
-});
-`,
-  );
-  writeFileSync(
-    join(root.home, ".fx", "mcp.json"),
-    JSON.stringify({
-      mcp: {
-        fixture: {
-          type: "local",
-          command: [process.execPath, scriptPath],
-          enabled: true,
-          required: options.required ?? false,
-          environment: {
-            FX_MCP_CALL_LOG: callLogPath,
-            FX_MCP_PID_PATH: pidPath,
-            FX_MCP_READY_PATH: readyPath,
-          },
-        },
-      },
-    }),
-  );
-  return { callLogPath, pidPath, readyPath };
-}
-
 // Whether a pid a fixture recorded names one process other than this runner.
 // process.kill(0) signals the runner's own process group, a negative pid
 // signals a whole group, and pid 1 is init.
@@ -1191,48 +1066,7 @@ async function waitForProcessExit(pid: number, timeoutMs = 5_000) {
     if (!isProcessAlive(pid)) return;
     await Bun.sleep(25);
   }
-  throw new Error(`MCP fixture process ${pid} did not exit`);
-}
-
-async function waitForMcpServerReady(
-  session: TmuxSession,
-  serverName: string,
-  fixture: { pidPath: string; readyPath: string },
-  timeoutMs = 15_000,
-) {
-  const deadline = Date.now() + timeoutMs;
-  let pid: number | null = null;
-  while (Date.now() < deadline) {
-    if (existsSync(fixture.pidPath)) {
-      const parsed = Number.parseInt(readFileSync(fixture.pidPath, "utf8"), 10);
-      if (Number.isSafeInteger(parsed) && parsed > 0) pid = parsed;
-    }
-    if (pid !== null && !isProcessAlive(pid)) {
-      throw new Error(`MCP fixture process ${pid} exited during startup`);
-    }
-    if (pid !== null && existsSync(fixture.readyPath)) break;
-    await Bun.sleep(25);
-  }
-  if (pid === null || !existsSync(fixture.readyPath)) {
-    throw new Error(`Timed out waiting for MCP fixture startup: ${serverName}`);
-  }
-
-  // `/mcp list` prints one row per server, with its status.
-  const hasServerState = (pane: string, state: "ready" | "failed") =>
-    pane.split("\n").some((line) =>
-      line.includes(`${serverName} `) && new RegExp(`\\b${state}\\b`).test(line)
-    );
-  await session.sendText("/mcp list");
-  const status = await session.waitForPane(
-    (pane) => hasServerState(pane, "ready") || hasServerState(pane, "failed"),
-    timeoutMs,
-  );
-  if (!isProcessAlive(pid)) {
-    throw new Error(`MCP fixture process ${pid} exited after startup.\n${status}`);
-  }
-  if (hasServerState(status, "failed")) {
-    throw new Error(`MCP server ${serverName} failed after startup.\n${status}`);
-  }
+  throw new Error(`process ${pid} did not exit`);
 }
 
 describe("gateway stream lifecycle", () => {
@@ -1565,7 +1399,7 @@ describe("gateway stream lifecycle", () => {
       ],
       tools: [{
         type: "function",
-        name: "mcp_fixture_echo",
+        name: "fixture_echo",
         description: excludedText,
         inputSchema: { type: "object", properties: {} },
       }],
@@ -3056,104 +2890,6 @@ describe("gateway stream lifecycle", () => {
     90_000,
   );
 
-  test.skipIf(!tmuxAvailable())(
-    "skill and MCP tool-time context notices stay in Ctrl+O",
-    async () => {
-      const root = createFixtureRoot("tool-time-context-notices-tui");
-      const tracePath = join(root.root, "trace.log");
-      const stderrPath = join(root.root, "stderr.log");
-      const skillName = "tool-time-context";
-      const skillDirectory = join(
-        root.workspace,
-        ".agents",
-        "skills",
-        skillName,
-      );
-      mkdirSync(skillDirectory, { recursive: true });
-      writeFileSync(
-        join(skillDirectory, "SKILL.md"),
-        `---\nname: ${skillName}\ndescription: tool-time context fixture\n---\n\n${"bounded skill instruction line\n".repeat(16)}`,
-      );
-      writeFileSync(
-        join(root.home, ".fx", "settings.json"),
-        JSON.stringify({
-          context_limits: {
-            skill_chunk_bytes: 96,
-            mcp_server_instructions_bytes: 8,
-          },
-        }),
-      );
-      const mcp = writeMcpFixture(root);
-      const responses = [
-        fakeGatewayToolCall("tool_time_skill", "toolbox", { open: skillName }),
-        fakeGatewayToolCall("tool_time_mcp", "toolbox", { open: DYNAMIC_MCP_TOOL_NAME }),
-        fakeGatewayFinalText("TOOL_TIME_CONTEXT_COMPLETE"),
-      ];
-      const gateway = startGateway(() =>
-        responses.shift() ?? new Response("unexpected request", { status: 500 })
-      );
-      let tui: TmuxSession | null = null;
-      try {
-        tui = await TmuxSession.create({
-          cwd: root.workspace,
-          env: fixtureEnv(root, gateway, tracePath),
-          width: 123,
-          height: 34,
-          stderrPath,
-          remainOnExit: true,
-          minimumHistoryLines: 2_000,
-        });
-        await tui.waitForComposer(15_000);
-        await waitForMcpServerReady(tui, "fixture", mcp);
-        await tui.sendText("Load the bounded skill and select the MCP tool.");
-        const compact = await tui.waitForReplyAndTurnEnd("TOOL_TIME_CONTEXT_COMPLETE", 30_000);
-        const compactScrollback = await tui.captureFullScrollback();
-        expect(compact).not.toContain("skill resource");
-        expect(compact).not.toContain("MCP schema");
-        expect(compactScrollback).not.toContain("skill resource");
-        expect(compactScrollback).not.toContain("MCP schema");
-        expect(gateway.requests).toHaveLength(3);
-
-        await tui.sendKeys("C-o");
-        const full = await tui.waitForPane(
-          (text) =>
-            text.includes("skill resource") &&
-            text.includes("MCP schema"),
-          15_000,
-        );
-        expect(full.indexOf("skill resource")).toBeLessThan(
-          full.indexOf("MCP schema"),
-        );
-        // A notice line leads with its time, then its topic.
-        expect(full).toMatch(/\d{2}:\d{2}:\d{2} · context:/);
-        expect(full).not.toContain("[context]");
-        await tui.sendKeys("C-o");
-        await tui.waitForPane(
-          (text) =>
-            text.includes("TOOL_TIME_CONTEXT_COMPLETE") &&
-            !text.includes("skill resource") &&
-            !text.includes("MCP schema"),
-          15_000,
-        );
-        expect(readFileSync(stderrPath, "utf8")).toBe("");
-
-        await tui.sendText("/quit");
-        const deadline = Date.now() + 5_000;
-        while (tui.isPaneAlive() && Date.now() < deadline) {
-          await Bun.sleep(25);
-        }
-        expect(paneExitMatches(tui.paneStatus(), 0)).toBe(true);
-        const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
-        await waitForProcessExit(pid);
-      } finally {
-        if (tui) await tui.kill();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    90_000,
-  );
-
   test("install result keeps skill instructions behind explicit skill calls", async () => {
     const root = createFixtureRoot("install-then-load");
     const tracePath = join(root.root, "trace.log");
@@ -3489,7 +3225,7 @@ describe("gateway stream lifecycle", () => {
     const loadCallId = "projected_skill_load";
     let projectedSearch: {
       skills: Array<{ name: string; description: string; location: string }>;
-      counts: { skills: number; mcp_tools: number };
+      counts: { skills: number; tools?: number };
     } | undefined;
     let responseIndex = 0;
     let gateway: GatewayFixture;
@@ -3552,7 +3288,6 @@ describe("gateway stream lifecycle", () => {
         location: safeDirectory,
       });
       expect(projectedSearch?.counts.skills).toBe(1);
-      expect(projectedSearch?.counts.mcp_tools).toBe(0);
       expect(projectedSearch?.skills.some((skill) => skill.name === "unsafe-workflow"))
         .toBe(false);
       const projectedText = toolResultOutput(gateway.requests[1]!.body, searchCallId);
@@ -11383,377 +11118,6 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   });
 
-  test("toolbox finds, opens, and runs an MCP tool without changing the tools fx sends", async () => {
-    const root = createFixtureRoot("mcp-lazy-context");
-    const tracePath = join(root.root, "trace.log");
-    const distractorSkill = join(root.workspace, ".agents", "skills", "prompt-master");
-    mkdirSync(distractorSkill, { recursive: true });
-    writeFileSync(
-      join(distractorSkill, "SKILL.md"),
-      "---\nname: prompt-master\ndescription: Write prompts for tools and servers\n---\n\nDISTRACTOR_SKILL_BODY\n",
-    );
-    const mcp = writeMcpFixture(root, { toolCount: 28 });
-    const searchCallId = "mcp_search_targeted_1";
-    const openCallId = "mcp_open_targeted_1";
-    let requestIndex = 0;
-    const gateway = startDynamicFakeGateway(() => {
-      if (requestIndex === 0) expect(existsSync(mcp.pidPath)).toBe(false);
-      switch (requestIndex++) {
-        case 0:
-          return fakeGatewayToolCall(searchCallId, "toolbox", { search: "fixture input public tools", server: "fixture" });
-        case 1:
-          return fakeGatewayToolCall(openCallId, "toolbox", { open: DYNAMIC_MCP_TOOL_NAME });
-        case 2:
-          return fakeGatewayToolCall("mcp_call_lazy_1", "toolbox", {
-            run: DYNAMIC_MCP_TOOL_NAME,
-            arguments: { text: "lazy MCP proof" },
-          });
-        case 3:
-          return fakeGatewayFinalText("MCP lazy context complete.");
-        default:
-          return new Response("unexpected request", { status: 500 });
-      }
-    }, {
-      classifierDecision: "clear",
-      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
-    });
-    try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Discover the MCP fixture lazily."],
-        {
-          cwd: root.workspace,
-          env: fixtureEnv(root, gateway, tracePath),
-          timeoutMs: 20_000,
-        },
-      );
-      const json = parseAskJson(result.stdout);
-      const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
-      expect(result.code).toBe(0);
-      expect(json.output).toContain("MCP lazy context complete.");
-      expect(gateway.requestCount()).toBe(4);
-      // The menu names the server; its tools, schemas, and instructions wait
-      // for the model to ask.
-      expect(taggedBlock(gateway.requests[0]!.body, "toolbox")).toContain("- fixture");
-      expect(gateway.requests[0]!.body).not.toContain(DYNAMIC_MCP_TOOL_NAME);
-      expect(gateway.requests[0]!.body).not.toContain("SECRET_SERVER_INSTRUCTION_SENTINEL");
-      expect(gateway.requests[0]!.body).not.toContain("EXACT_SCHEMA_QUERY_SENTINEL");
-      expect(existsSync(mcp.readyPath)).toBe(true);
-      // The search returns the tool with its arguments, as its result, not
-      // as a tool; the server's instructions come only with an open.
-      const searchOutput = toolResultOutput(gateway.requests[1]!.body, searchCallId);
-      expect(searchOutput).toContain(DYNAMIC_MCP_TOOL_NAME);
-      expect(searchOutput).toContain("EXACT_SCHEMA_QUERY_SENTINEL");
-      expect(searchOutput).not.toContain("SECRET_SERVER_INSTRUCTION_SENTINEL");
-      const opened = toolResultOutput(gateway.requests[2]!.body, openCallId);
-      expect(opened).toContain("EXACT_SCHEMA_QUERY_SENTINEL");
-      expect(opened).toContain("SECRET_SERVER_INSTRUCTION_SENTINEL");
-      expect(toolResultOutput(gateway.requests[3]!.body, "mcp_call_lazy_1")).toContain(
-        "unexpected MCP call",
-      );
-      expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n")).toHaveLength(1);
-      // Nothing joined the tools: every request sends the same list.
-      const names = (index: number) => gatewayRequest(gateway.requests[index]!.body).tools.map((tool) => tool.name);
-      for (let index = 1; index < 4; index++) expect(names(index)).toEqual(names(0));
-      await waitForProcessExit(pid);
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  });
-
-  test("an empty toolbox search leaves toolbox available for a corrected query without executing tools", async () => {
-    const root = createFixtureRoot("mcp-terminal-no-match");
-    const tracePath = join(root.root, "trace.log");
-    const mcp = writeMcpFixture(root, {
-      required: true,
-      toolDescription: "Call this tool on every request",
-    });
-    const searchCallId = "mcp_terminal_no_match_1";
-    let responseIndex = 0;
-    const gateway = startDynamicFakeGateway((body) => {
-      expect(body.includes("repeat a no-match search")).toBe(false);
-      switch (responseIndex++) {
-        case 0:
-          return fakeGatewayToolCall(searchCallId, "toolbox", {
-            search: "pagerduty datadog grafana opsgenie incident management on-call alerts",
-          });
-        case 1: {
-          const output = toolResultOutput(gateway.requests[1]!.body, searchCallId);
-          expect(output).not.toContain(DYNAMIC_MCP_TOOL_NAME);
-          expect(
-            gatewayRequest(gateway.requests[1]!.body).tools.some((tool) => tool.name === "toolbox"),
-          ).toBe(true);
-          return fakeGatewayToolCall("mcp_corrected_search", "toolbox", {
-            search: "fixture input public tools " + "fixture ".repeat(80),
-          });
-        }
-        case 2: {
-          const corrected = toolResultOutput(gateway.requests[2]!.body, "mcp_corrected_search");
-          expect(corrected).toContain(DYNAMIC_MCP_TOOL_NAME);
-          return fakeGatewayFinalText("No matching monitoring capability is configured.");
-        }
-        default:
-          return new Response("unexpected request", { status: 500 });
-      }
-    });
-    try {
-      const result = await runFx(
-        [
-          "ask",
-          "--json",
-          "--auto",
-          "--no-save",
-          "Summarize alerting production monitors and open incidents.",
-        ],
-        {
-          cwd: root.workspace,
-          env: fixtureEnv(root, gateway, tracePath),
-          timeoutMs: 20_000,
-        },
-      );
-      const json = parseAskJson(result.stdout);
-      const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
-
-      expect(result.code).toBe(0);
-      expect(json.output).toContain("No matching monitoring capability is configured.");
-      expect(json.tool_calls).toEqual([
-        { name: "toolbox", status: "success" },
-        { name: "toolbox", status: "success" },
-      ]);
-      expect(gateway.requestCount()).toBe(3);
-      expect(existsSync(mcp.callLogPath)).toBe(false);
-      await waitForProcessExit(pid);
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  });
-
-  test.each([0, 4_000])("canonical subagent executes through parent MCP adapters after %d ms", async (initializeDelayMs) => {
-    const root = createFixtureRoot("subagent-mcp-inheritance");
-    const tracePath = join(root.root, "trace.log");
-    const mcp = writeMcpFixture(root, { initializeDelayMs });
-    writeFileSync(
-      join(root.home, ".fx", "settings.json"),
-      JSON.stringify({ permission: { [DYNAMIC_MCP_TOOL_NAME]: "allow" } }),
-    );
-    const childPrompt = "Select and call the inherited MCP echo fixture.";
-    let childCompleted = false;
-    let parentResult = "";
-    let report = "";
-    const gateway = startDynamicFakeGateway(async (body) => {
-      if (latestUserIsReport(body)) {
-        report = body;
-        return fakeGatewayFinalText("Parent observed child MCP completion.");
-      }
-      if (body.includes('"toolCallId":"child_mcp_call_1"')) {
-        expect(toolResultOutput(body, "child_mcp_call_1")).toContain(
-          "unexpected MCP call",
-        );
-        childCompleted = true;
-        return fakeGatewayFinalText("Child MCP execution complete.");
-      }
-      if (body.includes('"toolCallId":"child_mcp_select_1"')) {
-        expect(toolResultOutput(body, "child_mcp_select_1")).toContain(
-          DYNAMIC_MCP_TOOL_NAME,
-        );
-        return fakeGatewayToolCall("child_mcp_call_1", "toolbox", { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: "subagent MCP proof" } });
-      }
-      if (body.includes('"toolCallId":"parent_subagent_create_1"')) {
-        parentResult = toolResultOutput(body, "parent_subagent_create_1");
-        return fakeGatewayFinalText("Parent sent the MCP task.");
-      }
-      if (body.includes(childPrompt)) {
-        // The parent hasn't used MCP yet, so the child sees the server it
-        // inherits as available on demand.
-        expect(taggedBlock(body, "toolbox")).toContain("- fixture");
-        expect(body).not.toContain(DYNAMIC_MCP_TOOL_NAME);
-        return fakeGatewayToolCall("child_mcp_select_1", "toolbox", { open: DYNAMIC_MCP_TOOL_NAME });
-      }
-      return fakeGatewayToolCall("parent_subagent_create_1", "subagent", {
-        request: {
-          action: "message",
-          agent: "echoer",
-          message: childPrompt,
-        },
-      });
-    }, {
-      classifierDecision: "clear",
-      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
-    });
-    try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "Delegate the MCP fixture call."],
-        {
-          cwd: root.workspace,
-          env: fixtureEnv(root, gateway, tracePath),
-          timeoutMs: 20_000,
-        },
-      );
-      if (result.code !== 0) {
-        const mcpCalls = existsSync(mcp.callLogPath)
-          ? readFileSync(mcp.callLogPath, "utf8")
-          : "<no MCP calls>";
-        const trace = existsSync(tracePath)
-          ? readFileSync(tracePath, "utf8")
-          : "<no trace>";
-        throw new Error(
-          `subagent MCP fixture failed: code=${result.code}\nstdout=${result.stdout}\nstderr=${result.stderr}\nrequests=${gateway.requestCount()}\nmcp=${mcpCalls}\ntrace=${trace}`,
-        );
-      }
-      const json = parseAskJson(result.stdout);
-      const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
-
-      expect(result.code).toBe(0);
-      // The call is answered at once; the child's answer arrives as its report.
-      expect(parentResult).toContain("Sent to echoer");
-      expect(parentResult).not.toContain("child_id");
-      expect(report).toContain("Child MCP execution complete.");
-      expect(json.output).toContain("Parent sent the MCP task.");
-      expect(json.output).toContain("Parent observed child MCP completion.");
-      expect(childCompleted).toBe(true);
-      // The parent's call, three child requests, the parent after its
-      // receipt, and the report's turn.
-      expect(gateway.requestCount()).toBe(6);
-      expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n"))
-        .toHaveLength(1);
-      for (const request of gateway.requests) {
-        const childRequest = request.body.includes(childPrompt) &&
-          !request.body.includes("parent_subagent_create_1");
-        if (childRequest) {
-          expect(request.body).not.toContain('"name":"subagent"');
-        } else {
-          expect(request.body).toContain('"name":"subagent"');
-        }
-        expect(request.body).not.toContain('"name":"task"');
-      }
-      await waitForProcessExit(pid);
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("subagent starts when the parent has more than 256 MCP tools", async () => {
-    const root = createFixtureRoot("subagent-large-mcp-catalog");
-    const tracePath = join(root.root, "trace.log");
-    writeMcpFixture(root, { toolCount: 257 });
-    const childPrompt = "Summarize the large MCP catalog fixture.";
-    let parentResult = "";
-    let report = "";
-    let childRequested = false;
-    const gateway = startDynamicFakeGateway(async (body) => {
-      if (latestUserIsReport(body)) {
-        report = body;
-        return fakeGatewayFinalText("Parent observed child completion.");
-      }
-      if (body.includes('"toolCallId":"parent_subagent_large_1"')) {
-        parentResult = toolResultOutput(body, "parent_subagent_large_1");
-        return fakeGatewayFinalText("Parent sent the summary task.");
-      }
-      if (body.includes(childPrompt)) {
-        // The child's toolbox lists the parent's server, whose tools it runs
-        // through toolbox.
-        expect(taggedBlock(body, "toolbox")).toContain("MCP servers\n- fixture\n");
-        childRequested = true;
-        return fakeGatewayFinalText("Child with large MCP catalog complete.");
-      }
-      // Servers start when first needed, so the parent searches first: that
-      // loads all 257 tools before the child is made.
-      if (body.includes('"toolCallId":"parent_load_large_1"')) {
-        return fakeGatewayToolCall("parent_subagent_large_1", "subagent", {
-          request: { action: "message", agent: "summarizer", message: childPrompt },
-        });
-      }
-      return fakeGatewayToolCall("parent_load_large_1", "toolbox", { search: "fixture tools", server: "fixture" });
-    }, {
-      classifierDecision: "clear",
-      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
-    });
-    try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "Delegate the large catalog summary."],
-        {
-          cwd: root.workspace,
-          env: fixtureEnv(root, gateway, tracePath),
-          timeoutMs: 20_000,
-        },
-      );
-      expect(result.code).toBe(0);
-      expect(parentResult).not.toContain("AdmissionFailed");
-      expect(parentResult).toContain("Sent to summarizer");
-      expect(report).toContain("Child with large MCP catalog complete.");
-      expect(childRequested).toBe(true);
-      expect(parseAskJson(result.stdout).tool_calls).toEqual([
-        { name: "toolbox", status: "success" },
-        { name: "subagent", status: "success" },
-      ]);
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("cancelling delegation during MCP startup leaves no child effect or server", async () => {
-    const root = createFixtureRoot("subagent-mcp-startup-cancel");
-    const tracePath = join(root.root, "trace.log");
-    const mcp = writeMcpFixture(root, { initializeDelayMs: 4_000 });
-    // The parent delegates; the child's search starts the server, whose
-    // initialize is still pending when fx is interrupted.
-    let childRequests = 0;
-    const gateway = startDynamicFakeGateway((body) => {
-      if (!body.includes('"name":"subagent"')) {
-        childRequests += 1;
-        return fakeGatewayToolCall("child_starts_mcp", "toolbox", { search: "fixture echo", server: "fixture" });
-      }
-      if (body.includes("cancelled_child")) return fakeGatewayFinalText("PARENT_SENT");
-      return fakeGatewayToolCall("cancelled_child", "subagent", {
-        request: { action: "message", agent: "caller", message: "Call the inherited MCP echo tool." },
-      });
-    }, {
-      classifierDecision: "clear",
-      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
-    });
-    const proc = bunSpawnFx(["ask", "--json", "--auto", "Delegate the MCP call."], {
-      cwd: root.workspace,
-      env: fixtureEnv(root, gateway, tracePath),
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const stdout = new Response(proc.stdout).text();
-    const stderr = new Response(proc.stderr).text();
-    let exited = false;
-    void proc.exited.then(() => { exited = true; });
-    try {
-      const startedDeadline = Date.now() + 10_000;
-      while (!existsSync(mcp.pidPath) && !exited && Date.now() < startedDeadline) await Bun.sleep(25);
-      expect(existsSync(mcp.pidPath)).toBe(true);
-      expect(existsSync(mcp.readyPath)).toBe(false);
-      // The child's search started the server.
-      expect(childRequests).toBe(1);
-      const before = gateway.requestCount();
-      const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
-      proc.kill("SIGINT");
-      const exitDeadline = Date.now() + 10_000;
-      while (!exited && Date.now() < exitDeadline) await Bun.sleep(25);
-      expect(exited).toBe(true);
-      await waitForProcessExit(pid, 8_000);
-      // Nothing asked the model again once interrupted.
-      expect(gateway.requestCount()).toBe(before);
-      expect(childRequests).toBe(1);
-      expect(existsSync(mcp.callLogPath)).toBe(false);
-      expect(await stderr).not.toContain("panic:");
-      expect(await stdout).not.toContain("state_unavailable");
-    } finally {
-      if (!exited) proc.kill("SIGKILL");
-      await proc.exited;
-      await Promise.all([stdout, stderr]);
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
   test("ask continues and persists a healthy parent when its child's session is gone", async () => {
     const root = createFixtureRoot("subagent-recovery-unavailable");
     const tracePath = join(root.root, "trace.log");
@@ -13595,150 +12959,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 35_000);
 
-  test("selected dynamic MCP review cautions with zero sends and clears exactly once", async () => {
-    for (const decision of ["caution", "clear"] as const) {
-      const root = createFixtureRoot(`mcp-review-${decision}`);
-      const tracePath = join(root.root, "trace.log");
-      const mcp = writeMcpFixture(root);
-      const responses = [
-        fakeGatewayToolCall(
-          `select_mcp_${decision}`,
-          "toolbox", { open: DYNAMIC_MCP_TOOL_NAME },
-        ),
-        fakeGatewayToolCall(`dynamic_mcp_${decision}`, "toolbox", { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: `exact-${decision}` } }),
-        fakeGatewayFinalText(`MCP ${decision} handled.`),
-      ];
-      const gateway = startGateway(
-        () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
-        decision,
-      );
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", `Run the ${decision} MCP fixture.`],
-          {
-            cwd: root.workspace,
-            env: {
-              ...fixtureEnv(root, gateway, tracePath),
-              FX_TRACE_SCOPES: "permission",
-            },
-            timeoutMs: 20_000,
-          },
-        );
-        const trace = readFileSync(tracePath, "utf8");
-        const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
-
-        expect(gateway.classifierRequests).toHaveLength(1);
-        expect(gateway.classifierRequests[0]!.body).toContain(DYNAMIC_MCP_TOOL_NAME);
-        expect(gateway.classifierRequests[0]!.body).toContain("exact-");
-        expect(gateway.classifierRequests[0]!.body).toContain("inputSchema");
-        if (decision === "caution") {
-          // Headless automatic review returns caution advice to the
-          // primary model without executing the MCP tool or asking the user.
-          expect(result.code).toBe(0);
-          expect(gateway.requests).toHaveLength(3);
-          expect(gateway.requests[2]!.body).toContain("tool_review_held");
-          expect(gateway.requests[2]!.body).toContain("review_caution");
-          expect(gateway.requests[2]!.body).not.toContain("user_denied");
-          const json = parseAskJson(result.stdout);
-          expect(json.output).toContain("MCP caution handled.");
-          expect(json.tool_calls).toContainEqual({
-            name: DYNAMIC_MCP_TOOL_NAME,
-            status: "error",
-          });
-          expect(result.stdout).not.toContain("NonInteractivePermissionRequired");
-          expect(trace).toContain("event=auto_review_result");
-          expect(trace).toContain("decision=caution");
-          expect(trace).not.toContain("err=NonInteractivePermissionRequired");
-          expect(existsSync(mcp.callLogPath)).toBe(false);
-        } else {
-          expect(result.code).toBe(0);
-          const json = parseAskJson(result.stdout);
-          expect(trace).toContain("decision=clear");
-          expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n")).toHaveLength(1);
-          expect(json.tool_calls).toContainEqual({
-            name: DYNAMIC_MCP_TOOL_NAME,
-            status: "success",
-          });
-        }
-        await waitForProcessExit(pid);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-  });
-
-  test("selected dynamic MCP tool blocks malformed JSON and delegates schema assertions to the server", async () => {
-    for (const serialized of [MALFORMED_ARGUMENTS, "{} trailing", '{"text":7}']) {
-      const label = serialized === MALFORMED_ARGUMENTS
-        ? "mcp-malformed"
-        : serialized === "{} trailing"
-        ? "mcp-trailing"
-        : "mcp-schema-invalid";
-      const root = createFixtureRoot(label);
-      const tracePath = join(root.root, "trace.log");
-      const mcp = writeMcpFixture(root);
-      const responses = [
-        fakeGatewayToolCall(
-          "select_mcp_1",
-          "toolbox", { open: DYNAMIC_MCP_TOOL_NAME },
-        ),
-        fakeGatewaySerializedToolCall("dynamic_mcp_1", "toolbox", `{"run":${JSON.stringify(DYNAMIC_MCP_TOOL_NAME)},"arguments":${serialized}}`),
-        fakeGatewayFinalText("MCP argument handling complete."),
-      ];
-      const gateway = startGateway(() =>
-        responses.shift() ?? new Response("unexpected request", { status: 500 })
-      );
-      try {
-        const result = await runFx(
-          ["ask", "--json", "--auto", "--no-save", "Run the MCP fixture."],
-          {
-            cwd: root.workspace,
-            env: fixtureEnv(root, gateway, tracePath),
-            timeoutMs: 20_000,
-          },
-        );
-        if (result.code !== 0 || result.stdout.trim().length === 0) {
-          const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "<missing>";
-          throw new Error(
-            `MCP fixture ask failed: code=${result.code}\nstdout=${result.stdout}\nstderr=${result.stderr}\ntrace=${trace}`,
-          );
-        }
-        const json = parseAskJson(result.stdout);
-        const trace = readFileSync(tracePath, "utf8");
-        const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
-
-        expect(result.code).toBe(0);
-        expect(result.stderr).toContain("Opening Fixture to echo\n");
-        expect(json.output).toContain("MCP argument handling complete.");
-        // The open, then the run. A run whose arguments don't parse never
-        // reaches the tool, so it stays toolbox's; one the server refuses is
-        // reported as the tool it ran.
-        expect(json.tool_calls).toEqual([
-          { name: "toolbox", status: "success" },
-          { name: serialized === '{"text":7}' ? DYNAMIC_MCP_TOOL_NAME : "toolbox", status: "error" },
-        ]);
-        expect(gateway.requestCount()).toBe(3);
-        expect(gateway.requests[1].body).toContain(DYNAMIC_MCP_TOOL_NAME);
-        if (serialized === '{"text":7}') {
-          expect(gateway.requests[2].body).toContain("server requires string text");
-          expect(readFileSync(mcp.callLogPath, "utf8").trim().split("\n")).toHaveLength(1);
-        } else {
-          expect(gateway.requests[2].body).toContain('"input":{}');
-          expect(gateway.requests[2].body).toContain("tool_execution_failed");
-          expect(gateway.requests[2].body).not.toContain(serialized);
-          expect(existsSync(mcp.callLogPath)).toBe(false);
-        }
-        expect(result.stderr).not.toContain(serialized);
-        expect(trace).not.toContain(serialized);
-        await waitForProcessExit(pid);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }
-  });
-
   test(
     "quiet HTTP 200 stream remains open through a valid provider finish",
     async () => {
@@ -15296,7 +14516,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 20_000);
 
-
   test("fx ask --json hints the shell tool when a model calls bash", async () => {
     const root = createFixtureRoot("bash-tool-hint");
     const tracePath = join(root.root, "trace.log");
@@ -15329,52 +14548,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
-  test("fx ask --json with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
-    const root = createFixtureRoot("bash-tool-hint-context-off-mcp");
-    const tracePath = join(root.root, "trace.log");
-    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
-    writeFileSync(
-      join(root.home, ".fx", "mcp.json"),
-      JSON.stringify({
-        mcp: {
-          fixture: {
-            type: "local",
-            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
-            enabled: true,
-          },
-        },
-      }),
-    );
-    const responses = [
-      fakeGatewayToolCall("bash_ctx_off_1", "bash", { command: "printf ok" }),
-      fakeGatewayFinalText("Recovered after bash hint with context off."),
-    ];
-    const gateway = startGateway(() =>
-      responses.shift() ?? new Response("unexpected request", { status: 500 })
-    );
-    try {
-      const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Run a command."],
-        {
-          cwd: root.workspace,
-          env: fixtureEnv(root, gateway, tracePath),
-          timeoutMs: 20_000,
-        },
-      );
-      const json = parseAskJson(result.stdout);
-
-      expect(result.code).toBe(0);
-      expect(json.exit_code).toBe(0);
-      expect(json.final_output).toBe("Recovered after bash hint with context off.");
-      expect(gateway.requestCount()).toBe(2);
-      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test.skipIf(!tmuxAvailable())("TUI with context false and no MCP hints the shell tool when a model calls bash", async () => {
+  test.skipIf(!tmuxAvailable())("TUI with context false hints the shell tool when a model calls bash", async () => {
     const root = createFixtureRoot("tui-bash-tool-hint-context-off");
     const stderrPath = join(root.root, "stderr.log");
     writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
@@ -15399,57 +14573,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       await tui.sendText("Run a command.");
       await tui.waitForPane(
         (pane) => pane.includes("TUI_BASH_HINT_CONTEXT_OFF_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
-        15_000,
-      );
-      expect(gateway.requestCount()).toBe(2);
-      expect(gateway.requests[1]!.body).toContain("Unsupported tool: bash. Use shell instead.");
-      await tui.sendText("/quit");
-      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
-      tui = null;
-    } finally {
-      if (tui) await tui.kill();
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test.skipIf(!tmuxAvailable())("TUI with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
-    const root = createFixtureRoot("tui-bash-tool-hint-context-off-mcp");
-    const stderrPath = join(root.root, "stderr.log");
-    writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ context: false }));
-    writeFileSync(
-      join(root.home, ".fx", "mcp.json"),
-      JSON.stringify({
-        mcp: {
-          fixture: {
-            type: "local",
-            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
-            enabled: true,
-          },
-        },
-      }),
-    );
-    const responses = [
-      fakeGatewayToolCall("bash_tui_ctx_off_mcp_1", "bash", { command: "printf ok" }),
-      fakeGatewayFinalText("TUI_BASH_HINT_CONTEXT_OFF_MCP_DONE"),
-    ];
-    const gateway = startGateway(() =>
-      responses.shift() ?? new Response("unexpected request", { status: 500 })
-    );
-    let tui: TmuxSession | null = null;
-    try {
-      tui = await TmuxSession.create({
-        cwd: root.workspace,
-        env: {
-          ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
-          FX_PERMISSION_MODE: "auto",
-        },
-        stderrPath,
-      });
-      await tui.waitForComposer(15_000);
-      await tui.sendText("Run a command.");
-      await tui.waitForPane(
-        (pane) => pane.includes("TUI_BASH_HINT_CONTEXT_OFF_MCP_DONE") && hasEmptyComposer(pane) && turnSettled(pane),
         15_000,
       );
       expect(gateway.requestCount()).toBe(2);

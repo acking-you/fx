@@ -12,14 +12,12 @@ const Allocator = std.mem.Allocator;
 /// unchecked.
 const max_contract_fields = 32;
 
-/// Whether the layer checks a tool's calls. MCP tools repair their own
-/// arguments when they are sent, and host tools are the host's. A toolbox
-/// run's arguments are the input of the tool it runs, which toolbox reads
-/// itself (`tests/e2e/toolbox.test.ts` "a toolbox run whose arguments the
-/// model wrote as JSON text reaches the MCP tool as their object").
+/// Whether the layer checks a tool's calls. Host tools are the host's. A
+/// toolbox run's arguments are the input of the tool it runs, which toolbox
+/// reads itself.
 pub fn checksTool(executor_kind: tool_dispatch.ExecutorKind) bool {
     return switch (executor_kind) {
-        .mcp_tool, .host, .toolbox => false,
+        .host, .toolbox => false,
         else => true,
     };
 }

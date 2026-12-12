@@ -8,9 +8,6 @@ const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
-const app_agent_runtime = @import("app_agent_runtime.zig");
-const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
-const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
@@ -36,15 +33,12 @@ const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
-const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const pasted_blocks = @import("../input/pasted_blocks.zig");
 const feedback_runtime = @import("../feedback/runtime.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
 const image_commands = @import("../images/image_commands.zig");
-const app_mcp_runtime = @import("app_mcp_runtime.zig");
-const app_folder_trust_runtime = @import("app_folder_trust_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
@@ -54,11 +48,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
-// The on/off helpers the settings menu, the statusline, and the typed commands share
-// (setting_change.zig, and app_agent_runtime.zig for holding a setting).
-const onOffText = setting_change.onOffText;
-const previousOnOff = setting_change.previousOnOff;
-const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
 const info_panel = @import("../input/info_panel.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
@@ -67,29 +56,14 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
-const command_lex = @import("../shell_command/command_lex.zig");
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
-else
-    struct {};
-const test_mcp_contract = if (@import("builtin").is_test)
-    @import("../mcp/mcp_contract.zig")
-else
-    struct {};
-const test_mcp_config = if (@import("builtin").is_test)
-    @import("../mcp_host/config.zig")
-else
-    struct {};
-const test_mcp_host = if (@import("builtin").is_test)
-    @import("../mcp_host/host.zig")
 else
     struct {};
 const test_tool_dispatch = if (@import("builtin").is_test)
     @import("../tooling/tool_dispatch.zig")
 else
     struct {};
-
-const mcp_unavailable_notice = "MCP servers are unavailable in this host; the embedding app provides MCP tools.";
 
 fn write_trace_notice(app: anytype, tone: types.NoticeTone, body: []const u8) !void {
     try app.writeDomainNotice(.{ .topic = "", .tone = tone, .body = body }, true);
@@ -418,9 +392,6 @@ pub fn Handlers(comptime App: type) type {
                 .show_stats = commandShowStats,
                 .show_usage = commandShowUsage,
                 .undo_last = commandUndoLast,
-                .handle_mcp = commandHandleMcp,
-                .handle_hook = commandHandleHook,
-                .trust = commandTrustFolder,
                 .handle_mods = commandHandleMods,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
@@ -444,59 +415,6 @@ pub fn Handlers(comptime App: type) type {
             };
         }
 
-        /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
-        /// after the `/hook` job.
-        pub fn collectHookGateFacts(app: *App) !void {
-            if (comptime !@hasField(App, "hook_gate")) return;
-            var taken = app.hook_gate.take() orelse return;
-            defer taken.deinit();
-            switch (taken.change) {
-                .permission_mode => try app_permission_runtime.Runtime(App).finishGatedChange(app, &taken),
-                .setting => try finishGatedSetting(app, &taken),
-                .model => try session_commands.Commands(App).finishGatedModelChange(app, &taken),
-                .model_switched => session_commands.Commands(App).finishObservedSwitch(app, &taken),
-            }
-            app.shell.render_requests.request(.footer);
-        }
-
-        /// Shows what a finished `/hook` job printed, as the verbs always printed it in the transcript. The tick calls it.
-        pub fn collectHookVerbFacts(app: *App) !void {
-            if (comptime !@hasField(App, "hook_job")) return;
-            const output = app.hook_job.finished() orelse return;
-            defer app.hook_job.finish();
-            // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
-            if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
-            try writeHookNotices(app, output.err, .warning);
-            if (output.cancelled) {
-                try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = "/hook test was cancelled. Its hooks were stopped." }, true);
-            }
-            app.shell.render_requests.request(.footer);
-        }
-
-        /// Shows what a finished `/trust` step found. The tick calls it.
-        pub fn collectFolderTrustFacts(app: *App) !void {
-            if (comptime !@hasField(App, "folder_trust")) return;
-            if (try app_folder_trust_runtime.collect(app, &app.folder_trust)) app.shell.render_requests.request(.footer);
-        }
-
-        pub fn collectMcpHostFacts(app: *App, agent: *AppAgent) !void {
-            if (comptime !@hasDecl(App, "takeMcpHostNotices")) return;
-            // A reload that fails leaves its warning among the notices.
-            app.applyMcpHostReload(agent);
-            if (comptime runtime_profile.allows(App, .mcp) and @hasDecl(App, "takeStartupTrustNotice")) {
-                if (try app.takeStartupTrustNotice()) |notice| {
-                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = notice }, true);
-                }
-            }
-            const notices = app.takeMcpHostNotices();
-            defer {
-                for (notices) |n| std.heap.c_allocator.free(n.text);
-                std.heap.c_allocator.free(notices);
-            }
-            for (notices) |n| try app.writeDomainNotice(.{ .topic = "mcp", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
-            app.refreshMcpHostViews();
-        }
-
         pub fn collectModFacts(app: *App) !void {
             if (comptime !@hasDecl(App, "takeModNotices")) return;
             const notices = app.takeModNotices();
@@ -510,11 +428,6 @@ pub fn Handlers(comptime App: type) type {
                     _ = app.requestSkillsRefresh() catch |err| {
                         debug_trace.logf("mods", "skills_refresh_failed err={s}", .{@errorName(err)});
                     };
-                }
-            }
-            if (comptime @hasDecl(App, "takeModMcpReload") and @hasDecl(App, "requestMcpHostReload")) {
-                if (app.takeModMcpReload()) {
-                    app.requestMcpHostReload();
                 }
             }
         }
@@ -1169,117 +1082,6 @@ pub fn Handlers(comptime App: type) type {
             }, true);
         }
 
-        fn commandHandleHook(ctx: *anyopaque, rest: []const u8) !void {
-            if (comptime !@hasField(App, "user_hooks")) return;
-            const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !runtime_profile.allows(App, .hooks)) {
-                try app.writeDomainNotice(.{
-                    .topic = "hook",
-                    .tone = .warning,
-                    .body = "Hooks are unavailable in this host.",
-                }, true);
-                return;
-            }
-            try runHookVerbs(app, rest);
-        }
-
-        /// Runs the `fx hook` verbs, the same code the CLI runs, and shows what they print in the transcript:
-        /// each stdout line as a neutral notice, each stderr line as a warning. `/hook` alone lists the hooks.
-        fn runHookVerbs(app: *App, rest: []const u8) !void {
-            const alloc = app.alloc;
-            var argv = command_lex.tokenize_argv(alloc, rest) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => {
-                    try app.writeDomainNotice(.{
-                        .topic = "hook",
-                        .tone = .warning,
-                        .body = "/hook: that command line has an unmatched quote or a character fx doesn't take here.",
-                    }, true);
-                    return;
-                },
-            };
-            defer argv.deinit(alloc);
-            const words = try alloc.alloc([:0]const u8, argv.tokens.len);
-            defer alloc.free(words);
-            var copied: usize = 0;
-            defer for (words[0..copied]) |word| alloc.free(word);
-            for (argv.tokens, words) |token, *word| {
-                const copy = try alloc.allocSentinel(u8, token.value.len, 0);
-                @memcpy(copy, token.value);
-                word.* = copy;
-                copied += 1;
-            }
-            const list_words = [_][:0]const u8{"list"};
-            const run_words: []const [:0]const u8 = if (words.len == 0) &list_words else words;
-
-            // The verbs run on their own thread, and the tick shows what they print (collectHookVerbFacts).
-            if (app.hook_job.running()) {
-                const body = if (app.hook_job.cancelable())
-                    "/hook test is still running. Press Esc twice to stop it."
-                else
-                    "A /hook command is still running. Wait for it to finish.";
-                try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = body }, true);
-                return;
-            }
-            try app.hook_job.start(io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
-            app.shell.render_requests.request(.footer);
-        }
-
-        /// Whether this app runs hooks: the `experimental.hooks` setting that `fx hook list` reads.
-        fn hooksEnabled(app: *App) bool {
-            if (app.user_hooks) |*hooks_runtime| return hooks_runtime.enabled;
-            return false;
-        }
-
-        /// Shows each non-empty line of a `/hook` result as one notice in the transcript.
-        fn writeHookNotices(app: *App, text: []const u8, tone: types.NoticeTone) !void {
-            var lines = std.mem.splitScalar(u8, text, '\n');
-            while (lines.next()) |line| {
-                if (line.len == 0) continue;
-                try app.writeDomainNotice(.{ .topic = "hook", .tone = tone, .body = line }, true);
-            }
-        }
-
-        fn commandHandleMcp(ctx: *anyopaque, rest: []const u8) !void {
-            if (comptime !@hasDecl(App, "runMcpVerbs")) return;
-            const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !runtime_profile.allows(App, .mcp)) {
-                try app.writeDomainNotice(.{
-                    .topic = "mcp",
-                    .tone = .warning,
-                    .body = mcp_unavailable_notice,
-                }, true);
-                return;
-            }
-            // `/mcp` alone opens the menu, and `/mcp VERB` runs the verbs
-            // `fx mcp` has. The router trimmed `rest` and kept a blank after
-            // a `\`, which is part of the last word.
-            if (rest.len > 0) return app.runMcpVerbs(rest);
-            closeFooterMenus(app);
-            setDraftAsideForQueryMenu(app);
-            app.openMcpHostMenu();
-            app.shell.render_requests.request(.footer);
-        }
-
-        fn commandTrustFolder(ctx: *anyopaque, rest: []const u8) !void {
-            const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !runtime_profile.allows(App, .mcp)) {
-                try app.writeDomainNotice(.{
-                    .topic = "mcp",
-                    .tone = .warning,
-                    .body = mcp_unavailable_notice,
-                }, true);
-                return;
-            }
-            if (comptime !@hasField(App, "mcp")) return;
-            // Every app with MCP has the /trust state; /trust grants trust only through it, after its check that the
-            // person, not fx's own agent, asks.
-            if (comptime !@hasField(App, "folder_trust")) return;
-            // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, rest, hooksEnabled(app));
-            app.shell.render_requests.request(.footer);
-        }
-
         fn commandHandleMods(ctx: *anyopaque, rest: []const u8) !void {
             if (comptime !@hasDecl(App, "runModVerbs")) return;
             const app: *App = @ptrCast(@alignCast(ctx));
@@ -1577,8 +1379,8 @@ pub fn Handlers(comptime App: type) type {
         /// clear their own search as their draft comes back. The others clear
         /// their query once (`clearClosedMenuQuery`) and give back the draft
         /// they set aside (`giveBackQueryMenuDraft`): `/settings`, with a
-        /// `/model` list open inside it, `/model` and the Ctrl+P catalog,
-        /// `/mcp`, a typed `/skills`, and `agent`'s session picker, whose
+        /// `/model` list open inside it, `/model` and the Ctrl+P catalog, a
+        /// typed `/skills`, and `agent`'s session picker, whose
         /// row's open is dropped too (`tests/tla/session_picker/SessionOpen.tla`
         /// SwitchAway). True when it closed.
         pub fn closeComposerMenu(app: *App, agent: anytype, menu: ComposerMenu, reason: []const u8) bool {
@@ -1618,11 +1420,6 @@ pub fn Handlers(comptime App: type) type {
                     clearQueryAndGiveBackDraft(app, reason, "model");
                     // The Ctrl+P catalog set the draft aside as a model picker.
                     _ = giveBackModelPickerDraft(app, reason);
-                },
-                .mcp => {
-                    if (comptime !(@hasField(App, "mcp") and @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))) return false;
-                    app.mcp.closeHostMenu();
-                    clearQueryAndGiveBackDraft(app, reason, "mcp");
                 },
                 .skills => {
                     if (comptime !@hasField(App, "skills")) return false;
@@ -2297,15 +2094,6 @@ fn statuslineItemForSetting(setting: settings_catalog.SettingId) ?config_runtime
     };
 }
 
-/// The setting a statusline item is.
-fn statuslineSetting(item: config_runtime.StatuslineItem) settings_catalog.SettingId {
-    return switch (item) {
-        .context => .statusline_context,
-        .session => .statusline_session,
-        .workspace => .statusline_workspace,
-    };
-}
-
 fn statuslineItemEnabled(app: anytype, item: config_runtime.StatuslineItem) bool {
     const App = @TypeOf(app.*);
     return switch (item) {
@@ -2337,22 +2125,10 @@ fn applyStatuslineItem(
     enabled: bool,
     feedback: StatuslineFeedback,
 ) !void {
-    // Every statusline write passes here, so one check covers the settings menu and the command.
-    if (enabled != statuslineItemEnabled(app, item)) {
-        const text = onOffText(enabled);
-        if (try app_agent_runtime.holdScreenConfigChange(app, .{
-            .setting = statuslineSetting(item),
-            .source = "settings",
-            .old_value = previousOnOff(enabled),
-            .new_value = text,
-            .value = text,
-            .feedback = if (feedback == .silent) .silent else .announce,
-        })) return;
-    }
     try applyStatuslineItemNow(app, item, enabled, feedback);
 }
 
-/// The statusline write itself, once no hook holds it: sets the item, saves it, and reports it as `feedback` says.
+/// The statusline write itself: sets the item, saves it, and reports it as `feedback` says.
 fn applyStatuslineItemNow(app: anytype, item: config_runtime.StatuslineItem, enabled: bool, feedback: StatuslineFeedback) !void {
     const runtime_changed = assignStatuslineItem(app, item, enabled);
     const patch: config_runtime.UserSettingsPatch = .{
@@ -2431,25 +2207,10 @@ fn handleNotificationsCommand(app: anytype, rest: []const u8) !void {
             return;
         },
     };
-
-    const sound_on = level != .off;
-    const max = level == .max;
-    const runtime_changed = sound_on != current.turn_end or
-        sound_on != current.attention_required or
-        max != current.max;
-    // Only a change to the sound levels asks the hooks. The old level is the one the preferences show.
-    const previous: SoundLevel = if (!current.turn_end) .off else if (current.max) .max else .on;
-    if (runtime_changed and try app_agent_runtime.holdScreenConfigChange(app, .{
-        .setting = .sound_level,
-        .source = "settings",
-        .old_value = @tagName(previous),
-        .new_value = @tagName(level),
-        .value = @tagName(level),
-    })) return;
     try applySoundLevelNow(app, level);
 }
 
-/// The sound level itself, once no hook holds it: sets the notification preferences, saves them, and names the level.
+/// The sound level itself: sets the notification preferences, saves them, and names the level.
 fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
     const sound_on = level != .off;
     const max = level == .max;
@@ -2708,22 +2469,18 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         },
         .collapse_tool_calls => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != app.shell.collapse_tool_calls and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applyCollapseToolCallsNow(app, enabled);
         },
         .message_background => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != ui_render.messageBackgroundEnabled() and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applyMessageBackgroundNow(app, enabled);
         },
         .slash_menu_categories => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != app.input_runtime.slash_menu_categories and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applySlashMenuCategoriesNow(app, enabled);
         },
         .session_titles => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != sessionTitlesEnabled(app) and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applySessionTitlesNow(app, enabled);
         },
         .effort => {
@@ -2751,7 +2508,6 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
         .prompt_history => try session_commands.Commands(@TypeOf(app.*)).handleHistory(app, change.value),
         .rex_session_rename => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
-            if (enabled != rexSessionRenameEnabled(app) and try holdOnOffSetting(app, change.setting, enabled)) return;
             try applyRexSessionRenameNow(app, enabled);
         },
     }
@@ -2770,11 +2526,7 @@ fn applyRexSessionRenameNow(app: anytype, enabled: bool) !void {
     try persistUserPreferences(app, "Rex session names", .{ .rex_session_rename = enabled }, runtime_changed);
 }
 
-fn onOffValue(value: []const u8) !bool {
-    return parseOnOff(value) orelse error.InvalidSettingsCatalogValue;
-}
-
-// The apply step of each on/off setting, once no hook holds it. The synchronous path and the gate's finish both call these.
+// The apply step of each on/off setting.
 
 fn applyCollapseToolCallsNow(app: anytype, enabled: bool) !void {
     const runtime_changed = enabled != app.shell.collapse_tool_calls;
@@ -2816,78 +2568,6 @@ fn applySessionTitlesNow(app: anytype, enabled: bool) !void {
         if (runtime_changed) app.session_title_generation = enabled;
     }
     try persistUserPreferences(app, "session titles", .{ .session_titles = enabled }, runtime_changed);
-}
-
-fn applyFastSettingNow(app: anytype, enabled: bool) !void {
-    if (enabled != session_commands.Commands(@TypeOf(app.*)).fastModeOf(app, agents.screenAgentOf(app))) try session_commands.Commands(@TypeOf(app.*)).applyFastChange(app, agents.screenAgentOf(app), enabled);
-}
-
-fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
-    if (enabled != agents.screenAgentOf(app).worker.ultrafastMode()) {
-        try session_commands.Commands(@TypeOf(app.*)).applyUltrafastChange(app, agents.screenAgentOf(app), enabled);
-    }
-}
-
-/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
-/// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
-/// effort, once allowed, changes its model too.
-pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
-    const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
-    const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
-        .agent => |agent| agent,
-        .dropped => |reach| {
-            debug_trace.logf("hooks", "dropped the setting change: reason={t}", .{reach});
-            Notices.writeChangeNotice(app, reach.droppedNotice("setting change"));
-            return;
-        },
-    };
-    switch (taken.result.outcome) {
-        .allowed => {},
-        .refused => Notices.writeChangeNotice(app, taken.result.refusal orelse "A hook refused this setting change."),
-        .cancelled => Notices.writeChangeNotice(app, "The setting change was cancelled. Its hooks were stopped."),
-    }
-    app_agent_runtime.showHookNotices(app, taken.result.notices, "ConfigChange");
-    // A refused or stopped pick changes nothing: its picker ended when it was submitted.
-    if (taken.result.outcome != .allowed) return;
-    const change = taken.change.setting;
-    if (change.picked) |pick| {
-        // An effort check continues the pick to its speed check and then the model. A speed check goes straight to the model.
-        const effort = change.effort orelse return error.MissingPickedEffort;
-        // The pick carries its own target, the agent its check started for.
-        if (change.setting == .effort) {
-            return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
-        }
-        return session_commands.Commands(@TypeOf(app.*)).startPickedModel(app, target, pick, effort, null);
-    }
-    try applySettingFromGate(app, change);
-}
-
-/// The apply step of a setting after its hooks allowed it: the same steps the synchronous path takes.
-fn applySettingFromGate(app: anytype, change: setting_change.SettingChange) !void {
-    switch (change.setting) {
-        .statusline_context, .statusline_session, .statusline_workspace => try applyStatuslineItemNow(
-            app,
-            statuslineItemForSetting(change.setting).?,
-            try onOffValue(change.value),
-            if (change.feedback == .silent) .silent else .announce,
-        ),
-        .sound_level => try applySoundLevelNow(app, parseSoundLevel(change.value) orelse return error.InvalidSettingsCatalogValue),
-        .collapse_tool_calls => try applyCollapseToolCallsNow(app, try onOffValue(change.value)),
-        .message_background => try applyMessageBackgroundNow(app, try onOffValue(change.value)),
-        .slash_menu_categories => try applySlashMenuCategoriesNow(app, try onOffValue(change.value)),
-        .session_titles => try applySessionTitlesNow(app, try onOffValue(change.value)),
-        .rex_session_rename => try applyRexSessionRenameNow(app, try onOffValue(change.value)),
-        .fast_mode => try applyFastSettingNow(app, try onOffValue(change.value)),
-        .ultrafast_mode => try applyUltrafastSettingNow(app, try onOffValue(change.value)),
-        .prompt_history => try session_commands.Commands(@TypeOf(app.*)).applyHistoryNow(app, try onOffValue(change.value)),
-        .effort => try session_commands.Commands(@TypeOf(app.*)).applyEffortChange(
-            app,
-            agents.screenAgentOf(app),
-            change.effort orelse return error.MissingEffort,
-            change.feedback,
-        ),
-        .permission_mode, .model => unreachable,
-    }
 }
 
 fn parseOnOff(value: []const u8) ?bool {
@@ -3005,51 +2685,6 @@ test "quit command requests resume handoff before exit" {
         app_session_runtime.ResumeHandoffIntent.requested,
         app.agent().session_persistence.resume_handoff_intent,
     );
-}
-
-/// The parts of the App that `collectHookVerbFacts` reads and writes. `shown` joins every notice body with a newline.
-const HookJobFakeApp = struct {
-    alloc: std.mem.Allocator,
-    hook_job: app_hook_job_runtime.State = .{},
-    shell: struct { render_requests: RenderRequestsFake = .{} } = .{},
-    shown: std.ArrayList(u8) = .empty,
-
-    const RenderRequestsFake = struct {
-        fn request(_: *RenderRequestsFake, _: anytype) void {}
-    };
-
-    noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
-        try self.shown.appendSlice(self.alloc, notice.body);
-        try self.shown.append(self.alloc, '\n');
-    }
-
-    fn deinit(self: *HookJobFakeApp) void {
-        self.hook_job.deinit();
-        self.shown.deinit(self.alloc);
-    }
-};
-
-test "a /hook test whose cancel flag lands after its last check shows the cancel notice, not its result" {
-    const alloc = std.testing.allocator;
-    const waitFor = @import("../shared/testing_listener.zig").waitFor;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-
-    var app = HookJobFakeApp{ .alloc = alloc };
-    defer app.deinit();
-    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
-    try app.hook_job.start(home, home, true, &test_words);
-    const job = app.hook_job.job.?;
-    if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
-    // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
-    job.cancel.store(true, .seq_cst);
-    try std.testing.expect(std.mem.find(u8, app.hook_job.finished().?.out, "No hook matched") != null);
-
-    try Handlers(HookJobFakeApp).collectHookVerbFacts(&app);
-    try std.testing.expect(std.mem.find(u8, app.shown.items, "No hook matched") == null);
-    try std.testing.expect(std.mem.find(u8, app.shown.items, "/hook test was cancelled. Its hooks were stopped.") != null);
 }
 
 const ClipboardCommandFakeApp = struct {
@@ -3822,311 +3457,6 @@ test "/version command writes dev build label and omits unresolved revision" {
     try expectVersionCommandBody(.dev, "f1862c5061f5", "0.0.17-f1862c5 (dev)");
     try expectVersionCommandBody(.dev, "unknown", "0.0.17 (dev)");
     try expectVersionCommandBody(.dev, "", "0.0.17 (dev)");
-}
-
-test "/trust writes unavailable warning notice when MCP capability is disabled" {
-    const WasmTrustApp = struct {
-        pub const host_profile = runtime_profile.wasm;
-
-        alloc: std.mem.Allocator,
-        notice_topic: ?[]const u8 = null,
-        notice_tone: ?types.NoticeTone = null,
-        notice_body: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.notice_body.deinit(self.alloc);
-        }
-
-        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
-            self.notice_topic = notice.topic;
-            self.notice_tone = notice.tone;
-            try self.notice_body.appendSlice(self.alloc, notice.body);
-        }
-    };
-
-    var app = WasmTrustApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try Handlers(WasmTrustApp).commandTrustFolder(@ptrCast(&app), "");
-
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "MCP servers are unavailable in this host; the embedding app provides MCP tools.",
-        app.notice_body.items,
-    );
-}
-
-test "collectMcpHostFacts emits startup trust notice once with empty topic when MCP is allowed" {
-    const FakeApp = struct {
-        alloc: std.mem.Allocator,
-        main_agent: struct {} = .{},
-        pending_trust: ?[]const u8 = app_mcp_runtime.startup_trust_notice,
-        notices_written: usize = 0,
-        last_topic: ?[]const u8 = null,
-        last_tone: ?types.NoticeTone = null,
-        last_body: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.last_body.deinit(self.alloc);
-        }
-
-        pub fn takeMcpHostNotices(_: *@This()) []app_mcp_runtime.State.HostNotice {
-            return &.{};
-        }
-
-        pub fn applyMcpHostReload(_: *@This(), _: anytype) void {}
-
-        pub fn takeStartupTrustNotice(self: *@This()) std.mem.Allocator.Error!?[]const u8 {
-            const out = self.pending_trust;
-            self.pending_trust = null;
-            return out;
-        }
-
-        pub fn refreshMcpHostViews(_: *@This()) void {}
-
-        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
-            self.notices_written += 1;
-            self.last_topic = notice.topic;
-            self.last_tone = notice.tone;
-            self.last_body.clearRetainingCapacity();
-            try self.last_body.appendSlice(self.alloc, notice.body);
-        }
-    };
-
-    var app = FakeApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try Handlers(FakeApp).collectMcpHostFacts(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(usize, 1), app.notices_written);
-    try std.testing.expectEqualStrings("", app.last_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.last_tone.?);
-    try std.testing.expectEqualStrings(
-        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
-        app.last_body.items,
-    );
-
-    try Handlers(FakeApp).collectMcpHostFacts(&app, &app.main_agent);
-    try std.testing.expectEqual(@as(usize, 1), app.notices_written);
-}
-
-test "trustFolder reloads host and writes neutral notice on success, and warning notice on failure" {
-    const FakeApp = struct {
-        alloc: std.mem.Allocator,
-        workspace_root: []const u8 = "/tmp/workspace",
-        mcp: app_mcp_runtime.State = .{},
-        reloaded: usize = 0,
-        notice_topic: ?[]const u8 = null,
-        notice_tone: ?types.NoticeTone = null,
-        notice_body: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *@This()) void {
-            self.mcp.deinit();
-            self.notice_body.deinit(self.alloc);
-        }
-
-        pub fn screenAgent(self: *@This()) *@This() {
-            return self;
-        }
-
-        pub fn applyMcpHostReload(self: *@This(), _: *@This()) void {
-            if (self.mcp.takeHostReload()) self.reloaded += 1;
-        }
-
-        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
-            self.notice_topic = notice.topic;
-            self.notice_tone = notice.tone;
-            self.notice_body.clearRetainingCapacity();
-            try self.notice_body.appendSlice(self.alloc, notice.body);
-        }
-    };
-
-    var app = FakeApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-
-    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged });
-    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
-        app.notice_body.items,
-    );
-
-    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .failure = .{ .err = error.AccessDenied } });
-    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "Couldn't trust this folder: permission denied. Check that ~/.fx/settings.json is writable, then run /trust again.",
-        app.notice_body.items,
-    );
-
-    try app_mcp_runtime.writeTrustRefusal(&app, .special_folder);
-    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.",
-        app.notice_body.items,
-    );
-
-    try app_mcp_runtime.writeTrustRefusal(&app, .no_servers);
-    try std.testing.expectEqual(@as(usize, 1), app.reloaded);
-    try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
-    try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "This folder's .mcp.json has no servers to trust.",
-        app.notice_body.items,
-    );
-}
-
-test "trustRefusal blocks root, home parents, and profile folders, and requires a workspace server" {
-    const ws_only = [_]test_mcp_config.Server{testServer(.workspace, .waiting_for_approval)};
-    const profile_only = [_]test_mcp_config.Server{testServer(.profile, null)};
-    const home = "/Users/example";
-    const profile = "/Users/example/.fx";
-
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("///", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/", "/Users/example/", profile, &ws_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example", home, profile, &ws_only));
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/", home, profile, &ws_only));
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx", home, profile, &ws_only).?);
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.special_folder, app_mcp_runtime.trustRefusal("/Users/example/.fx/x", home, profile, &ws_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example2", home, profile, &ws_only));
-    try std.testing.expectEqual(app_mcp_runtime.TrustRefusal.no_servers, app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &profile_only).?);
-    try std.testing.expectEqual(@as(?app_mcp_runtime.TrustRefusal, null), app_mcp_runtime.trustRefusal("/Users/example/repo", home, profile, &ws_only));
-}
-
-fn testServer(source: test_mcp_contract.ConfigSource, held: ?test_mcp_config.Held) test_mcp_config.Server {
-    return .{
-        .name = "s",
-        .source = source,
-        .scope = if (source == .workspace) .workspace else .profile,
-        .transport = .stdio,
-        .url = null,
-        .command = "node",
-        .callback_port = null,
-        .held = held,
-    };
-}
-
-test "needsTrustLine returns true only when a workspace server is waiting for approval" {
-    const empty: []const test_mcp_config.Server = &.{};
-    try std.testing.expect(!app_mcp_runtime.needsTrustLine(empty));
-
-    const only_profile = [_]test_mcp_config.Server{
-        testServer(.profile, null),
-        testServer(.profile, .waiting_for_approval),
-    };
-    try std.testing.expect(!app_mcp_runtime.needsTrustLine(&only_profile));
-
-    const approved_and_rejected = [_]test_mcp_config.Server{
-        testServer(.workspace, null),
-        testServer(.workspace, .rejected),
-        testServer(.workspace, .disabled),
-    };
-    try std.testing.expect(!app_mcp_runtime.needsTrustLine(&approved_and_rejected));
-
-    const one_pending = [_]test_mcp_config.Server{
-        testServer(.profile, null),
-        testServer(.workspace, .rejected),
-        testServer(.workspace, .waiting_for_approval),
-    };
-    try std.testing.expect(app_mcp_runtime.needsTrustLine(&one_pending));
-}
-
-test "takeStartupTrustNotice emits once on first load and never repeats on reloads" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(root);
-
-    const Loader = struct {
-        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
-            _ = extras;
-            var env = std.process.Environ.Map.init(a);
-            defer env.deinit();
-            const configs = [_]test_mcp_contract.McpServerConfig{.{
-                .name = "project",
-                .source = .workspace,
-                .scope = .workspace,
-                .transport = .stdio,
-                .command = "node",
-                .workspace_admission = .pending,
-            }};
-            return try test_mcp_host.Host.create(a, io_mod.getIo(), &configs, &env, .{
-                .client_version = "test",
-                .credentials = .{ .detect = ws },
-                .workspace_root = ws,
-            }, builtins);
-        }
-    };
-
-    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
-    var state: app_mcp_runtime.State = .{};
-    defer state.deinit();
-
-    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
-    const first = (try state.takeStartupTrustNotice(alloc, root)) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings(
-        "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
-        first,
-    );
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
-
-    state.host_reload_requested.store(true, .release);
-    try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
-    state.host_reload.awaitForTest();
-    try std.testing.expect(state.takeReload());
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
-}
-
-test "takeStartupTrustNotice stays silent in a special folder" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(root);
-
-    const Loader = struct {
-        fn load(a: std.mem.Allocator, ws: []const u8, builtins: test_tool_dispatch.Registry, extras: test_mcp_host.Extras) anyerror!?*test_mcp_host.Host {
-            _ = extras;
-            var env = std.process.Environ.Map.init(a);
-            defer env.deinit();
-            const configs = [_]test_mcp_contract.McpServerConfig{.{
-                .name = "project",
-                .source = .workspace,
-                .scope = .workspace,
-                .transport = .stdio,
-                .command = "node",
-                .workspace_admission = .pending,
-            }};
-            return try test_mcp_host.Host.create(a, io_mod.getIo(), &configs, &env, .{
-                .client_version = "test",
-                .credentials = .{ .detect = ws },
-                .workspace_root = ws,
-            }, builtins);
-        }
-    };
-
-    const registry: test_tool_dispatch.Registry = .{ .tools = &.{} };
-    var state: app_mcp_runtime.State = .{};
-    defer state.deinit();
-
-    try state.loadHost(Loader.load, alloc, home, root, registry, .{});
-    try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, "/"));
 }
 
 test "sandbox setup command builds prompt with live settings, last remote destination, and fx binary path" {

@@ -1,33 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { type ChildProcess } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
-import {
-  AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
-  customProviderGuidanceState,
-  findUnavailableCapabilityReferences,
-  parseGatewayRequest,
-  serializedToolNames,
-  toolByName,
-  toolShapesWithoutDescriptions,
-  VERIFY_SERIALIZED_TOOL_NAMES,
-  WEB_SEARCH_GUIDANCE,
-  contentText,
-} from "./conditional-guidance-oracle";
-import { expectPermissionModeContext } from "./permission-mode-context";
+import { AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES, customProviderGuidanceState, findUnavailableCapabilityReferences, parseGatewayRequest, serializedToolNames, toolByName, toolShapesWithoutDescriptions, WEB_SEARCH_GUIDANCE, contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
 

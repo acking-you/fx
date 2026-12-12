@@ -2,17 +2,16 @@
 // that works, fails, or hangs on purpose.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { answeredToolRun, TmuxSession, tmuxAvailable } from "./tmux-helpers";
-import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
+import { bunSpawnFx } from "./fx-spawn";
 
 const MODEL = "fake/doctor-model";
-const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const TIMEOUT = 40_000;
 
 const cleanups: Array<() => void> = [];
@@ -23,7 +22,7 @@ afterEach(() => {
 type Root = { root: string; home: string; workspace: string; bin: string };
 
 function makeRoot(): Root {
-  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  // Keep the root under /tmp so Unix socket paths stay within macOS's 103-byte address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", "fx-doctor-")));
   cleanups.push(() => cleanupIsolatedTestHome(root));
   const home = join(root, "home");
@@ -283,13 +282,12 @@ describe("fx doctor provider", () => {
   }, TIMEOUT);
 });
 
-const AREAS = ["install", "config", "auth", "mcp", "sessions", "git", "skills", "themes"];
+const AREAS = ["install", "config", "auth", "sessions", "git", "skills", "themes"];
 /** The report's heading for each area, in the same order. */
-const HEADINGS = ["Install", "Config", "Auth and model", "MCP servers", "Sessions", "Git", "Skills", "Themes"];
+const HEADINGS = ["Install", "Config", "Auth and model", "Sessions", "Git", "Skills", "Themes"];
 
 /** A workspace where each outside check leaves a mark: the gateway counts
- * its requests, the approved MCP server writes a file when it starts, and gh
- * writes a file when it runs. */
+ * its requests, and gh writes a file when it runs. */
 function markedSetup(gatewayAnswer: (req: Request) => Response | Promise<Response> = () => models([MODEL])) {
   const r = makeRoot();
   let requests = 0;
@@ -297,10 +295,6 @@ function markedSetup(gatewayAnswer: (req: Request) => Response | Promise<Respons
     requests++;
     return gatewayAnswer(req);
   });
-  const serverMark = join(r.root, "server-started");
-  writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({
-    mcp: { ready1: { command: ["/bin/sh", "-c", `: > '${serverMark}'; exec '${process.execPath}' '${MODERN_FIXTURE}'`] } },
-  }));
   gitRepo(r);
   const ghMark = join(r.root, "gh-ran");
   writeScript(join(r.bin, "gh"), `: > '${ghMark}'\nexit 0`);
@@ -308,7 +302,6 @@ function markedSetup(gatewayAnswer: (req: Request) => Response | Promise<Respons
     r,
     environment: env(r, { ...gw, AI_GATEWAY_API_KEY: "doctor-key" }),
     requests: () => requests,
-    serverStarted: () => existsSync(serverMark),
     ghRan: () => existsSync(ghMark),
   };
 }
@@ -320,8 +313,8 @@ describe("fx doctor areas", () => {
     expect(bare.code).toBe(2);
     expect(bare.stdout).toBe("");
     expect(bare.stderr).toStartWith("fx doctor: name what to check, or use --all\n\n");
-    for (const area of AREAS) expect(bare.stderr).toMatch(new RegExp(`^  ${area} +\\S.* (local|network|starts servers)$`, "m"));
-    expect(bare.stderr).toEndWith("\nExample: fx doctor mcp sessions\n");
+    for (const area of AREAS) expect(bare.stderr).toMatch(new RegExp(`^  ${area} +\\S.* (local|network)$`, "m"));
+    expect(bare.stderr).toEndWith("\nExample: fx doctor auth sessions\n");
 
     const json = await doctor(s.r, s.environment, ["--json"]);
     expect(json.code).toBe(2);
@@ -329,9 +322,8 @@ describe("fx doctor areas", () => {
     const failure = JSON.parse(json.stdout);
     expect(failure).toMatchObject({ kind: "doctor", code: "DoctorAreaMissing", error: "name what to check, or use --all" });
     expect(failure.areas.map((area: any) => area.name)).toEqual(AREAS);
-    expect(failure.areas.find((area: any) => area.name === "mcp").reaches).toBe("servers");
+    expect(failure.areas.find((area: any) => area.name === "auth").reaches).toBe("network");
     expect(s.requests()).toBe(0);
-    expect(s.serverStarted()).toBe(false);
     expect(s.ghRan()).toBe(false);
 
     // The same setup does start each of them when asked, so their absence
@@ -339,7 +331,6 @@ describe("fx doctor areas", () => {
     const all = await doctor(s.r, s.environment, ["--all"]);
     expect(all.code).toBe(0);
     expect(s.requests()).toBeGreaterThan(0);
-    expect(s.serverStarted()).toBe(true);
     expect(s.ghRan()).toBe(true);
   }, TIMEOUT);
 
@@ -354,44 +345,25 @@ describe("fx doctor areas", () => {
       return json;
     };
     for (const area of ["install", "config", "sessions", "skills", "themes"]) await only(area);
-    expect([s.requests(), s.serverStarted(), s.ghRan()]).toEqual([0, false, false]);
+    expect([s.requests(), s.ghRan()]).toEqual([0, false]);
 
     const auth = await only("auth");
     expect(auth.checks.find((check: any) => check.name === "auth").status).toBe("ok");
     const asked = s.requests();
     expect(asked).toBeGreaterThan(0);
-    expect([s.serverStarted(), s.ghRan()]).toEqual([false, false]);
+    expect(s.ghRan()).toBe(false);
 
     await only("git");
     expect(s.ghRan()).toBe(true);
-    expect([s.requests(), s.serverStarted()]).toEqual([asked, false]);
-
-    const mcp = await only("mcp");
-    expect(mcp.checks.find((check: any) => check.name === "mcp").detail).toContain("ready1");
-    expect(s.serverStarted()).toBe(true);
     expect(s.requests()).toBe(asked);
   }, TIMEOUT);
 
-  test("the git check's gh gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
-    const r = makeRoot();
-    gitRepo(r);
-    const seenPath = join(r.root, "gh-seen.txt");
-    writeScript(join(r.bin, "gh"), `printf 'socket=%s token=%s prompt=%s' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$GH_PROMPT_DISABLED" > '${seenPath}'\nexit 0`);
-    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
-    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
-    const result = await doctor(r, env(r, outer), ["git", "--json"]);
-    expect(JSON.parse(result.stdout).areas).toEqual(["git"]);
-    // gh still gets the rest of what doctor gives it, such as its prompts turned off.
-    expect(readFileSync(seenPath, "utf8")).toBe("socket= token= prompt=1");
-  }, TIMEOUT);
-
-  test("a gateway and an MCP server that never answer cost nothing to a run that names neither", async () => {
+  test("a gateway that never answers costs nothing to a run that doesn't name auth", async () => {
     const s = markedSetup(() => new Promise<Response>(() => {}));
     const local = ["install", "config", "sessions", "git", "skills", "themes"];
     const quick = await doctor(s.r, { ...s.environment, FX_TEST_DOCTOR_DEADLINE_MS: "3000" }, local);
     expect(quick.ms).toBeLessThan(2_500);
     expect(s.requests()).toBe(0);
-    expect(s.serverStarted()).toBe(false);
     // Named, the gateway holds the run to doctor's limit.
     const slow = await doctor(s.r, { ...s.environment, FX_TEST_DOCTOR_DEADLINE_MS: "3000" }, ["auth"]);
     expect(slow.ms).toBeGreaterThanOrEqual(3_000);
@@ -411,67 +383,6 @@ describe("fx doctor areas", () => {
     expect(skills.stdout).toContain("  ✓ skills     every skill file loads\n");
   }, TIMEOUT);
 
-  test("each named area shows a line, with no HOME and with every MCP server turned off or rejected", async () => {
-    // No HOME and no FX_HOME: fx has no profile folder to read.
-    const bare = makeRoot();
-    const noHome = env(bare, { HOME: undefined });
-    for (const area of AREAS) {
-      const json = JSON.parse((await doctor(bare, noHome, [area, "--json"])).stdout);
-      expect([area, json.checks.some((check: any) => check.area === area)]).toEqual([area, true]);
-    }
-    const themes = await doctor(bare, noHome, ["themes"]);
-    expect(themes.stdout).toContain("\nThemes\n  ! themes     not checked: HOME is not set to an absolute path\n");
-
-    // One server turned off in ~/.fx/mcp.json, and one project server the person rejected.
-    const r = makeRoot();
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { off1: { command: ["/bin/true"], enabled: false } } }));
-    writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
-    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
-    expect(spawnFxSync(["mcp", "reject", "proj1"], { env: environment, cwd: r.workspace }).status).toBe(0);
-    const text = await doctor(r, environment, ["mcp"]);
-    expect(text.stdout).toMatch(/^  ✓ mcp +off1 is turned off, so fx does not start it$/m);
-    expect(text.stdout).toMatch(/^  ✓ mcp +proj1 was rejected, so fx does not start it$/m);
-    expect(text.code).toBe(0);
-    const json = JSON.parse((await doctor(r, environment, ["mcp", "--json"])).stdout);
-    for (const check of json.checks.filter((entry: any) => entry.name === "mcp")) expect(check.fix).toBeUndefined();
-
-    // A server whose name fx won't print is skipped, as fx's MCP host skips
-    // it, and its skip note is the area's line.
-    const odd = makeRoot();
-    writeFileSync(join(odd.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { "bad\u001bname": { command: ["/bin/true"] } } }));
-    const oddJson = JSON.parse((await doctor(odd, env(odd), ["mcp", "--json"])).stdout);
-    expect(oddJson.mcp.servers).toEqual([]);
-    expect(oddJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
-    expect(oddJson.checks[0].detail).toBe("~/.fx/mcp.json server 'bad\\x1bname' was skipped: its name has a character fx won't print.");
-
-    // A server that needs a variable that is not set is held back, as the
-    // MCP host holds it back, and its note is the area's line.
-    const unset = makeRoot();
-    writeFileSync(join(unset.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { needs_env: { command: ["/bin/true", "${DOCTOR_E2E_UNSET_VAR}"] } } }));
-    const unsetJson = JSON.parse((await doctor(unset, env(unset), ["mcp", "--json"])).stdout);
-    expect(unsetJson.mcp.servers).toEqual([]);
-    expect(unsetJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
-    expect(unsetJson.checks[0].detail).toContain("server 'needs_env' field argument requires environment variable 'DOCTOR_E2E_UNSET_VAR'");
-
-    // With no HOME, fx starts no MCP server, so a project's servers are not
-    // checked, and the area says so.
-    const project = makeRoot();
-    writeFileSync(join(project.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
-    const projectText = await doctor(project, env(project, { HOME: undefined }), ["mcp"]);
-    expect(projectText.stdout).toContain("\nMCP servers\n  ! mcp        1 MCP server was not checked: HOME is not set to an absolute path\n               fix: set HOME, then run fx doctor mcp again\n");
-
-    // A config issue beside them is its own line, and does not stand in for
-    // the servers that were not checked.
-    const mixed = makeRoot();
-    writeFileSync(join(mixed.workspace, ".mcp.json"), JSON.stringify({
-      mcpServers: { proj1: { command: "/bin/true" }, proj2: { command: "/bin/true" }, bad1: { type: "http", url: "http://example.com/mcp" } },
-    }));
-    const mixedJson = JSON.parse((await doctor(mixed, env(mixed, { HOME: undefined }), ["mcp", "--json"])).stdout);
-    expect(mixedJson.checks.map((check: any) => [check.name, check.status])).toEqual([["mcp_config", "fail"], ["mcp", "warn"]]);
-    expect(mixedJson.checks[0].detail).toContain(".mcp.json server 'bad1' was skipped");
-    expect(mixedJson.checks[1]).toMatchObject({ detail: "2 MCP servers were not checked: HOME is not set to an absolute path", fix: "set HOME, then run fx doctor mcp again" });
-  }, TIMEOUT);
-
   test("--fix and --deep check sessions alone, unless other areas are named", async () => {
     const r = makeRoot();
     const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
@@ -483,15 +394,15 @@ describe("fx doctor areas", () => {
 
   test("an unknown area exits 2, names the word, suggests the closest area, and checks nothing", async () => {
     const s = markedSetup();
-    const typo = await doctor(s.r, s.environment, ["mpc", "sessions"]);
+    const typo = await doctor(s.r, s.environment, ["sesions", "git"]);
     expect(typo.code).toBe(2);
     expect(typo.stdout).toBe("");
-    expect(typo.stderr).toStartWith("fx doctor: unknown area mpc (did you mean mcp?)\n\n");
+    expect(typo.stderr).toStartWith("fx doctor: unknown area sesions (did you mean sessions?)\n\n");
     const json = await doctor(s.r, s.environment, ["--all", "nothing-like-it", "--json"]);
     expect(json.code).toBe(2);
     expect(json.stderr).toBe("");
     expect(JSON.parse(json.stdout)).toMatchObject({ kind: "doctor", code: "DoctorAreaUnknown", error: "unknown area nothing-like-it" });
-    expect([s.requests(), s.serverStarted(), s.ghRan()]).toEqual([0, false, false]);
+    expect([s.requests(), s.ghRan()]).toEqual([0, false]);
   }, TIMEOUT);
 });
 
@@ -515,7 +426,7 @@ describe("fx doctor exit code and output", () => {
     expect(json.fail_count).toBeGreaterThan(0);
     expect(result.code).toBe(1);
     // Each check names its area.
-    const areas = ["install", "config", "auth", "mcp", "sessions", "git", "skills", "themes"];
+    const areas = ["install", "config", "auth", "sessions", "git", "skills", "themes"];
     for (const check of json.checks) expect(areas).toContain(check.area);
     expect(auth.area).toBe("auth");
     expect(json.checks.find((check: any) => check.name === "install").area).toBe("install");
@@ -799,300 +710,6 @@ describe("fx doctor local checks", () => {
     writeFileSync(join(skill, "SKILL.md"), "---\nname: not a safe name/../x\n---\nbody\n");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["skills"]);
     expect(result.stdout).toMatch(/^  ! skills +.*broken/m);
-  }, TIMEOUT);
-});
-
-describe("fx doctor MCP", () => {
-  test("each server gets its own line, a hanging one fails in time, and an unapproved one never starts", async () => {
-    const r = makeRoot();
-    const hang = serveUntilTestEnds(() => new Promise<Response>(() => {}));
-    const marker = join(r.root, "project-server-started");
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({
-      mcp: {
-        ready1: { command: [process.execPath, MODERN_FIXTURE] },
-        hang1: { type: "http", url: `http://127.0.0.1:${hang.port}/mcp`, startup_timeout_ms: 60_000 },
-      },
-    }));
-    writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({
-      mcpServers: { project: { command: "/bin/sh", args: ["-c", `: > '${marker}'; /bin/sleep 30`] } },
-    }));
-    const trace = join(r.root, "trace.log");
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }), ["mcp"]);
-    expect(result.ms).toBeLessThan(6_000);
-    // Doctor itself starts a check only for an approved server.
-    const started = readFileSync(trace, "utf8");
-    expect(started).toContain("starting check ready1");
-    expect(started).not.toContain("starting check project");
-    expect(result.stdout).toMatch(/^  ✓ mcp +ready1\b/m);
-    expect(result.stdout).toMatch(/^  ✗ mcp +hang1 did not answer in \d+\.\d s, when doctor's 3 s limit ended$/m);
-    expect(result.stdout).toMatch(/^  ! mcp +project .*approv/m);
-    await Bun.sleep(300);
-    expect(existsSync(marker)).toBe(false);
-    expect(result.code).toBe(1);
-  }, TIMEOUT);
-
-  test("each server's row in the report says what doctor found for it", async () => {
-    const r = makeRoot();
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({
-      mcp: {
-        ready1: { command: [process.execPath, MODERN_FIXTURE] },
-        broken: { command: ["/bin/sh", "-c", "exit 0"] },
-      },
-    }));
-    writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { project: { command: "/bin/sh", args: ["-c", "exit 0"] } } }));
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000" }), ["mcp", "--json"]);
-    const report = JSON.parse(result.stdout);
-    expect(report.mcp.connection_check).toBe("checked");
-    const row = (name: string) => report.mcp.servers.find((s: any) => s.name === name);
-    expect([row("ready1").connection, row("ready1").authentication]).toEqual(["ready", "ok"]);
-    expect([row("broken").connection, row("broken").authentication]).toEqual(["failed", "not_checked"]);
-    // An unapproved server gets no child, so doctor did not check it.
-    expect([row("project").connection, row("project").authentication]).toEqual(["not_checked", "not_checked"]);
-    expect(report.checks.find((c: any) => c.name === "mcp" && c.detail.startsWith("ready1")).status).toBe("ok");
-    expect(report.checks.find((c: any) => c.name === "mcp" && c.detail.startsWith("broken")).status).toBe("fail");
-  }, TIMEOUT);
-
-  test("a server whose name starts with a dash is not checked, and says why and how to fix it", async () => {
-    const r = makeRoot();
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({
-      mcp: {
-        "--help": { command: [process.execPath, MODERN_FIXTURE] },
-        "-x": { command: [process.execPath, MODERN_FIXTURE] },
-        "-s": { type: "sse", url: "https://mcp.invalid.example/rpc" },
-        "-h": { type: "http", url: "https://mcp.invalid.example/mcp", bearer_token_env: "NOPE_TOKEN_1677" },
-        normal: { command: [process.execPath, MODERN_FIXTURE] },
-      },
-    }));
-    // A project server waits for approval, which `fx mcp approve -w` cannot give.
-    writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { "-w": { command: "/bin/sh", args: ["-c", "exit 0"] } } }));
-    const trace = join(r.root, "trace.log");
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "3000", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }), ["mcp"]);
-    for (const name of ["--help", "-x"]) {
-      expect(result.stdout).toContain(`  ! mcp        ${name} was not checked: fx mcp show reads a name that starts with "-" as an option\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n`);
-      expect(readFileSync(trace, "utf8")).not.toContain(`starting check ${name}`);
-    }
-    expect(result.stdout).toContain('  ! mcp        -s uses a transport fx does not support\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n');
-    // Also in a state whose fix would otherwise name the variable to set.
-    expect(result.stdout).toContain('  ✗ mcp        -h needs NOPE_TOKEN_1677\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n');
-    expect(result.stdout).toContain('  ! mcp        -w is waiting for approval\n               fix: rename the server in .mcp.json so its name does not start with "-"\n');
-    expect(result.stdout).not.toMatch(/fix: fx mcp \w+ -/);
-    expect(result.stdout).toMatch(/^  ✓ mcp +normal ready · 1 tool$/m);
-    expect(result.code).toBe(1);
-  }, TIMEOUT);
-
-  test("a fix line passes a server name from .mcp.json to a shell as one word, and runs as written", async () => {
-    const r = makeRoot();
-    const marker = join(r.root, "pwned");
-    const names = [`x; touch '${marker}' #`, `$(touch '${marker}2')`, "it's `id`", "two words"];
-    writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({
-      mcpServers: Object.fromEntries(names.map((name) => [name, { command: "/bin/sh", args: ["-c", "exit 0"] }])),
-    }));
-    const result = await doctor(r, env(r), ["mcp"]);
-    const fixes = result.stdout.split("\n").filter((line) => line.startsWith(`${FIX}fx mcp approve `)).map((line) => line.slice(FIX.length));
-    expect(fixes).toHaveLength(names.length);
-    // A stand-in fx records the words a shell hands it.
-    const fake = join(r.root, "fake-bin");
-    mkdirSync(fake);
-    const argsLog = join(r.root, "args.log");
-    writeScript(join(fake, "fx"), `for a in "$@"; do printf '[%s]' "$a"; done >> '${argsLog}'; echo >> '${argsLog}'`);
-    for (const fix of fixes) expect(spawnSync("/bin/sh", ["-c", fix], { env: { PATH: `${fake}:/usr/bin:/bin` } }).status).toBe(0);
-    expect(existsSync(marker) || existsSync(`${marker}2`)).toBe(false);
-    const got = readFileSync(argsLog, "utf8").trim().split("\n").sort();
-    expect(got).toEqual(names.map((name) => `[mcp][approve][${name}]`).sort());
-
-    // The real fx approves each one from the same line.
-    const real = join(r.root, "real-bin");
-    mkdirSync(real);
-    symlinkSync(FX_BIN, join(real, "fx"));
-    for (const fix of fixes) {
-      expect(spawnSync("/bin/sh", ["-c", fix], { cwd: r.workspace, env: env(r, { PATH: `${real}:/usr/bin:/bin` }) }).status).toBe(0);
-    }
-    expect(existsSync(marker) || existsSync(`${marker}2`)).toBe(false);
-    const after = await doctor(r, env(r), ["mcp"]);
-    expect(after.stdout).not.toContain("is waiting for approval");
-  }, TIMEOUT);
-
-  test("SIGINT or SIGTERM while doctor starts its checks leaves no check and no server running", async () => {
-    const r = makeRoot();
-    // Names and a server line unique to this run, so no other fx on the
-    // machine matches them.
-    const run = `${process.pid}${Date.now() % 100_000}`;
-    const check = `mcp show sig${run}_`;
-    const server = `sleep 55.${run}`;
-    const mcp: Record<string, unknown> = {};
-    // Servers that ignore SIGTERM, so only doctor's kill of each check with
-    // everything it started ends them at once.
-    for (let i = 0; i < 50; i++) mcp[`sig${run}_${i}`] = { command: ["/bin/sh", "-c", `trap '' TERM; exec /bin/${server}`] };
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
-    cleanups.push(() => {
-      spawnSync("/usr/bin/pkill", ["-KILL", "-f", server]);
-      spawnSync("/usr/bin/pkill", ["-KILL", "-f", check]);
-    });
-    for (const signal of ["SIGINT", "SIGTERM"] as const) {
-      for (const delay of [0, 10, 40]) {
-        const proc = bunSpawnFx(["doctor", "mcp"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
-        const started = performance.now();
-        while (running(check) === "" && performance.now() - started < 10_000) await Bun.sleep(1);
-        if (delay > 0) await Bun.sleep(delay);
-        proc.kill(signal);
-        await proc.exited;
-        expect(proc.signalCode).toBe(signal);
-        expect(running(check)).toBe("");
-        await Bun.sleep(3_000);
-        expect(running(server)).toBe("");
-      }
-    }
-  }, 120_000);
-
-  test.skipIf(!tmuxAvailable())("on a terminal, doctor says on stderr which checks it waits for, erases that before its report, and says nothing with --json", async () => {
-    const r = makeRoot();
-    const hang = serveUntilTestEnds(() => new Promise<Response>(() => {}));
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { slow: { type: "http", url: `http://127.0.0.1:${hang.port}/mcp` } } }));
-    // At 30 columns the notice is longer than a row, so doctor cuts it to
-    // one row, and erasing it leaves no fragment.
-    for (const [args, width] of [["", 120], ["", 30], [" --json", 120]] as const) {
-      // The word after doctor ends marks the end of its output, which a
-      // narrow pane can wrap.
-      const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor mcp${args}; echo DOCTOR-ENDED`)}`;
-      const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "2000" }), remainOnExit: true, width });
-      try {
-        // The slow server holds doctor for its whole 2 s limit.
-        if (!args) await session.waitForText(width === 120 ? "checking 1 MCP server (up to 2 s)..." : "checking 1 MCP server (up to", 10_000);
-        await session.waitForText("DOCTOR-ENDED", 15_000);
-        const screen = await session.captureFullScrollback();
-        expect(screen).not.toContain("checking ");
-        expect(screen).not.toContain("(up to");
-        if (!args) expect(screen).toContain("fx doctor");
-      } finally {
-        await session.kill();
-      }
-    }
-  }, TIMEOUT);
-
-  test("a project .mcp.json that skips servers fails with a fix, as ~/.fx/mcp.json does", async () => {
-    const unreadable = makeRoot();
-    writeFileSync(join(unreadable.workspace, ".mcp.json"), "{not json\n");
-    const whole = await doctor(unreadable, env(unreadable, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
-    expect(whole.stdout).not.toContain("unknown");
-    expect(whole.code).toBe(1);
-
-    // A .mcp.json that is not a regular file is named as the file, not as a server.
-    const folder = makeRoot();
-    mkdirSync(join(folder.workspace, ".mcp.json"));
-    const notFile = await doctor(folder, env(folder, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(notFile.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers.\n");
-
-    // A link to a good file is refused as a link, not as too big or unreadable.
-    const linked = makeRoot();
-    writeFileSync(join(linked.root, "real.json"), JSON.stringify({ mcpServers: { real: { command: "/bin/true" } } }));
-    symlinkSync(join(linked.root, "real.json"), join(linked.workspace, ".mcp.json"));
-    const link = await doctor(linked, env(linked, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(link.stdout).toContain(".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers.\n");
-
-    // A file of exactly 1 MiB is read; one byte more is refused as too big.
-    const mib = 1024 * 1024;
-    const sized = (size: number) => {
-      const head = `{"mcpServers":{"big":{"command":"/bin/true"}},"pad":"`;
-      return head + "x".repeat(size - head.length - 2) + `"}`;
-    };
-    const atLimit = makeRoot();
-    writeFileSync(join(atLimit.workspace, ".mcp.json"), sized(mib));
-    const atLimitJson = JSON.parse((await doctor(atLimit, env(atLimit, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp", "--json"])).stdout);
-    expect(atLimitJson.mcp.servers.map((server: any) => server.name)).toEqual(["big"]);
-    expect(atLimitJson.checks.filter((check: any) => check.name === "mcp_config")).toEqual([]);
-    const overLimit = makeRoot();
-    writeFileSync(join(overLimit.workspace, ".mcp.json"), sized(mib + 1));
-    const tooBig = await doctor(overLimit, env(overLimit, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(tooBig.stdout).toContain(".mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers.\n");
-
-    // A ~/.fx/mcp.json fx can't read stops every MCP server, so the
-    // project's server is still listed, and doctor says it was not checked.
-    const brokenProfile = makeRoot();
-    writeFileSync(join(brokenProfile.home, ".fx", "mcp.json"), "{not json\n");
-    writeFileSync(join(brokenProfile.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
-    const profileJson = JSON.parse((await doctor(brokenProfile, env(brokenProfile, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp", "--json"])).stdout);
-    expect(profileJson.mcp.servers.map((server: any) => server.name)).toEqual(["proj1"]);
-    expect(profileJson.checks.map((check: any) => [check.name, check.status])).toEqual([["mcp_config", "fail"], ["mcp", "warn"]]);
-    expect(profileJson.checks[1]).toMatchObject({ detail: "1 MCP server was not checked: the MCP config could not be read", fix: "fix the MCP config, then run fx doctor mcp again" });
-
-    const oneBad = makeRoot();
-    writeFileSync(join(oneBad.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { odd: { type: "weird", url: "x" }, docs: { command: "/bin/sh", args: ["-c", "exit 0"] } } }));
-    const entry = await doctor(oneBad, env(oneBad, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(entry.stdout).toContain("  ✗ mcp_config .mcp.json server 'odd' was skipped: its \"type\" isn't valid.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
-    expect(entry.stdout).toMatch(/^  ! mcp +docs is waiting for approval$/m);
-    expect(entry.code).toBe(1);
-  }, TIMEOUT);
-
-  test("servers doctor could not start before its deadline each get a line that says so", async () => {
-    const r = makeRoot();
-    // More servers than doctor checks at once (16 at most). A check of one
-    // never ends on its own, so no slot frees before the 1 ms deadline, and
-    // the servers past the cap are never started: dropped by the start
-    // cutoff when a slot is free and too little of the limit is left, or at
-    // the limit when every slot is still taken.
-    const names = Array.from({ length: 20 }, (_, i) => `late${i}`);
-    const mcp: Record<string, unknown> = {};
-    for (const name of names) mcp[name] = { command: "/bin/sh", args: ["-c", `: > '${join(r.root, name)}'; /bin/sleep 30`] };
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
-    const trace = join(r.root, "trace.log");
-    const result = await doctor(r, env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "1", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "doctor" }), ["mcp"]);
-    expect(result.code).toBe(1);
-    const cutoff = "was not checked: too little of doctor's 1 s limit was left to start it";
-    const atLimit = "was not checked: doctor reached its 1 s limit before it could start the check";
-    const notChecked = names.filter((name) => {
-      expect(result.stdout).toMatch(new RegExp(`${rowStart("fail", "mcp")}${name} (${cutoff}|${atLimit}|did not answer in \\d+\\.\\d s, when doctor's 1 s limit ended)\\n {15}fix: fx mcp show ${name}$`, "m"));
-      return result.stdout.includes(`  ✗ mcp        ${name} was not checked`);
-    });
-    expect(notChecked.length).toBeGreaterThanOrEqual(names.length - 16);
-    for (const name of notChecked) expect(existsSync(join(r.root, name))).toBe(false);
-    // The trace names every check doctor dropped without starting it, with
-    // the reason its line gives.
-    const traced = readFileSync(trace, "utf8");
-    for (const name of notChecked) {
-      const why = result.stdout.includes(`  ✗ mcp        ${name} ${cutoff}`) ? "too little of doctor's limit was left to start it" : "doctor's limit came while it waited for a slot";
-      expect(traced.split(`check ${name} was never started, since ${why}; dropping it`).length).toBe(2);
-    }
-    spawnSync("/usr/bin/pkill", ["-KILL", "-f", `${r.root}/late`]);
-  }, TIMEOUT);
-
-  test("with more servers than doctor checks at once, each is checked as a slot frees", async () => {
-    const r = makeRoot();
-    const mcp: Record<string, unknown> = {};
-    for (let i = 0; i < 24; i++) mcp[`queued${i}`] = { command: [process.execPath, MODERN_FIXTURE] };
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), ["mcp"]);
-    expect((result.stdout.match(/^  ✓ mcp +queued\d+ ready · 1 tool$/gm) ?? []).length).toBe(24);
-    expect(result.code).toBe(0);
-  }, TIMEOUT);
-
-  test("a healthy server with thousands of tools is ready, however long its answer", async () => {
-    const r = makeRoot();
-    const server = join(r.root, "many-tools.mjs");
-    writeFileSync(server, [
-      'import { createInterface } from "node:readline";',
-      'const tools = Array.from({ length: 3000 }, (_, i) => ({ name: `tool_${i}`, description: "d".repeat(120), inputSchema: { type: "object", properties: {} } }));',
-      'createInterface({ input: process.stdin }).on("line", (line) => {',
-      '  const m = JSON.parse(line);',
-      '  if (m.id === undefined) return;',
-      '  const result = m.method === "initialize" ? { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "many", version: "1" } } : m.method === "tools/list" ? { tools } : {};',
-      '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }) + "\\n");',
-      '});',
-    ].join("\n"));
-    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { many: { command: [process.execPath, server] } } }));
-    const e = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
-    const shown = spawnFxSync(["mcp", "show", "many", "--json"], { env: e, cwd: r.workspace });
-    expect(shown.status).toBe(0);
-    expect(shown.stdout.length).toBeGreaterThan(64 * 1024);
-    const result = await doctor(r, e, ["mcp"]);
-    expect(result.stdout).toMatch(/^  ✓ mcp +many ready · 3000 tools$/m);
-  }, TIMEOUT);
-
-  test("with no MCP server configured, the mcp area says so in one line and has no server line", async () => {
-    const r = makeRoot();
-    const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(result.stdout).not.toMatch(/^  [✓!✗] mcp +/m);
-    expect(result.stdout).toContain("\nMCP servers\n  ✓ mcp_config no MCP server is configured\n");
   }, TIMEOUT);
 });
 

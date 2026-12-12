@@ -8,8 +8,7 @@
 //! `error.Unexpected` in release builds. The EINTR comes from std itself: it
 //! cancels a task by sending SIGIO to the thread that runs it, and a late
 //! signal can reach that thread's next task. `HostName.connect` cancels a task
-//! on every connect, so many HTTP connects at once hit this, as when fx starts
-//! many HTTP MCP servers together.
+//! on every connect, so many HTTP connects at once hit this.
 //!
 //! This connect calls connect(2) once per socket. The socket is non-blocking
 //! while it connects: fx waits for it with poll(2) in short slices, checks for
@@ -233,8 +232,7 @@ fn connectOpened(
 }
 
 /// One FX_TRACE line per event under the scope `net`: the descriptor and the
-/// outcome, never an address. tests/tla/drivers/mcp_host/connect.test.ts reads
-/// them and has TLC check each socket against tests/tla/mcp_host/Connect.tla.
+/// outcome, never an address.
 fn traceConnect(fd: posix.fd_t, comptime event: []const u8, result: ?[]const u8) void {
     if (result) |name| {
         debug_trace.logf("net", "connect fd={d} event=" ++ event ++ " result={s}", .{ fd, name });

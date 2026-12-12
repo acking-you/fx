@@ -625,10 +625,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         const installed = Bun.spawnSync([binary, "mod", "add", "--yes", installedSource], { cwd: root, env: testEnvironment({ HOME: home }), stdout: "pipe", stderr: "pipe" });
         expect(installed.exitCode).toBe(0);
         expect(await runPty({ mode: "immediate", argv: ["mod", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
-        // A listing longer than the 1 KiB output buffer fails mid-write: the failed write must not add an error message on stderr.
-        const servers = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`server-${String(i).padStart(2, "0")}`, { command: "/bin/false" }]));
-        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: servers }));
-        expect(await runPty({ mode: "immediate", argv: ["mcp", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
         mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "quiet_129", msgPrinted: "none" });
 
         const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
@@ -991,48 +987,6 @@ function slackInstallOrigin(): { origin: string; stop: () => void } {
   return { origin: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
 }
 
-// An HTTP MCP server that asks for a sign-in, with the OAuth metadata that lets `fx mcp login` build
-// its authorize URL. The URL reaches the PATH launcher, so a test can tell a browser call happened.
-function mcpOAuthServer(): { url: string; stop: () => void } {
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request) {
-      const origin = `http://127.0.0.1:${server.port}`;
-      const { pathname } = new URL(request.url);
-      if (pathname === "/.well-known/oauth-protected-resource/mcp") {
-        return Response.json({ resource: `${origin}/mcp`, authorization_servers: [origin], scopes_supported: ["tools.read"] });
-      }
-      if (pathname === "/.well-known/oauth-authorization-server") {
-        return Response.json({
-          issuer: origin,
-          authorization_endpoint: `${origin}/authorize`,
-          token_endpoint: `${origin}/token`,
-          response_types_supported: ["code"],
-          grant_types_supported: ["authorization_code", "refresh_token"],
-          token_endpoint_auth_methods_supported: ["none"],
-          code_challenge_methods_supported: ["S256"],
-        });
-      }
-      return new Response("", {
-        status: 401,
-        headers: { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="tools.read"` },
-      });
-    },
-  });
-  return { url: `http://127.0.0.1:${server.port}/mcp`, stop: () => server.stop(true) };
-}
-
-// The server as a configured HTTP MCP server with a client id, so `fx mcp login` needs no registration.
-// A callback port pins the loopback port the sign-in binds.
-function writeMcpConfig(home: string, url: string, callbackPort?: number) {
-  const oauth = { client_id: "fx-mcp-hangup-test", scopes: ["tools.read"], ...(callbackPort ? { callback_port: callbackPort } : {}) };
-  writeFileSync(
-    join(home, ".fx", "mcp.json"),
-    JSON.stringify({ mcp: { fixture: { type: "http", url, oauth, startup_timeout_ms: 5000 } } }),
-  );
-}
-
 // The environment of a browser flow: the PATH launcher stands in for the browser.
 function browserFlowEnv(home: string, browserDir: string, extra: Record<string, string>): Record<string, string> {
   return {
@@ -1107,139 +1061,6 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
       expect(observed.status).not.toBe(129);
     } finally {
       origin.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("fx mcp login with stdin on a hung-up pty and a browser to open ends quietly and opens no browser", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-mcp-")));
-    const home = join(root, "home");
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    const browser = fakeBrowserLauncher(root);
-    const server = mcpOAuthServer();
-    writeMcpConfig(home, server.url);
-    // DISPLAY lets fx open a browser on Linux, where a browser needs a display.
-    const env = browserFlowEnv(home, browser.dir, { DISPLAY: ":0" });
-    try {
-      const observed = await runPty({ mode: "immediate_hung_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
-      expect(observed).toEqual({ status: 129, stderr: "" });
-      expect(existsSync(browser.opened)).toBe(false);
-    } finally {
-      server.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("fx mcp login with stdin on /dev/null and stdout on a hung-up pty ends quietly and opens no browser", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-out-mcp-")));
-    const home = join(root, "home");
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    const browser = fakeBrowserLauncher(root);
-    const server = mcpOAuthServer();
-    writeMcpConfig(home, server.url);
-    try {
-      const observed = await runPty({
-        mode: "immediate_hung_out",
-        argv: ["mcp", "login", "fixture"],
-        cwd: root,
-        env: browserFlowEnv(home, browser.dir, { DISPLAY: ":0" }),
-      });
-      expect(observed).toEqual({ status: 129, stderr: "" });
-      expect(existsSync(browser.opened)).toBe(false);
-    } finally {
-      server.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("fx mcp add of a server that needs a login, with stdin on a hung-up pty, ends quietly, keeps the server, and opens no browser", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-add-")));
-    const home = join(root, "home");
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    const browser = fakeBrowserLauncher(root);
-    const server = mcpOAuthServer();
-    try {
-      const observed = await runPty({
-        mode: "immediate_hung_in",
-        argv: ["mcp", "add", "fixture", server.url],
-        cwd: root,
-        env: browserFlowEnv(home, browser.dir, { DISPLAY: ":0" }),
-        captureStdout: true,
-      });
-      expect(observed.status).toBe(129);
-      expect(observed.stderr).toBe("");
-      expect(observed.stdout).not.toContain("needs a login");
-      expect(existsSync(browser.opened)).toBe(false);
-      expect(readFileSync(join(home, ".fx", "mcp.json"), "utf8")).toContain("fixture");
-    } finally {
-      server.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("fx mcp login with stdin on a closed pipe still opens its browser", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-pipe-mcp-")));
-    const home = join(root, "home");
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    const browser = fakeBrowserLauncher(root);
-    const server = mcpOAuthServer();
-    writeMcpConfig(home, server.url);
-    const env = browserFlowEnv(home, browser.dir, { DISPLAY: ":0" });
-    try {
-      const observed = await runPty({ mode: "immediate_closed_pipe_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
-      expect(existsSync(browser.opened)).toBe(true);
-      expect(observed.status).not.toBe(129);
-    } finally {
-      server.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 30_000);
-});
-
-describe.skipIf(!PYTHON)("mcp login with --no-browser on a hung-up stdin", () => {
-  test("fx mcp login --no-browser with stdin on a hung-up pty prints no address and ends quietly", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-nobrowser-hung-in-")));
-    const home = join(root, "home");
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    const browser = fakeBrowserLauncher(root);
-    const server = mcpOAuthServer();
-    writeMcpConfig(home, server.url);
-    try {
-      const observed = await runPty({
-        mode: "immediate_hung_in",
-        argv: ["mcp", "login", "--no-browser", "fixture"],
-        cwd: root,
-        env: browserFlowEnv(home, browser.dir, { DISPLAY: ":0" }),
-        captureStdout: true,
-      });
-      expect(observed).toEqual({ status: 129, stderr: "", stdout: "" });
-      expect(existsSync(browser.opened)).toBe(false);
-    } finally {
-      server.stop();
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("fx mcp login --no-browser with stdin on a hung-up pty and its callback port in use ends quietly with 129", async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-nobrowser-port-hung-in-")));
-    const home = join(root, "home");
-    mkdirSync(join(home, ".fx"), { recursive: true });
-    const browser = fakeBrowserLauncher(root);
-    const server = mcpOAuthServer();
-    const occupied = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
-    writeMcpConfig(home, server.url, occupied.port);
-    try {
-      const observed = await runPty({
-        mode: "immediate_hung_in",
-        argv: ["mcp", "login", "--no-browser", "fixture"],
-        cwd: root,
-        env: browserFlowEnv(home, browser.dir, { DISPLAY: ":0" }),
-      });
-      expect(observed).toEqual({ status: 129, stderr: "" });
-      expect(existsSync(browser.opened)).toBe(false);
-    } finally {
-      occupied.stop(true);
-      server.stop();
       rmSync(root, { recursive: true, force: true });
     }
   }, 30_000);

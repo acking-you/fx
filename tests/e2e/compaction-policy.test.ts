@@ -138,7 +138,7 @@ for (const userHeavy of [false, true]) test(`automatic compaction ${userHeavy ? 
 // across every compaction: providers that bind reasoning to the instructions
 // drop the kept turns' reasoning when it changes, and the request a turn built
 // before the compaction holds it (tests/tla/toolbox/Toolbox.tla MenuFixed).
-const TOOLBOX_MENU = "Skills, MCP servers, and tools you can use through the toolbox tool";
+const TOOLBOX_MENU = "Skills and tools you can use through the toolbox tool";
 const BIG_REPLY = Array.from({ length: 14_000 }, (_, n) => `Reference line ${n}: earlier detail kept only by the summary.\n`).join("");
 
 type Script = (request: any, raw: string, phase: string) => Response;

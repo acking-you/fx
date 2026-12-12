@@ -54,7 +54,6 @@ const tool_args = @import("../tooling/tool_args.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
-const mcp_tool_words = @import("../mcp/tool_words.zig");
 const captured_command = @import("../tooling/captured_command.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
@@ -79,12 +78,9 @@ const full_transcript_metadata = @import("../output/full_transcript_metadata.zig
 const history_range = @import("../shared/history_range.zig");
 const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
-const mcp_access = @import("../mcp/access_policy.zig");
-const operation_control = @import("../mcp/operation_control.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const resume_projection = @import("../../ui/transcript/resume_projection.zig");
-const tool_group_projection = @import("../../ui/transcript/tool_group_projection.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -1375,7 +1371,7 @@ pub fn Runtime(comptime App: type) type {
                 .{ .request = background_policy },
             );
             if (previous_policy == null) {
-                const now = operation_control.monotonicMillis(io_mod.getIo());
+                const now = io_mod.monotonicMillis(io_mod.getIo());
                 agent.session_persistence.pending_live_session_wait = if (processing) .{ .worker = now } else .{ .geometry = now };
             }
             if (previous_policy) |previous| {
@@ -1505,7 +1501,7 @@ pub fn Runtime(comptime App: type) type {
             // turn may wait on a hidden agent. So the handoff yields; the
             // change hands the rows off again once the agent is idle.
             if (processing) try giveUpScrollbackHandoff(app, "agent_busy");
-            const now = operation_control.monotonicMillis(io_mod.getIo());
+            const now = io_mod.monotonicMillis(io_mod.getIo());
             var wait = agent.session_persistence.pending_live_session_wait orelse if (processing) LiveSessionWait{ .worker = now } else LiveSessionWait{ .geometry = now };
             if (wait == .worker and !processing) wait = .{ .geometry = now };
             agent.session_persistence.pending_live_session_wait = wait;
@@ -3527,16 +3523,6 @@ pub fn Runtime(comptime App: type) type {
             types.freeHistoryTurn(app.alloc, taken.turn);
         }
 
-        /// Saves the row of a call a command made through `fx mcp call` in
-        /// the open turn, so a resume shows it in its shell call's group
-        /// (D99). A session that is not saved keeps nothing.
-        pub fn saveBridgeCall(agent: *AppAgent, record: types.BridgeCallRecord) !void {
-            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
-            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            const v2 = agent.session_persistence.v2 orelse return;
-            try v2.saveBridgeCall(record);
-        }
-
         /// `AgentRuntimeDeps.mark_turn_yielded` on v2. A marker the session
         /// does not write, with no open turn, is an error, so the yield's
         /// trace says the turn was not marked.
@@ -5344,7 +5330,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn finalizePersistenceWithResumeHandoff(app: *App, agent: *AppAgent) ?ResumeHandoff {
-            endHookedSession(app, agent);
             return closeWritableSessionWithResumeHandoff(app, agent);
         }
 
@@ -5444,7 +5429,7 @@ pub fn Runtime(comptime App: type) type {
         fn LiveHistorySink(comptime SinkApp: type) type {
             return struct {
                 app: *SinkApp,
-                /// Whose history this is, for the names of its MCP calls.
+                /// Whose history this is.
                 agent: ?*AppAgent = null,
                 /// Keeps the paths of the edits replayed, when this replay
                 /// opens the session (see `recordResumedEdit`).
@@ -5569,23 +5554,6 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
 
-                fn attachHistoricalBridgeCall(
-                    self: *Self,
-                    entry_id: u32,
-                    tool: []const u8,
-                    outcome: types.ToolOutcomeKind,
-                ) !void {
-                    if (comptime @hasDecl(SinkApp, "attachHistoricalBridgeCall")) {
-                        try self.app.attachHistoricalBridgeCall(entry_id, tool, outcome);
-                    }
-                }
-
-                pub fn attachHistoricalMcpToolName(self: *Self, entry_id: u32, name: types.McpToolName) !void {
-                    if (comptime @hasDecl(SinkApp, "attachHistoricalMcpToolName")) {
-                        try self.app.attachHistoricalMcpToolName(entry_id, name);
-                    }
-                }
-
                 fn attachHistoricalCommandOutput(self: *Self, entry_id: u32) void {
                     if (comptime @hasDecl(SinkApp, "attachHistoricalCommandOutput")) {
                         self.app.attachHistoricalCommandOutput(entry_id);
@@ -5655,7 +5623,7 @@ pub fn Runtime(comptime App: type) type {
                 app: *App,
                 projection: *Projection,
                 labels: *const HistoricalSessionLabels,
-                /// Whose history this is, for the names of its MCP calls.
+                /// Whose history this is.
                 agent: ?*AppAgent = null,
                 /// The session the history comes from, when it is not yet
                 /// the agent's open one: the picker's open replays first.
@@ -5842,21 +5810,6 @@ pub fn Runtime(comptime App: type) type {
                     call: types.ToolCall,
                 ) !void {
                     try self.projection.attachHistoricalToolCallWithoutResult(entry_id, call);
-                }
-
-                fn attachHistoricalBridgeCall(
-                    self: *Self,
-                    entry_id: u32,
-                    tool: []const u8,
-                    outcome: types.ToolOutcomeKind,
-                ) !void {
-                    try self.projection.attachHistoricalBridgeCall(entry_id, tool, outcome);
-                }
-
-                pub fn attachHistoricalMcpToolName(self: *Self, entry_id: u32, name: types.McpToolName) !void {
-                    if (comptime @hasDecl(Projection, "attachHistoricalMcpToolName")) {
-                        try self.projection.attachHistoricalMcpToolName(entry_id, name);
-                    }
                 }
 
                 fn attachHistoricalCommandOutput(self: *Self, entry_id: u32) void {
@@ -6509,9 +6462,6 @@ pub fn Runtime(comptime App: type) type {
                         } else if (try cancelledCallOf(app, agent, entry)) |call| {
                             wrote_cancelled_call = try writeCancelledCallPresentation(app, agent, sink, call, entry.cancelled_wait, labels);
                         }
-                        if (entry.tool_call) |call| {
-                            try writeBridgeCallRows(app, sink, entry.execution.bridge_calls, call.id);
-                        }
                         // The cancelled call's row says the turn stopped, as
                         // it did live.
                         switch (interruptedTurnEnd(entry, wrote_cancelled_call)) {
@@ -6564,60 +6514,6 @@ pub fn Runtime(comptime App: type) type {
             return try toolbox.shownBuiltinRun(arena, app.toolAdvertisementSet(agent).registry, call) orelse call;
         }
 
-        /// The MCP tool a starting call runs or a toolbox open opens, for its
-        /// compact rows: from the live catalog, which the session then
-        /// records so a resume knows it before the servers connect (D46),
-        /// else from that record. Null for any other call, and for one
-        /// neither knows. Copied into `arena`.
-        pub fn liveMcpToolName(
-            app: *App,
-            agent: *AppAgent,
-            arena: std.mem.Allocator,
-            tool_name: []const u8,
-            arguments_json: ?[]const u8,
-        ) !?types.McpToolName {
-            const alias = try toolbox.mcpToolTarget(arena, tool_name, arguments_json) orelse return null;
-            if (comptime @hasField(App, "mcp")) {
-                if (try app.mcp.toolIdentity(arena, alias)) |identity| {
-                    rememberMcpToolName(agent, alias, identity);
-                    return .{ .server = identity.server, .tool = identity.tool };
-                }
-            }
-            return recordedMcpToolName(agent, arena, alias);
-        }
-
-        /// Gives a saved MCP call's row the tool it ran: from the session's
-        /// record, which says what the call ran, else from the live catalog.
-        /// A call neither knows keeps a row that names no server.
-        fn attachReplayedMcpToolName(app: *App, agent: *AppAgent, sink: anytype, entry_id: u32, alias: []const u8) !void {
-            if (comptime !@hasDecl(@TypeOf(sink.*), "attachHistoricalMcpToolName")) return;
-            var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-            defer arena_state.deinit();
-            const name = try replayedMcpToolName(app, agent, sink, arena_state.allocator(), alias) orelse return;
-            try sink.attachHistoricalMcpToolName(entry_id, name);
-        }
-
-        /// The MCP tool `alias` named when a saved call ran: from the
-        /// session's record, which says what the call ran, else from the live
-        /// catalog. Null when neither knows it. Lives in `arena`.
-        fn replayedMcpToolName(app: *App, agent: *AppAgent, sink: anytype, arena: std.mem.Allocator, alias: []const u8) !?types.McpToolName {
-            if (try recordedMcpToolNameIn(agent, replaySessionOf(agent, sink), arena, alias)) |name| return name;
-            if (comptime !@hasField(App, "mcp")) return null;
-            const identity = try app.mcp.toolIdentity(arena, alias) orelse return null;
-            return .{ .server = identity.server, .tool = identity.tool };
-        }
-
-        /// A saved call with the MCP tool it runs or opens named
-        /// (`replayedMcpToolName`), so its status line names it as it did
-        /// live, before the servers connect. Lives in `arena`.
-        fn namedHistoricalCall(app: *App, agent: *AppAgent, sink: anytype, arena: std.mem.Allocator, call: types.ToolCall) !types.ToolCall {
-            var named = call;
-            if (try toolbox.mcpToolTarget(arena, call.name, call.arguments_json)) |alias| {
-                named.mcp_tool = try replayedMcpToolName(app, agent, sink, arena, alias);
-            }
-            return named;
-        }
-
         /// The session whose saved calls `sink` replays: one the picker is
         /// still opening, else the agent's open one.
         fn replaySessionOf(agent: *AppAgent, sink: anytype) ?*session_adapter.Session {
@@ -6626,27 +6522,6 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
             return agent.session_persistence.v2;
-        }
-
-        fn recordedMcpToolName(agent: *AppAgent, arena: std.mem.Allocator, alias: []const u8) !?types.McpToolName {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
-            return recordedMcpToolNameIn(agent, agent.session_persistence.v2, arena, alias);
-        }
-
-        fn recordedMcpToolNameIn(agent: *AppAgent, replayed: ?*session_adapter.Session, arena: std.mem.Allocator, alias: []const u8) !?types.McpToolName {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
-            const session = replayed orelse return null;
-            const identity = try agent.session_persistence.tool_identities.lookup(std.heap.c_allocator, arena, session, alias) orelse return null;
-            return .{ .server = identity.server, .tool = identity.tool };
-        }
-
-        /// A record that cannot be written costs only the resumed rows' names.
-        fn rememberMcpToolName(agent: *AppAgent, alias: []const u8, identity: anytype) void {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            const session = agent.session_persistence.v2 orelse return;
-            agent.session_persistence.tool_identities.remember(std.heap.c_allocator, session, alias, identity) catch |err| {
-                debug_trace.logf("session", "MCP tool identity not recorded for resume tool={s} err={s}", .{ alias, @errorName(err) });
-            };
         }
 
         fn writeCancelledCommandPresentation(
@@ -6719,7 +6594,7 @@ pub fn Runtime(comptime App: type) type {
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
             const arena = action_arena.allocator();
-            const call = try namedHistoricalCall(app, agent, sink, arena, try shownHistoricalCall(app, agent, arena, model_call));
+            const call = try shownHistoricalCall(app, agent, arena, model_call);
             const target = if (cancelled_wait) |wait|
                 wait.waited_for
             else
@@ -6735,10 +6610,6 @@ pub fn Runtime(comptime App: type) type {
             if (std.mem.eql(u8, std.mem.trim(u8, action, " "), label)) return false;
             const entry_id = try writeCompletedToolStatus(sink, .cancelled, action);
             try sink.attachHistoricalCancelledCallDetail(entry_id, call);
-            // An MCP call's row names the server and tool it ran, as live.
-            if (try toolbox.mcpToolAlias(arena, call.name, call.arguments_json)) |alias| {
-                try attachReplayedMcpToolName(app, agent, sink, entry_id, alias);
-            }
             return true;
         }
 
@@ -6775,13 +6646,11 @@ pub fn Runtime(comptime App: type) type {
                 for (step.tool_calls) |call| {
                     if (findPersistedToolResult(step.tool_results, call.id)) |result| {
                         try writeCompletedToolResult(app, agent, sink, call, result, labels);
-                        try writeBridgeCallRows(app, sink, execution.bridge_calls, call.id);
                         try writePermissionFeedback(sink, result.permission_feedback);
                     } else {
                         var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
                         defer shown_arena.deinit();
                         try writeUnreportedToolStatus(app, sink, try shownHistoricalCall(app, agent, shown_arena.allocator(), call));
-                        try writeBridgeCallRows(app, sink, execution.bridge_calls, call.id);
                     }
                 }
 
@@ -6936,7 +6805,7 @@ pub fn Runtime(comptime App: type) type {
             // it, as its rows did live.
             var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer shown_arena.deinit();
-            const call = try namedHistoricalCall(app, agent, sink, shown_arena.allocator(), try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call));
+            const call = try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call);
             if (try writeAnsweredQuestionResult(app, sink, call, result)) return;
             if (try writeCommittedFilePresentation(app, agent, sink, call, result)) return;
 
@@ -7025,15 +6894,7 @@ pub fn Runtime(comptime App: type) type {
                     try tooling_presentation.subagentFailureLabel(call, result.output),
                     &.{},
                 );
-            // A failed MCP call's line says why, as it did live
-            // (`tool_presentation.mcpFailureCause`).
-            const action_detail = if (outcome_decision) |decision|
-                decision.detail
-            else if (!deferred and permission_denial_reason == null and result.status == .failure and
-                try toolbox.mcpToolAlias(action_arena.allocator(), call.name, call.arguments_json) != null)
-                try tool_presentation.mcpFailureCause(action_arena.allocator(), result.display_output orelse result.output)
-            else
-                null;
+            const action_detail = if (outcome_decision) |decision| decision.detail else null;
             const formatted_action = if (action_detail) |detail|
                 try action_arena.allocator().print(
                     "{s}: {s}",
@@ -7066,9 +6927,6 @@ pub fn Runtime(comptime App: type) type {
             );
             if (!is_command or deferred or permission_denial_reason != null) {
                 try sink.attachHistoricalToolDetail(entry_id, call, result);
-                if (try toolbox.mcpToolAlias(action_arena.allocator(), call.name, call.arguments_json)) |alias| {
-                    try attachReplayedMcpToolName(app, agent, sink, entry_id, alias);
-                }
                 return;
             }
             if (!sink.materializeCommandReplay()) {
@@ -7439,32 +7297,6 @@ pub fn Runtime(comptime App: type) type {
             return sink.appendToolStatus(kind, status);
         }
 
-        /// Writes the row of each call that the command of shell call
-        /// `call_id` made through `fx mcp call`, as its live row ended, right
-        /// after the shell call's row, so the two share a group again (D99).
-        fn writeBridgeCallRows(
-            app: *App,
-            sink: anytype,
-            records: []const types.BridgeCallRecord,
-            call_id: []const u8,
-        ) !void {
-            for (records) |record| {
-                if (!std.mem.eql(u8, record.call_id, call_id)) continue;
-                var arena_state = std.heap.ArenaAllocator.init(app.alloc);
-                defer arena_state.deinit();
-                const arena = arena_state.allocator();
-                const name = if (comptime @hasField(@TypeOf(sink.*), "agent")) if (sink.agent) |agent| try replayedMcpToolName(app, agent, sink, arena, record.tool) else null else null;
-                const words = try mcp_tool_words.words(arena, record.tool, name, "");
-                const status = try tooling_presentation.bridgeCallRowSummary(arena, words, record.outcome);
-                const kind = record.outcome.toolOutcome();
-                const entry_id = try writeCompletedToolStatus(sink, kind, status);
-                try sink.attachHistoricalBridgeCall(entry_id, record.tool, kind);
-                if (comptime @hasField(@TypeOf(sink.*), "agent")) if (sink.agent) |agent| {
-                    try attachReplayedMcpToolName(app, agent, sink, entry_id, record.tool);
-                };
-            }
-        }
-
         fn writeSavedCommandOutput(sink: anytype, output: []const u8) !bool {
             var wrote = false;
             wrote = try writeCommandEnvelope(sink, output, "<stdout>\n", "\n</stdout>", .stdout) or wrote;
@@ -7588,23 +7420,7 @@ pub fn Runtime(comptime App: type) type {
             try sink.appendAssistantText("\n");
         }
 
-        /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
-        /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
-        fn endHookedSession(app: *App, agent: *AppAgent) void {
-            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
-                if (agent.session_persistence.v2) |v2| {
-                    // A close while fx exits reports exit; any other close reports other.
-                    const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
-                    if (app.user_hooks) |*rt| {
-                        const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
-                        rt.endSession(v2.id(), if (exiting) "exit" else "other", mode.label());
-                    }
-                }
-            }
-        }
-
         fn closeWritableSession(app: *App, agent: *AppAgent) void {
-            endHookedSession(app, agent);
             agent.session_persistence.resume_handoff_intent = .none;
             _ = closeWritableSessionWithResumeHandoff(app, agent);
         }
@@ -7737,13 +7553,13 @@ pub fn Runtime(comptime App: type) type {
             return app_permission_runtime.Runtime(App).modeOf(app, instance);
         }
 
-        /// fx's own tools, MCP integrations, and MCP view, before any
-        /// profile, for a subagent whose profile decides them. Configured
-        /// denies still remove tools here, as they do for every agent.
+        /// fx's own tools, before any profile, for a subagent whose profile
+        /// decides them. Configured denies still remove tools here, as they
+        /// do for every agent.
         fn resolveSubagentBase(
             raw: ?*anyopaque,
             alloc: Allocator,
-            root_id: []const u8,
+            _: []const u8,
         ) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
             const app: *App = @ptrCast(@alignCast(raw.?));
             if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
@@ -7752,31 +7568,17 @@ pub fn Runtime(comptime App: type) type {
             defer if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
                 app.permission_state.authority_mutex.unlock(io_mod.getIo());
             };
-            const integrations = if (comptime @hasDecl(App, "snapshotMcpToolNames"))
-                try app.snapshotMcpToolNames(alloc)
-            else
-                try alloc.alloc([]u8, 0);
-            defer {
-                for (integrations) |name| alloc.free(name);
-                alloc.free(integrations);
-            }
             const rules: types.PermissionRuleSet = if (comptime @hasField(App, "permission_engine")) app.permission_engine.rules else .{};
-            var mcp_view: ?mcp_access.View = if (comptime @hasDecl(App, "snapshotMcpAccessView"))
-                try app.snapshotMcpAccessView(alloc, root_id, root_id)
-            else
-                null;
-            defer if (mcp_view) |*view| view.deinit(alloc);
-            return subagent_tool_host.captureHostAuthorityWithMcpView(
+            return subagent_tool_host.captureHostAuthority(
                 alloc,
                 .{
                     .tool_set = if (comptime @hasDecl(App, "baseToolSet")) app.baseToolSet() else app.toolAdvertisementSet(&app.main_agent),
                     .mode = .full,
                 },
-                integrations,
+                &.{},
                 rules,
                 &.{},
                 .{},
-                if (mcp_view) |*view| view else null,
             );
         }
 
@@ -7839,14 +7641,13 @@ pub fn Runtime(comptime App: type) type {
                 else => error.HostAuthorityUnavailable,
             };
             defer snapshot.deinit(alloc);
-            return try subagent_authority.HostAuthority.captureWithPermissionStateAndMcpView(
+            return try subagent_authority.HostAuthority.captureWithPermissionState(
                 alloc,
                 snapshot.tools,
                 snapshot.integrations,
                 snapshot.rules,
                 snapshot.grants,
                 snapshot.permission_state,
-                if (snapshot.mcp_view) |*view| view else null,
             );
         }
 
@@ -7868,43 +7669,22 @@ pub fn Runtime(comptime App: type) type {
                 app.permission_state.authority_mutex.unlock(io_mod.getIo());
             };
             const instance = instanceWithSession(app, root_id) orelse return error.HostAuthorityUnavailable;
-            const integrations = if (comptime @hasDecl(App, "snapshotMcpToolNames"))
-                try app.snapshotMcpToolNames(alloc)
-            else
-                try alloc.alloc([]u8, 0);
-            defer {
-                for (integrations) |name| alloc.free(name);
-                alloc.free(integrations);
-            }
-            var mcp_view: ?mcp_access.View = if (comptime @hasDecl(App, "snapshotMcpAccessView"))
-                try app.snapshotMcpAccessView(alloc, root_id, root_id)
-            else
-                null;
-            defer if (mcp_view) |*view| view.deinit(alloc);
             var permission_state = instance.session.snapshotPermissionState(alloc) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.HostAuthorityUnavailable,
             };
             defer permission_state.deinit(alloc);
-            var authority = try subagent_tool_host.captureHostAuthorityWithMcpView(
+            return subagent_tool_host.captureHostAuthority(
                 alloc,
                 .{
                     .tool_set = app.toolAdvertisementSet(instance),
                     .mode = .full,
                 },
-                integrations,
+                &.{},
                 if (comptime @hasField(App, "permission_engine")) app.permission_engine.rules else .{},
                 if (comptime @hasField(App, "permission_engine")) app_permission_runtime.Runtime(App).grantsLocked(app, instance) else &.{},
                 permission_state,
-                if (mcp_view) |*view| view else null,
             );
-            errdefer authority.deinit(alloc);
-            // The instance's own profile narrows the MCP servers its tree starts
-            // from, as it narrows the tools above.
-            if (comptime agents.hasAgentField(App, "profile")) {
-                try subagent_authority.narrowHostToMcpServers(alloc, &authority, &instance.profile.profile);
-            }
-            return authority;
         }
 
         pub fn commitContextCompaction(
@@ -8832,7 +8612,6 @@ const TestApp = struct {
     permission_state: struct {
         authority_mutex: std.Io.Mutex = .init,
     } = .{},
-    mcp_tool_names: std.ArrayList([]u8) = .empty,
     continued: ?session_codec.RecoveryCheckpoint = null,
     continued_kind: ?continuation.Stop = null,
     continued_count: usize = 0,
@@ -8876,20 +8655,6 @@ const TestApp = struct {
 
     fn historicalToolActivityKind(_: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
         return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
-    }
-
-    pub fn snapshotMcpToolNames(self: *TestApp, alloc: Allocator) ![][]u8 {
-        const names = try alloc.alloc([]u8, self.mcp_tool_names.items.len);
-        var initialized: usize = 0;
-        errdefer {
-            for (names[0..initialized]) |name| alloc.free(name);
-            alloc.free(names);
-        }
-        for (self.mcp_tool_names.items, names) |name, *owned| {
-            owned.* = try alloc.dupe(u8, name);
-            initialized += 1;
-        }
-        return names;
     }
 
     pub fn terminalTitle(self: *TestApp) host_capability.TerminalTitle {
@@ -8957,8 +8722,6 @@ const TestApp = struct {
         self.agent().worker.deinit(std.heap.c_allocator);
         self.selected_model.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
-        for (self.mcp_tool_names.items) |name| self.alloc.free(name);
-        self.mcp_tool_names.deinit(self.alloc);
         self.alloc.free(self.workspace_root);
         self.* = undefined;
     }
@@ -9121,18 +8884,10 @@ const TestApp = struct {
         if (std.mem.eql(u8, call.name, "run_command")) {
             return arena.dupe(u8, "● Ran pwd");
         }
-        if (try testMcpCallLine(arena, call, .completed)) |line| return line;
         if (display_target) |target| {
             return arena.print("● Completed {s} {s}", .{ call.name, target });
         }
         return arena.print("● Completed {s}", .{call.name});
-    }
-
-    /// An MCP call's line as fx writes it, from the names resume gave it.
-    fn testMcpCallLine(arena: Allocator, call: types.ToolCall, state: tooling_presentation.McpCallState) !?[]const u8 {
-        const words = try tooling_presentation.mcpRunWords(arena, call) orelse return null;
-        const line = try tooling_presentation.mcpCallLine(arena, state, words);
-        return try tooling_presentation.formatToolActionValue(arena, line.label, line.value);
     }
 
     fn describeToolActionDeniedWithAdvertised(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, target: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
@@ -9145,7 +8900,6 @@ const TestApp = struct {
             try self.denied_action_targets.append(self.alloc, owned);
         }
         if (self.bare_denied_action) return label;
-        if (try testMcpCallLine(arena, call, .{ .ended = label })) |line| return line;
         return arena.print("● {s} {s}", .{ label, call.name });
     }
 
@@ -10565,14 +10319,13 @@ test "interactive subagent host resolves current tools rules grants and integrat
     try std.testing.expectEqual(@as(usize, 0), initial.integrations.len);
 
     try app.permission_engine.allow(alloc, "run_command", "zig build test", 0);
-    try app.mcp_tool_names.append(alloc, try alloc.dupe(u8, "mcp_fixture_echo"));
     var changed = try host.host_authority.resolve_fn(
         host.host_authority.context,
         alloc,
         root_id,
     );
     defer changed.deinit(alloc);
-    try std.testing.expectEqualStrings("mcp_fixture_echo", changed.integrations[0]);
+    try std.testing.expectEqual(@as(usize, 0), changed.integrations.len);
     try std.testing.expectEqualStrings("zig build test", changed.grants[0].target_path);
     try std.testing.expect(initial.generation != changed.generation);
 
@@ -10586,7 +10339,6 @@ test "interactive subagent host resolves current tools rules grants and integrat
         alloc,
         try types.dupePermissionRuleSet(alloc, .{ .rules = &denied_rules }),
     );
-    alloc.free(app.mcp_tool_names.pop().?);
     var revoked = try host.host_authority.resolve_fn(
         host.host_authority.context,
         alloc,
@@ -10637,279 +10389,6 @@ test "execution replay keeps an inline command preview when its stored output is
     try std.testing.expectEqualStrings("/workspace", app.command_stdout.items);
     try std.testing.expectEqualStrings("warning", app.command_stderr.items);
     try std.testing.expectEqual(@as(usize, 1), app.command_output_flush_count);
-}
-
-/// A step whose command made three calls through `fx mcp call`, two that
-/// worked and one that failed, then read a file, as a resume reads it.
-const BridgeReplayFixture = struct {
-    calls: [2]types.ToolCall = .{
-        .{ .id = "call_pages", .name = "run_command", .arguments_json = "{\"command\":\"sh pages.sh\"}" },
-        .{ .id = "call_read", .name = "read_file", .arguments_json = "{\"path\":\"notes.txt\"}" },
-    },
-    results: [2]types.PersistedToolResult = .{
-        .{
-            .tool_call_id = @constCast("call_pages"),
-            .tool_name = @constCast("run_command"),
-            .status = .success,
-            .output = @constCast("exit_code=0\n<stdout>\ncalls=3\n</stdout>\n"),
-            .output_bytes = 39,
-            .stored_output_bytes = 39,
-        },
-        .{
-            .tool_call_id = @constCast("call_read"),
-            .tool_name = @constCast("read_file"),
-            .status = .success,
-            .output = @constCast("notes"),
-            .output_bytes = 5,
-            .stored_output_bytes = 5,
-        },
-    },
-    bridge_calls: [4]types.BridgeCallRecord = .{
-        .{ .call_id = "call_pages", .request_id = "fx-mcp-call-1", .tool = "mcp_fixture_echo", .outcome = .completed },
-        .{ .call_id = "call_pages", .request_id = "fx-mcp-call-2", .tool = "mcp_fixture_echo", .outcome = .completed },
-        .{ .call_id = "call_pages", .request_id = "fx-mcp-call-3", .tool = "mcp_fixture_echo", .outcome = .failed },
-        // Its shell call is not in the turn, as after a compaction cut it.
-        .{ .call_id = "call_gone", .request_id = "fx-mcp-call-4", .tool = "mcp_fixture_echo", .outcome = .completed },
-    },
-    steps: [1]types.ToolExecutionStep = undefined,
-
-    fn execution(self: *BridgeReplayFixture) types.ExecutionMemory {
-        self.steps[0] = .{ .tool_calls = self.calls[0..], .tool_results = self.results[0..] };
-        return .{ .tool_steps = self.steps[0..], .bridge_calls = self.bridge_calls[0..] };
-    }
-};
-
-test "a resume shows each saved fx mcp call row right after its shell call's row, as it ended (D99)" {
-    const alloc = std.testing.allocator;
-    var app = try TestApp.init(alloc, "/workspace");
-    defer app.deinit();
-    var fixture: BridgeReplayFixture = .{};
-
-    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), fixture.execution());
-
-    const statuses = app.completed_tool_statuses.items;
-    errdefer for (statuses) |status| std.debug.print("row: {s}", .{status});
-    try std.testing.expectEqual(@as(usize, 5), statuses.len);
-    // The test app names every command row the same way.
-    try std.testing.expectEqualStrings("● Ran pwd\n", statuses[0]);
-    for (statuses[1..4], [_][]const u8{ "Used", "Used", "Couldn't use" }) |status, label| {
-        const want = try tooling_presentation.formatToolActionValue(alloc, label, "Fixture to echo");
-        defer alloc.free(want);
-        try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, status, "\n"));
-    }
-    try std.testing.expect(std.mem.startsWith(u8, statuses[4], "● Completed read_file"));
-    try std.testing.expectEqualSlices(
-        types.ToolOutcomeKind,
-        &.{ .completed, .completed, .completed, .failed, .completed },
-        app.completed_tool_outcomes.items,
-    );
-}
-
-test "a resumed MCP call names the server and tool its session recorded, and a failed one keeps its reason" {
-    const shared_theme = @import("../shared/theme.zig");
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const paths = try testPaths(alloc, &tmp);
-    defer {
-        alloc.free(paths.home);
-        alloc.free(paths.workspace);
-    }
-    const home = try TestHome.install(alloc, paths.home);
-    defer home.deinit();
-    var app = try TestApp.init(alloc, paths.workspace);
-    defer app.deinit();
-    const persistence = &app.agent().session_persistence;
-    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
-    var model = "test-model".*;
-    persistence.v2 = try session_adapter.Session.create(alloc, persistence.v2_store.?, paths.workspace, .app, .{
-        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
-        .language = .literal("en"),
-        .permission_state = .{},
-    });
-    // The servers' names hold "_" and a space, so each alias alone could be
-    // another server's tool, and no server is connected yet.
-    try persistence.tool_identities.remember(std.heap.c_allocator, persistence.v2.?, "mcp_my_srv_echo", .{ .server = @constCast("my_srv"), .tool = @constCast("echo") });
-    try persistence.tool_identities.remember(std.heap.c_allocator, persistence.v2.?, "mcp_Team_notes_echo", .{ .server = @constCast("Team notes"), .tool = @constCast("echo") });
-
-    const failure = "{\"server\":\"my_srv\",\"tool\":\"mcp_my_srv_echo\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Invalid input: labels require at least one item\"}],\"isError\":true}}";
-    const held = "{\"error\":{\"type\":\"tool_review_held\",\"reason\":\"review_caution\"}}";
-    var calls = [_]types.ToolCall{
-        .{ .id = "call_failed", .name = "mcp_my_srv_echo", .arguments_json = "{}" },
-        .{ .id = "call_held", .name = "mcp_Team_notes_echo", .arguments_json = "{}" },
-        .{ .id = "call_unknown", .name = "mcp_other_srv_echo", .arguments_json = "{}" },
-    };
-    var results = [_]types.PersistedToolResult{
-        .{ .tool_call_id = @constCast("call_failed"), .tool_name = @constCast("mcp_my_srv_echo"), .status = .failure, .output = @constCast(failure), .output_bytes = failure.len, .stored_output_bytes = failure.len },
-        .{ .tool_call_id = @constCast("call_held"), .tool_name = @constCast("mcp_Team_notes_echo"), .status = .failure, .output = @constCast(held), .output_bytes = held.len, .stored_output_bytes = held.len },
-        .{ .tool_call_id = @constCast("call_unknown"), .tool_name = @constCast("mcp_other_srv_echo"), .status = .failure, .output = @constCast(held), .output_bytes = held.len, .stored_output_bytes = held.len },
-    };
-    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = calls[0..], .tool_results = results[0..] }};
-
-    var source_runtime: transcript_runtime.TranscriptRuntime = .{};
-    defer source_runtime.deinit(alloc);
-    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
-    defer projection.deinit();
-    var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
-    defer labels.deinit(app.alloc);
-    var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
-        .app = &app,
-        .projection = &projection,
-        .labels = &labels,
-        .agent = app.agent(),
-    };
-    try Runtime(TestApp).writeExecutionHistoryToSink(&app, app.agent(), &sink, .{ .tool_steps = steps[0..] }, &labels);
-
-    // Core's line says why the call failed, as it did live.
-    var lines: std.ArrayList(u8) = .empty;
-    defer lines.deinit(alloc);
-    for (projection.runtime.notebook.entries.items) |entry| switch (entry) {
-        .raw_bytes => |raw| try lines.appendSlice(alloc, raw.bytes),
-        else => {},
-    };
-    errdefer std.debug.print("lines:\n{s}\n", .{lines.items});
-    try std.testing.expect(std.mem.find(u8, lines.items, "Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "My_srv to echo\x1b[0m: Invalid input: labels require at least one item") != null);
-    try std.testing.expect(std.mem.find(u8, lines.items, "Team notes to echo · safety caution") != null);
-    try std.testing.expect(std.mem.find(u8, lines.items, "mcp_") == null);
-
-    var group = try tool_group_projection.buildStyled(alloc, projection.runtime.notebook.entries.items, projection.runtime.notebook.tool_details.items, 120, .{}, .{});
-    defer group.deinit(alloc);
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(alloc);
-    for (group.entry_actions.items) |action| switch (action) {
-        .override => |override| try text.appendSlice(alloc, override.bytes),
-        else => {},
-    };
-    errdefer std.debug.print("rows:\n{s}\n", .{text.items});
-    try std.testing.expect(std.mem.find(u8, text.items, "Couldn't use My_srv to echo") != null);
-    try std.testing.expect(std.mem.find(u8, text.items, "Didn't use Team notes to echo · safety caution") != null);
-    // A call the record does not name keeps a row that names no server.
-    try std.testing.expect(std.mem.find(u8, text.items, "Didn't use an MCP tool · safety caution") != null);
-    var named: usize = 0;
-    for (projection.runtime.notebook.tool_details.items) |detail| {
-        if (detail.mcp_server == null) continue;
-        named += 1;
-        try std.testing.expectEqualStrings("echo", detail.mcp_tool.?);
-    }
-    try std.testing.expectEqual(@as(usize, 2), named);
-}
-
-test "a resumed cancelled MCP call names the server and tool its session recorded, as live" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const paths = try testPaths(alloc, &tmp);
-    defer {
-        alloc.free(paths.home);
-        alloc.free(paths.workspace);
-    }
-    const home = try TestHome.install(alloc, paths.home);
-    defer home.deinit();
-    var app = try TestApp.init(alloc, paths.workspace);
-    defer app.deinit();
-    const persistence = &app.agent().session_persistence;
-    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
-    var model = "test-model".*;
-    persistence.v2 = try session_adapter.Session.create(alloc, persistence.v2_store.?, paths.workspace, .app, .{
-        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
-        .language = .literal("en"),
-        .permission_state = .{},
-    });
-    try persistence.tool_identities.remember(std.heap.c_allocator, persistence.v2.?, "mcp_my_srv_echo", .{ .server = @constCast("my_srv"), .tool = @constCast("echo") });
-
-    // One call the session recorded, and one it did not.
-    const history = [_]types.HistoryTurn{
-        .{ .interrupted = .{
-            .user = .{ .text = @constCast("echo it") },
-            .tool_call = .{ .id = "call_cancelled", .name = "mcp_my_srv_echo", .arguments_json = "{}" },
-        } },
-        .{ .interrupted = .{
-            .user = .{ .text = @constCast("echo again") },
-            .tool_call = .{ .id = "call_unknown", .name = "mcp_other_srv_echo", .arguments_json = "{}" },
-        } },
-    };
-    var source_runtime: transcript_runtime.TranscriptRuntime = .{};
-    defer source_runtime.deinit(alloc);
-    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
-    defer projection.deinit();
-    var has_prior_turns = false;
-    try Runtime(TestApp).appendHistoryToDetachedProjection(&app, app.agent(), &projection, &history, &has_prior_turns);
-
-    var group = try tool_group_projection.buildStyled(alloc, projection.runtime.notebook.entries.items, projection.runtime.notebook.tool_details.items, 120, .{}, .{});
-    defer group.deinit(alloc);
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(alloc);
-    for (group.entry_actions.items) |action| switch (action) {
-        .override => |override| try text.appendSlice(alloc, override.bytes),
-        else => {},
-    };
-    errdefer std.debug.print("rows:\n{s}\n", .{text.items});
-    try std.testing.expect(std.mem.find(u8, text.items, "Cancelled using My_srv to echo") != null);
-    // A call the record does not name keeps a row that names no server.
-    try std.testing.expect(std.mem.find(u8, text.items, "Cancelled using an MCP tool") != null);
-    var named: usize = 0;
-    for (projection.runtime.notebook.tool_details.items) |detail| {
-        try std.testing.expectEqual(@as(?types.ToolOutcomeKind, .cancelled), detail.outcome);
-        if (detail.mcp_server == null) continue;
-        named += 1;
-        try std.testing.expectEqualStrings("my_srv", detail.mcp_server.?);
-        try std.testing.expectEqualStrings("echo", detail.mcp_tool.?);
-    }
-    try std.testing.expectEqual(@as(usize, 1), named);
-}
-
-test "a resumed fx mcp call row joins its shell call's group with no arguments or result (D99)" {
-    const alloc = std.testing.allocator;
-    var app = try TestApp.init(alloc, "/workspace");
-    defer app.deinit();
-    var source_runtime: transcript_runtime.TranscriptRuntime = .{};
-    defer source_runtime.deinit(alloc);
-    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
-    defer projection.deinit();
-    var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
-    defer labels.deinit(app.alloc);
-    var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
-        .app = &app,
-        .projection = &projection,
-        .labels = &labels,
-    };
-    var fixture: BridgeReplayFixture = .{};
-
-    try Runtime(TestApp).writeExecutionHistoryToSink(&app, (&app).agent(), &sink, fixture.execution(), &labels);
-
-    // Ctrl+O has the row alone: the tool and how it ended, nothing else.
-    var bridged: usize = 0;
-    for (projection.runtime.notebook.tool_details.items) |*detail| {
-        if (!std.mem.eql(u8, detail.tool_name, "mcp_fixture_echo")) continue;
-        bridged += 1;
-        try std.testing.expectEqual(@as(?types.ToolActivityKind, .mcp), detail.activity_kind);
-        try std.testing.expect(detail.arguments_json == null);
-        try std.testing.expect(detail.result == null);
-        try std.testing.expect(detail.origin == .recorded);
-        try std.testing.expect(detail.outcome == .completed or detail.outcome == .failed);
-    }
-    try std.testing.expectEqual(@as(usize, 3), bridged);
-
-    // The compact view counts the calls that worked on one row and gives
-    // the failed one its own, as the live session showed them.
-    var group = try tool_group_projection.buildStyled(
-        alloc,
-        projection.runtime.notebook.entries.items,
-        projection.runtime.notebook.tool_details.items,
-        120,
-        .{},
-        .{},
-    );
-    defer group.deinit(alloc);
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(alloc);
-    for (group.entry_actions.items) |action| switch (action) {
-        .override => |override| try text.appendSlice(alloc, override.bytes),
-        else => {},
-    };
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text.items, "Used Fixture to echo"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text.items, "×2"));
-    try std.testing.expect(std.mem.find(u8, text.items, "Couldn't use Fixture to echo") != null);
 }
 
 test "execution replay shows the user's steering and not fx's own recovery prompt" {
@@ -11537,12 +11016,10 @@ test "a saved toolbox run of a built-in tool replays as a direct call of it" {
     var calls = [_]types.ToolCall{
         .{ .id = "call_read", .name = "toolbox", .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\"}}" },
         .{ .id = "call_fetch", .name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://127.0.0.1/page\"}}" },
-        .{ .id = "call_mcp", .name = "toolbox", .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}" },
     };
     var results = [_]types.PersistedToolResult{
         .{ .tool_call_id = @constCast("call_read"), .tool_name = @constCast("toolbox"), .status = .success, .output = @constCast("notes"), .output_bytes = 5, .stored_output_bytes = 5 },
         .{ .tool_call_id = @constCast("call_fetch"), .tool_name = @constCast("toolbox"), .status = .failure, .output = @constCast("refused"), .output_bytes = 7, .stored_output_bytes = 7 },
-        .{ .tool_call_id = @constCast("call_mcp"), .tool_name = @constCast("toolbox"), .status = .success, .output = @constCast("echo"), .output_bytes = 4, .stored_output_bytes = 4 },
     };
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = calls[0..], .tool_results = results[0..] }};
 
@@ -11552,8 +11029,6 @@ test "a saved toolbox run of a built-in tool replays as a direct call of it" {
     const wants = [_]Want{
         .{ .name = "read_file", .arguments = "{\"path\":\"notes.txt\"}", .kind = .read },
         .{ .name = "web_fetch", .arguments = "{\"url\":\"http://127.0.0.1/page\"}", .kind = .read },
-        // An MCP tool's run keeps toolbox's own record.
-        .{ .name = "toolbox", .arguments = calls[2].arguments_json, .kind = .mcp },
     };
     const details = projection.runtime.notebook.tool_details.items;
     try std.testing.expectEqual(wants.len, details.len);

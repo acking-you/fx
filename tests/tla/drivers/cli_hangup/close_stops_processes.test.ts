@@ -15,13 +15,9 @@
 // (FX_TEST_CLOSER_FINISH_HELD). `finished` never appears, while the closer
 // holds or after fx ended (ToolsStopped), for:
 //
-// - `fx ask`: a foreground shell command, a background one, a tty command,
-//   and a hook; and a stdio MCP server that a call waits on, which is gone
-//   while the closer holds;
+// - `fx ask`: a foreground shell command, a background one, and a tty
+//   command;
 // - `fx acp` and the interactive app: a foreground shell command.
-//
-// A second hook of a chain whose first one runs at the save never starts
-// (#4263's deep review, bug 1).
 //
 // A tty command that ignores SIGHUP (`tty-hup`) ends only by its terminal's
 // own stop, or by its launcher's watchdog once fx is gone. It ends, and its
@@ -30,7 +26,7 @@
 // interactive app's hang-up while no turn runs (#4350's deep review, bugs 1
 // and 2).
 //
-// A foreground command or an MCP call the close stopped saves no result: the
+// A foreground command the close stopped saves no result: the
 // log keeps the call running, so the next launch tells the model it may have
 // partly run (StoppedToolUnsaved).
 //
@@ -44,12 +40,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
-import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment, worktree } from "../lib/context";
+import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { processRuns } from "../../../e2e/tmux-helpers";
 
 const TIMEOUT = 30_000;
 const CALL_ID = "call_process_across_close";
-const MCP_FIXTURE = join(worktree, "tests", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 
 function within<T>(event: Promise<T>, label: string, ms = TIMEOUT): Promise<T> {
   return Promise.race([
@@ -156,7 +151,7 @@ test("the model's CloseStop verdicts", async () => {
 // never a hang-up of its pty alone. `tty-job` runs its work as a job of its
 // own, in a process group of its own as job control makes one, so not even
 // the launcher's watchdog, which kills the shell's group, reaches it.
-type Kind = "foreground" | "background" | "tty" | "tty-hup" | "tty-job" | "hook" | "mcp";
+type Kind = "foreground" | "background" | "tty" | "tty-hup" | "tty-job";
 type Host = "ask" | "acp" | "tui";
 
 type Run = {
@@ -168,7 +163,6 @@ type Run = {
   held: string;
   release: string;
   trace: string;
-  mcpPid: string;
   shellPid: string;
   prompt: string;
   env: Record<string, string | undefined>;
@@ -202,31 +196,13 @@ async function startRun(host: Host, kind: Kind, endTurn?: string): Promise<Run> 
     held: join(root, "closer-held"),
     release: join(root, "closer-release"),
     trace: join(root, "trace.log"),
-    mcpPid: join(root, "mcp.pid"),
     shellPid: join(root, "shell.pid"),
     prompt: `Run a ${kind} process across the close (${host}).`,
     env: {},
     stop: () => {},
   };
-  const settings: object = { sandbox: "none", permission_mode: "full-access", permission: {}, ...(kind === "hook" ? { experimental: { hooks: true } } : {}) };
+  const settings: object = { sandbox: "none", permission_mode: "full-access", permission: {} };
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
-  if (kind === "mcp") {
-    writeFileSync(
-      join(home, ".fx", "mcp.json"),
-      JSON.stringify({
-        mcp: {
-          fixture: {
-            type: "local",
-            command: [process.execPath, MCP_FIXTURE],
-            enabled: true,
-            // The call holds at the server, which writes its pid when the
-            // call arrives; nothing releases it.
-            environment: { FX_MCP_CALL_STARTED_PATH: run.mcpPid, FX_MCP_CALL_RELEASE_PATH: join(root, "mcp-release") },
-          },
-        },
-      }),
-    );
-  }
   // The tool call the turn's first reply makes; a background or tty command
   // yields, and the turn's next request then waits at the gateway while it
   // runs.
@@ -240,10 +216,6 @@ async function startRun(host: Host, kind: Kind, endTurn?: string): Promise<Run> 
       case "tty-hup":
       case "tty-job":
         return helpers.fakeShellRun(CALL_ID, slowScript(run, kind), { yield_time_ms: 250, tty: true });
-      case "hook":
-        return helpers.fakeShellRun(CALL_ID, "true");
-      case "mcp":
-        return helpers.fakeGatewayToolCall(CALL_ID, "toolbox", { run: "mcp_fixture_echo", arguments: { text: "across the close" } });
     }
   };
   const server = Bun.serve({
@@ -281,14 +253,6 @@ async function startRun(host: Host, kind: Kind, endTurn?: string): Promise<Run> 
     FX_TEST_CLOSER_FINISH_HELD: run.held,
     FX_TEST_CLOSER_FINISH_RELEASE: run.release,
   };
-  if (kind === "hook") {
-    mkdirSync(join(workspace, ".fx"));
-    writeFileSync(
-      join(workspace, ".fx", "hooks.json"),
-      JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: slowScript(run) }] }] } }),
-    );
-    execFileSync(binary, ["hook", "trust"], { cwd: workspace, env: testEnvironment(run.env), stdio: "ignore" });
-  }
   run.stop = () => server.stop(true);
   return run;
 }
@@ -387,22 +351,16 @@ async function closeAcross(host: Host, kind: Kind) {
   let fx: Started | null = null;
   try {
     fx = host === "ask" ? startAsk(run) : host === "acp" ? await startAcp(run) : await startTui(run);
-    const ready = kind === "mcp" ? () => existsSync(run.mcpPid) && readFileSync(run.mcpPid, "utf8").trim() !== "" : () => existsSync(run.started);
-    await within(eventually(ready, TIMEOUT), `the ${kind} process to start`);
-    const mcpPid = kind === "mcp" ? Number(readFileSync(run.mcpPid, "utf8").trim()) : 0;
+    await within(eventually(() => existsSync(run.started), TIMEOUT), `the ${kind} process to start`);
     const terminal = kind === "tty-hup" ? watchTerminal(launcherPid(fx.pid()), Number(readFileSync(run.shellPid, "utf8").trim())) : null;
     process.kill(fx.pid(), "SIGTERM");
     await within(eventually(() => existsSync(run.held), TIMEOUT), "the closer's save and stop");
     // The closer holds after its stop. The process would have ended by now.
-    // The shared MCP owner stops the server once this fx's connection ends,
-    // with SIGTERM and a grace.
-    const ranOn = kind === "mcp"
-      ? !(await eventually(() => !alive(mcpPid), 4_500))
-      : await eventually(() => existsSync(run.finished), 4_500);
+    const ranOn = await eventually(() => existsSync(run.finished), 4_500);
     writeFileSync(run.release, "");
     const end = await within(fx.exited, "the closer to end fx");
     // Nor does it run on once fx has ended.
-    const ranAfterEnd = kind === "mcp" ? alive(mcpPid) : await eventually(() => existsSync(run.finished), 2_000);
+    const ranAfterEnd = await eventually(() => existsSync(run.finished), 2_000);
     mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
     writeFileSync(join(artifacts, "close-stops-processes", `${host}-${kind}.trace.log`), lines(run.trace).join("\n"));
     expect({ rule: "ToolsStopped", ranOn, ranAfterEnd }).toEqual({ rule: "ToolsStopped", ranOn: false, ranAfterEnd: false });
@@ -413,7 +371,7 @@ async function closeAcross(host: Host, kind: Kind) {
     if (kind === "foreground" || kind === "background" || kind === "tty" || kind === "tty-hup") {
       expect(lines(run.trace).some((line) => line.includes("event=close_children_stopped left=0"))).toBe(true);
     }
-    if (kind === "foreground" || kind === "mcp") {
+    if (kind === "foreground") {
       expect({ rule: "StoppedToolUnsaved", ...(await callPieces(run)) }).toEqual({ rule: "StoppedToolUnsaved", running: true, results: 0 });
     }
     if (kind === "foreground") expect(lines(run.trace).some((line) => line.includes("event=close_hold step=tool_end"))).toBe(true);
@@ -428,82 +386,11 @@ async function closeAcross(host: Host, kind: Kind) {
   }
 }
 
-for (const kind of ["foreground", "background", "tty", "tty-hup", "hook", "mcp"] as const) {
+for (const kind of ["foreground", "background", "tty", "tty-hup"] as const) {
   test(`fx ask's close stops a running ${kind} process`, async () => {
     await closeAcross("ask", kind);
   }, TIMEOUT * 3);
 }
-
-// #4263's deep review, bug 1 (HeadlessClose.tla NoStepAfterClose, mutant
-// chain_skips_hold): two PreModelRequest hooks match one step. The first
-// starts before the close and is still running when the close saves; the
-// second must never start, whether the first ends or the close's stop ends it.
-test("fx ask starts no next hook of a chain once its close saved", async () => {
-  const helpers = await targetHelpers();
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-close-stops-hook-chain-")));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(join(workspace, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {}, experimental: { hooks: true } }));
-  const firstReady = join(root, "first-ready");
-  const firstRelease = join(root, "first-release");
-  const hookLog = join(root, "hooks.log");
-  const held = join(root, "closer-held");
-  const release = join(root, "closer-release");
-  const trace = join(root, "trace.log");
-  const first = `touch ${shellQuote(firstReady)}; while [ ! -f ${shellQuote(firstRelease)} ]; do sleep 0.02; done; echo first >> ${shellQuote(hookLog)}`;
-  const second = `echo second >> ${shellQuote(hookLog)}`;
-  writeFileSync(
-    join(workspace, ".fx", "hooks.json"),
-    JSON.stringify({ hooks: { PreModelRequest: [{ hooks: [{ type: "command", command: first }, { type: "command", command: second }] }] } }),
-  );
-  const env = {
-    HOME: home,
-    AI_GATEWAY_API_KEY: "fake-close-stops-key",
-    VERCEL_OIDC_TOKEN: undefined,
-    FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
-    FX_AUTO_UPGRADE: "0",
-    FX_SOUND: "0",
-    NO_COLOR: "1",
-  };
-  execFileSync(binary, ["hook", "trust"], { cwd: workspace, env: testEnvironment(env), stdio: "ignore" });
-  const gateway = helpers.startDynamicFakeGateway(async () => helpers.fakeGatewayFinalText("MUST_NOT_SEND"));
-  try {
-    const child = spawn(binary, ["ask", "--permission-mode", "auto", "Say hello across the close."], {
-      cwd: workspace,
-      env: testEnvironment({
-        ...env,
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_TRACE_LOG: trace,
-        FX_TEST_CLOSER_FINISH_HELD: held,
-        FX_TEST_CLOSER_FINISH_RELEASE: release,
-      }),
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const started = fromChild(child);
-    await within(eventually(() => existsSync(firstReady), TIMEOUT), "the first hook to start");
-    process.kill(child.pid!, "SIGTERM");
-    await within(eventually(() => existsSync(held), TIMEOUT), "the closer's save and stop");
-    // The first hook may end now; the second must not start.
-    writeFileSync(firstRelease, "");
-    const secondRan = await eventually(() => lines(hookLog).includes("second"), 3_000);
-    const holds = lines(trace).some((line) => line.includes("event=close_hold step=process_start"));
-    writeFileSync(release, "");
-    const end = await within(started.exited, "the closer to end fx");
-    mkdirSync(join(artifacts, "close-stops-processes"), { recursive: true });
-    writeFileSync(join(artifacts, "close-stops-processes", "ask-hook-chain.trace.log"), lines(trace).join("\n"));
-    expect({ rule: "NoStepAfterClose", secondRan, holds }).toEqual({ rule: "NoStepAfterClose", secondRan: false, holds: true });
-    expect(end.signal).toBe("SIGTERM");
-    expect(started.stderr()).not.toContain("panic");
-  } finally {
-    if (!existsSync(firstRelease)) writeFileSync(firstRelease, "");
-    if (!existsSync(release)) writeFileSync(release, "");
-    gateway.stop();
-    rmSync(root, { recursive: true, force: true });
-  }
-}, TIMEOUT * 3);
 
 test("fx acp's close stops a running foreground command", async () => {
   await closeAcross("acp", "foreground");

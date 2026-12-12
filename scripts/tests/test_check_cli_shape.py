@@ -550,7 +550,7 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(["install", "sessions"], check_cli_shape.doctor_area_names(source))
         real = check_cli_shape.zig_text.read(REPO_ROOT / check_cli_shape.DOCTOR_AREAS)
         self.assertEqual(
-            ["install", "config", "auth", "mcp", "sessions", "git", "skills", "themes"],
+            ["install", "config", "auth", "sessions", "git", "skills", "themes"],
             check_cli_shape.doctor_area_names(real),
         )
 

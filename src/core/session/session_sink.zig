@@ -24,7 +24,6 @@ const types = @import("../shared/types.zig");
 const session_adapter = @import("session_adapter.zig");
 const session_codec = @import("session_codec.zig");
 const session_child_store = @import("session_child_store.zig");
-const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const libfx_journal = @import("libfx_journal.zig");
 const journal_events = @import("../agent/runtime/journal.zig");
 const session_runtime = @import("session.zig");
@@ -1340,23 +1339,6 @@ pub const SessionSink = union(enum) {
 
     // -- what other modules keep in the store -------------------------------
 
-    /// The tool identities shown for replay, as the store keeps them (D46),
-    /// owned by `alloc`; empty when it keeps none.
-    pub fn restoreToolIdentities(self: SessionSink, alloc: Allocator) Allocator.Error!tool_call_identities.Record {
-        return switch (self) {
-            .none, .snapshot_store, .journal => .{},
-            .v2 => |log| try tool_call_identities.restore(alloc, log),
-        };
-    }
-
-    /// Where the tool identities shown for replay are kept (D46).
-    pub fn toolIdentityTarget(self: SessionSink) tool_call_identities.Target {
-        return switch (self) {
-            .none, .snapshot_store, .journal => .none,
-            .v2 => |log| .{ .v2 = log },
-        };
-    }
-
     /// The log a workspace capture writes into, or null when the store
     /// keeps no captures.
     pub fn captureLog(self: SessionSink) ?*Session {
@@ -1926,8 +1908,8 @@ const TargetPickCheck = struct {
     fn visit(self: TargetPickCheck, path: []const u8, source: [:0]const u8) !void {
         self.found.clearRetainingCapacity();
         // The `session/*` dispatch picks fx-core.wasm's handler set, which
-        // differs from the native one in far more than the store (hooks,
-        // MCP, the client's system prompt, catalogs): host kind.
+        // differs from the native one in far more than the store (the
+        // client's system prompt, catalogs): host kind.
         const allowed: ?[]const u8 = if (std.mem.eql(u8, path, "server.zig")) "dispatch" else null;
         try targetPicksBesideStore(self.alloc, source, allowed, self.found);
         for (self.found.items) |line| std.debug.print("src/acp/{s}:{d} picks the build target beside store work; the sink picks it once\n", .{ path, line });

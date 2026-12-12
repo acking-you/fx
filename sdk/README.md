@@ -134,7 +134,7 @@ On `local()`, `vercel()` and `world()`, a session id is a Workflow run id, `wrun
 
 The `maxDurationMs`, `pollMs` and `leaseMs` options take at most 2147483647 milliseconds, the longest a JavaScript timer waits, which is about 24.8 days. Earlier versions accepted a longer value, which now throws a `TypeError`. To run without a time limit, leave `maxDurationMs` out.
 
-A session stores the conversation, and with each prompt and steer the caller's `context` and the session object's settings. Every process passes its own model, credentials, tools, MCP clients and skills when it creates the agent.
+A session stores the conversation, and with each prompt and steer the caller's `context` and the session object's settings. Every process passes its own model, credentials, tools and skills when it creates the agent.
 
 libfx doesn't know who is calling. Anyone with a session's id can prompt, steer, cancel, stream or checkpoint it, so your app must check that the caller may use a session before it opens it. A queue message only names an input libfx already stored: a delivery that names one the session's log doesn't hold runs nothing, and the agent's `onEvent` gets a `session.refused` event. If a session's saved checkpoint came from a different libfx version, tool set or model, the session still loads, and `onEvent` gets a `checkpoint.mismatch` event naming what changed.
 
@@ -283,29 +283,23 @@ On the native backend, calls to idempotent tools from one model response run at 
 
 `tools` can also be an object keyed by tool name. Add `{ name: "web_search", providerExecuted: true }` for AI Gateway's web search, which runs at the provider instead of in your code.
 
-### MCP and skills
+### Skills
 
 ```js
-import { createMcpAdapter } from "libfx/mcp";
 import { createSkillsAdapter } from "libfx/skills";
 import { loadSkillFile } from "libfx/skills/node";
 
-const mcp = await createMcpAdapter(client, { prefix: "github_" }); // your MCP SDK client
 const skills = createSkillsAdapter([await loadSkillFile("./skills/review/SKILL.md")]);
 
 const agent = createFxAgent({
-  tools: [...mcp.tools, ...skills.tools],
-  instructions: [mcp.instructions, skills.instructions].join("\n\n"),
+  tools: skills.tools,
+  instructions: skills.instructions,
 });
-
-// When you're done:
-await agent.close();
-await mcp.close();
 ```
 
-libfx doesn't own the MCP connection. You create the client, handle its auth and close it after the agent. `loadSkillFile()` reads one `SKILL.md` and nothing it references.
+`loadSkillFile()` reads one `SKILL.md` and nothing it references. A skill's tools set `idempotent` themselves.
 
-Every MCP tool comes with `idempotent: false`, since a server's hints can't be trusted. Set it to `true` on a tool you know is safe to run twice. A skill's tools set `idempotent` themselves.
+libfx has no MCP support. To offer a remote server's tools, wrap each one as a host tool yourself.
 
 ## Models
 
@@ -464,11 +458,7 @@ const agent = createFxAgent({
 
 `tool.end` reports execution; `tool.result` means the result entered the conversation, not that storage accepted it. `journal.commit` follows a successful append and includes its validated cursor and sequence range. Journal receipts are session-scoped, with null turn and execution IDs. A yielded or paused turn stays resumable; `turn.end.data.handoff` identifies an explicit host handoff. Replaying saved results doesn't emit fresh tool execution events; an authorized rerun emits `tool.start` with `rerun: true` and the original call ID.
 
-`wait.start` and `wait.end` describe actual input requests separately from permission evaluation. Their `kind` is `approval`, `question`, `mcp_form`, or `mcp_url`; request IDs pair outcomes, including denial, cancellation, and failure. Native delegation events carry the child session and durable work ID. fx emits them for work the subagent tool starts, and a session made by `createFxAgent()` or `createFxEngine()` is not offered that tool, so it emits none. They occur on `fx acp` sessions where the client sets `_meta.fx.hooks` on `session/new`, `session/load`, or `session/resume`. On those sessions, child events retain that work ID, their own session/turn/execution identity, and the root and parent session IDs, so the host can join them even if delivery interleaves.
-
-MCP events include the configured server, original remote tool name, and owning fx call ID. `mcp.request.data.requestIdKind` distinguishes a native JSON-RPC ID, an MCP engine handle, and an explicitly propagated host correlation token. Observation doesn't change remote MCP requests by default: the host adapter emits `mcp.start` and `mcp.end` without adding metadata or emitting a request ID. Opt in with `createMcpAdapter(client, { propagateCorrelation: true })` to send an opaque UUID as `_meta["libfx/correlationId"]` and record it in `mcp.request`. It contains no internal execution/call IDs and doesn't request progress notifications. Give the adapter a `serverName` for a stable local identity; otherwise it uses the client's reported server name when available. Native resource/prompt operations also report their server and action.
-
-`mcp.end.status` uses `success`, `failure`, `cancelled`, `input_required`, `unavailable`, or `unknown`. `input_required` is deprecated: fx no longer sends it, because its engine answers an `input_required` round itself, and the value stays in the type only so that existing checks still compile. Native tool/protocol failures map to `failure`; `unavailable` means no operation result was available, and `unknown` means observation couldn't classify a returned host result.
+`wait.start` and `wait.end` describe actual input requests separately from permission evaluation. Their `kind` is `approval` or `question`; request IDs pair outcomes, including denial, cancellation, and failure. Native delegation events carry the child session and durable work ID. fx emits them for work the subagent tool starts, and a session made by `createFxAgent()` or `createFxEngine()` is not offered that tool, so it emits none. They occur on `fx acp` sessions where the client sets `_meta.fx.hooks` on `session/new`, `session/load`, or `session/resume`. On those sessions, child events retain that work ID, their own session/turn/execution identity, and the root and parent session IDs, so the host can join them even if delivery interleaves.
 
 Host tools receive `context.observation` when observe is enabled. Wrap host-owned approvals or questions with `observation.wait(request, effect)`; the effect still owns the decision, response, cancellation, and error. For a host-created child engine, pass `observe: context.observation.childObserve()` to retain the parent tool relationship. These helpers are optional, and neither requires a tracing library. Native review, vision, title, and compaction calls use the model event family with an explicit purpose; tool-owned model calls include `parentCallId`.
 
@@ -585,7 +575,6 @@ The terminal's sign-in, model and usage requests carry a credential or a sign-in
 | `libfx/wasm` | The WebAssembly SDK without packaged asset paths, so you pass `wasm` yourself |
 | `libfx/durable-local`, `libfx/durable-vercel`, `libfx/durable-world` | `local()`, `vercel()` and `world()` |
 | `libfx/chatgpt`, `libfx/grok` | Sign-in for ChatGPT and Grok plans, and `refreshCredentials` |
-| `libfx/mcp` | `createMcpAdapter` |
 | `libfx/skills`, `libfx/skills/node` | `createSkillsAdapter`, and `loadSkillFile` for Node.js and Bun |
 
 Every entry point ships TypeScript types, and the package has no runtime dependencies.
@@ -610,7 +599,7 @@ In libfx 0.0.13 and earlier, `createFxAgent()` created the engine. It now create
 
 ## Security
 
-Your tools, MCP clients and skill loaders have whatever access your code gives them. libfx orders their calls but grants nothing itself, and the native backend doesn't turn on fx's built-in shell or file tools. Don't put long-lived keys in browser code, and treat the `nativeAddon` and `gatewayChatUrl` options as trusted configuration.
+Your tools and skill loaders have whatever access your code gives them. libfx orders their calls but grants nothing itself, and the native backend doesn't turn on fx's built-in shell or file tools. Don't put long-lived keys in browser code, and treat the `nativeAddon` and `gatewayChatUrl` options as trusted configuration.
 
 ## Contributing
 

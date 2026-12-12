@@ -21,7 +21,6 @@ const types = @import("../shared/types.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const settings_store = @import("settings_store.zig");
 const settings_keys = @import("settings_keys.zig");
-const project_config = @import("../mcp/project_config.zig");
 const model_provider = @import("model_provider.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const model_preferences = @import("model_preferences.zig");
@@ -93,7 +92,6 @@ pub const Settings = struct {
     update_channel: ?update_target.Channel = null,
     theme: ?[]const u8 = null,
     prompt_history_enabled: ?bool = null,
-    experimental_hooks: ?bool = null,
     effort: ?types.ReasoningEffort = null,
     /// Optional review-model override for automatic permission review. Owned by
     /// this Settings; freed in deinit. Null keeps the provider's default.
@@ -152,18 +150,6 @@ pub const Settings = struct {
     }
 };
 
-pub const ProjectMcpChoiceLoad = struct {
-    choices: project_config.ProjectMcpChoices = .{},
-    diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty,
-
-    pub fn deinit(self: *ProjectMcpChoiceLoad, alloc: Allocator) void {
-        self.choices.deinit(alloc);
-        for (self.diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
-        self.diagnostics.deinit(alloc);
-        self.* = undefined;
-    }
-};
-
 pub const StartupStatusSettings = struct {
     model: ?[]u8 = null,
     permission_mode: ?types.PermissionMode = null,
@@ -201,7 +187,6 @@ pub const ConfigSources = struct {
     slash_menu_categories: ConfigSource = .compiled_default,
     collapse_tool_calls: ConfigSource = .compiled_default,
     prompt_history_enabled: ConfigSource = .compiled_default,
-    experimental_hooks: ConfigSource = .compiled_default,
     statusline_context: ConfigSource = .compiled_default,
     statusline_session: ConfigSource = .compiled_default,
     session_titles: ConfigSource = .compiled_default,
@@ -977,47 +962,6 @@ pub fn loadProfileSettingsFromFxHome(alloc: Allocator, fx_home: []const u8, work
     });
 }
 
-pub fn loadProjectMcpChoices(
-    alloc: Allocator,
-    workspace_root: []const u8,
-) !ProjectMcpChoiceLoad {
-    const home = io_mod.homeDir() orelse return .{};
-    return loadProjectMcpChoicesFromHome(alloc, home, workspace_root);
-}
-
-pub fn loadProjectMcpChoicesFromHome(
-    alloc: Allocator,
-    home: []const u8,
-    workspace_root: []const u8,
-) !ProjectMcpChoiceLoad {
-    var store = try settings_store.Store.initFromHome(alloc, home, .read_only);
-    defer store.deinit(alloc);
-    var primary = try store.loadPrimary(alloc);
-    defer primary.deinit(alloc);
-    const bytes = switch (primary) {
-        .absent => return .{},
-        .valid => |value| value,
-        .invalid => return error.InvalidSettingsFormat,
-        .oversized => return error.SettingsPrimaryTooLarge,
-    };
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSettingsFormat;
-    const workspaces = parsed.value.object.get("workspaces") orelse return .{};
-    if (workspaces != .object) return error.InvalidSettingsFormat;
-    const normalized_root = normalizeWorkspaceRoot(workspace_root);
-    const workspace = workspaces.object.get(normalized_root) orelse return .{};
-
-    var result: ProjectMcpChoiceLoad = .{};
-    errdefer result.deinit(alloc);
-    result.choices = project_config.parseChoices(
-        alloc,
-        workspace,
-        &result.diagnostics,
-    ) catch return error.InvalidSettingsFormat;
-    return result;
-}
-
 pub fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Settings {
     var paths = try discoverPathsFromHome(alloc, home_dir, workspace_root);
     defer paths.deinit(alloc);
@@ -1559,7 +1503,6 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.rex_session_rename != null) sources.rex_session_rename = source;
     if (settings.message_background != null) sources.message_background = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
-    if (settings.experimental_hooks != null) sources.experimental_hooks = source;
     if (settings.statusline_context != null) sources.statusline_context = source;
     if (settings.statusline_session != null) sources.statusline_session = source;
     if (settings.notification_turn_end != null) sources.notification_turn_end = source;
@@ -1828,36 +1771,6 @@ pub fn attemptUserPreferencesInHome(
             .cleanup = store.takeFailureCleanup(),
         } };
     };
-    return .{ .outcome = outcome };
-}
-
-pub fn attemptProjectMcpMutation(
-    alloc: Allocator,
-    workspace_root: []const u8,
-    action: project_config.ProjectMcpAction,
-) CommitAttempt {
-    const home = io_mod.homeDir() orelse return .{ .failure = .{ .err = error.HomeNotSet } };
-    return attemptProjectMcpMutationInHome(alloc, home, workspace_root, action);
-}
-
-/// Like attemptProjectMcpMutation, for callers and tests with an explicit home.
-fn attemptProjectMcpMutationInHome(
-    alloc: Allocator,
-    home: []const u8,
-    workspace_root: []const u8,
-    action: project_config.ProjectMcpAction,
-) CommitAttempt {
-    var store = settings_store.Store.initFromHome(alloc, home, .writable) catch |err| {
-        return .{ .failure = .{ .err = err } };
-    };
-    defer store.deinit(alloc);
-    const outcome = store.applyProjectMcpMutation(alloc, .{
-        .workspace_root = workspace_root,
-        .action = action,
-    }) catch |err| return .{ .failure = .{
-        .err = err,
-        .cleanup = store.takeFailureCleanup(),
-    } };
     return .{ .outcome = outcome };
 }
 
@@ -2658,12 +2571,9 @@ fn parseProfileOnlyFields(
         }
     }
 
+    // `experimental.hooks` is retired: fx reads the group's other switches elsewhere and ignores it.
     if (root.object.get("experimental")) |experimental_value| {
         if (experimental_value != .object) return error.InvalidExperimentalType;
-        if (experimental_value.object.get("hooks")) |hooks_value| {
-            if (hooks_value != .bool) return error.InvalidExperimentalHooksType;
-            settings.experimental_hooks = hooks_value.bool;
-        }
     }
 
     if (root.object.get("effort")) |effort_value| {
@@ -2943,7 +2853,6 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         incoming.skill_symlink_authorities = null;
     }
     if (incoming.prompt_history_enabled) |value| target.prompt_history_enabled = value;
-    if (incoming.experimental_hooks) |value| target.experimental_hooks = value;
     if (incoming.effort) |value| target.effort = value;
     if (incoming.review_model) |value| {
         if (target.review_model) |old| alloc.free(old);
@@ -3440,7 +3349,7 @@ test "context limits resolve command line over workspace and global profile valu
     defer std.testing.allocator.free(workspace_root);
 
     const user_settings = try std.testing.allocator.print(
-        "{{\"context_limits\":{{\"skill_chunk_bytes\":111,\"mcp_description_bytes\":\"off\"}},\"workspaces\":{{\"{s}\":{{\"context_limits\":{{\"skill_chunk_bytes\":222}}}}}}}}",
+        "{{\"context_limits\":{{\"skill_chunk_bytes\":111,\"skill_file_bytes\":\"off\",\"mcp_description_bytes\":\"off\"}},\"workspaces\":{{\"{s}\":{{\"context_limits\":{{\"skill_chunk_bytes\":222}}}}}}}}",
         .{workspace_root},
     );
     defer std.testing.allocator.free(user_settings);
@@ -3453,8 +3362,8 @@ test "context limits resolve command line over workspace and global profile valu
 
     try std.testing.expectEqual(@as(usize, 333), resolved.skill_chunk_bytes.effectiveBytes());
     try std.testing.expectEqual(context_limits.Source.command_line, resolved.skill_chunk_bytes.source);
-    try std.testing.expectEqual(context_limits.emergency_ceiling_bytes, resolved.mcp_description_bytes.effectiveBytes());
-    try std.testing.expectEqual(context_limits.Source.user_global, resolved.mcp_description_bytes.source);
+    try std.testing.expectEqual(context_limits.emergency_ceiling_bytes, resolved.skill_file_bytes.effectiveBytes());
+    try std.testing.expectEqual(context_limits.Source.user_global, resolved.skill_file_bytes.source);
     try std.testing.expectEqual(
         context_limits.Name.project_instruction_file_bytes.defaultBytes(),
         resolved.project_instruction_file_bytes.effectiveBytes(),
@@ -4895,20 +4804,19 @@ test "a project file cannot turn on an experiment" {
     var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expect(result.settings.experimental_hooks == null);
-    try std.testing.expectEqual(ConfigSource.compiled_default, result.sources.experimental_hooks);
     try expectIgnoredProjectKey(result.diagnostics, "experimental");
 }
 
-test "a bad experimental setting fails the profile layer" {
+test "a retired experimental.hooks loads and is ignored, and a bad experimental group fails the profile layer" {
     const alloc = std.testing.allocator;
 
-    var wrong_switch = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"hooks\":\"yes\"}}", .{});
-    defer wrong_switch.deinit();
-    try std.testing.expectError(
-        error.InvalidExperimentalHooksType,
-        parseSettingsValueForLayer(alloc, wrong_switch.value, .profile, false),
-    );
+    // `experimental.hooks` is retired, so any value of it leaves the settings as they were.
+    for ([_][]const u8{ "{\"experimental\":{\"hooks\":true}}", "{\"experimental\":{\"hooks\":\"yes\"}}" }) |text| {
+        var retired = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+        defer retired.deinit();
+        var settings = try parseSettingsValueForLayer(alloc, retired.value, .profile, false);
+        settings.deinit(alloc);
+    }
 
     var wrong_group = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":true}", .{});
     defer wrong_group.deinit();
@@ -4922,7 +4830,7 @@ test "a bad experimental setting fails the profile layer" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"hooks\":\"yes\"}}\n");
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":true}\n");
     const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_root);
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
@@ -4930,7 +4838,6 @@ test "a bad experimental setting fails the profile layer" {
 
     var result = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
     defer result.deinit(alloc);
-    try std.testing.expect(result.settings.experimental_hooks == null);
     var saw_user_diagnostic = false;
     for (result.diagnostics) |diagnostic| {
         if (diagnostic.layer == .user and diagnostic.cause == .malformed_settings) saw_user_diagnostic = true;
@@ -5297,8 +5204,6 @@ test "detailed settings expose target sources and permission views" {
     try std.testing.expectEqual(ConfigSource.compiled_default, result.sources.effort);
     try std.testing.expectEqual(ConfigSource.user_global, result.sources.fast_mode);
     try std.testing.expectEqual(ConfigSource.user_global, result.sources.prompt_history_enabled);
-    try std.testing.expectEqual(ConfigSource.user_global, result.sources.experimental_hooks);
-    try std.testing.expectEqual(true, result.settings.experimental_hooks.?);
     try std.testing.expectEqual(ConfigSource.user_global, result.sources.statusline_context);
     try std.testing.expectEqual(ConfigSource.user_global, result.sources.statusline_session);
     try std.testing.expectEqual(true, result.settings.statusline_session.?);
@@ -6513,89 +6418,6 @@ test "experimental.workspace_capture is read from the profile only and stays off
     try std.testing.expectEqual(@as(?bool, null), project.experimental_workspace_capture);
     // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalWorkspaceCaptureType, parseSettingsJson(alloc, "{\"experimental\":{\"workspace_capture\":\"yes\"}}"));
-}
-
-test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServers for the workspace root" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    var rejected = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .reject = "blocked" });
-    defer rejected.deinit(alloc);
-    try std.testing.expect(rejected == .outcome);
-
-    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
-    defer approved.deinit(alloc);
-    try std.testing.expect(approved == .outcome);
-
-    var loaded = try loadProjectMcpChoicesFromHome(alloc, home, workspace);
-    defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.choices.enable_all);
-    try std.testing.expectEqual(@as(usize, 1), loaded.choices.rejected.len);
-    try std.testing.expectEqualStrings("blocked", loaded.choices.rejected[0]);
-
-    const settings_path = try profile_paths.settingsPath(alloc, home);
-    defer alloc.free(settings_path);
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), settings_path, .{});
-    defer file.close(io_mod.getIo());
-    const raw = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
-    defer alloc.free(raw);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
-    defer parsed.deinit();
-    const workspaces = parsed.value.object.get("workspaces").?.object;
-    const entry = workspaces.get(workspace).?.object;
-    try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
-}
-
-test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an entry it leaves empty goes away" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    // `fx hook trust` with no per-server choice leaves the folder's entry as the flag alone.
-    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
-    defer approved.deinit(alloc);
-    try std.testing.expect(approved == .outcome);
-
-    var revoked = attemptProjectMcpMutationInHome(alloc, home, workspace, .revoke_all);
-    defer revoked.deinit(alloc);
-    try std.testing.expect(revoked == .outcome);
-    try std.testing.expect(revoked.outcome != .unchanged);
-
-    var loaded = try loadProjectMcpChoicesFromHome(alloc, home, workspace);
-    defer loaded.deinit(alloc);
-    try std.testing.expect(!loaded.choices.enable_all);
-
-    // The empty entry is gone, and the file stays one the store reads and writes.
-    const settings_path = try profile_paths.settingsPath(alloc, home);
-    defer alloc.free(settings_path);
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), settings_path, .{});
-    defer file.close(io_mod.getIo());
-    const raw = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
-    defer alloc.free(raw);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
-    defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("workspaces") == null);
-
-    var again = attemptProjectMcpMutationInHome(alloc, home, workspace, .revoke_all);
-    defer again.deinit(alloc);
-    try std.testing.expect(again == .outcome);
-    try std.testing.expect(again.outcome == .unchanged);
-    var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
-    defer trusted_again.deinit(alloc);
-    try std.testing.expect(trusted_again == .outcome);
 }
 
 test "shortcuts are read from the profile top level only" {

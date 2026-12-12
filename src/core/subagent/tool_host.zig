@@ -29,7 +29,6 @@ const host_target = @import("../hosts/target.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
-const mcp_access = @import("../mcp/access_policy.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const model_provider = @import("../config/model_provider.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -3974,7 +3973,7 @@ pub const Runtime = struct {
     }
 
     /// Tells the owner that child `child_id` needs the person for `reason`,
-    /// such as an MCP server asking for input. `reason` is a fixed sentence
+    /// such as a question only the person can answer. `reason` is a fixed sentence
     /// for the kind, never an item's text, a field value or a URL (R4.8).
     pub fn noteChildNeedsUser(self: *Runtime, child_id: []const u8, name: []const u8, reason: []const u8) void {
         const sink = self.report_sink orelse return debug_trace.logf("mailbox", "needs_user note dropped child={s} reason=no_parent", .{child_id});
@@ -9626,7 +9625,7 @@ test "a new subagent saves what its profile set, unless that would not fit in a 
     defer first.deinit(alloc);
     try registry.appendPersistent(alloc, "kid-fits", "fits", "", first);
     try registry.setProfile(alloc, "kid-fits", "reviewer");
-    try Runtime.recordStartedWith(alloc, &registry, "kid-fits", "reviewer", .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" }, .mcp_servers = &.{"github"} });
+    try Runtime.recordStartedWith(alloc, &registry, "kid-fits", "reviewer", .{ .source = .home, .permission_mode = .auto, .tools = &.{ "read_file", "!shell" } });
     const kept = registry.findById("kid-fits").?.started_with.?;
     try std.testing.expectEqual(types.PermissionMode.auto, kept.permission_mode.?);
     try std.testing.expectEqual(@as(usize, 2), kept.tools.?.len);
@@ -12585,7 +12584,6 @@ fn admissionFrom(
         .grants = snapshot.grants,
         .permission_state = snapshot.permission_state,
         .integration_names = snapshot.integrations,
-        .mcp_view = snapshot.mcp_view,
     }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.AdmissionFailed,
@@ -12738,14 +12736,13 @@ pub const CapabilityPolicy = struct {
     mode: ModePolicy,
 };
 
-pub fn captureHostAuthorityWithMcpView(
+pub fn captureHostAuthority(
     alloc: Allocator,
     policy: CapabilityPolicy,
     integration_names: []const []const u8,
     rules: types.PermissionRuleSet,
     grants: []const types.PermissionGrant,
     permission_state: session_permission_state.State,
-    mcp_view: ?*const mcp_access.View,
 ) !authority.HostAuthority {
     var tool_names: std.ArrayList([]const u8) = .empty;
     defer tool_names.deinit(alloc);
@@ -12760,14 +12757,13 @@ pub fn captureHostAuthorityWithMcpView(
         if (permissions.rulesDenyAllTargetsForTool(rules, name)) continue;
         try tool_names.append(alloc, name);
     };
-    return authority.HostAuthority.captureWithPermissionStateAndMcpView(
+    return authority.HostAuthority.captureWithPermissionState(
         alloc,
         tool_names.items,
         integration_names,
         rules,
         grants,
         permission_state,
-        mcp_view,
     );
 }
 
@@ -12777,7 +12773,7 @@ test "the root's authority names toolbox's open and search, less the ones a rule
     const tools = [_]@import("../tooling/tool_dispatch.zig").Tool{ builtin_tools.read_file, builtin_tools.toolbox };
     const with_toolbox = tool_set_contract.ToolSet{ .registry = .{ .tools = &tools }, .order = &.{ "read_file", "toolbox" }, .read_only_tool_names = &.{} };
     var rules = [_]types.PermissionRule{.{ .permission = @constCast("skill"), .pattern = @constCast("*"), .action = .deny }};
-    var root = try captureHostAuthorityWithMcpView(alloc, .{ .tool_set = with_toolbox, .mode = .full }, &.{}, .{ .rules = &rules }, &.{}, .{}, null);
+    var root = try captureHostAuthority(alloc, .{ .tool_set = with_toolbox, .mode = .full }, &.{}, .{ .rules = &rules }, &.{}, .{});
     defer root.deinit(alloc);
     const contains = struct {
         fn in(names: []const []const u8, name: []const u8) bool {
@@ -12785,14 +12781,14 @@ test "the root's authority names toolbox's open and search, less the ones a rule
             return false;
         }
     }.in;
-    for ([_][]const u8{ "read_file", "toolbox", "capability_search", "mcp_select_tool" }) |name| {
+    for ([_][]const u8{ "read_file", "toolbox", "capability_search" }) |name| {
         try std.testing.expect(contains(root.tools, name));
     }
     try std.testing.expect(!contains(root.tools, "skill"));
 
     // Without toolbox there is nothing to open or search through.
     const without = tool_set_contract.ToolSet{ .registry = .{ .tools = tools[0..1] }, .order = &.{"read_file"}, .read_only_tool_names = &.{} };
-    var plain = try captureHostAuthorityWithMcpView(alloc, .{ .tool_set = without, .mode = .full }, &.{}, .{}, &.{}, .{}, null);
+    var plain = try captureHostAuthority(alloc, .{ .tool_set = without, .mode = .full }, &.{}, .{}, &.{}, .{});
     defer plain.deinit(alloc);
     for (toolbox_core.replaced) |name| try std.testing.expect(!contains(plain.tools, name));
 }
@@ -15652,14 +15648,14 @@ pub fn waitingNoteText(alloc: Allocator, reason: []const u8, resend: bool) ![]u8
 }
 
 /// The note for an item that needs the person without a failed request, such
-/// as an MCP server's question. `reason` names the kind only.
+/// as a question only the person can answer. `reason` names the kind only.
 pub fn needsUserNoteText(alloc: Allocator, reason: []const u8) ![]u8 {
     return alloc.print("fx: I wait for you ({s}). {s}", .{ reason, needs_user_tail });
 }
 
 test "wait card: the note to main names the reason and nothing else" {
     const alloc = std.testing.allocator;
-    const notes = [_][]const u8{ "Out of credits", "an MCP server asks for input", "an MCP server asks to sign in" };
+    const notes = [_][]const u8{ "Out of credits", "a question only you can answer" };
     for (notes) |reason| {
         const user = try waitingNoteText(alloc, reason, false);
         defer alloc.free(user);

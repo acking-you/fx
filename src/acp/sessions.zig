@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const io_mod = @import("../core/shared/io.zig");
 const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -16,9 +15,7 @@ else
     @import("../core/output/output_contracts.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
 const acp_types = @import("types.zig");
-const mcp_servers = @import("mcp_servers.zig");
 const client_instructions = @import("client_instructions.zig");
-const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
 const prompt_handler = @import("prompt.zig");
@@ -37,11 +34,6 @@ const tool_call_presentation = @import("tool_call_presentation.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const read_result_presentation = @import("../core/tooling/read_tool_result_presentation.zig");
 const history_pages = @import("history_pages.zig");
-const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_contract = @import("../core/mcp/mcp_contract.zig");
-const project_config = @import("../core/mcp/project_config.zig");
-const builtin_mcp = @import("../builtins/mcp.zig");
-const workspace_config = @import("../core/mcp/workspace_config.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
@@ -56,9 +48,6 @@ const provider_picker_catalog = @import("../core/auth/provider_picker_catalog.zi
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const types = @import("../core/shared/types.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const fake_server = @import("../core/mcp_host/fake_server.zig");
-const mcp_runtime = @import("../core/mcp_host/runtime.zig");
-const builtin_tools = @import("../builtins/tools.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../builtins/gateway.zig")
@@ -423,57 +412,15 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
         }),
     };
     defer if (workspace) |*binding| binding.deinit(alloc);
-    const workspace_root = if (workspace) |binding| binding.root else state.workspace_root;
-    var mcp_configs = mcp_servers.parse(alloc, msg.params_raw) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = mcp_servers.parseErrorMessage(err),
-        }),
-    };
-    defer mcp_configs.deinit(alloc);
-    if (try mcp_servers.duplicateNameMessage(alloc, &mcp_configs)) |message| {
-        defer alloc.free(message);
+    if (try mcpServersRefusal(alloc, msg.params_raw)) |message| {
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
-    if (!state.cfg.allowsAcpMcp() and mcp_configs.items.items.len > 0) {
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = "MCP servers are unavailable in this runtime",
-        });
-    }
-    if (state.cfg.allowsAcpMcp()) {
-        try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
-    }
-    var mcp_preparation: mcp_servers.Preparation = .none;
-    if (state.cfg.allowsAcpMcp()) {
-        mcp_preparation = try mcp_servers.prepare(
-            alloc,
-            &mcp_configs,
-            workspace_root,
-            state.client_elicitation,
-            server.legacyUrlCompletionSink(state),
-        );
-    }
-    defer if (state.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
-    if (state.cfg.allowsAcpMcp()) switch (mcp_preparation) {
-        .none, .host => {},
-        .failed => |message| return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = message,
-        }),
-    };
-    const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
-    var session_host_owned = true;
-    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.internal_error,
         .message = "Session store not available",
     });
-    session_host_owned = false;
     return startV2Session(state, alloc, msg, v2_store, .{
         .observer_hooks = observer_hooks,
-        .mcp_host = session_host,
         .workspace = if (workspace) |*binding| binding else null,
         .client_system_prompt = &client_system_prompt,
     });
@@ -482,8 +429,6 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
 /// What `session/new` hands `startV2Session`.
 const V2Start = struct {
     observer_hooks: ?libfx_hooks.Config = null,
-    /// Owned; the session takes it over.
-    mcp_host: ?*mcp_host.Host = null,
     /// The request's `cwd`, borrowed as in v1.
     workspace: ?*workspace_binding.Binding,
     /// Owned by the caller. The session takes the text over on success, and
@@ -501,9 +446,6 @@ fn startV2Session(
     v2_store: *session_adapter.Store,
     start: V2Start,
 ) !void {
-    const session_host = start.mcp_host;
-    var session_host_owned = true;
-    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
     // Every check that can refuse the new session runs before the active
     // prompt stops, so a refused request leaves it running (R2.4, R3.8).
@@ -567,7 +509,6 @@ fn startV2Session(
         .ultrafast_mode = pair.speeds.ultrafast_mode,
         .effort = state.turn_settings.effort,
         .session_rt = session_rt,
-        .mcp_host = session_host,
         .client_system_prompt = start.client_system_prompt.*,
         .workspace = start.workspace,
     }) catch
@@ -580,7 +521,6 @@ fn startV2Session(
     session_id_owned = false;
     model_owned = false;
     session_rt_owned = false;
-    session_host_owned = false;
     try writeNewSessionResponse(state, alloc, msg, session_id, start.observer_hooks);
 }
 
@@ -871,52 +811,9 @@ fn handleRestoreSession(
     defer if (workspace) |*binding| binding.deinit(alloc);
     const workspace_root = if (workspace) |binding| binding.root else state.workspace_root;
 
-    var mcp_configs = switch (kind) {
-        .load => mcp_servers.parse(alloc, msg.params_raw),
-        .reconnect => mcp_servers.parseResume(alloc, msg.params_raw),
-    } catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = mcp_servers.parseErrorMessage(err),
-        }),
-    };
-    defer mcp_configs.deinit(alloc);
-    if (try mcp_servers.duplicateNameMessage(alloc, &mcp_configs)) |message| {
-        defer alloc.free(message);
+    if (try mcpServersRefusal(alloc, msg.params_raw)) |message| {
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
-    if (!state.cfg.allowsAcpMcp()) {
-        if (mcp_configs.items.items.len > 0) {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_params,
-                .message = "MCP servers are unavailable in this runtime",
-            });
-        }
-    } else {
-        try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
-    }
-    var mcp_preparation: mcp_servers.Preparation = .none;
-    if (state.cfg.allowsAcpMcp()) {
-        mcp_preparation = try mcp_servers.prepare(
-            alloc,
-            &mcp_configs,
-            workspace_root,
-            state.client_elicitation,
-            server.legacyUrlCompletionSink(state),
-        );
-    }
-    defer if (state.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
-    if (state.cfg.allowsAcpMcp()) switch (mcp_preparation) {
-        .none, .host => {},
-        .failed => |message| return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_params,
-            .message = message,
-        }),
-    };
-    const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
-    var session_host_owned = true;
-    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
     if (state.active_session) |*active| {
         // Loading the active session into another workspace releases it and
@@ -937,7 +834,7 @@ fn handleRestoreSession(
     const paged = kind.replaysHistory() and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) {
-            return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks, gone_cwd);
+            return reloadActiveSession(state, alloc, msg, kind, paged, observer_hooks, gone_cwd);
         }
     }
 
@@ -1041,7 +938,6 @@ fn handleRestoreSession(
         .ultrafast_mode = restoredUltrafastMode(state, durable.preferences.ultrafast_mode),
         .effort = durable.preferences.effort,
         .session_rt = session_rt,
-        .mcp_host = session_host,
         .client_system_prompt = client_system_prompt,
         .workspace = if (workspace) |*binding| binding else null,
         .owed_reports = if (paged) .later else .now,
@@ -1055,7 +951,6 @@ fn handleRestoreSession(
     sid_owned = false;
     model_owned = false;
     session_rt_owned = false;
-    session_host_owned = false;
     const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
     sendGoneCwdNotice(state, alloc, session_id, gone_cwd);
     // A paged load finds the owed reports once its newest page is out.
@@ -1076,139 +971,30 @@ fn handleRestoreSession(
     );
 }
 
-/// Adds the project's MCP servers after the request's own, and the user's profile servers too when the client sets
-/// `_meta.fx.profileMcpServers`. ACP sessions otherwise use only client-supplied and approved project servers. With the
-/// profile, the servers are the ones the terminal app runs: an entry fx can't read is skipped, `${VAR}` is expanded, a
-/// name a terminal can't print is skipped, and the host keeps a note for each skip (`builtin_mcp.composeHostConfigs`).
-/// Request entries win name collisions, and profile entries win over project entries.
-fn appendMcpConfigs(
-    state: *server.ServerState,
-    alloc: Allocator,
-    params_raw: ?[]const u8,
-    workspace_root: []const u8,
-    configs: *mcp_servers.OwnedServerConfigs,
-) !void {
-    var project = try loadProjectMcpConfigs(state, alloc, workspace_root);
-    defer project.deinit(alloc);
-    if (!profileMcpRequested(alloc, params_raw)) {
-        try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
-        return;
-    }
-    const home = state.cfg.home_override orelse io_mod.homeDir() orelse {
-        debug_trace.logf("mcp", "ACP profile MCP servers skipped reason=no_home", .{});
-        try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
-        return;
+/// fx connects to no MCP servers. ACP requires `mcpServers` on session
+/// setup, so an empty array (or none) is accepted and any server is refused.
+/// Returns the refusal, or null when the request may go on.
+fn mcpServersRefusal(alloc: Allocator, params_raw: ?[]const u8) Allocator.Error!?[]const u8 {
+    const params = params_raw orelse return "Missing params";
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "Invalid params",
     };
-    const config_path = try builtin_mcp.configPathFromHome(alloc, home);
-    defer alloc.free(config_path);
-    var loaded: builtin_mcp.NativeConfigs = .{};
-    defer loaded.deinit(alloc);
-    var profile = builtin_mcp.readProfile(alloc, config_path, &loaded.diagnostics) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("mcp", "ACP profile MCP servers unavailable err={s}", .{@errorName(err)});
-        try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
-        return;
-    };
-    defer {
-        for (profile.items) |*config| config.deinit(alloc);
-        profile.deinit(alloc);
-    }
-    var mod_configs: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
-    defer {
-        for (mod_configs.items) |*config| config.deinit(alloc);
-        mod_configs.deinit(alloc);
-    }
-    if (comptime !build_options.libfx) {
-        mod_configs = try builtin_mcp.loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
-    }
-    try builtin_mcp.mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &project);
-    // Read only while the servers are composed.
-    var inherited = try io_mod.cloneEnvironMap(alloc);
-    defer inherited.deinit();
-    try builtin_mcp.composeHostConfigs(alloc, &loaded, configs.items.items, &inherited);
-    debug_trace.logf("mcp", "ACP profile MCP servers requested count={d} notes={d}", .{ loaded.configs.items.len, loaded.diagnostics.items.len });
-    const notes = try builtin_mcp.renderNotes(alloc, loaded.diagnostics.items);
-    configs.setNotes(alloc, notes);
-    try configs.items.appendSlice(alloc, loaded.configs.items);
-    loaded.configs.clearRetainingCapacity();
-    if (comptime !build_options.libfx) {
-        if (configs.mod_pins) |*p| p.deinit(alloc);
-        configs.mod_pins = loaded.mod_pins;
-        loaded.mod_pins = null;
-        if (configs.mods_root) |r| alloc.free(r);
-        configs.mods_root = loaded.mods_root;
-        loaded.mods_root = null;
-    }
-}
-
-fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
-    const raw = params_raw orelse return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    return acp_types.fxMetaBool(parsed.value.object, "profileMcpServers") orelse false;
+    if (parsed.value != .object) return "Invalid params";
+    const servers = parsed.value.object.get("mcpServers") orelse return null;
+    if (servers != .array) return "mcpServers must be an array";
+    if (servers.array.items.len > 0) return "MCP servers are not supported";
+    return null;
 }
 
-/// The session's project servers, which run in its workspace, and the notes for the entries fx skipped. Empty when the
-/// project's choices can't be read.
-fn loadProjectMcpConfigs(
-    state: *server.ServerState,
-    alloc: Allocator,
-    workspace_root: []const u8,
-) !project_config.WorkspaceParseResult {
-    var choices = if (state.cfg.home_override) |home|
-        config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
-            return .{};
-        }
-    else
-        config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
-            return .{};
-        };
-    defer choices.deinit(alloc);
-
-    var workspace = try workspace_config.load(
-        alloc,
-        workspace_root,
-        .workspace,
-        choices.choices,
-    );
-    errdefer workspace.deinit(alloc);
-    traceAcpWorkspaceDiagnostics(workspace.diagnostics.items);
-    // Project servers run in the session's workspace, which a client `cwd`
-    // may have moved away from the directory fx was launched in.
-    for (workspace.configs.items) |*config| {
-        if (config.transport != .stdio or config.cwd != null) continue;
-        config.cwd = try alloc.dupe(u8, workspace_root);
-    }
-    return workspace;
-}
-
-fn traceAcpWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
-    if (!debug_trace.isScopeEnabled("mcp")) return;
-    for (diagnostics) |diagnostic| {
-        var name_buf: [256]u8 = undefined;
-        var variable_buf: [160]u8 = undefined;
-        debug_trace.logf(
-            "mcp",
-            "ACP workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
-            .{
-                @tagName(diagnostic.cause),
-                if (diagnostic.server_name) |name|
-                    debug_trace.terminalPreview(name_buf[0..], name)
-                else
-                    "none",
-                if (diagnostic.environment_field) |field| @tagName(field) else "none",
-                if (diagnostic.environment_variable) |name|
-                    debug_trace.terminalPreview(variable_buf[0..], name)
-                else
-                    "none",
-            },
-        );
-    }
+test "session setup accepts no MCP servers and refuses any" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try mcpServersRefusal(alloc, "{\"mcpServers\":[]}") == null);
+    try std.testing.expect(try mcpServersRefusal(alloc, "{\"cwd\":\"/tmp\"}") == null);
+    try std.testing.expectEqualStrings("MCP servers are not supported", (try mcpServersRefusal(alloc, "{\"mcpServers\":[{\"name\":\"a\",\"command\":\"/bin/a\",\"args\":[],\"env\":[]}]}")).?);
+    try std.testing.expectEqualStrings("mcpServers must be an array", (try mcpServersRefusal(alloc, "{\"mcpServers\":{}}")).?);
+    try std.testing.expectEqualStrings("Missing params", (try mcpServersRefusal(alloc, null)).?);
 }
 
 fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8) bool {
@@ -1225,35 +1011,24 @@ fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8
 ///
 /// A kept child runs beside this thread, so what the reload sets and a child
 /// reads is set under `subagent_authority_mutex`, which `runSubagentChild`
-/// reads it under: the mode, the permission mode, the hook config and the MCP
-/// host. A child reads its model route, credential and model catalog from its
+/// reads it under: the mode, the permission mode and the hook config. A child reads its model route, credential and model catalog from its
 /// own copy (`ModelRoute` in prompt.zig), so a catalog refresh, which the
 /// reload skips while a subagent works, and the switches of
 /// `session/set_config_option`, which replace the catalog, free nothing a
 /// child reads. The rest the reload writes is atomic or under its own lock:
-/// the cancel flag, and the pending outbound requests of a kept child, such as
-/// an MCP elicitation, which end cancelled as they do after `session/cancel`.
+/// the cancel flag, and the pending outbound requests of a kept child, which
+/// end cancelled as they do after `session/cancel`.
 ///
 /// A child that waits on an approval is stopped, as the reload always did,
 /// since in ACP an approval reaches no client and the wait would last until
 /// the child's turn ends (#1722 changes that). Its work ends interrupted and
 /// owes its report. The other children go on.
-///
-/// What the reload may not do to a working child is destroy the MCP host its
-/// tool context holds. So a session with no working subagent swaps its host
-/// for the new one, as it always has, and a session with one keeps its host
-/// and takes the new servers in place (`Host.reload`): a server whose config
-/// is the same keeps running with its calls, and a removed or changed one
-/// stops and ends its calls cancelled.
 fn reloadActiveSession(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
     kind: RestoreKind,
     paged: bool,
-    mcp_configs: *const mcp_servers.OwnedServerConfigs,
-    session_host: ?*mcp_host.Host,
-    session_host_owned: *bool,
     observer_hooks: ?libfx_hooks.Config,
     gone_cwd: ?[]const u8,
 ) !void {
@@ -1266,34 +1041,14 @@ fn reloadActiveSession(
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session_id, interrupted });
         }
     };
-    const previous_host = active.mcp_host;
-    const subagents_working = state.cfg.allowsNativeTools() and if (state.subagent_host) |subagents| !subagents.quiet() else false;
-    const in_place = state.cfg.allowsAcpMcp() and subagents_working and previous_host != null;
-    if (in_place) {
-        debug_trace.logf("acp", "event=reload_mcp_in_place session={s} reason=subagents_working", .{session_id});
-        mcp_servers.reloadHost(alloc, previous_host.?, mcp_configs) catch |err| {
-            debug_trace.logf("acp", "event=reload_mcp_in_place_failed session={s} err={s}", .{ session_id, @errorName(err) });
-            const message = try alloc.print("MCP servers could not be reloaded: {s}", .{@errorName(err)});
-            defer alloc.free(message);
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.internal_error,
-                .message = message,
-            });
-        };
-    }
     {
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        if (!in_place) {
-            active.mcp_host = session_host;
-            session_host_owned.* = false;
-        }
         const start = server.loadStartingMode(state, alloc);
         active.mode = start.id;
         active.permission_mode = start.permission_mode;
         active.observer_hooks = observer_hooks;
     }
-    if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
     const owed_later = paged and state.subagent_host == null;
@@ -1500,7 +1255,6 @@ const SessionActivation = struct {
     ultrafast_mode: bool,
     effort: types.ReasoningEffort,
     session_rt: session_runtime.SessionRuntime,
-    mcp_host: ?*mcp_host.Host = null,
     /// Owned client prompt. The session takes it over on success; the caller
     /// frees it when activation fails.
     client_system_prompt: ?[]u8 = null,
@@ -1544,13 +1298,11 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     }
     const start = server.loadStartingMode(state, state.alloc);
     // Nothing after this load can fail before the session takes ownership.
-    const tool_identities = try activation.sink.restoreToolIdentities(state.alloc);
     state.active_session = .{
         .session_id = activation.session_id,
         .sink = activation.sink,
         .run_sources = activation.run_sources,
         .client_system_prompt = client_system_prompt,
-        .tool_identities = tool_identities,
         .model = activation.model,
         .provider = activation.provider,
         .mode = start.id,
@@ -1568,7 +1320,6 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = activation.session_rt,
-        .mcp_host = activation.mcp_host,
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
@@ -2081,8 +1832,6 @@ fn sendExecutionHistory(
     const frames = try planExecutionReplay(
         frames_arena.allocator(),
         tool_call_presentation.activeToolRegistry(state),
-        activeSessionHost(state),
-        if (state.active_session) |*active| &active.tool_identities else null,
         .{
             .alloc = alloc,
             .workspace_root = if (state.active_session) |*active| active.workspace_root else state.workspace_root,
@@ -2177,8 +1926,6 @@ pub const ReplaySources = struct {
 pub fn planToolCallFrame(
     arena: Allocator,
     registry: tool_dispatch.Registry,
-    session_host: ?*mcp_host.Host,
-    identities: ?*tool_call_identities.Record,
     replay_sources: ReplaySources,
     replayed_call: types.ToolCall,
     result: ?types.PersistedToolResult,
@@ -2204,15 +1951,7 @@ pub fn planToolCallFrame(
     // A toolbox run replays as the tool it ran, as it was shown live.
     const shown = try tool_call_presentation.shownCall(arena, call);
     const name = tool_call_presentation.acpToolName(shown.name);
-    // MCP identity comes from the live catalog, or from the identity recorded
-    // when the session made the call; it is never guessed from the exposed
-    // name.
-    const mcp_identity = if (try tool_call_presentation.mcpTarget(registry, arena, shown)) |target|
-        (if (session_host) |h| try h.catalog.toolIdentity(arena, target) else null) orelse
-            if (identities) |record| try record.lookup(arena, target) else null
-    else
-        null;
-    const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+    const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown);
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
     // Parsed with the arena and returned in the frame; no deinit, the caller's
     // arena frees it in bulk.
@@ -2262,13 +2001,6 @@ fn readMiss(
     return .{ .handle = handle, .call = call };
 }
 
-pub fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
-    if (comptime host_target.is_wasm) return null;
-    if (!state.cfg.allowsAcpMcp()) return null;
-    const session = if (state.active_session) |*active| active else return null;
-    return session.mcp_host;
-}
-
 /// Maps a persisted execution memory onto the same session/update frame
 /// sequence the live prompt path emits: interleaved assistant text plus one
 /// tool_call announcement (and final tool_call_update) per tool call, with
@@ -2278,8 +2010,6 @@ pub fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
 fn planExecutionReplay(
     arena: Allocator,
     registry: tool_dispatch.Registry,
-    session_host: ?*mcp_host.Host,
-    identities: ?*tool_call_identities.Record,
     replay_sources: ReplaySources,
     execution: types.ExecutionMemory,
 ) ![]ReplayFrame {
@@ -2296,7 +2026,7 @@ fn planExecutionReplay(
                 matched[i] = true;
                 break :blk step.tool_results[i];
             } else null;
-            try frames.append(arena, .{ .tool_call = try planToolCallFrame(arena, registry, session_host, identities, replay_sources, call, result) });
+            try frames.append(arena, .{ .tool_call = try planToolCallFrame(arena, registry, replay_sources, call, result) });
         }
         // Results without a surviving call record (e.g. trimmed history) still
         // replay as completed frames so the transcript stays faithful.
@@ -2307,7 +2037,7 @@ fn planExecutionReplay(
                 .name = result.tool_name,
                 .arguments_json = "{}",
             };
-            try frames.append(arena, .{ .tool_call = try planToolCallFrame(arena, registry, session_host, identities, replay_sources, call, result) });
+            try frames.append(arena, .{ .tool_call = try planToolCallFrame(arena, registry, replay_sources, call, result) });
         }
         steering_index = try appendSteeringReplay(arena, &frames, execution.steering, steering_index, step_index + 1);
     }
@@ -3455,8 +3185,6 @@ test "execution replay plan interleaves assistant text and orphan results" {
     const frames = try planExecutionReplay(
         arena,
         @import("../builtins/tools.zig").registry,
-        null,
-        null,
         .{ .alloc = arena, .workspace_root = "/workspace", .sources = &sources },
         .{ .tool_steps = steps[0..] },
     );
@@ -3516,7 +3244,7 @@ test "execution replay titles reads with the call whose saved output they read" 
     defer sources.deinit(alloc);
     const registry = @import("../builtins/tools.zig").registry;
     const replay_sources: ReplaySources = .{ .alloc = alloc, .workspace_root = "/workspace", .sources = &sources };
-    const frames = try planExecutionReplay(arena, registry, null, null, replay_sources, .{ .tool_steps = steps[0..] });
+    const frames = try planExecutionReplay(arena, registry, replay_sources, .{ .tool_steps = steps[0..] });
     try std.testing.expectEqual(@as(usize, 2), frames.len);
     try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", frames[1].tool_call.title);
 
@@ -3525,7 +3253,7 @@ test "execution replay titles reads with the call whose saved output they read" 
         .{ .id = "later", .name = "read_tool_result", .arguments_json = "{\"request\":{\"handle\":\"" ++ replay ++ "\"}}" },
     };
     var later_steps = [_]types.ToolExecutionStep{.{ .tool_calls = later_calls[0..] }};
-    const later = try planExecutionReplay(arena, registry, null, null, replay_sources, .{ .tool_steps = later_steps[0..] });
+    const later = try planExecutionReplay(arena, registry, replay_sources, .{ .tool_steps = later_steps[0..] });
     try std.testing.expectEqualStrings("Reading more output from zig build test", later[0].tool_call.title);
 }
 
@@ -4144,46 +3872,6 @@ fn modelOptionsJson(alloc: Allocator, options: []const std.json.Value) ![]const 
     return error.NoModelOption;
 }
 
-test "ACP project MCP loading expands workspace environment templates" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "workspace/.mcp.json",
-        .data =
-        \\{"mcpServers":{"expanded":{"command":"${ACP_MCP_COMMAND}","args":["${ACP_MCP_ARG:-fallback}"],"env":{"TOKEN":"${ACP_MCP_TOKEN}"}}}}
-        ,
-    });
-    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home_path);
-    const workspace_path = try io_mod.dirRealpathAlloc(
-        alloc,
-        tmp.dir,
-        "workspace",
-    );
-    defer alloc.free(workspace_path);
-    const test_home = try AcpSessionTestHome.install(alloc, home_path);
-    defer test_home.deinit();
-    try test_home.map.put("ACP_MCP_COMMAND", "node");
-    try test_home.map.put("ACP_MCP_TOKEN", "secret-value");
-    var approved_names = [_][]u8{@constCast("expanded")};
-
-    var result = try workspace_config.load(
-        alloc,
-        workspace_path,
-        .workspace,
-        .{ .approved = &approved_names },
-    );
-    defer result.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
-    const config = result.configs.items[0];
-    try std.testing.expectEqualStrings("node", config.command.?);
-    try std.testing.expectEqualStrings("fallback", config.args[0]);
-    try std.testing.expectEqualStrings("secret-value", config.env[0].value);
-}
-
 test "ACP ultrafast new load and resume preserve configured baselines" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4208,7 +3896,6 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
             state.cfg.auth_mode = .host_managed;
             state.credential_source = .host_managed;
             state.cfg.minimal_kernel = true;
-            state.cfg.allow_acp_mcp = false;
             state.cfg.home_override = home_path;
             state.configured_ultrafast_mode = baseline;
             state.process_ultrafast_override = process;
@@ -4243,7 +3930,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
     }
 }
 
-test "ACP host-disabled new load and resume skip project MCP effects" {
+test "ACP new, load and resume accept no MCP servers, refuse any, and launch no project server" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4291,7 +3978,6 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
     var state = try initAcpSessionTestState(arena, workspace_path, capture);
     defer state.deinit();
     state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
-    state.cfg.allow_acp_mcp = false;
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -4299,7 +3985,6 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    try std.testing.expect(state.active_session.?.mcp_host == null);
     const session_id = try alloc.dupe(u8, state.active_session.?.session_id);
     defer alloc.free(session_id);
 
@@ -4317,7 +4002,6 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
             .params_raw = params,
         };
         try restore.handler(&state, arena, &msg);
-        try std.testing.expect(state.active_session.?.mcp_host == null);
     }
 
     const local_request = try arena.print(
@@ -4347,7 +4031,6 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
             .params_raw = params,
         };
         try request.handler(&state, arena, &msg);
-        try std.testing.expect(state.active_session.?.mcp_host == null);
         try std.testing.expectEqualStrings(
             session_id,
             state.active_session.?.session_id,
@@ -4371,7 +4054,7 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
     defer alloc.free(captured);
     try std.testing.expectEqual(
         @as(usize, 3),
-        std.mem.count(u8, captured, "MCP servers are unavailable in this runtime"),
+        std.mem.count(u8, captured, "MCP servers are not supported"),
     );
 }
 
@@ -4887,7 +4570,6 @@ test "a load of the active journaled libfx session replays the history its journ
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(arena, workspace_path, capture);
     defer state.deinit();
-    state.cfg.allow_acp_mcp = false;
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -4958,7 +4640,6 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
         defer state.deinit();
         state.cfg.auth_mode = .host_managed;
         state.credential_source = .host_managed;
-        state.cfg.allow_acp_mcp = false;
         state.cfg.home_override = home_path;
         state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
 
@@ -5036,7 +4717,6 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     defer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
     state.cfg.home_override = home_path;
     state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
 
@@ -5125,7 +4805,6 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
     defer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
     state.cfg.home_override = home_path;
     state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
 
@@ -5232,7 +4911,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     defer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
     state.cfg.home_override = home_path;
     state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
 
@@ -5317,82 +4995,6 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     try std.testing.expectEqualStrings("keep across failed acp scan", remaining.texts[0]);
 }
 
-test "ACP profileMcpServers loads mod MCP servers and clash notes through shared helper" {
-    if (comptime build_options.libfx) return;
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "home/.fx/mods");
-    try tmp.dir.createDirPath(io, "workspace");
-    try tmp.dir.createDirPath(io, "src-alpha");
-    try tmp.dir.createDirPath(io, "src-beta");
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
-    defer alloc.free(mods_dir);
-    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
-    defer alloc.free(alpha_src);
-    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-beta");
-    defer alloc.free(beta_src);
-
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-alpha/mod.json",
-        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"mod_srv\":{\"command\":\"bin/srv\"},\"clash\":{\"command\":\"bin/c1\"}}}",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "src-beta/mod.json",
-        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/c2\"}}}",
-    });
-
-    const mods_mod = @import("../core/mods/mods.zig");
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
-    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
-
-    var state: server.ServerState = .{
-        .alloc = alloc,
-        .cfg = .{
-            .default_model = "m",
-            .default_agent_step_limit = 1,
-            .gateway_retry_count = 0,
-            .gateway_chat_url = "",
-            .gateway_models_path = "",
-            .gateway_provider = test_builtin_gateway.provider,
-            .provider_set = provider_set.gateway_only(acp_session_test_bundle),
-            .secret_store = host.unavailable_secret_store,
-            .prompt_policy = .{ .system_prompt = "" },
-            .ignored_list_entries = &.{},
-            .max_list_entries = 0,
-            .max_read_file_bytes = 0,
-            .max_read_file_lines = 0,
-            .max_read_file_line_len = 0,
-            .max_command_output_bytes = 0,
-            .max_tool_result_bytes = 1024,
-            .max_history_turns = 10,
-            .context_registry = undefined,
-            .mode_registry = undefined,
-            .home_override = home,
-        },
-        .writer = undefined,
-    };
-
-    var configs: mcp_servers.OwnedServerConfigs = .{};
-    defer configs.deinit(alloc);
-    try appendMcpConfigs(&state, alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":true}}}", workspace, &configs);
-
-    try std.testing.expectEqual(@as(usize, 1), configs.items.items.len);
-    try std.testing.expectEqualStrings("mod_srv", configs.items.items[0].name);
-    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, configs.items.items[0].source);
-    try std.testing.expectEqualStrings("alpha", configs.items.items[0].mod_name.?);
-    try std.testing.expect(configs.mod_pins != null);
-    try std.testing.expectEqual(@as(usize, 1), configs.notes.len);
-    try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
-}
-
 test "ACP writeAvailableCommandsArray advertises native commands only outside minimal kernel" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     var state: server.ServerState = .{
@@ -5433,123 +5035,6 @@ test "ACP writeAvailableCommandsArray advertises native commands only outside mi
     defer minimal_out.deinit();
     try writeAvailableCommandsArray(&minimal_out.writer, &state);
     try std.testing.expectEqualStrings("[]", minimal_out.writer.buffered());
-}
-
-test "FXC-2427: an MCP identity lookup that runs out of memory fails the session replay" {
-    var fixture: fake_server.Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
-    var runtime: mcp_runtime.Runtime = undefined;
-    try runtime.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
-    defer runtime.deinit();
-    var mcp: mcp_host.Host = undefined;
-    try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
-    defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
-    {
-        var check = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer check.deinit();
-        try std.testing.expect((try mcp.catalog.toolIdentity(check.allocator(), "mcp_fake_echo")) != null);
-    }
-
-    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-    defer sources.deinit(std.testing.allocator);
-    const replay_sources: ReplaySources = .{
-        .alloc = std.testing.allocator,
-        .workspace_root = "/tmp/workspace",
-        .sources = &sources,
-    };
-    const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
-    var recorded_server = "recorded_server".*;
-    var recorded_tool = "recorded_tool".*;
-    var recorded_title = "Recorded title".*;
-    var identities: tool_call_identities.Record = .{};
-    defer identities.deinit(std.testing.allocator);
-    try identities.remember(std.testing.allocator, .none, "mcp_fake_echo", .{
-        .server = recorded_server[0..],
-        .tool = recorded_tool[0..],
-        .title = recorded_title[0..],
-    });
-
-    // Each allocation in turn fails, once. An out-of-memory error that the
-    // replay swallows shows up as a success after the induced failure.
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
-        defer backing.deinit();
-        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
-        if (planToolCallFrame(once.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null)) |_| {
-            if (once.induced) {
-                const swallowed: anyerror = error.SwallowedOutOfMemory;
-                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
-            }
-            break;
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-        }
-    }
-
-    // FXC-2586: without a live catalog the replay reads the recorded
-    // identity, and its out-of-memory errors fail the replay too.
-    fail_index = 0;
-    while (true) : (fail_index += 1) {
-        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
-        defer backing.deinit();
-        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
-        if (planToolCallFrame(once.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null)) |_| {
-            if (once.induced) {
-                const swallowed: anyerror = error.SwallowedOutOfMemory;
-                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
-            }
-            break;
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-        }
-    }
-}
-
-test "FXC-2586: session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
-    var fixture: fake_server.Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
-    var runtime: mcp_runtime.Runtime = undefined;
-    try runtime.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
-    defer runtime.deinit();
-    var mcp: mcp_host.Host = undefined;
-    try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
-    defer mcp.catalog.deinit();
-    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted, null));
-
-    var recorded_server = "recorded_server".*;
-    var recorded_tool = "recorded_tool".*;
-    var recorded_title = "Recorded title".*;
-    var identities: tool_call_identities.Record = .{};
-    defer identities.deinit(std.testing.allocator);
-    try identities.remember(std.testing.allocator, .none, "mcp_fake_echo", .{
-        .server = recorded_server[0..],
-        .tool = recorded_tool[0..],
-        .title = recorded_title[0..],
-    });
-
-    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-    defer sources.deinit(std.testing.allocator);
-    const replay_sources: ReplaySources = .{
-        .alloc = std.testing.allocator,
-        .workspace_root = "/tmp/workspace",
-        .sources = &sources,
-    };
-    const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-
-    const live = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null);
-    try std.testing.expectEqualStrings("echo", live.title);
-    try std.testing.expectEqualStrings("fake", live.meta.mcp.?.server);
-
-    const recorded = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null);
-    try std.testing.expectEqualStrings("Recorded title", recorded.title);
 }
 
 test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
@@ -5607,41 +5092,4 @@ test "FXC-2245: ACP history replay uses display_output when present and falls ba
     try std.testing.expect(std.mem.find(u8, captured, "Path not found: nowhere\\\"dir") != null);
     try std.testing.expect(std.mem.find(u8, captured, "nowhere&quot;dir") == null);
     try std.testing.expect(std.mem.find(u8, captured, "Path not found: old&quot;dir") != null);
-}
-
-test "traceAcpWorkspaceDiagnostics emits lines only when mcp scope is enabled" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
-    defer alloc.free(trace_path);
-
-    const diagnostics = [_]project_config.WorkspaceDiagnostic{.{
-        .cause = .missing_environment_variable,
-        .server_name = @constCast("diag-srv"),
-        .environment_field = .argument,
-        .environment_variable = @constCast("MISSING_VAR"),
-    }};
-
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-
-    traceAcpWorkspaceDiagnostics(&diagnostics);
-
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
-    traceAcpWorkspaceDiagnostics(&diagnostics);
-    debug_trace.shutdown();
-    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
-    defer alloc.free(filtered_trace);
-    try std.testing.expectEqualStrings("", filtered_trace);
-
-    debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
-    traceAcpWorkspaceDiagnostics(&diagnostics);
-    debug_trace.shutdown();
-    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
-    defer alloc.free(enabled_trace);
-    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] ACP workspace MCP config skipped cause=missing_environment_variable server=diag-srv field=argument variable=MISSING_VAR") != null);
 }

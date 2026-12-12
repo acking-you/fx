@@ -46,8 +46,7 @@ link execution and results to the issuing `model.end`. These aren't span IDs.
 | Model | Provider/model, purpose, request messages/instructions/tool definitions, streaming milestones, response metadata, finish reason, usage, and error |
 | Tool | Authoritative call ID, arguments, execution start/result/error, conversation acceptance, and explicit rerun flag |
 | Permission | Whole admission evaluation and its decision/error, not an inferred human wait |
-| Input wait | Actual approval/question/MCP form or URL request, owning call, request identity, bounded content, and outcome |
-| MCP | Configured server and original tool/action, owning call, transport/correlation identity, and terminal status |
+| Input wait | Actual approval or question request, owning call, request identity, bounded content, and outcome |
 | Delegation | Accepted dispatch, child session and durable work ID, replay/yield/completion/cancellation; only on a session that has the subagent tool, which `createFxAgent()` and `createFxEngine()` sessions don't |
 | Persistence | Restored position and open turn; validated append cursor and sequence range; failure/fencing |
 
@@ -61,8 +60,7 @@ model delegates work.
 The main model, compaction, review, vision, and title paths report distinct
 purposes without synthesizing user turns for auxiliary calls. Review retries
 have separate model-call IDs. Title tasks borrow an observer only while their
-owner guarantees a join before releasing it. MCP instrumentation stays in fx's
-host boundary; the isolated MCP engine has no tracing imports.
+owner guarantees a join before releasing it.
 
 Native child runtimes allocate a fresh execution observer and carry the existing
 durable message/work identity. They don't retain a pointer to a parent's
@@ -101,10 +99,10 @@ appends. `sdk/tests/test-types.mjs` checks the public types across Node, CommonJ
 browser, and explicit Wasm entry points. The gateway unit fixture exercises model
 start/end pairing through success, transport failure, and cancellation.
 
-The focused ACP fixtures exercise real command approval, MCP calls and
-elicitation, and native child execution. Core fixtures cover question outcomes,
-review retries, title generation, and batched vision calls. SDK fixtures cover
-host-owned input effects, MCP correlation, and child engines on both backends.
+The focused ACP fixtures exercise real command approval and native child
+execution. Core fixtures cover question outcomes, review retries, title
+generation, and batched vision calls. SDK fixtures cover host-owned input
+effects and child engines on both backends.
 
 The host still owns span topology, asynchronous export, and any trace-state
 recovery. No trace continuation state, durable export outbox, or tracing package

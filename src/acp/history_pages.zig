@@ -328,8 +328,6 @@ fn retitledParams(ctx: Context, alloc: Allocator, miss: Updates.Miss, label: []c
     const frame = try sessions.planToolCallFrame(
         alloc,
         tool_call_presentation.activeToolRegistry(ctx.state),
-        sessions.activeSessionHost(ctx.state),
-        if (ctx.state.active_session) |*active| &active.tool_identities else null,
         .{
             .alloc = alloc,
             .workspace_root = if (ctx.state.active_session) |*active| active.workspace_root else ctx.state.workspace_root,
@@ -425,8 +423,6 @@ fn sendRename(ctx: Context, alloc: Allocator, miss: Updates.Miss, label: []const
     const frame = try sessions.planToolCallFrame(
         alloc,
         tool_call_presentation.activeToolRegistry(ctx.state),
-        sessions.activeSessionHost(ctx.state),
-        if (ctx.state.active_session) |*active| &active.tool_identities else null,
         .{
             .alloc = alloc,
             .workspace_root = if (ctx.state.active_session) |*active| active.workspace_root else ctx.state.workspace_root,
@@ -864,7 +860,6 @@ test "history pages joined from the top are a whole load's updates, at every pag
         defer state.deinit();
         state.cfg.auth_mode = .host_managed;
         state.credential_source = .host_managed;
-        state.cfg.allow_acp_mcp = false;
         state.cfg.home_override = home;
         state.sessions_v2 = try session_adapter.Store.open(a, home);
         const id = try writeChat(&state.sessions_v2.?, a, workspace, seed, 4 + seed * 3);
@@ -919,7 +914,6 @@ fn loadChat(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File, seed: u64, c
     errdefer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
     state.cfg.home_override = home;
     state.sessions_v2 = try session_adapter.Store.open(a, home);
     const id = try writeChat(&state.sessions_v2.?, a, workspace, seed, count);
@@ -1029,7 +1023,6 @@ fn storeState(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File) !struct { 
     errdefer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
     state.cfg.home_override = home;
     state.sessions_v2 = try session_adapter.Store.open(a, home);
     return .{ .state = state, .workspace = workspace };
@@ -1266,7 +1259,6 @@ test "a page cut from a stopped turn stays as the load saw it when a later turn 
     defer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
     state.cfg.home_override = home;
     state.sessions_v2 = try session_adapter.Store.open(a, home);
     const language = types.ConversationLanguage.default();
@@ -1428,7 +1420,6 @@ test "a paged load posts the owed reports a whole load posts, and they change no
     defer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
     state.cfg.home_override = home;
     state.sessions_v2 = try session_adapter.Store.open(a, home);
     const language = types.ConversationLanguage.default();
@@ -1504,7 +1495,6 @@ test "a paged load of a chat an older fx snapshotted reads its whole log twice t
     defer state.deinit();
     state.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
     state.cfg.home_override = home;
     state.sessions_v2 = try session_adapter.Store.open(a, home);
     const language = types.ConversationLanguage.default();

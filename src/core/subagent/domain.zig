@@ -1,5 +1,4 @@
 const std = @import("std");
-const mcp_access = @import("../mcp/access_policy.zig");
 const model_provider = @import("../config/model_provider.zig");
 const session_layout = @import("../session/session_layout.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
@@ -56,7 +55,6 @@ pub const AdmissionSnapshot = struct {
     grants: []types.PermissionGrant,
     permission_state: session_permission_state.State = .{},
     integration_names: [][]u8,
-    mcp_view: ?mcp_access.View = null,
 
     /// An owned copy, made the way `captureAdmission` makes the original.
     pub fn clone(self: *const AdmissionSnapshot, alloc: Allocator) AdmissionError!AdmissionSnapshot {
@@ -73,7 +71,6 @@ pub const AdmissionSnapshot = struct {
             .grants = self.grants,
             .permission_state = self.permission_state,
             .integration_names = self.integration_names,
-            .mcp_view = self.mcp_view,
         });
     }
 
@@ -86,7 +83,6 @@ pub const AdmissionSnapshot = struct {
         types.freePermissionGrantSlice(alloc, self.grants);
         self.permission_state.deinit(alloc);
         freeStrings(alloc, self.integration_names);
-        if (self.mcp_view) |*view| view.deinit(alloc);
         self.* = undefined;
     }
 };
@@ -104,7 +100,6 @@ pub const AdmissionInput = struct {
     grants: []const types.PermissionGrant = &.{},
     permission_state: session_permission_state.State = .{},
     integration_names: []const []const u8 = &.{},
-    mcp_view: ?mcp_access.View = null,
 };
 
 pub const AdmissionError = error{
@@ -121,8 +116,8 @@ pub fn captureAdmission(
     validateId(input.parent_id) catch return error.InvalidAdmissionItem;
     validateId(input.source_id) catch return error.InvalidAdmissionItem;
     durable_model.validate(input.model) catch return error.InvalidModel;
-    // Integration names mirror the parent's MCP catalog, which is already
-    // bounded per server by the MCP tool limits, so they carry no count cap.
+    // Integration names mirror the parent's own list, which its host
+    // already bounds, so they carry no count cap.
     if (input.tool_names.len > max_admission_items or
         input.rules.rules.len > max_admission_items or
         input.grants.len > max_admission_items)
@@ -165,8 +160,6 @@ pub fn captureAdmission(
         var value = permission_state;
         value.deinit(alloc);
     }
-    var mcp_view = if (input.mcp_view) |view| try view.clone(alloc) else null;
-    errdefer if (mcp_view) |*view| view.deinit(alloc);
     const integration_names = try cloneStrings(alloc, input.integration_names);
     return .{
         .parent_id = parent_id,
@@ -181,7 +174,6 @@ pub fn captureAdmission(
         .grants = grants,
         .permission_state = permission_state,
         .integration_names = integration_names,
-        .mcp_view = mcp_view,
     };
 }
 
@@ -314,7 +306,7 @@ test "a subagent model override with a control byte or an outer space is refused
 test "admission accepts more integration names than the admission item cap" {
     const alloc = std.testing.allocator;
     var names: [max_admission_items + 1][]const u8 = undefined;
-    for (&names) |*name| name.* = "mcp_fixture_tool";
+    for (&names) |*name| name.* = "fixture_tool";
     var snapshot = try captureAdmission(alloc, .{
         .parent_id = "01J00000000000000000000000",
         .source_id = "01J00000000000000000000000",

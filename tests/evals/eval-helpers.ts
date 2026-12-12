@@ -129,7 +129,7 @@ export function cleanupWorkDir(dir: string): void {
 }
 
 export function createIsolatedTestHome(): string {
-  // Keep test homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  // Keep test homes under /tmp so Unix socket paths under them stay within macOS's 103-byte address limit.
   return mkdtempSync(join("/tmp", TEST_HOME_PREFIX));
 }
 
@@ -188,7 +188,7 @@ export function runTeardownSync(
 }
 
 export function createEvalHome(): string {
-  // Keep eval homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  // Keep eval homes under /tmp so Unix socket paths under them stay within macOS's 103-byte address limit.
   const home = mkdtempSync(join("/tmp", HOME_PREFIX));
   try {
     mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
@@ -560,8 +560,6 @@ function captureFxProcessState(): string {
       timeout: 10_000,
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
-      line.includes("mcp-modern-") ||
-      line.includes("mcp-legacy-") ||
       line.includes("bun test")
     ).join("\n");
   } catch (error) {
@@ -637,17 +635,13 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_THEME",
   "FX_AUTO_UPGRADE",
   "FX_HOME",
-  // A developer's terminal recording would start on every test's fx, and the
-  // bridge of the fx session that started their tmux server would point
-  // `fx mcp call` at that session.
+  // A developer's terminal recording would start on every test's fx.
   "FX_DEBUG_RECORD",
   "FX_DEBUG_RECORD_SILENT_BANNER",
   // A developer's review recording would save every test's safety reviews.
   "FX_DEBUG_REVIEW_RECORD",
   "FX_RECORD",
   "FX_RECORD_INPUT",
-  "FX_MCP_CALL_SOCKET",
-  "FX_MCP_CALL_TOKEN",
   // The fx session that started a developer's tmux server, the subagent in
   // it, the fx outside that one, or that fx's binary, would reach every
   // test's fx.
@@ -685,10 +679,6 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_SESSION_TOOL_CALLS_FAIL",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
   "FX_TEST_INSTANCES",
-  "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
-  "FX_TEST_MCP_CALL_TURN_WAIT_MS",
-  "FX_TEST_MCP_IDLE_MS",
-  "FX_TEST_MCP_OWNER_BUILD",
   "FX_TEST_MONITOR_GAP_MS",
   "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
   "FX_TEST_REPORT_DELIVERY_HELD",

@@ -299,8 +299,7 @@ pub const StartRequest = struct {
     /// What the terminal's shell gets (`child_env`): the chat and the agent
     /// below it that starts the terminal.
     identity: child_env.Identity = .{},
-    /// More variables the terminal's shell gets, set after `identity`'s, such
-    /// as the ones that let its command reach the `fx mcp call` bridge.
+    /// More variables the terminal's shell gets, set after `identity`'s.
     environment: []const EnvironmentVariable = &.{},
     /// A caller that indexes the terminal itself sets this. The registry
     /// then keeps the id hidden from the other calls of the process after
@@ -2630,8 +2629,8 @@ fn check_owned_action_request_allocation_failures(alloc: Allocator) !void {
         },
         .identity = .{ .session_id = "chat-1", .agent = "reviewer/helper", .parent_session_id = "outer-chat", .executable = "/opt/fx/bin/fx" },
         .environment = &.{
-            .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-call/sock" },
-            .{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" },
+            .{ .name = "FIXTURE_SOCKET", .value = "/tmp/fx-test/sock" },
+            .{ .name = "FIXTURE_TOKEN", .value = "00ff" },
         },
     } });
     defer request.deinit(alloc);
@@ -2640,8 +2639,8 @@ fn check_owned_action_request_allocation_failures(alloc: Allocator) !void {
     try std.testing.expectEqualStrings("outer-chat", request.value.start.identity.parent_session_id.?);
     try std.testing.expectEqualStrings("/opt/fx/bin/fx", request.value.start.identity.executable.?);
     try std.testing.expectEqual(@as(usize, 2), request.value.start.environment.len);
-    try std.testing.expectEqualStrings("FX_MCP_CALL_TOKEN", request.value.start.environment[1].name);
-    try std.testing.expectEqualStrings("/tmp/fx-mcp-call/sock", request.value.start.environment[0].value);
+    try std.testing.expectEqualStrings("FIXTURE_TOKEN", request.value.start.environment[1].name);
+    try std.testing.expectEqualStrings("/tmp/fx-test/sock", request.value.start.environment[0].value);
 }
 
 test "owned action request cleans every allocation failure" {

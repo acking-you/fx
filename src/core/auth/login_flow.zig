@@ -818,7 +818,6 @@ pub const DiscardedSignIn = struct {
         return switch (source) {
             .fx_login => .{ .refresh_token = refresh, .access_token = self.access_token, .issuer = self.issuer, .client_id = self.client_id },
             .codex, .grok, .google => .{ .refresh_token = refresh },
-            .mcp => null,
         };
     }
 
@@ -4211,7 +4210,6 @@ test "dropped sign-in tokens without a refresh token cannot be kept to revoke" {
     try std.testing.expectEqualStrings("access", fx_login.access_token);
     try std.testing.expectEqualStrings("https://vercel.test", fx_login.issuer);
     try std.testing.expectEqualStrings("", with_refresh.keptTokens(.grok).?.access_token);
-    try std.testing.expect(with_refresh.keptTokens(.mcp) == null);
 }
 
 test "a team check that fails waits for every other check of its batch before it returns" {

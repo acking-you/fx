@@ -28,10 +28,6 @@ const FindGenericPasswordFn = *const fn (
 
 pub const service_name = "FX_AI_GATEWAY_API_KEY";
 pub const gemini_api_key_service_name = "FX_GEMINI_API_KEY";
-/// The sign-in credentials the MCP engine hands fx to keep, a different format.
-/// Not `FX_MCP_OAUTH_CREDENTIALS_V2`: fx builds that still run read and
-/// rewrite that item (`mcp_host/credentials.zig` says why).
-pub const mcp_host_credentials_service_name = "FX_MCP_OAUTH_CREDENTIALS_V3";
 pub const oauth_session_service_name = "FX_OAUTH_SESSION_V1";
 pub const google_session_service_name = "FX_GOOGLE_SESSION_V1";
 /// The fx login's sign-outs that its issuer did not confirm, kept to revoke
@@ -39,14 +35,12 @@ pub const google_session_service_name = "FX_GOOGLE_SESSION_V1";
 pub const oauth_pending_revocations_service_name = "FX_OAUTH_PENDING_REVOCATIONS_V1";
 /// Google logins' sign-outs that Google did not confirm, kept the same way.
 pub const google_pending_revocations_service_name = "FX_GOOGLE_PENDING_REVOCATIONS_V1";
-/// MCP logins' sign-outs that their server did not confirm, kept the same way.
-pub const mcp_pending_revocations_service_name = "FX_MCP_PENDING_REVOCATIONS_V1";
 
 /// Backing store for a resolved account name. Must outlive any argv built from it.
 pub const AccountBuffer = [256]u8;
 
 const passwd_scratch_bytes = 2048;
-const max_mcp_credentials_bytes: usize = 1024 * 1024;
+const max_script_value_bytes: usize = 1024 * 1024;
 const max_oauth_session_bytes: usize = 64 * 1024;
 const max_google_session_bytes: usize = 256 * 1024;
 /// `pending_revocation.max_record_bytes`.
@@ -128,7 +122,7 @@ fn effectiveServiceName(comptime prod_name: []const u8) []const u8 {
     if (comptime std.mem.eql(u8, prod_name, service_name) or std.mem.eql(u8, prod_name, gemini_api_key_service_name)) {
         return test_service_name;
     }
-    return test_mcp_service;
+    return test_script_service;
 }
 
 pub fn userDefaultKeychainAvailable(alloc: std.mem.Allocator) Error!bool {
@@ -159,7 +153,7 @@ fn userDefaultKeychainAvailableForCommand(
     argv: []const []const u8,
     cancel_flag: ?*const std.atomic.Value(bool),
 ) Error!bool {
-    const result = runMcpKeychainProcess(
+    const result = runKeychainScriptProcess(
         alloc,
         argv,
         cancel_flag,
@@ -286,11 +280,11 @@ fn containsService(service: []const u8) Error!host.SecretStorePresence {
 }
 
 pub fn loadOAuthSession(alloc: std.mem.Allocator) !?[]u8 {
-    return loadMcpValueMacControlled(alloc, effectiveServiceName(oauth_session_service_name), null);
+    return loadScriptValueMacControlled(alloc, effectiveServiceName(oauth_session_service_name), null);
 }
 
 pub fn loadGoogleSession(alloc: std.mem.Allocator) Error!?[]u8 {
-    return loadMcpValueMacControlled(alloc, effectiveServiceName(google_session_service_name), null);
+    return loadScriptValueMacControlled(alloc, effectiveServiceName(google_session_service_name), null);
 }
 
 fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
@@ -408,11 +402,11 @@ const store_value_script =
     \\exit [lindex $result 3]
 ;
 
-// `security add-generic-password -w` uses a 128-byte interactive buffer. MCP's
-// aggregate credential store is larger, so use the native Security API through
+// `security add-generic-password -w` uses a 128-byte interactive buffer. Saved
+// sessions can be larger, so use the native Security API through
 // the stable system osascript host. Account and service are non-secret argv;
 // credential bytes travel only through stdin/stdout.
-const mcp_keychain_script =
+const keychain_script =
     \\ObjC.import("Security");
     \\ObjC.import("Foundation");
     \\const object = (value) => ObjC.castRefToObject(value);
@@ -532,11 +526,11 @@ pub fn storeOAuthSession(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_oauth_session_bytes) {
         return error.KeychainWriteFailed;
     }
-    return storeMcpValueMac(effectiveServiceName(oauth_session_service_name), value);
+    return storeScriptValueMac(effectiveServiceName(oauth_session_service_name), value);
 }
 
 pub fn deleteOAuthSession(alloc: std.mem.Allocator) Error!bool {
-    return deleteMcpValueMac(alloc, effectiveServiceName(oauth_session_service_name));
+    return deleteScriptValueMac(alloc, effectiveServiceName(oauth_session_service_name));
 }
 
 pub fn storeGoogleSession(value: []const u8) Error!void {
@@ -544,17 +538,17 @@ pub fn storeGoogleSession(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_google_session_bytes) {
         return error.KeychainWriteFailed;
     }
-    return storeMcpValueMac(effectiveServiceName(google_session_service_name), value);
+    return storeScriptValueMac(effectiveServiceName(google_session_service_name), value);
 }
 
 pub fn deleteGoogleSession(alloc: std.mem.Allocator) Error!bool {
-    return deleteMcpValueMac(alloc, effectiveServiceName(google_session_service_name));
+    return deleteScriptValueMac(alloc, effectiveServiceName(google_session_service_name));
 }
 
 /// Returns error.KeychainItemNotFound when no sign-out is kept.
 pub fn loadOAuthPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(oauth_pending_revocations_service_name), null);
+    if (comptime builtin.target.os.tag == .macos) return loadScriptValueMacControlled(alloc, effectiveServiceName(oauth_pending_revocations_service_name), null);
     return error.UnsupportedPlatform;
 }
 
@@ -563,20 +557,20 @@ pub fn storeOAuthPendingRevocations(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
         return error.KeychainWriteFailed;
     }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(oauth_pending_revocations_service_name), value);
+    if (comptime builtin.target.os.tag == .macos) return storeScriptValueMac(effectiveServiceName(oauth_pending_revocations_service_name), value);
     return error.UnsupportedPlatform;
 }
 
 pub fn deleteOAuthPendingRevocations(alloc: std.mem.Allocator) Error!bool {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(oauth_pending_revocations_service_name));
+    if (comptime builtin.target.os.tag == .macos) return deleteScriptValueMac(alloc, effectiveServiceName(oauth_pending_revocations_service_name));
     return error.UnsupportedPlatform;
 }
 
 /// Returns error.KeychainItemNotFound when no Google sign-out is kept.
 pub fn loadGooglePendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(google_pending_revocations_service_name), null);
+    if (comptime builtin.target.os.tag == .macos) return loadScriptValueMacControlled(alloc, effectiveServiceName(google_pending_revocations_service_name), null);
     return error.UnsupportedPlatform;
 }
 
@@ -585,52 +579,14 @@ pub fn storeGooglePendingRevocations(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
         return error.KeychainWriteFailed;
     }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(google_pending_revocations_service_name), value);
+    if (comptime builtin.target.os.tag == .macos) return storeScriptValueMac(effectiveServiceName(google_pending_revocations_service_name), value);
     return error.UnsupportedPlatform;
 }
 
 pub fn deleteGooglePendingRevocations(alloc: std.mem.Allocator) Error!bool {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(google_pending_revocations_service_name));
+    if (comptime builtin.target.os.tag == .macos) return deleteScriptValueMac(alloc, effectiveServiceName(google_pending_revocations_service_name));
     return error.UnsupportedPlatform;
-}
-
-/// Returns error.KeychainItemNotFound when no MCP sign-out is kept.
-pub fn loadMcpPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
-    try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(mcp_pending_revocations_service_name), null);
-    return error.UnsupportedPlatform;
-}
-
-pub fn storeMcpPendingRevocations(value: []const u8) Error!void {
-    try requireKeychainAllowed();
-    if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
-        return error.KeychainWriteFailed;
-    }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(mcp_pending_revocations_service_name), value);
-    return error.UnsupportedPlatform;
-}
-
-pub fn deleteMcpPendingRevocations(alloc: std.mem.Allocator) Error!bool {
-    try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(mcp_pending_revocations_service_name));
-    return error.UnsupportedPlatform;
-}
-
-/// Returns error.KeychainItemNotFound when nothing was stored yet.
-pub fn loadMcpHostCredentials(alloc: std.mem.Allocator) Error!?[]u8 {
-    return loadMcpValueMacControlled(alloc, effectiveServiceName(mcp_host_credentials_service_name), null);
-}
-
-pub fn storeMcpHostCredentials(value: []const u8) Error!void {
-    try requireKeychainAllowed();
-    if (value.len == 0 or value.len > max_mcp_credentials_bytes) return error.KeychainWriteFailed;
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(mcp_host_credentials_service_name), value);
-    return error.UnsupportedPlatform;
-}
-
-pub fn deleteMcpHostCredentials(alloc: std.mem.Allocator) Error!bool {
-    return deleteMcpValueMac(alloc, effectiveServiceName(mcp_host_credentials_service_name));
 }
 
 fn writeFailed(step: []const u8, err: anyerror) Error {
@@ -681,7 +637,7 @@ fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     if (term != .exited or term.exited != 0) return writeFailedTerm("exit", term);
 }
 
-fn mcpScriptArgv(
+fn keychainScriptArgv(
     operation: []const u8,
     account: []const u8,
     service: []const u8,
@@ -691,21 +647,21 @@ fn mcpScriptArgv(
         "-l",
         "JavaScript",
         "-e",
-        mcp_keychain_script,
+        keychain_script,
         operation,
         account,
         service,
     };
 }
 
-fn loadMcpValueMac(
+fn loadScriptValueMac(
     alloc: std.mem.Allocator,
     service: []const u8,
 ) Error!?[]u8 {
-    return loadMcpValueMacControlled(alloc, service, null);
+    return loadScriptValueMacControlled(alloc, service, null);
 }
 
-fn loadMcpValueMacControlled(
+fn loadScriptValueMacControlled(
     alloc: std.mem.Allocator,
     service: []const u8,
     cancel_flag: ?*const std.atomic.Value(bool),
@@ -714,12 +670,12 @@ fn loadMcpValueMacControlled(
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const argv = mcpScriptArgv("load", account, service);
-    const result = runMcpKeychainProcess(
+    const argv = keychainScriptArgv("load", account, service);
+    const result = runKeychainScriptProcess(
         alloc,
         &argv,
         cancel_flag,
-        .limited(max_mcp_credentials_bytes + 1),
+        .limited(max_script_value_bytes + 1),
     ) catch |err| {
         if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf("keychain", "load failed step=native err={s}", .{@errorName(err)});
@@ -735,28 +691,28 @@ fn loadMcpValueMacControlled(
         alloc.free(result.stdout);
         return error.KeychainItemNotFound;
     }
-    if (result.stdout.len > max_mcp_credentials_bytes) {
+    if (result.stdout.len > max_script_value_bytes) {
         secret.zeroAndFree(alloc, result.stdout);
         return error.KeychainReadFailed;
     }
     return result.stdout;
 }
 
-const McpKeychainRunContext = struct {
+const KeychainScriptRunContext = struct {
     alloc: std.mem.Allocator,
     argv: []const []const u8,
     stdout_limit: std.Io.Limit,
 };
 
-const McpKeychainRunEvent = union(enum) {
+const KeychainScriptRunEvent = union(enum) {
     process: anyerror!std.process.RunResult,
     watch: std.Io.Cancelable!select_watch.Outcome,
 };
 
-fn runMcpKeychainChild(
-    context: *const McpKeychainRunContext,
+fn runKeychainScriptChild(
+    context: *const KeychainScriptRunContext,
 ) anyerror!std.process.RunResult {
-    // The reply can hold a saved session or MCP credentials, so its buffer grows
+    // The reply can hold a saved session, so its buffer grows
     // through an allocator that wipes the blocks it gives back (see
     // `loadFromChild`). The result's blocks come straight from `context.alloc`.
     var wiping: secret.Wiping = .init(context.alloc);
@@ -791,9 +747,9 @@ const KeychainWatch = select_watch.Watch(KeychainCondition);
 
 /// Cancels a keychain read that is still running. A result that arrives anyway
 /// can hold credentials, so its output is zeroed before it is freed.
-fn abandonMcpKeychainRun(
+fn abandonKeychainScriptRun(
     alloc: std.mem.Allocator,
-    select: *std.Io.Select(McpKeychainRunEvent),
+    select: *std.Io.Select(KeychainScriptRunEvent),
     watch: *KeychainWatch,
 ) void {
     watch.stop(select.io);
@@ -807,25 +763,25 @@ fn abandonMcpKeychainRun(
 }
 
 /// Public for `native_keychain_reply_tests.zig`, which runs a fake child.
-pub fn runMcpKeychainProcess(
+pub fn runKeychainScriptProcess(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
     cancel_flag: ?*const std.atomic.Value(bool),
     stdout_limit: std.Io.Limit,
 ) anyerror!std.process.RunResult {
-    const flag = cancel_flag orelse return runMcpKeychainChild(&.{
+    const flag = cancel_flag orelse return runKeychainScriptChild(&.{
         .alloc = alloc,
         .argv = argv,
         .stdout_limit = stdout_limit,
     });
-    var context = McpKeychainRunContext{
+    var context = KeychainScriptRunContext{
         .alloc = alloc,
         .argv = argv,
         .stdout_limit = stdout_limit,
     };
     var watch: KeychainWatch = .{};
-    var select_buffer: [2]McpKeychainRunEvent = undefined;
-    var select: std.Io.Select(McpKeychainRunEvent) = .init(
+    var select_buffer: [2]KeychainScriptRunEvent = undefined;
+    var select: std.Io.Select(KeychainScriptRunEvent) = .init(
         io_mod.getIo(),
         &select_buffer,
     );
@@ -834,12 +790,12 @@ pub fn runMcpKeychainProcess(
         select.io,
         KeychainCondition{ .cancel_flag = flag },
     }) catch |err| return err;
-    select.concurrent(.process, runMcpKeychainChild, .{&context}) catch |err| {
+    select.concurrent(.process, runKeychainScriptChild, .{&context}) catch |err| {
         watch.finish(&select);
         return err;
     };
     const event = select.await() catch |err| {
-        abandonMcpKeychainRun(alloc, &select, &watch);
+        abandonKeychainScriptRun(alloc, &select, &watch);
         return err;
     };
     return switch (event) {
@@ -848,31 +804,31 @@ pub fn runMcpKeychainProcess(
             break :blk result catch |err| return err;
         },
         .watch => |result| {
-            abandonMcpKeychainRun(alloc, &select, &watch);
+            abandonKeychainScriptRun(alloc, &select, &watch);
             _ = try result;
             return error.Cancelled;
         },
     };
 }
 
-const McpStoreEvent = union(enum) {
+const ScriptStoreEvent = union(enum) {
     wait: anyerror!std.process.Child.Term,
     watch: std.Io.Cancelable!select_watch.Outcome,
 };
 
-const McpStoreInputEvent = union(enum) {
+const ScriptStoreInputEvent = union(enum) {
     write: anyerror!void,
     watch: std.Io.Cancelable!select_watch.Outcome,
 };
 
-fn writeMcpStoreInputAll(input: std.Io.File, value: []const u8) anyerror!void {
+fn writeScriptStoreInputAll(input: std.Io.File, value: []const u8) anyerror!void {
     return input.writeStreamingAll(io_mod.getIo(), value);
 }
 
 /// Writes `value` to the store child's stdin by `deadline`. A child that
 /// stops reading is killed then, which ends the write; nothing has waited on
 /// it yet, so its pid is still its own. The caller's `child.kill` reaps it.
-fn writeMcpStoreInput(
+fn writeScriptStoreInput(
     child: *std.process.Child,
     input: std.Io.File,
     value: []const u8,
@@ -882,19 +838,19 @@ fn writeMcpStoreInput(
     const pid = child.id orelse return writeFailed("native_write_start", error.ProcessNotFound);
     const io = io_mod.getIo();
     var watch: KeychainWatch = .{};
-    var select_buffer: [2]McpStoreInputEvent = undefined;
-    var select: std.Io.Select(McpStoreInputEvent) = .init(io, &select_buffer);
+    var select_buffer: [2]ScriptStoreInputEvent = undefined;
+    var select: std.Io.Select(ScriptStoreInputEvent) = .init(io, &select_buffer);
     select.concurrent(.watch, KeychainWatch.run, .{
         &watch,
         select.io,
         KeychainCondition{ .cancel_flag = cancel_flag, .deadline = deadline },
     }) catch |err| return writeFailed("native_timeout_start", err);
-    select.concurrent(.write, writeMcpStoreInputAll, .{ input, value }) catch |err| {
+    select.concurrent(.write, writeScriptStoreInputAll, .{ input, value }) catch |err| {
         watch.finish(&select);
         return writeFailed("native_write_start", err);
     };
     const event = select.await() catch |err| {
-        stopMcpStoreInput(&select, &watch, pid);
+        stopScriptStoreInput(&select, &watch, pid);
         return writeFailed("native_write", err);
     };
     switch (event) {
@@ -903,7 +859,7 @@ fn writeMcpStoreInput(
             return result catch |err| writeFailed("native_write", err);
         },
         .watch => |result| {
-            stopMcpStoreInput(&select, &watch, pid);
+            stopScriptStoreInput(&select, &watch, pid);
             const outcome = result catch |err| return writeFailed("native_timeout", err);
             if (outcome == .deadline) return writeFailed("native_write", error.Timeout);
             return error.Cancelled;
@@ -913,8 +869,8 @@ fn writeMcpStoreInput(
 
 /// Kills the store child, which ends a write it stopped reading, then takes
 /// the write's result.
-fn stopMcpStoreInput(
-    select: *std.Io.Select(McpStoreInputEvent),
+fn stopScriptStoreInput(
+    select: *std.Io.Select(ScriptStoreInputEvent),
     watch: *KeychainWatch,
     pid: std.posix.pid_t,
 ) void {
@@ -925,7 +881,7 @@ fn stopMcpStoreInput(
     while (select.cancel()) |_| {}
 }
 
-fn waitForMcpStoreChild(child: *std.process.Child) anyerror!std.process.Child.Term {
+fn waitForScriptStoreChild(child: *std.process.Child) anyerror!std.process.Child.Term {
     return child.wait(io_mod.getIo());
 }
 
@@ -933,8 +889,8 @@ fn waitForMcpStoreChild(child: *std.process.Child) anyerror!std.process.Child.Te
 /// already reaped it. A cancelled `child.wait` clears `child.id` without
 /// reaping, so the caller's deferred `child.kill` would leave it running. The
 /// pid cannot have been reused, because nothing has reaped it.
-fn abandonMcpStore(
-    select: *std.Io.Select(McpStoreEvent),
+fn abandonScriptStore(
+    select: *std.Io.Select(ScriptStoreEvent),
     watch: *KeychainWatch,
     pid: std.posix.pid_t,
 ) void {
@@ -953,7 +909,7 @@ fn abandonMcpStore(
     }
 }
 
-fn waitForMcpStore(
+fn waitForScriptStore(
     child: *std.process.Child,
     cancel_flag: ?*const std.atomic.Value(bool),
     deadline: std.Io.Clock.Timestamp,
@@ -961,19 +917,19 @@ fn waitForMcpStore(
     const pid = child.id orelse return writeFailed("native_wait_start", error.ProcessNotFound);
     const io = io_mod.getIo();
     var watch: KeychainWatch = .{};
-    var select_buffer: [2]McpStoreEvent = undefined;
-    var select: std.Io.Select(McpStoreEvent) = .init(io, &select_buffer);
+    var select_buffer: [2]ScriptStoreEvent = undefined;
+    var select: std.Io.Select(ScriptStoreEvent) = .init(io, &select_buffer);
     select.concurrent(.watch, KeychainWatch.run, .{
         &watch,
         select.io,
         KeychainCondition{ .cancel_flag = cancel_flag, .deadline = deadline },
     }) catch |err| return writeFailed("native_timeout_start", err);
-    select.concurrent(.wait, waitForMcpStoreChild, .{child}) catch |err| {
+    select.concurrent(.wait, waitForScriptStoreChild, .{child}) catch |err| {
         watch.finish(&select);
         return writeFailed("native_wait_start", err);
     };
     const event = select.await() catch |err| {
-        abandonMcpStore(&select, &watch, pid);
+        abandonScriptStore(&select, &watch, pid);
         return writeFailed("native_wait", err);
     };
     switch (event) {
@@ -982,7 +938,7 @@ fn waitForMcpStore(
             return result catch |err| writeFailed("native_wait", err);
         },
         .watch => |result| {
-            abandonMcpStore(&select, &watch, pid);
+            abandonScriptStore(&select, &watch, pid);
             const outcome = result catch |err| return writeFailed("native_timeout", err);
             if (outcome == .deadline) return writeFailed("native_wait", error.Timeout);
             return error.Cancelled;
@@ -990,11 +946,11 @@ fn waitForMcpStore(
     }
 }
 
-fn storeMcpValueMac(service: []const u8, value: []const u8) Error!void {
-    return storeMcpValueMacControlled(service, value, null);
+fn storeScriptValueMac(service: []const u8, value: []const u8) Error!void {
+    return storeScriptValueMacControlled(service, value, null);
 }
 
-fn storeMcpValueMacControlled(
+fn storeScriptValueMacControlled(
     service: []const u8,
     value: []const u8,
     cancel_flag: ?*const std.atomic.Value(bool),
@@ -1002,7 +958,7 @@ fn storeMcpValueMacControlled(
     try requireKeychainAllowed();
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const argv = mcpScriptArgv("store", account, service);
+    const argv = keychainScriptArgv("store", account, service);
     // One deadline for the call: writing the value and waiting for the child.
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration);
     const spawned = process_group.spawn(io_mod.getIo(), .{
@@ -1019,17 +975,17 @@ fn storeMcpValueMacControlled(
     child.stdin = null;
     var input_open = true;
     defer if (input_open) input.close(io_mod.getIo());
-    try writeMcpStoreInput(&child, input, value, cancel_flag, deadline);
+    try writeScriptStoreInput(&child, input, value, cancel_flag, deadline);
     input.close(io_mod.getIo());
     input_open = false;
 
-    const term = try waitForMcpStore(&child, cancel_flag, deadline);
+    const term = try waitForScriptStore(&child, cancel_flag, deadline);
     if (term != .exited or term.exited != 0) {
         return writeFailedTerm("native_exit", term);
     }
 }
 
-fn deleteMcpValueMac(
+fn deleteScriptValueMac(
     alloc: std.mem.Allocator,
     service: []const u8,
 ) Error!bool {
@@ -1037,7 +993,7 @@ fn deleteMcpValueMac(
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const argv = mcpScriptArgv("delete", account, service);
+    const argv = keychainScriptArgv("delete", account, service);
     const result = process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &argv,
         .stdout_limit = .limited(16),
@@ -1089,7 +1045,7 @@ fn deleteServiceItem(
 }
 
 const test_service_name = "FX_TEST_AI_GATEWAY_API_KEY";
-const test_mcp_service = "FX_TEST_MCP_OAUTH_CREDENTIALS_V1";
+const test_script_service = "FX_TEST_SCRIPT_KEYCHAIN_V1";
 
 fn deleteTestServiceItem(alloc: std.mem.Allocator) void {
     _ = deleteServiceItem(alloc, test_service_name) catch {};
@@ -1111,8 +1067,6 @@ fn expectEveryKeychainOperationRefuses(alloc: std.mem.Allocator, expected: Error
     try std.testing.expectError(expected, loadGoogleSession(alloc));
     try std.testing.expectError(expected, loadOAuthPendingRevocations(alloc));
     try std.testing.expectError(expected, loadGooglePendingRevocations(alloc));
-    try std.testing.expectError(expected, loadMcpPendingRevocations(alloc));
-    try std.testing.expectError(expected, loadMcpHostCredentials(alloc));
     try std.testing.expectError(expected, storeInteractiveArgv(&account_buf));
     try std.testing.expectError(expected, storeInteractive());
     try std.testing.expectError(expected, storeGeminiApiKeyInteractive());
@@ -1127,18 +1081,14 @@ fn expectEveryKeychainOperationRefuses(alloc: std.mem.Allocator, expected: Error
     try std.testing.expectError(expected, deleteOAuthPendingRevocations(alloc));
     try std.testing.expectError(expected, storeGooglePendingRevocations("fxsentinel-k1-refuse"));
     try std.testing.expectError(expected, deleteGooglePendingRevocations(alloc));
-    try std.testing.expectError(expected, storeMcpPendingRevocations("fxsentinel-k1-refuse"));
-    try std.testing.expectError(expected, deleteMcpPendingRevocations(alloc));
-    try std.testing.expectError(expected, storeMcpHostCredentials("fxsentinel-k1-refuse"));
-    try std.testing.expectError(expected, deleteMcpHostCredentials(alloc));
 
     try std.testing.expectError(expected, containsService(test_service_name));
     try std.testing.expectError(expected, loadFromService(alloc, test_service_name));
     try std.testing.expectError(expected, storeValueMac(test_service_name, "fxsentinel-k1-refuse"));
     try std.testing.expectError(expected, deleteServiceItem(alloc, test_service_name));
-    try std.testing.expectError(expected, loadMcpValueMac(alloc, test_mcp_service));
-    try std.testing.expectError(expected, storeMcpValueMac(test_mcp_service, "fxsentinel-k1-refuse"));
-    try std.testing.expectError(expected, deleteMcpValueMac(alloc, test_mcp_service));
+    try std.testing.expectError(expected, loadScriptValueMac(alloc, test_script_service));
+    try std.testing.expectError(expected, storeScriptValueMac(test_script_service, "fxsentinel-k1-refuse"));
+    try std.testing.expectError(expected, deleteScriptValueMac(alloc, test_script_service));
 }
 
 test "mayUseKeychainFor allows only macOS with FX_DISABLE_KEYCHAIN off" {
@@ -1166,12 +1116,10 @@ test "all Keychain public operations refuse with KeychainDisabled when FX_DISABL
     // Test builds map every Keychain operation onto test service names, never production items.
     try std.testing.expectEqualStrings(test_service_name, effectiveServiceName(service_name));
     try std.testing.expectEqualStrings(test_service_name, effectiveServiceName(gemini_api_key_service_name));
-    try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(oauth_session_service_name));
-    try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(google_session_service_name));
-    try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(oauth_pending_revocations_service_name));
-    try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(google_pending_revocations_service_name));
-    try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(mcp_pending_revocations_service_name));
-    try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(mcp_host_credentials_service_name));
+    try std.testing.expectEqualStrings(test_script_service, effectiveServiceName(oauth_session_service_name));
+    try std.testing.expectEqualStrings(test_script_service, effectiveServiceName(google_session_service_name));
+    try std.testing.expectEqualStrings(test_script_service, effectiveServiceName(oauth_pending_revocations_service_name));
+    try std.testing.expectEqualStrings(test_script_service, effectiveServiceName(google_pending_revocations_service_name));
 
     for ([_][]const u8{ "1", "true", "TRUE" }) |switch_value| {
         var env = std.process.Environ.Map.init(alloc);
@@ -1274,24 +1222,24 @@ test "stored key round-trips byte-identically with USER unset" {
     );
 }
 
-test "MCP Keychain storage round-trips values beyond the security prompt limit" {
+test "script Keychain storage round-trips values beyond the security prompt limit" {
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     if (!mayUseKeychain()) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
-    const written = text_utils.repeat("mcp-credential-section-", 32);
+    const written = text_utils.repeat("session-section-", 32);
 
-    storeMcpValueMac(test_mcp_service, written) catch return error.SkipZigTest;
-    defer _ = deleteMcpValueMac(alloc, test_mcp_service) catch false;
+    storeScriptValueMac(test_script_service, written) catch return error.SkipZigTest;
+    defer _ = deleteScriptValueMac(alloc, test_script_service) catch false;
 
-    const read_back = (try loadMcpValueMac(alloc, test_mcp_service)) orelse
+    const read_back = (try loadScriptValueMac(alloc, test_script_service)) orelse
         return error.KeychainItemNotFound;
     defer secret.zeroAndFree(alloc, read_back);
     try std.testing.expectEqualStrings(written, read_back);
-    try std.testing.expect(try deleteMcpValueMac(alloc, test_mcp_service));
+    try std.testing.expect(try deleteScriptValueMac(alloc, test_script_service));
     try std.testing.expectError(
         error.KeychainItemNotFound,
-        loadMcpValueMac(alloc, test_mcp_service),
+        loadScriptValueMac(alloc, test_script_service),
     );
 }
 
@@ -1324,7 +1272,7 @@ test "Keychain store command has no secret argument" {
     }
 }
 
-test "cancellable MCP Keychain runner interrupts and reaps a stalled child" {
+test "cancellable script Keychain runner interrupts and reaps a stalled child" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -1343,7 +1291,7 @@ test "cancellable MCP Keychain runner interrupts and reaps a stalled child" {
     const started_ms = io_mod.milliTimestamp();
     try std.testing.expectError(
         error.Cancelled,
-        runMcpKeychainProcess(
+        runKeychainScriptProcess(
             std.testing.allocator,
             &.{ "/bin/sh", "-c", "exec sleep 60" },
             &cancel,
@@ -1383,7 +1331,7 @@ test "default Keychain availability probe is cancellable" {
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
 }
 
-test "cancellable MCP Keychain store wait interrupts a stalled child" {
+test "cancellable script Keychain store wait interrupts a stalled child" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -1410,7 +1358,7 @@ test "cancellable MCP Keychain store wait interrupts a stalled child" {
     const started_ms = io_mod.milliTimestamp();
     try std.testing.expectError(
         error.Cancelled,
-        waitForMcpStore(&child, &cancel, std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration)),
+        waitForScriptStore(&child, &cancel, std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration)),
     );
     thread.join();
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
@@ -1440,7 +1388,7 @@ test "a store value written to a child that doesn't read it ends at the deadline
     @memset(value, 'x');
     const started_ms = io_mod.milliTimestamp();
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .raw = .fromMilliseconds(100), .clock = .awake });
-    try std.testing.expectError(error.KeychainWriteFailed, writeMcpStoreInput(&child, input, value, null, deadline));
+    try std.testing.expectError(error.KeychainWriteFailed, writeScriptStoreInput(&child, input, value, null, deadline));
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
     // Killed, not yet reaped: the store's deferred kill reaps it.
     try std.testing.expectEqual(pid, child.id.?);
@@ -1464,10 +1412,10 @@ test "the keychain helpers hold at the process door once a close saved" {
             if (key) |bytes| std.testing.allocator.free(bytes);
         }
     };
-    const McpRun = struct {
+    const ScriptRun = struct {
         fn run() void {
             // Only whether the start held counts.
-            const result = runMcpKeychainProcess(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }, null, .limited(64)) catch return;
+            const result = runKeychainScriptProcess(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }, null, .limited(64)) catch return;
             std.testing.allocator.free(result.stdout);
             std.testing.allocator.free(result.stderr);
         }
@@ -1479,6 +1427,6 @@ test "the keychain helpers hold at the process door once a close saved" {
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Load.run, .{}));
-    try std.testing.expect(try testing_close_hold.heldAfterSave(McpRun.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(ScriptRun.run, .{}));
     try std.testing.expect(try testing_close_hold.heldAfterSave(InteractiveStore.run, .{}));
 }

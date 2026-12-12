@@ -2079,10 +2079,6 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
     const resolved_path = if (source.resolved_path) |value| try alloc.dupe(u8, value) else null;
     errdefer if (resolved_path) |value| alloc.free(value);
-    const mcp_server = if (source.mcp_server) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (mcp_server) |value| alloc.free(value);
-    const mcp_tool = if (source.mcp_tool) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (mcp_tool) |value| alloc.free(value);
     const opened_record = try types.dupeOpenedRecord(alloc, source.opened_record);
     errdefer types.freeOpenedRecord(alloc, opened_record);
     const failure_reason = if (source.failure_reason) |value| try alloc.dupe(u8, value) else null;
@@ -2120,8 +2116,6 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .subagent_started = source.subagent_started,
         .opened_record = opened_record,
         .command_placement = source.command_placement,
-        .mcp_server = mcp_server,
-        .mcp_tool = mcp_tool,
         .failure_reason = failure_reason,
         .command_session_id = command_session_id,
         .cancelled_summary = cancelled_summary,
@@ -2178,24 +2172,6 @@ test "a snapshot copy of an edit keeps the file core says it changed" {
     defer copy.deinit(alloc);
     try std.testing.expectEqualStrings("tsec/selfhost/checker.tse", copy.resolved_path.?);
     try std.testing.expect(copy.resolved_path.?.ptr != &changed);
-}
-
-test "a snapshot copy of an MCP call keeps the server and tool core named" {
-    const alloc = std.testing.allocator;
-    var copy = try cloneToolDetailForSnapshot(alloc, .{
-        .entry_id = 5,
-        .tool_name = @constCast("toolbox"),
-        .activity_kind = .mcp,
-        .arguments_json = @constCast("{\"run\":\"mcp_my_srv_echo\"}"),
-        .mcp_server = @constCast("my_srv"),
-        .mcp_tool = @constCast("echo"),
-    });
-    defer copy.deinit(alloc);
-    try std.testing.expectEqualStrings("my_srv", copy.mcp_server.?);
-    try std.testing.expectEqualStrings("echo", copy.mcp_tool.?);
-    var unnamed = try cloneToolDetailForSnapshot(alloc, .{ .entry_id = 6, .tool_name = @constCast("read_file") });
-    defer unnamed.deinit(alloc);
-    try std.testing.expect(unnamed.mcp_server == null and unnamed.mcp_tool == null);
 }
 
 test "a snapshot copy of a tool detail keeps its subagent start mark" {

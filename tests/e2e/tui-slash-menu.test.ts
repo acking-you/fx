@@ -1,41 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import {
-  appendFileSync,
-  chmodSync,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import {
-  composerContains,
-  FAKE_GATEWAY_MODEL,
-  fakeGatewayFinalText,
-  fakeGatewaySse,
-  fakeGatewayToolCall,
-  fakeShellRun,
-  hasEmptyComposer,
-  heldFakeGatewayFinalText,
-  isComposerLine,
-  startDynamicFakeGateway,
-  startFakeGateway,
-  TmuxSession,
-  tmuxAvailable,
-  tmuxRawPasteFlags,
-  turnSettled,
-  shellQuote,
-} from "./tmux-helpers";
-import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
+import { composerContains, FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, hasEmptyComposer, heldFakeGatewayFinalText, isComposerLine, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable, tmuxRawPasteFlags, turnSettled, shellQuote } from "./tmux-helpers";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
 import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
@@ -2139,78 +2109,6 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "fuzzy queries find commands, skills, and MCP servers",
-    async () => {
-      const fixture = createSkillRankingFixture();
-      writeFileSync(
-        join(fixture.home, ".fx", "mcp.json"),
-        JSON.stringify({
-          mcpServers: {
-            context7: { type: "http", url: "http://127.0.0.1:9/mcp" },
-            linear: { type: "http", url: "http://127.0.0.1:9/linear" },
-          },
-        }),
-      );
-      session = await TmuxSession.create({
-        cwd: fixture.workspace,
-        env: {
-          HOME: fixture.home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 120,
-        height: 32,
-        stderrPath: fixture.stderrPath,
-      });
-      await session.waitForComposer(10_000);
-
-      // Each query holds its item's letters in order from the start of a
-      // word, and no item holds it as typed.
-      await session.sendLiteralText("/mdl");
-      await session.waitForPane(
-        (pane) => /^commands\s*$/m.test(pane) && /^\s*\/model\s{2,}/m.test(pane),
-        5_000,
-      );
-      await session.sendKeys("C-u");
-
-      await session.sendLiteralText("$zbp");
-      const skills = await waitForSkillsMenu(session, 1);
-      expect(skills.some((line) => line.includes("zig-best-practices"))).toBe(true);
-      expect(skills.some((line) => line.includes("workflow-helper"))).toBe(false);
-      await session.sendKeys("Enter");
-      await session.waitForPane(
-        (pane) => composerContains(pane, "zig-best-practices"),
-        5_000,
-      );
-      await session.sendKeys("C-u");
-
-      const serverRow = (name: string) => new RegExp(`^\\s*(?:›\\s*)?${name}\\s{2,}.*profile\\s*$`, "m");
-      await session.sendText("/mcp");
-      await session.waitForPane(
-        (pane) => serverRow("context7").test(pane) && serverRow("linear").test(pane),
-        10_000,
-      );
-      await session.sendLiteralText("ctx7");
-      const filtered = await session.waitForPane(
-        (pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1,
-        5_000,
-      );
-      expect(filtered).toMatch(serverRow("context7"));
-      expect(filtered).not.toMatch(serverRow("linear"));
-      await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
-      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
-
-      await session.sendKeys("C-u");
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
     "terminal tab title shows the session title across rename, resume, and new session",
     async () => {
       const workDir = mkdtempSync(join(tmpdir(), "fx-title-rename-e2e-"));
@@ -2586,69 +2484,6 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "slash menu renders its header described rows categories and controls",
-    async () => {
-      const workDir = mkdtempSync(join(tmpdir(), "fx-slash-main-menu-e2e-"));
-      workDirs.push(workDir);
-      const home = join(workDir, "home");
-      const workspace = join(workDir, "workspace");
-      mkdirSync(home, { recursive: true });
-      mkdirSync(workspace, { recursive: true });
-
-      session = await TmuxSession.create({
-        cwd: workspace,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 100,
-        height: 30,
-      });
-      await session.waitForComposer(10_000);
-
-      await session.sendKeys("-l '/m'");
-      await session.waitForPane(
-        (pane) => /^commands\s*$/m.test(pane) && pane.includes("/model"),
-        5_000,
-      );
-
-      const initialGrid = await session.capturePaneGrid();
-      const modelRow = initialGrid.find((line) =>
-        line.includes("/model") && line.includes("choose what model and reasoning effort to use")
-      );
-      expect(modelRow).toBeDefined();
-      expect(modelRow!.trimStart().startsWith("/model")).toBe(true);
-      const metadataColumn = modelRow!.lastIndexOf("Model");
-
-      await session.sendKeys("Down");
-      await session.waitForText(
-        "manage MCP servers and their logins",
-        5_000,
-      );
-      const scrolledGrid = await session.capturePaneGrid();
-      const mcpRow = scrolledGrid.find((line) =>
-        line.includes("/mcp") &&
-        line.includes("manage MCP servers and their logins")
-      );
-      expect(mcpRow).toBeDefined();
-      // Columns fit the longest entry of the whole list, so the category
-      // column stays put as the list scrolls.
-      expect(mcpRow!.indexOf("Extensions")).toBe(metadataColumn);
-      expect(modelRow).toContain("Model");
-      expect(scrolledGrid.join("\n")).toContain("↑↓ navigate     enter use     esc close");
-      expect(session.isAlive()).toBe(true);
-
-      await session.sendKeys("C-u");
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
     "the /settings Model row draws escape bytes in the model id as text",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-settings-model-safe-")));
@@ -2824,7 +2659,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // Rules from settings.json with a C1 CSI and a BiDi override.
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        JSON.stringify({ permission: { bash: { "make \u009b31m\u202ex": "allow" }, "mcp_\u202etool": { "*": "allow" } } }) + "\n",
+        JSON.stringify({ permission: { bash: { "make \u009b31m\u202ex": "allow" }, "ext_\u202etool": { "*": "allow" } } }) + "\n",
         { mode: 0o600 },
       );
       session = await TmuxSession.create({
@@ -2836,101 +2671,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
       await session.sendText("/allowlist view global");
       await session.waitForText("make \\u{009b}31m\\u{202e}x", 10_000);
-      await session.waitForText("mcp_\\u{202e}tool: *", 5_000);
+      await session.waitForText("ext_\\u{202e}tool: *", 5_000);
       // A change names the pattern it saved the same way.
       await session.sendText("/allowlist global add command \"deploy \u202e*\"");
       await session.waitForText("command: \"deploy \\u{202e}*\" (scope=global)", 10_000);
-      const notices = (await session.capturePane()).split("\n").filter((line) => line.includes("allowlist:") || line.includes("mcp_") || line.includes("make "));
+      const notices = (await session.capturePane()).split("\n").filter((line) => line.includes("allowlist:") || line.includes("ext_") || line.includes("make "));
       for (const line of notices) expect(line).not.toContain("\u202e");
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
-    "settings can hide slash menu metadata and persist the choice",
-    async () => {
-      const { home, workspace } = createSkillsMenuFixture();
-      const settingsPath = join(home, ".fx", "settings.json");
-
-      const launch = () =>
-        TmuxSession.create({
-          cwd: workspace,
-          env: {
-            HOME: home,
-            AI_GATEWAY_API_KEY: undefined,
-            VERCEL_OIDC_TOKEN: undefined,
-            FX_AUTO_UPGRADE: "0",
-          },
-          width: 100,
-          height: 30,
-        });
-
-      session = await launch();
-      await session.waitForComposer(10_000);
-      await session.sendText("/settings");
-      let grid = await waitForSettingsMenu(session);
-      expect(grid.join("\n")).toContain("Slash menu categories");
-
-      for (let index = 0; index < 3; index += 1) {
-        await session.sendKeys("Down");
-      }
-      await session.sendKeys("Left");
-      await waitForSettingValue(settingsPath, "slash_menu_categories", false);
-      grid = await waitForSettingsMenu(session);
-      expect(grid.join("\n")).toContain("Slash menu categories");
-
-      await session.sendKeys("Escape");
-      await session.waitForPane(
-        (pane) => hasEmptyComposer(pane) && !pane.includes("←→ change"),
-        5_000,
-      );
-      await session.sendLiteralText("/m");
-      await session.waitForPane(
-        (pane) => /^results\s*$/m.test(pane) && pane.includes("/model"),
-        5_000,
-      );
-      grid = await session.capturePaneGrid();
-      const modelRow = grid.find((line) => line.includes("/model"));
-      const mcpRow = grid.find((line) => line.includes("/mcp"));
-      expect(modelRow).toContain("choose what model and reasoning effort to use");
-      expect(modelRow).not.toContain("Model");
-      expect(mcpRow).toContain(
-        "manage MCP servers and their logins",
-      );
-      expect(mcpRow).not.toContain("Extensions");
-
-      await session.sendKeys("C-u");
-      await session.sendLiteralText("/managed-menu");
-      await session.waitForText("managed menu first line", 5_000);
-      grid = await session.capturePaneGrid();
-      const skillRow = grid.find((line) => line.includes("managed menu first line"));
-      expect(skillRow).toContain("managed-menu");
-      expect(skillRow).not.toContain("global .fx");
-
-      await session.sendKeys("C-u");
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-
-      session = await launch();
-      await session.waitForComposer(10_000);
-      await session.sendLiteralText("/m");
-      await session.waitForPane(
-        (pane) => /^results\s*$/m.test(pane) && pane.includes("/model"),
-        5_000,
-      );
-      grid = await session.capturePaneGrid();
-      const restartedModelRow = grid.find((line) => line.includes("/model"));
-      const restartedMcpRow = grid.find((line) => line.includes("/mcp"));
-      expect(restartedModelRow).toBeDefined();
-      expect(restartedMcpRow).toBeDefined();
-      expect(restartedModelRow).not.toContain("Model");
-      expect(restartedMcpRow).not.toContain("Extensions");
-
-      await session.sendKeys("C-u");
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
     },
     TEST_TIMEOUT,
   );

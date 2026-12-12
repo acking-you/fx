@@ -18,7 +18,6 @@ const std = @import("std");
 const checkpoint = @import("checkpoint.zig");
 const trace = @import("trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -866,6 +865,13 @@ pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []cons
 
 const Found = struct { kind: checkpoint.Used.Kind, name: []const u8 };
 
+/// Whether `name` is an MCP tool's model-facing name. fx no longer runs MCP
+/// tools, but sessions saved before hold their calls, and a compaction of
+/// one keeps counting them as MCP use.
+fn isMcpToolName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "mcp_");
+}
+
 /// The skill or MCP tool a call used: a `skill` call's location (and
 /// resource), an MCP tool by its name, an `mcp_features` call by its server
 /// and action, or what a call to fx's toolbox tool, named `toolbox_name`,
@@ -873,13 +879,13 @@ const Found = struct { kind: checkpoint.Used.Kind, name: []const u8 };
 fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Error!?Found {
     if (toolbox_name != null and std.mem.eql(u8, call.name, toolbox_name.?)) {
         if (try stringArgument(arena, call.arguments, "run")) |tool| {
-            return if (types.isMcpToolName(tool)) .{ .kind = .mcp, .name = tool } else null;
+            return if (isMcpToolName(tool)) .{ .kind = .mcp, .name = tool } else null;
         }
         const opened = try stringArgument(arena, call.arguments, "open") orelse return null;
         // An MCP tool's definition isn't a use of it. Any other open is
         // counted as the skill it most often is; a server's name can't be
         // told apart from a skill's here.
-        if (types.isMcpToolName(opened)) return null;
+        if (isMcpToolName(opened)) return null;
         const resource = try stringArgument(arena, call.arguments, "resource") orelse "";
         const name = if (resource.len == 0) opened else try arena.print("{s} {s}", .{ opened, resource });
         return .{ .kind = .skill, .name = name };
@@ -898,7 +904,7 @@ fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Err
         const action = try stringArgument(arena, call.arguments, "action") orelse "";
         return .{ .kind = .mcp, .name = try arena.print("mcp_features {s} {s}", .{ server, action }) };
     }
-    if (types.isMcpToolName(call.name) and !std.mem.eql(u8, call.name, "mcp_select_tool")) {
+    if (isMcpToolName(call.name) and !std.mem.eql(u8, call.name, "mcp_select_tool")) {
         return .{ .kind = .mcp, .name = try arena.dupe(u8, call.name) };
     }
     return null;

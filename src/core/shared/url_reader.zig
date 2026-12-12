@@ -658,7 +658,7 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "user:pw@host?next=https://x", .hidden = &.{"user:pw"} },
     .{ .input = "https:/example.com/v1?token=abc&next=https://other.com", .hidden = &.{"token=abc"} },
     .{ .input = "http://127.0.0.1:8080/v1\x0d\x0aX-Injected: 1" },
-    .{ .input = "https://mcp.slack.com/mcp" },
+    .{ .input = "https://api.slack.com/api" },
     .{ .input = "a:b://host" },
     .{ .input = "user:pw@x://host", .hidden = &.{"user:pw"} },
     .{ .input = "ftp://host" },

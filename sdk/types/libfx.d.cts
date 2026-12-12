@@ -149,7 +149,7 @@ export interface FxToolContext {
 }
 
 export interface FxWaitRequest {
-  kind: "approval" | "question" | "mcp_form" | "mcp_url";
+  kind: "approval" | "question";
   externalId?: string | number;
   server?: string;
   prompt?: string;
@@ -166,8 +166,6 @@ export interface FxWaitResponse<T = unknown> {
 export interface FxToolObservation {
   /** Calls the host effect once and preserves its response/error. Never makes a permission decision. */
   wait<T>(request: FxWaitRequest, run: () => FxWaitResponse<T> | Promise<FxWaitResponse<T>>): Promise<FxWaitResponse<T>>;
-  /** Used by the MCP adapter to bind a remote call to this tool invocation. */
-  mcp<T>(identity: { server: string | null; tool: string; correlationId?: string | undefined }, run: (request: { correlationId: string | undefined }) => T | Promise<T>): Promise<T>;
   /** Pass this as `observe` to a host-created child engine to retain the parent tool relationship. */
   childObserve(): FxObserve;
   /** @deprecated Use `childObserve()`. */
@@ -474,17 +472,6 @@ export type FxHookEvent = FxHookEnvelope & (
     }
   | { type: "wait.start"; data: { requestId: number | string; kind: FxWaitRequest["kind"]; callId: string | null; externalId: string | number | null; server: string | null; prompt?: string | null; schemaJson?: string | null; questionCount: number; questions?: { question: string; submission?: "none" | "input" | "choice"; options: { label: string; description?: string | null }[] }[] } }
   | { type: "wait.end"; data: { requestId: number | string; outcome: FxWaitResponse["outcome"]; error: string | null; answers?: string[] } }
-  | { type: "mcp.start"; data: { operationId: number | string; callId: string | null; server: string | null; tool: string; transport: string | null } }
-  | { type: "mcp.request"; data: { operationId: number | string; requestId: number | string; requestIdKind: "jsonrpc" | "engine" | "correlation" } }
-  | {
-      type: "mcp.end";
-      data: {
-        operationId: number | string;
-        /** The value `input_required` is deprecated: fx no longer sends it, because its engine answers an `input_required` round itself. The value stays in this type only so that existing checks still compile. */
-        status: "success" | "failure" | "cancelled" | "input_required" | "unavailable" | "unknown";
-        error: string | null;
-      };
-    }
   | {
       /** `delegation`: the dispatch, outcome, and feedback of work that the subagent tool starts. A session made by `createFxAgent()` or `createFxEngine()` isn't offered that tool and never emits this event; ACP sessions that set `_meta.fx.hooks` emit it when the model delegates work. */
       type: "delegation";

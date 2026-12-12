@@ -229,20 +229,11 @@ pub fn writeUserImageChunk(
 pub const ToolCallMeta = struct {
     /// fx's own discovery or bookkeeping step, which hosts may hide.
     internal: bool = false,
-    /// The MCP server and its own tool name, for MCP tool calls.
-    mcp: ?struct { server: []const u8, tool: []const u8 } = null,
 };
 
 fn writeToolCallMeta(w: *std.Io.Writer, meta: ToolCallMeta) !void {
     try w.writeAll(",\"_meta\":{\"fx\":{\"toolCall\":{\"internal\":");
     try w.writeAll(if (meta.internal) "true" else "false");
-    if (meta.mcp) |mcp| {
-        try w.writeAll(",\"mcp\":{\"server\":");
-        try writeJsonStr(mcp.server, w);
-        try w.writeAll(",\"tool\":");
-        try writeJsonStr(mcp.tool, w);
-        try w.writeByte('}');
-    }
     try w.writeAll("}}}");
 }
 
@@ -326,33 +317,23 @@ pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, c
 
 pub const AgentCapabilities = struct {
     image_prompts: bool,
-    /// Accepts client `mcpServers` on session setup.
-    mcp_servers: bool = true,
     /// Accepts steering prompts through `session/prompt` during a turn.
     steering: bool = false,
     /// Accepts a client system prompt on `session/new` in append mode.
     system_prompt: bool = false,
-    /// Serves `type: "acp"` MCP servers over this connection.
-    mcp_over_acp: bool = false,
-    /// Speaks MCP's HTTP+SSE transport (2024-11-05), which fx's MCP engine doesn't.
-    mcp_sse: bool = true,
     /// Sends a load's history in pages when the client asks
     /// (`src/acp/history_pages.zig`).
     history_pages: bool = false,
 };
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
-    const mcp_servers = if (capabilities.mcp_servers) "true" else "false";
     try w.writeAll("{\"protocolVersion\":");
     try w.print("{d}", .{protocol_version});
     try w.writeAll(",\"agentCapabilities\":{");
     try w.writeAll("\"loadSession\":true,");
     try w.print("\"promptCapabilities\":{{\"image\":{s},\"audio\":false,\"embeddedContext\":true}},", .{if (capabilities.image_prompts) "true" else "false"});
-    try w.print("\"mcpCapabilities\":{{\"http\":{s},\"sse\":{s},\"acp\":{s}}},", .{
-        mcp_servers,
-        if (capabilities.mcp_servers and capabilities.mcp_sse) "true" else "false",
-        if (capabilities.mcp_over_acp) "true" else "false",
-    });
+    // ACP requires the field; fx connects to no MCP servers, so every transport is off.
+    try w.writeAll("\"mcpCapabilities\":{\"http\":false,\"sse\":false,\"acp\":false},");
     try w.writeAll("\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
     try w.writeByte('}');
@@ -683,7 +664,7 @@ test "writeInitializeResponse contains required fields" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .steering = true, .system_prompt = true, .mcp_over_acp = true });
+    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .steering = true, .system_prompt = true });
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
 
@@ -700,41 +681,13 @@ test "writeInitializeResponse contains required fields" {
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"list\":{}") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"resume\":{}") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"close\":{}") != null);
-    try std.testing.expect(mcp_capabilities.get("http").?.bool);
-    try std.testing.expect(mcp_capabilities.get("sse").?.bool);
-    try std.testing.expect(mcp_capabilities.get("acp").?.bool);
+    try std.testing.expect(!mcp_capabilities.get("http").?.bool);
+    try std.testing.expect(!mcp_capabilities.get("sse").?.bool);
+    try std.testing.expect(!mcp_capabilities.get("acp").?.bool);
     const session_capabilities = agent_capabilities.get("sessionCapabilities").?.object;
     try std.testing.expectEqual(@as(usize, 0), session_capabilities.get("systemPrompt").?.object.count());
     const fx_meta = agent_capabilities.get("_meta").?.object.get("fx").?.object;
     try std.testing.expect(fx_meta.get("steering").?.bool);
-}
-
-test "writeInitializeResponse withholds MCP transports a host rejects" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{ .image_prompts = false, .mcp_servers = false });
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
-    defer parsed.deinit();
-    const mcp_capabilities = parsed.value.object.get("agentCapabilities").?.object.get("mcpCapabilities").?.object;
-    try std.testing.expect(!mcp_capabilities.get("http").?.bool);
-    try std.testing.expect(!mcp_capabilities.get("sse").?.bool);
-}
-
-test "writeToolCall separates MCP server and tool identity" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeToolCall(&out.writer, "call_mcp", "mcp_mini_browser_eval", "Evaluate JavaScript", .other, .pending, null, .{
-        .mcp = .{ .server = "mini", .tool = "browser_eval" },
-    });
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("Evaluate JavaScript", parsed.value.object.get("title").?.string);
-    const meta = parsed.value.object.get("_meta").?.object.get("fx").?.object.get("toolCall").?.object;
-    try std.testing.expect(!meta.get("internal").?.bool);
-    try std.testing.expectEqualStrings("mini", meta.get("mcp").?.object.get("server").?.string);
-    try std.testing.expectEqualStrings("browser_eval", meta.get("mcp").?.object.get("tool").?.string);
 }
 
 test "writeUserMessageChunk produces valid json" {

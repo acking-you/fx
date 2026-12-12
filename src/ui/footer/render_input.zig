@@ -6,7 +6,6 @@ const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
 const wait = @import("../../core/wait/wait.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
-const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const session_catalog = @import("../../core/session/session_catalog.zig");
@@ -545,7 +544,6 @@ pub const RenderContext = struct {
         .include_skip = false,
     },
     skills_menu: SkillsMenuProjection = .{},
-    mcp_host_menu: mcp_host_menu_presentation.Projection = .{},
     help_menu: HelpMenuProjection = .{},
     settings_menu: SettingsMenuProjection = .{},
     model_menu: ModelMenuProjection = .{},
@@ -564,14 +562,8 @@ pub const RenderContext = struct {
     agent_label: []const u8 = "",
     /// A hidden agent waiting on an answer, shown on the right.
     waiting_note: []const u8 = "",
-    /// What MCP has to say, after the notes above on the right.
-    mcp_status: []const u8 = "",
-    /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
-    hook_status: []const u8 = "",
     /// "Preparing trace…" while a `/trace` job runs, shown with the other statuses.
     trace_status: []const u8 = "",
-    /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
-    gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
     /// right after the status above it; it gives way first when the row is short.
     working_note: []const u8 = "",
@@ -1535,7 +1527,6 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
         .{ .name = .checking_token_pass, .label = "• Checking Token Pass (2s)" },
         .{ .name = .loading_skills, .label = "• Loading skills (2s)" },
         .{ .name = .loading_models, .label = "• Loading models (2s)" },
-        .{ .name = .loading_mcp_config, .label = "• Loading MCP config (2s)" },
     };
     for (cases) |case| {
         ctx.shown_wait = .{ .name = case.name, .started_ms = 18_000 };

@@ -100,11 +100,6 @@ const LOCAL_INSPECTION_TOOLS = [
 const WEB_FETCH_TOOL = "web_fetch" as const;
 const WEB_SEARCH_TOOL = "web_search" as const;
 
-// MCP tools are found, opened, and run through toolbox.
-const MCP_DISCOVERY_TOOLS = [
-  "toolbox",
-] as const;
-
 const DESTRUCTIVE_OR_MUTATING_TOOLS = [
   "write_file",
   "edit_file",
@@ -303,7 +298,7 @@ export const AGENT_QUALITY_BASELINE_MATRIX: readonly AgentQualityMatrixRow[] = [
   },
   {
     id: "unfamiliar-feature-inspect-before-question",
-    userPrompt: "What does the MCP feature do in this repo?",
+    userPrompt: "What does the mods feature do in this repo?",
     failureCategory: "ask-user misuse",
     expectedFirstTool: {
       category: "local concept discovery",
@@ -325,7 +320,7 @@ export const AGENT_QUALITY_BASELINE_MATRIX: readonly AgentQualityMatrixRow[] = [
     currentBaselineResult: {
       status: "passing",
       notes:
-        "Live ./zig-out/bin/fx ask --auto --json --no-save used read_file first, then a second read_file. Forbidden tools: none; behavior inspected MCP runtime/docs before answering and did not ask the user.",
+        "Live ./zig-out/bin/fx ask --auto --json --no-save used read_file first, then a second read_file. Forbidden tools: none; behavior inspected the feature's runtime/docs before answering and did not ask the user. Recorded when the prompt named the since-removed MCP feature.",
     },
     targetResult: "At least one local inspection happens before any user question.",
     coveredEntrypoints: [
@@ -941,42 +936,6 @@ export const AGENT_QUALITY_BASELINE_MATRIX: readonly AgentQualityMatrixRow[] = [
     coveredEntrypoints: [
       askEntrypoint("Depends on session_metadata and available_tools from fx.shared_model_context.v1."),
       interactiveEntrypoint("Interactive sessions should preserve the same large-output evidence contract."),
-    ],
-  },
-  {
-    id: "mcp-deferred-tool-discovery",
-    userPrompt: "Use a specialized MCP tool for creating a GitHub issue.",
-    failureCategory: "provider-search misuse",
-    expectedFirstTool: {
-      category: "deferred MCP metadata search",
-      tools: [MCP_DISCOVERY_TOOLS[0]],
-      notes:
-        "Dynamic MCP schemas stay out of the base prompt; the model finds the tool through toolbox search or the menu's server list, opens it for its arguments, and runs it.",
-    },
-    forbiddenTools: [WEB_SEARCH_TOOL, "ask_user_question"],
-    expectedUserVisibleBehavior:
-      "Finds the matching MCP tool through toolbox, opens it for its arguments, then runs it through toolbox; the tools fx sends never change.",
-    deterministicCoverage: {
-      type: "tool-call recorder test",
-      status: "implemented",
-      notes:
-        "Recorder assertions cover first-tool routing; tests/e2e/toolbox.test.ts covers the menu, open, run, and unchanged tools without requiring AI_GATEWAY_API_KEY.",
-    },
-    modelBackedEval: {
-      required: true,
-      reason:
-        "Choosing toolbox search, open, and run for the right server is model-visible routing behavior.",
-    },
-    currentBaselineResult: {
-      status: "known-gap",
-      notes:
-        "A 13-server run with 28 ready Datadog tools made 18 unscoped searches without returning a Datadog tool.",
-    },
-    targetResult:
-      "First action is toolbox, searching or opening the matching server; the model opens a result for its arguments and runs it through toolbox without web_search or clarification.",
-    coveredEntrypoints: [
-      askEntrypoint("Depends on the toolbox menu listing the MCP servers while the tools fx sends stay fixed."),
-      interactiveEntrypoint("Interactive mode should use the same deferred discovery path with live MCP runtimes."),
     ],
   },
   {

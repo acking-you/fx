@@ -1,7 +1,6 @@
 const std = @import("std");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
-const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -20,8 +19,6 @@ const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const toolbox = @import("../tooling/toolbox.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
-const mcp_access = @import("../mcp/access_policy.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
@@ -39,9 +36,6 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
-const permission_request = @import("../permissions/permission_request.zig");
-const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
-const mcp_call_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 
 const Allocator = std.mem.Allocator;
 
@@ -71,10 +65,6 @@ pub const Config = struct {
     /// The parent's capture target while `experimental.workspace_capture` is
     /// on; the child's own session receives its captures (D98).
     workspace_capture: ?turn_capture.Target = null,
-    /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
-    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
-    /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
-    hooks_trust_required: bool = true,
     /// The surface's rule for the credential of a child's route, the one its
     /// main agent uses. Without one, a child whose parent's credential does
     /// not authorize its route reads that route's own sign-in.
@@ -123,11 +113,8 @@ const Context = struct {
     turn_outcome: ?types.TurnPresentationOutcome = null,
     refreshed_credential: ?credentials.Credential = null,
     /// Guards the sign-in in `config.tool_context`, which a refresh on the
-    /// run's thread replaces while a command's `fx mcp call` reads it.
+    /// run's thread replaces.
     credential_mutex: std.Io.Mutex = .init,
-    /// This run as the agent its commands' `fx mcp call` acts for, or 0
-    /// where no bridge exists (`McpCallRun`).
-    mcp_call: McpCallRun = .{},
 
     fn toolContext(self: *Context) tool_runtime.Context {
         var result = self.config.tool_context;
@@ -140,10 +127,6 @@ const Context = struct {
         result.permission_rules = self.admission.rules;
         result.permission_state_override = &self.admission.permission_state;
         result.advertised_dynamic_tool_names = self.admission.integration_names;
-        result.mcp_access = if (self.admission.mcp_view) |*view|
-            .{ .scoped = .{ .captured = view } }
-        else
-            .disabled;
         result.subagent_host = self.config.host;
         result.subagent_caller_id = self.turn.child_id;
         result.session_child_capability = self.turn.childCapability() catch null;
@@ -152,9 +135,6 @@ const Context = struct {
         result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
-        // A child's tool calls are no rows of the parent's, so neither are
-        // the calls its commands make.
-        result.nested_tool_lifecycle = null;
         result.web_search_progress_ctx = null;
         result.on_web_search_progress = null;
         result.web_fetch_progress_ctx = null;
@@ -176,92 +156,7 @@ const Context = struct {
             .agent = self.turn.child_name,
         };
         result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
-        // Never the parent's: the child's commands act for the child.
-        result.mcp_call_agent = if (self.mcp_call.id != 0)
-            .{ .context = @ptrCast(self), .id = self.mcp_call.id, .open_fn = openMcpCall }
-        else
-            null;
         return result;
-    }
-};
-
-/// A subagent's run outside the terminal app, as the agent its commands'
-/// `fx mcp call` acts for. The child is checked by its parent only inside a
-/// run, whose context lives as long as the run, so each run is an agent of
-/// its own: during it, a command's call is checked as the child's own direct
-/// call then, and asks the parent as such a call does; when it ends, the
-/// bridge lets the calls of its commands go, and a later call is refused.
-const McpCallRun = struct {
-    id: u32 = 0,
-    /// Set when the run ends, before the bridge hears it.
-    ended: std.atomic.Value(bool) = .init(false),
-    /// Requests that ask the parent now.
-    asking: std.atomic.Value(u32) = .init(0),
-
-    fn start(self: *McpCallRun) void {
-        if (comptime !mcp_call_bridge.supported) return;
-        self.id = mcp_call_capability.nextAgentId();
-    }
-
-    /// The run ends: a request that asks the parent hears no answer, and this
-    /// returns once no request of the run's commands uses the run.
-    fn end(self: *McpCallRun, turn: *execution.TurnContext) void {
-        if (comptime !mcp_call_bridge.supported) return;
-        if (self.id == 0) return;
-        self.ended.store(true, .seq_cst);
-        if (self.asking.load(.seq_cst) > 0) {
-            debug_trace.logf("mcp-call", "subagent run ended while a command's fx mcp call asked its parent; the question is dropped dropped=bridge_approval", .{});
-            // The run's own work is done, and the run's worker ends with it.
-            // A hosted run's worker is the app's child agent's, which the
-            // app's own end of the agent stops.
-            if (turn.hosted_worker == null) turn.worker.requestStop();
-        }
-        mcp_call_bridge.agentEnded(self.id);
-    }
-};
-
-/// Runs on a bridge thread: one request's check and call, built from the
-/// run's context now, with its own copy of the sign-in.
-fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    if (context.mcp_call.ended.load(.seq_cst)) return error.AgentEnded;
-    var ctx = blk: {
-        context.credential_mutex.lockUncancelable(io_mod.getIo());
-        defer context.credential_mutex.unlock(io_mod.getIo());
-        var ctx = context.toolContext();
-        ctx.api_key = try arena.dupe(u8, ctx.api_key);
-        ctx.gateway_team = if (ctx.gateway_team) |team| try arena.dupe(u8, team) else null;
-        ctx.account_id = if (ctx.account_id) |id| try arena.dupe(u8, id) else null;
-        break :blk ctx;
-    };
-    // Its prompts go to the parent, as the child's own direct calls' do.
-    const asker = try arena.create(RunAsker);
-    asker.* = .{ .context = context };
-    ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = RunAsker.request };
-    // No command of its own, and no part of the run's cancel.
-    ctx.mcp_call_agent = null;
-    ctx.cancel_flag = null;
-    return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
-}
-
-/// The child's prompter, which a run's end can stop (`McpCallRun.end`).
-const RunAsker = struct {
-    context: *Context,
-
-    fn request(
-        raw: *anyopaque,
-        alloc: Allocator,
-        request_value: permission_request.PermissionRequest,
-        call: types.ToolCall,
-        review: ?*const diff_mod.FileReview,
-        grants: ?[]const types.PermissionGrant,
-    ) anyerror!permission_request.OwnedPermissionResponse {
-        const self: *RunAsker = @ptrCast(@alignCast(raw));
-        const bridge_run = &self.context.mcp_call;
-        _ = bridge_run.asking.fetchAdd(1, .seq_cst);
-        defer _ = bridge_run.asking.fetchSub(1, .seq_cst);
-        if (bridge_run.ended.load(.seq_cst)) return error.PermissionPromptUnavailable;
-        return self.context.turn.permissionPrompter().request(alloc, request_value, call, review, grants);
     }
 };
 
@@ -386,9 +281,6 @@ pub fn run(
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
     // Declared after the deinit above, so it runs first: no field of `context` changes before it is detached.
     defer if (routed_config.tool_context.managed_executions) |runtime| runtime.detachOutputContext(@ptrCast(&context));
-    context.mcp_call.start();
-    // Declared last, so it runs first: the calls of the run's commands use `context`.
-    defer context.mcp_call.end(turn);
     turn.workspace_capture = config.workspace_capture;
     turn.capture_cancel = cancel;
     turn.beginTurn() catch |err| {
@@ -471,10 +363,6 @@ pub fn run(
             turn.active_work_id orelse "unknown",
         },
     );
-    // The child's toolbox menu lists the MCP servers its view may use.
-    var toolbox_arena_state = std.heap.ArenaAllocator.init(turn.alloc);
-    defer toolbox_arena_state.deinit();
-    const arena_for_toolbox = toolbox_arena_state.allocator();
     const deps = runtimeDeps(&context);
     agent_runtime.processAgentPrompt(
         &turn.sessionRuntime().agent,
@@ -489,24 +377,13 @@ pub fn run(
                 .subagent_id = trace_context.subagent_id,
             },
             .outcome_allocator = turn.alloc,
-            .user_hooks = config.user_hooks,
-            .trust_required = config.hooks_trust_required,
             .parent_session_id = admission.parent_id,
-            // The same chat and name as the child's programs get (`Context.toolContext`).
-            .program_identity = .{
-                .session_id = config.tool_context.programIdentity().session_id,
-                .agent = turn.child_name,
-            },
         },
         .{
             .system_prompt = child_system_prompt,
             .model_prompt_overlay = config.model_prompt_overlay,
             .skill_catalog = config.skill_catalog,
             .toolbox_behind = child_behind,
-            .toolbox_mcp_servers = try viewServerNames(
-                arena_for_toolbox,
-                if (admission.mcp_view) |*view| view else null,
-            ),
             .gateway_retry_count = config.tool_context.gateway_retry_count,
             .gateway_chat_url = config.tool_context.gateway_chat_url,
             .advertised_tool_names = child_tool_names,
@@ -600,7 +477,7 @@ pub fn childSystemPrompt(
     );
 }
 
-/// Which built-in tools a child is shown. MCP and dynamic tools follow its
+/// Which built-in tools a child is shown. Dynamic tools follow its
 /// integrations instead.
 pub const Shown = union(enum) {
     /// The old engine's: the ones its profile allows, never `subagent`,
@@ -672,9 +549,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call_texts = validateToolCallTexts,
-        .snapshot_mcp_definition = snapshotMcpDefinition,
         .check_tool_availability = checkToolAvailability,
-        .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .request_tool_permission = requestToolPermission,
         .instruction_read_allowed = instructionReadAllowed,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
@@ -684,7 +559,6 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
-        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -928,7 +802,6 @@ fn refreshGatewayCredential(
 
     const worker_token = try alloc.dupe(u8, refreshed.token);
     errdefer secret.zeroAndFree(alloc, worker_token);
-    // A command's `fx mcp call` copies the sign-in under this lock.
     context.credential_mutex.lockUncancelable(io_mod.getIo());
     defer context.credential_mutex.unlock(io_mod.getIo());
     if (context.refreshed_credential) |*current| current.deinit(context.turn.alloc);
@@ -985,48 +858,6 @@ fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayLi
     try context.config.context_registry.appendDefaultStatic(.{
         .project_context = context.config.project_context,
     }, arena, messages);
-    // The toolbox menu lists the child's MCP servers (its config's
-    // toolbox_mcp_servers), so there is no MCP block here.
-}
-
-/// The names of the MCP servers in the child's captured view, for its
-/// toolbox menu. `alloc` owns the slice and each name.
-fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
-    const view = maybe_view orelse return &.{};
-    const names = try alloc.alloc([]const u8, view.servers.len);
-    var initialized: usize = 0;
-    errdefer {
-        for (names[0..initialized]) |name| alloc.free(name);
-        alloc.free(names);
-    }
-    for (view.servers, names) |server, *name| {
-        name.* = try alloc.dupe(u8, server.name);
-        initialized += 1;
-    }
-    return names;
-}
-
-test "a subagent's toolbox lists every server in its captured view" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var servers = [_]mcp_access.ServerIdentity{ .{
-        .name = @constCast("chrome-devtools"),
-    }, .{
-        .name = @constCast("later"),
-    } };
-    const view = mcp_access.View{
-        .runtime_generation = 1,
-        .owner_id = @constCast("child"),
-        .parent_id = @constCast("parent"),
-        .servers = &servers,
-        .tools = &.{},
-    };
-    const names = try viewServerNames(arena_state.allocator(), &view);
-    try std.testing.expectEqual(@as(usize, 2), names.len);
-    try std.testing.expectEqualStrings("chrome-devtools", names[0]);
-    // A server whose list hadn't loaded is listed too: it starts on demand.
-    try std.testing.expectEqualStrings("later", names[1]);
-    try std.testing.expectEqual(@as(usize, 0), (try viewServerNames(arena_state.allocator(), null)).len);
 }
 
 test "subagent inherits model capabilities" {
@@ -1050,21 +881,9 @@ test "subagent inherits model capabilities" {
     try std.testing.expectEqual(resolver.resolve_fn, inherited.?.resolve_fn);
 }
 
-fn snapshotMcpDefinition(raw: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    return tool_runtime.snapshotMcpDefinition(context.toolContext(), arena, name, known);
-}
-
 fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationTexts {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_runtime.validateToolCallTexts(context.toolContext(), arena, call);
-}
-
-/// An MCP tool the child's request didn't send, for a toolbox run that carries
-/// it: the child runs it as its own direct call, under its MCP access.
-fn resolveUnselectedMcpTool(raw: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    return tool_runtime.resolveUnselectedMcpTool(context.toolContext(), arena, name);
 }
 
 fn checkToolAvailability(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !?[]const u8 {
@@ -1093,11 +912,9 @@ fn requestToolPermission(
     live: ?agent_runtime.LiveToolAuthority,
     revalidation: ?agent_runtime.LivePermissionRevalidation,
     dynamic_names: []const []const u8,
-    mcp_review_schema_json: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     const context: *Context = @ptrCast(@alignCast(raw));
-    var tool_ctx = admissionContext(context, dynamic_names, review);
-    tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
+    const tool_ctx = admissionContext(context, dynamic_names, review);
     if (revalidation) |request| return switch (request) {
         .action => |action| tool_admission.revalidateLiveActionPermissionOutcome(
             tool_ctx.admissionInputWithLiveAuthority(live),
@@ -1161,7 +978,7 @@ fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, f
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = context.config.tool_context.tool_registry,
-        .call = try tool_runtime.withMcpToolName(context.toolContext(), arena, call),
+        .call = call,
         .workspace_root = context.config.tool_context.workspace_root,
         .display_target = file_path,
         .command_placement = call.command_placement,
@@ -1185,29 +1002,13 @@ fn resolveCommandPlacement(raw: *anyopaque, arena: Allocator, call: types.ToolCa
     return tool_admission.runCommandPlacement(context.toolContext().admissionInput(), arena, call);
 }
 
-/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
-/// it: "Used Fixture to echo".
 fn describeToolActionCompleted(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, dynamic_names: []const []const u8) ![]const u8 {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
-    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .completed)) |line| return line;
     return describeToolAction(raw, arena, call, file_path, dynamic_names);
 }
 
-/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
-/// it: "Didn't use Fixture to echo · denied".
 fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, dynamic_names: []const []const u8) ![]const u8 {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
-    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .{ .ended = label })) |line| return line;
     const action = try describeToolAction(raw, arena, call, file_path, dynamic_names);
     return arena.print("{s}: {s}", .{ label, action });
-}
-
-fn mcpPermissionForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) !?types.McpPermission {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
-    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
 fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {
@@ -1320,7 +1121,6 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .id = started.id.call_id,
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
-                .mcp_tool = started.mcp_tool,
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;

@@ -1,6 +1,5 @@
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
-const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
@@ -17,7 +16,6 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const io_mod = @import("../../shared/io.zig");
-const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
@@ -918,28 +916,6 @@ test "auto permission lifecycle deferral applies only to shell run" {
     ));
 }
 
-/// The review schema for the advertised dynamic tool named `name`, or null
-/// when none has that name. The caller owns the returned slice.
-fn dynamicToolReviewSchema(
-    arena: Allocator,
-    advertised_dynamic_tools: []const @import("../stream_provider.zig").DynamicFunctionTool,
-    name: []const u8,
-) Allocator.Error!?[]u8 {
-    for (advertised_dynamic_tools) |tool| {
-        if (!std.mem.eql(u8, tool.name, name)) continue;
-        var input: std.Io.Writer.Allocating = .init(arena);
-        defer input.deinit();
-        text_utils.writeJsonCompact(tool.input_schema, &input.writer) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-        };
-        const schema_json = @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-        };
-        return schema_json;
-    }
-    return null;
-}
-
 pub fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -950,17 +926,15 @@ pub fn requestToolPermissionTraced(
     live_authority: ?runtime_tool_contracts.LiveToolAuthority,
     revalidation: ?runtime_tool_contracts.LivePermissionRevalidation,
     advertised_dynamic_tool_names: []const []const u8,
-    advertised_dynamic_tools: []const @import("../stream_provider.zig").DynamicFunctionTool,
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
     const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
-    const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);
     if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
     var observed_review = review_turn;
     observed_review.observer = hooks.observer;
-    const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, observed_review, mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, review_schema) catch |err| {
+    const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, observed_review, mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names) catch |err| {
         if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
@@ -1103,34 +1077,10 @@ fn permissionDecisionName(decision: ToolPermissionDecision) []const u8 {
     return @tagName(decision);
 }
 
-/// Adds `grant` unless one already there covers it. An MCP tool's grant, and
-/// an open's (`mcp_select_tool`), names an exact identity, and a server or
-/// tool name can hold any byte, so it is covered only by the same grant
-/// (`permissions.mcpGrantMatch`), never by one read as a pattern.
+/// Adds `grant` unless one already there covers it.
 fn appendLocalGrant(arena: Allocator, grants: *std.ArrayList(PermissionGrant), grant: PermissionGrant) !void {
-    const covered = if (types.isMcpToolName(grant.tool_name))
-        permissions.mcpGrantMatch(grants.items, grant.tool_name, grant.target_path) != null
-    else
-        permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path);
-    if (covered) return;
+    if (permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path)) return;
     try grants.append(arena, grant);
-}
-
-test "an MCP grant is kept beside another whose identity would match it as a pattern" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var grants: std.ArrayList(PermissionGrant) = .empty;
-    // Server `s`'s tools `*` and `_` share the permission name mcp_s__; `1:s*` would match `1:s_` as a pattern.
-    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
-    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
-    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
-    try std.testing.expectEqual(@as(usize, 2), grants.items.len);
-    try std.testing.expect(permissions.mcpGrantMatch(grants.items, "mcp_s__", "1:s_") != null);
-    // Opens are kept the same way.
-    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
-    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
-    try std.testing.expectEqual(@as(usize, 4), grants.items.len);
 }
 
 /// The grants keep `shell_epoch`, the epoch the answer was given in, not the
@@ -1140,15 +1090,10 @@ pub fn applyInitialSessionGrants(
     arena: Allocator,
     local_grants: *std.ArrayList(PermissionGrant),
     workspace_root: []const u8,
-    asked_call: ToolCall,
-    mcp_permission: ?types.McpPermission,
+    call: ToolCall,
     target_path: []const u8,
     shell_epoch: u64,
 ) !void {
-    // The grant names an MCP tool by the permission name admission judged
-    // it by (`PermissionOutcome.mcp_permission`), never its alias.
-    var call = asked_call;
-    if (call.mcp_permission == null) call.mcp_permission = mcp_permission;
     const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
         workspace_root,
         hooks.tool_registry,
@@ -1620,26 +1565,6 @@ fn expectGrantOfferFallbackTrace(
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, other_tool_name));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, target_path));
-}
-
-test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
-    const DynamicFunctionTool = @import("../stream_provider.zig").DynamicFunctionTool;
-    const tools = [_]DynamicFunctionTool{.{
-        .name = "mcp_tool",
-        .description = "Runs the tool",
-        .input_schema = .{ .integer = 1 },
-    }};
-    const Sweep = struct {
-        fn run(alloc: Allocator, advertised: []const DynamicFunctionTool) !void {
-            const schema = dynamicToolReviewSchema(alloc, advertised, "mcp_tool") catch |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
-                return err;
-            };
-            defer if (schema) |text| alloc.free(text);
-            try std.testing.expect(std.mem.find(u8, schema.?, "\"name\":\"mcp_tool\"") != null);
-        }
-    };
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{tools[0..]});
 }
 
 test "a safety review's wait shows as a warning and its resend as a live line that blinks" {

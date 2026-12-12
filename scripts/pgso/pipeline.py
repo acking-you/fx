@@ -1629,7 +1629,6 @@ def collect_no_merge_functions(
 
 _COLD_RODATA_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("completion-zsh", ("completion", "zsh")),
-    ("mcp-help", ("mcp", "--help")),
     ("config-help", ("config", "--help")),
 )
 
@@ -1639,8 +1638,6 @@ _COLD_RODATA_POPULATED_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("status-populated-json", ("status", "--json")),
     ("status-populated-text", ("status",)),
     ("config-populated-json", ("config", "--json")),
-    ("mcp-list-populated-json", ("mcp", "list", "--json")),
-    ("mcp-list-populated-text", ("mcp", "list")),
 )
 
 _COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -1658,8 +1655,8 @@ def _prepare_populated_probe_home(
     base_env: Mapping[str, str],
 ) -> tuple[pathlib.Path, pathlib.Path, dict[str, str]]:
     """Create a hermetic populated user profile (projected sessions,
-    settings.json with model/workspace overrides, mcp.json with stdio + http
-    entries, workspace .fx.json, and a skill) for cold-rodata exclusion probes."""
+    settings.json with model/workspace overrides, workspace .fx.json, and a
+    skill) for cold-rodata exclusion probes."""
     pop_home = base_root / "populated-home"
     pop_ws = base_root / "populated-workspace"
     make_folder(pop_home, "cold-rodata populated home")
@@ -1703,27 +1700,6 @@ def _prepare_populated_probe_home(
         )
         + "\n",
         "cold-rodata populated settings",
-    )
-    write_text(
-        pop_fx_dir / "mcp.json",
-        json.dumps(
-            {
-                "mcpServers": {
-                    "sample-http": {
-                        "type": "http",
-                        "url": "http://127.0.0.1:9/mcp",
-                    },
-                    "sample-stdio": {
-                        "args": ["--flag"],
-                        "command": "/usr/bin/true",
-                        "env": {"DEMO": "1"},
-                    },
-                }
-            },
-            sort_keys=True,
-        )
-        + "\n",
-        "cold-rodata populated MCP config",
     )
     write_text(
         pop_ws / ".fx.json",
@@ -1803,7 +1779,7 @@ def collect_cold_rodata_exclude_functions(
     function in `no_merge_functions` (benchmarks + 4 direct startup scenarios)
     plus the functions executed by bare TUI first-frame launches (normal and
     `FX_DEBUG_RECORD=1`) and the three short cold CLI commands
-    (`completion zsh`, `mcp --help`, `config --help`) on THIS build's
+    (`completion zsh`, `config --help`) on THIS build's
     instrumented binary."""
     excluded: set[str] = set()
     if no_merge_functions is not None:

@@ -21,15 +21,7 @@ import {
   symbols,
 } from "../scripts/elf64.mjs";
 
-// libfx hosts get MCP through sdk/mcp.js, so libfx's ACP sessions never
-// prepare, take, or destroy an fx MCP host: `allowsAcpMcp()` in
-// src/acp/sessions.zig is constant false in libfx builds (libfx_kernel in
-// build.zig).
 const leftOut = [
-  "acp.mcp_servers.Preparation.deinit",
-  "acp.mcp_servers.Preparation.takeHost",
-  "core.mcp_host.host.Host.destroy",
-  "core.mcp_host.runtime.retiring",
   // libfx never starts fx's subagent host (`allowsNativeTools()` in
   // src/acp/server.zig and src/acp/sessions.zig).
   "core.subagent.tool_host.Runtime.closeTree",

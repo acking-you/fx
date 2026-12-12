@@ -66,7 +66,7 @@ export function toolObservation(scope, callId, hooks, emit, signal) {
     async wait(request, run) {
       if (
         !request ||
-        !["approval", "question", "mcp_form", "mcp_url"].includes(request.kind) ||
+        !["approval", "question"].includes(request.kind) ||
         typeof run !== "function"
       )
         throw new TypeError("wait needs an input request and an effect");
@@ -143,40 +143,6 @@ export function toolObservation(scope, callId, hooks, emit, signal) {
           undefined,
           error,
         );
-        throw error;
-      }
-    },
-    async mcp(identity, run) {
-      if (signal.aborted) return run({ correlationId: identity.correlationId });
-      const operationId = id();
-      publish("mcp.start", {
-        operationId,
-        callId,
-        server: identity.server ?? null,
-        tool: identity.tool,
-        transport: null,
-      });
-      if (identity.correlationId !== undefined)
-        publish("mcp.request", {
-          operationId,
-          requestId: identity.correlationId,
-          requestIdKind: "correlation",
-        });
-      const finish = terminal((status, error) =>
-        publish("mcp.end", { operationId, status, error: error?.name ?? null }),
-      );
-      try {
-        const result = await run({ correlationId: identity.correlationId });
-        let status = "unknown";
-        try {
-          status = result?.isError ? "failure" : "success";
-        } catch (error) {
-          report(error);
-        }
-        finish(status);
-        return result;
-      } catch (error) {
-        finish(signal.aborted || error?.name === "AbortError" ? "cancelled" : "failure", error);
         throw error;
       }
     },

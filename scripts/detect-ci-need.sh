@@ -13,36 +13,6 @@
 # entry points, src/acp/, src/core/hosts/, src/core/session_manager/, or
 # scripts/sdk-model-check.sh.
 #
-# mcp: the TLA+ MCP jobs, the engine models and driver and the host models and
-# drivers (three parts of one job: the SignIn model, the other models, and the
-# drivers), model-check tests/tla/mcp/ and tests/tla/mcp_host/ and drive the
-# MCP engine and fx along them. They run in parallel and take 7 to 28 minutes.
-# A pull request runs them only when it touches src/mcp/,
-# src/core/mcp_host/, src/core/mcp/, src/core/tool_bridge/ (the fx mcp call
-# bridge the host serves), src/core/shared/net_connect.zig (the connect its
-# model Connect.tla checks), those models, their drivers in
-# tests/tla/drivers/mcp/, tests/tla/drivers/mcp_host/, and
-# tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/ (the MCP
-# driver's bridge runs it), the MCP fixtures in tests/e2e/fixtures/, or the
-# helpers the drivers load: tests/e2e/tmux-helpers.ts,
-# tests/evals/eval-helpers.ts, tests/e2e/render-lab/tape.ts,
-# tests/e2e/mcp-rules-paths.ts, and tests/e2e/conditional-guidance-oracle.ts.
-#
-# The MCP jobs also run for three files outside those folders: two that the
-# host models check and the host drivers run, src/core/app/app_mcp_runtime.zig
-# (HostSwap.tla, HostLifecycle.tla, SignIn.tla) and src/builtins/mcp.zig
-# (ConfigEdit.tla, HostSwap.tla), and src/core/hosts/native_keychain.zig, whose
-# keychain_process_timeout is CallMax in StoreLockBudget.tla.
-# tests/e2e/fixtures/mcp-modern-http.ts also starts the subagent check, because
-# its accepted-input driver loads it. Files that only call into the host, such
-# as src/main.zig and src/core/tooling/tool_runtime.zig, are checked by the run
-# on main. src/acp/sessions.zig (appendMcpConfigs) is also modeled by
-# ConfigEdit.tla, but a change to it starts only the libfx and ACP jobs, not
-# these MCP jobs, so when you change appendMcpConfigs, run
-# tests/tla/mcp_host/check.sh --model ConfigEdit and
-# bun test ./tests/tla/drivers/mcp_host/config-edit.test.ts by hand, or run
-# gh workflow run ci.yml --ref <branch>.
-#
 # transcript_window: the TLA+ transcript window job model-checks
 # tests/tla/transcript_window/ and drives the window's core along the model
 # both ways. A pull request runs it only when it touches
@@ -88,13 +58,13 @@
 # tests/e2e/tmux-helpers.ts imports tests/e2e/fixtures/held-replies.ts, so
 # each check that tmux-helpers.ts starts also runs when that file changes.
 #
-# All six run when the change touches build.zig, build.zig.zon,
+# All five run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
 # the base it diffs against. A change to shared code the checks also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
-# Writes libfx, mcp, transcript_window, subagent, managed_execution, and acp,
+# Writes libfx, transcript_window, subagent, managed_execution, and acp,
 # each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
 # when those files are set. Exits non-zero when either revision cannot be read,
 # so the checks fail instead of passing without having looked at the change.
@@ -109,13 +79,11 @@ base="$1"
 head="$2"
 
 libfx=false
-mcp=false
 transcript_window=false
 subagent=false
 managed_execution=false
 acp=false
 libfx_reasons=()
-mcp_reasons=()
 transcript_window_reasons=()
 subagent_reasons=()
 managed_execution_reasons=()
@@ -124,11 +92,6 @@ acp_reasons=()
 require_libfx() {
   libfx=true
   libfx_reasons+=("$1")
-}
-
-require_mcp() {
-  mcp=true
-  mcp_reasons+=("$1")
 }
 
 require_transcript_window() {
@@ -153,7 +116,6 @@ require_acp() {
 
 require_all() {
   require_libfx "$1"
-  require_mcp "$1"
   require_transcript_window "$1"
   require_subagent "$1"
   require_managed_execution "$1"
@@ -190,17 +152,12 @@ while IFS= read -r -d '' path; do
       require_libfx "$path: libfx SDK changed" ;;
     tests/tla/sdk/* | scripts/sdk-model-check.sh)
       require_libfx "$path: libfx model or its check changed" ;;
-    # Before the libfx drivers: in a case pattern * also matches /, so the
-    # *.mjs pattern below would take these folders' .mjs files too.
-    tests/tla/drivers/mcp/* | tests/tla/drivers/mcp_host/*)
-      require_mcp "$path: MCP driver changed" ;;
     tests/tla/drivers/acp/*)
       require_acp "$path: ACP driver changed" ;;
     tests/tla/drivers/sdk/*)
       require_libfx "$path: libfx driver changed" ;;
     tests/tla/drivers/lib/*)
       require_libfx "$path: shared driver code changed"
-      require_mcp "$path: shared driver code changed"
       require_transcript_window "$path: shared driver code changed"
       require_subagent "$path: shared driver code changed"
       require_managed_execution "$path: shared driver code changed"
@@ -225,21 +182,8 @@ while IFS= read -r -d '' path; do
     src/acp/*)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
-    # Before the src/core/hosts/* arm below, which would match this file and stop there.
-    src/core/hosts/native_keychain.zig)
-      require_libfx "$path: code libfx owns changed"
-      require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed" ;;
     src/core/hosts/* | src/core/session_manager/*)
       require_libfx "$path: code libfx owns changed" ;;
-    src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/tool_bridge/* | src/core/shared/net_connect.zig)
-      require_mcp "$path: MCP code changed" ;;
-    # Each on a line of its own, so that a change to the list above never meets one to this.
-    src/core/app/app_mcp_runtime.zig)
-      require_mcp "$path: the host's leases, swaps and sign-in sink changed" ;;
-    src/builtins/mcp.zig)
-      require_mcp "$path: the host's loading and config reading changed" ;;
-    tests/tla/mcp/* | tests/tla/mcp_host/*)
-      require_mcp "$path: MCP model changed" ;;
     src/ui/transcript/transcript_window*)
       require_transcript_window "$path: transcript window code changed" ;;
     tests/tla/transcript_window/*)
@@ -256,26 +200,16 @@ while IFS= read -r -d '' path; do
       require_acp "$path: ACP model changed" ;;
     tests/tla/lib/*)
       require_libfx "$path: shared model-check code changed"
-      require_mcp "$path: shared model-check code changed"
       require_subagent "$path: shared model-check code changed"
       require_managed_execution "$path: shared model-check code changed"
       require_acp "$path: shared TLC script changed" ;;
-    tests/e2e/mcp-rules-paths.ts | tests/e2e/conditional-guidance-oracle.ts)
-      require_mcp "$path: a file the MCP drivers load changed" ;;
-    # Before the mcp-* arm below, which would match this file and stop there.
-    tests/e2e/fixtures/mcp-modern-http.ts)
-      require_mcp "$path: a file the MCP drivers load changed"
-      require_subagent "$path: a file the accepted-input driver loads changed" ;;
     tests/e2e/tmux-helpers.ts | tests/e2e/fixtures/held-replies.ts | tests/evals/eval-helpers.ts)
-      require_mcp "$path: a file the MCP drivers load changed"
       require_subagent "$path: a file the subagent and session drivers load changed"
       require_managed_execution "$path: a file the shell quiet notice driver loads changed"
       require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/saved-sessions.ts)
       require_subagent "$path: a file the accepted-input driver loads changed"
       require_acp "$path: a file the ACP drivers load changed" ;;
-    tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
-      require_mcp "$path: a file the MCP drivers load changed" ;;
   esac
   # The transcript window drivers load these helpers too. The arms above
   # match them first, so they are checked here on their own.
@@ -311,7 +245,6 @@ report() {
 # The ${array[@]+...} form keeps an empty array from tripping set -u in bash
 # 3.2, which macOS ships.
 report libfx "$libfx" ${libfx_reasons[@]+"${libfx_reasons[@]}"}
-report MCP "$mcp" ${mcp_reasons[@]+"${mcp_reasons[@]}"}
 report "transcript window" "$transcript_window" ${transcript_window_reasons[@]+"${transcript_window_reasons[@]}"}
 report "subagent and session-write" "$subagent" ${subagent_reasons[@]+"${subagent_reasons[@]}"}
 report "shell quiet notice" "$managed_execution" ${managed_execution_reasons[@]+"${managed_execution_reasons[@]}"}
@@ -320,7 +253,6 @@ report ACP "$acp" ${acp_reasons[@]+"${acp_reasons[@]}"}
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   {
     printf 'libfx=%s\n' "$libfx"
-    printf 'mcp=%s\n' "$mcp"
     printf 'transcript_window=%s\n' "$transcript_window"
     printf 'subagent=%s\n' "$subagent"
     printf 'managed_execution=%s\n' "$managed_execution"

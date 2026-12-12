@@ -61,7 +61,6 @@ const files = [
   ["sdk/google.js", "google.js"],
   ["sdk/custom-provider.js", "custom-provider.js"],
   ["sdk/fetch-cleanup.js", "fetch-cleanup.js"],
-  ["sdk/mcp.js", "mcp.js"],
   ["sdk/skills.js", "skills.js"],
   ["sdk/skills-node.js", "skills-node.js"],
   ["zig-out/bin/fx-core.wasm", "fx-core.wasm"],

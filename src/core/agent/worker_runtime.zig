@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
-const atomic_value = @import("../mcp/atomic_value.zig");
+const atomic_value = @import("../shared/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
@@ -219,7 +219,6 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "sandbox_project", .reason = "read only by the terminal's sandbox setup command" },
     .{ .field = "notification_attention_required", .reason = "a terminal preference" },
     .{ .field = "notification_max", .reason = "a terminal preference" },
-    .{ .field = "experimental_hooks", .reason = "a host service: the user hooks runtime" },
     .{ .field = "theme_monitor_enabled", .reason = "a terminal preference" },
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
@@ -685,9 +684,6 @@ pub const StateSnapshot = struct {
     cancel_continues_turn: bool = false,
     pending_permission_request: ?permission_request.OwnedPermissionRequest = null,
     pending_permission_review: ?PendingPermissionReview = null,
-    /// The pending request is a command's `fx mcp call`, which the person
-    /// answers whether or not a turn runs (`requestPermissionAnyTime`).
-    pending_permission_any_time: bool = false,
 
     pub fn deinit(self: StateSnapshot, alloc: std.mem.Allocator) void {
         if (self.pending_permission_request) |request| {
@@ -745,7 +741,6 @@ pub const QuestionResumeObserver = struct {
 pub const QuestionPromptSource = enum {
     agent_question,
     route_recovery,
-    mcp_elicitation,
 };
 
 const OwnedQuestionBatch = struct {
@@ -1188,22 +1183,17 @@ pub const WorkerRuntime = struct {
     pending_permission_review: ?*const diff_mod.FileReview = null,
     pending_permission_waiting: bool = false,
     /// How many tool calls of the running turn wait for the user right now: for
-    /// the answer to a permission request, and to a question the agent or an
-    /// MCP server asked, or the out-of-credits picker, which only the user can
+    /// the answer to a permission request, and to a question the agent
+    /// asked, or the out-of-credits picker, which only the user can
     /// answer. A failed request that waits for the user in another way (a
     /// sign-in, or a refused one) is no question and is not counted. Changed
     /// under `worker_mutex` and read with no lock (`userWait`), so a reader
     /// that holds other locks cannot deadlock with a wait that is ending.
     permission_waits: std.atomic.Value(u32) = .init(0),
     /// Permission requests that wait for the one being asked to be answered.
-    /// The worker asks one at a time, and a command's `fx mcp call` can ask
-    /// while a turn asks too. Changed under `worker_mutex`.
+    /// The worker asks one at a time, and another thread can ask while a
+    /// turn asks too. Changed under `worker_mutex`.
     permission_requests_in_line: std.atomic.Value(u32) = .init(0),
-    /// The request being asked is a command's `fx mcp call`, which a person
-    /// answers on screen whether or not a turn runs, so it is awaited while
-    /// the worker is idle too (`requestPermissionAnyTime`). Guarded by
-    /// `worker_mutex`.
-    pending_permission_any_time: bool = false,
     question_waits: std.atomic.Value(u32) = .init(0),
     /// Set for a subagent's agent. Feedback main steered into a turn, which
     /// carries a receipt, is set aside when the turn ends without taking it,
@@ -4009,8 +3999,6 @@ pub const WorkerRuntime = struct {
                     null
             else
                 null,
-            .pending_permission_any_time = self.permissionRequestAwaitingDecisionLocked() and
-                self.pending_permission_any_time,
         };
     }
 
@@ -4813,23 +4801,7 @@ pub const WorkerRuntime = struct {
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
     })!permission_request.OwnedPermissionResponse {
-        return self.requestPermissionWhen(alloc, request, review, observer, false);
-    }
-
-    /// `requestPermissionBlockingWithReview` for a command's `fx mcp call`: the
-    /// person is asked at once, whether or not a turn of this worker runs.
-    pub fn requestPermissionAnyTime(
-        self: *WorkerRuntime,
-        alloc: std.mem.Allocator,
-        request: permission_request.PermissionRequest,
-        review: ?*const diff_mod.FileReview,
-    ) permission_request.RequestCloneError!permission_request.OwnedPermissionResponse {
-        return self.requestPermissionWhen(alloc, request, review, null, true) catch |err| switch (err) {
-            error.PermissionRegistrationFailed,
-            error.PermissionCapacityExceeded,
-            => unreachable,
-            else => |request_err| return request_err,
-        };
+        return self.requestPermissionWhen(alloc, request, review, observer);
     }
 
     fn requestPermissionWhen(
@@ -4838,7 +4810,6 @@ pub const WorkerRuntime = struct {
         request: permission_request.PermissionRequest,
         review: ?*const diff_mod.FileReview,
         observer: ?PermissionRequestObserver,
-        any_time: bool,
     ) (permission_request.RequestCloneError || error{
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
@@ -4882,7 +4853,6 @@ pub const WorkerRuntime = struct {
         }
         self.pending_permission_response = null;
         self.pending_permission_waiting = true;
-        self.pending_permission_any_time = any_time;
 
         if (observer) |value| {
             // The observer tells whoever answers the request, such as a
@@ -4902,7 +4872,6 @@ pub const WorkerRuntime = struct {
                 }
                 self.pending_permission_response = null;
                 self.pending_permission_waiting = false;
-                self.pending_permission_any_time = false;
                 self.pending_permission_request_shared.?.deinit(alloc);
                 self.pending_permission_request_shared = null;
                 self.pending_permission_review = null;
@@ -4920,7 +4889,6 @@ pub const WorkerRuntime = struct {
         const response = self.pending_permission_response orelse
             permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
         self.pending_permission_waiting = false;
-        self.pending_permission_any_time = false;
         self.pending_permission_response = null;
         if (self.pending_permission_request_shared) |*old| {
             old.deinit(alloc);
@@ -5023,7 +4991,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn permissionRequestAwaitedLocked(self: *const WorkerRuntime) bool {
-        return (self.worker_processing or self.pending_permission_any_time) and
+        return self.worker_processing and
             !self.worker_stop_requested and
             self.pending_permission_waiting and
             self.pending_permission_request_shared != null;
@@ -5071,10 +5039,6 @@ pub const WorkerRuntime = struct {
 
     pub fn requestRouteRecoveryAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
         return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .route_recovery);
-    }
-
-    pub fn requestMcpElicitationAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .mcp_elicitation);
     }
 
     fn requestQuestionBatchAnswerBlockingWithSource(
@@ -7201,7 +7165,6 @@ pub fn dupeToolLifecycleEvent(
                 .tool_name = tool_name,
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
-                .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .cancelled_summary = cancelled_summary,
             } };
         },
@@ -7239,7 +7202,6 @@ pub fn dupeToolLifecycleEvent(
                 .arguments_json = arguments_json,
                 .own_arguments_json = own_arguments_json,
                 .place_after_current_transcript = started.place_after_current_transcript,
-                .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
                 .cancelled_summary = cancelled_summary,
             } };
@@ -7299,7 +7261,6 @@ pub fn freeToolLifecycleEvent(
             if (started.tool_name) |name| alloc.free(@constCast(name));
             if (started.arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
             if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
-            freeMcpToolName(alloc, started.mcp_tool);
         },
         .authoritative_started => |started| {
             alloc.free(@constCast(started.id.call_id));
@@ -7312,7 +7273,6 @@ pub fn freeToolLifecycleEvent(
             }
             if (started.own_arguments_json) |own| alloc.free(@constCast(own));
             if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
-            freeMcpToolName(alloc, started.mcp_tool);
         },
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
@@ -7328,19 +7288,6 @@ pub fn freeToolLifecycleEvent(
         },
         .turn_finished => {},
     }
-}
-
-fn dupeMcpToolName(alloc: std.mem.Allocator, source: ?types.McpToolName) !?types.McpToolName {
-    const name = source orelse return null;
-    const server = try alloc.dupe(u8, name.server);
-    errdefer alloc.free(server);
-    return .{ .server = server, .tool = try alloc.dupe(u8, name.tool) };
-}
-
-fn freeMcpToolName(alloc: std.mem.Allocator, name: ?types.McpToolName) void {
-    const value = name orelse return;
-    alloc.free(@constCast(value.server));
-    alloc.free(@constCast(value.tool));
 }
 
 test "a copied terminal event keeps the notice of its shell result, and a failed copy frees it" {
@@ -7360,44 +7307,6 @@ test "a copied terminal event keeps the notice of its shell result, and a failed
             freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
         }
     }.run, .{event});
-}
-
-test "a copied start event keeps the MCP tool core named for the call" {
-    const alloc = std.testing.allocator;
-    var server = "my_srv".*;
-    var tool = "echo".*;
-    const events = [_]types.ToolLifecycleEvent{
-        .{ .provisional = .{ .id = .{ .turn_id = 1, .call_id = "a" }, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool } } },
-        .{ .authoritative_started = .{ .id = .{ .turn_id = 1, .call_id = "b" }, .reconciles_provisional_call_id = null, .tool_name = "toolbox", .activity_kind = .mcp, .mcp_tool = .{ .server = &server, .tool = &tool } } },
-        .{ .authoritative_started = .{ .id = .{ .turn_id = 1, .call_id = "c" }, .reconciles_provisional_call_id = null, .tool_name = "read_file", .activity_kind = .read } },
-    };
-    for (events) |event| {
-        const copy = try dupeToolLifecycleEvent(alloc, event);
-        defer freeToolLifecycleEvent(alloc, copy);
-        const name = switch (copy) {
-            .provisional => |started| started.mcp_tool,
-            .authoritative_started => |started| started.mcp_tool,
-            else => unreachable,
-        };
-        if (std.mem.eql(u8, switch (copy) {
-            .provisional => |started| started.tool_name.?,
-            .authoritative_started => |started| started.tool_name,
-            else => unreachable,
-        }, "read_file")) {
-            try std.testing.expect(name == null);
-            continue;
-        }
-        try std.testing.expectEqualStrings("my_srv", name.?.server);
-        try std.testing.expectEqualStrings("echo", name.?.tool);
-        // A copy, so the push may free the event's own bytes.
-        try std.testing.expect(@intFromPtr(name.?.server.ptr) != @intFromPtr(&server));
-    }
-    // A copy that fails partway frees what it took.
-    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
-        fn run(a: std.mem.Allocator, event: types.ToolLifecycleEvent) !void {
-            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, event));
-        }
-    }.run, .{events[1]});
 }
 
 fn dupeToolResultMemory(
@@ -11718,57 +11627,6 @@ fn waitForPermissionLabel(worker: *WorkerRuntime, expected: []const u8) !u64 {
     return error.TestExpectedEqual;
 }
 
-fn runAnyTimePermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
-    defer state.returned.set(io_mod.getIo());
-    var response = runtime.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null) catch |err| {
-        state.err = err;
-        return;
-    };
-    defer response.deinit();
-    state.decision = response.decision;
-}
-
-test "a command's fx mcp call asks at once while no turn runs, and its answer reaches it" {
-    const alloc = std.testing.allocator;
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(alloc);
-    // No turn runs.
-    runtime.worker_processing = false;
-
-    var state = PermissionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "Allow fx mcp call?" });
-    const request_id = try waitForPermissionLabel(&runtime, "Allow fx mcp call?");
-    // The screen learns that the person answers it, turn or not, so a
-    // subagent's is never left to main (`app_agents_runtime` parentRoutedApproval).
-    var waiting = try runtime.snapshotState(alloc);
-    defer waiting.deinit(alloc);
-    try std.testing.expect(waiting.pending_permission_any_time);
-    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
-    thread.join();
-    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), state.decision);
-    var after = try runtime.snapshotState(alloc);
-    defer after.deinit(alloc);
-    try std.testing.expect(after.pending_permission_request == null);
-    try std.testing.expect(!after.pending_permission_any_time);
-    try std.testing.expect(!runtime.pending_permission_any_time);
-}
-
-test "a turn's own permission request is not marked as a command's fx mcp call" {
-    const alloc = std.testing.allocator;
-    var runtime = WorkerRuntime{};
-    defer runtime.deinit(alloc);
-    runtime.worker_processing = true;
-
-    var state = PermissionThreadState{};
-    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
-    const request_id = try waitForPermissionLabel(&runtime, "Allow?");
-    var waiting = try runtime.snapshotState(alloc);
-    defer waiting.deinit(alloc);
-    try std.testing.expect(!waiting.pending_permission_any_time);
-    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
-    thread.join();
-}
-
 test "permission blocking handles submit and stop" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -11858,7 +11716,7 @@ test "a second permission request waits for the first one's answer, so each aske
     var first = PermissionThreadState{};
     const first_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &first, &runtime, "first" });
     const first_id = try waitForPermissionLabel(&runtime, "first");
-    // A command's `fx mcp call` asks while the turn's own request is open.
+    // Another thread asks while the turn's own request is open.
     var second = PermissionThreadState{};
     const second_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &second, &runtime, "second" });
     try waitForPermissionsInLine(&runtime, 1);
@@ -12261,23 +12119,14 @@ fn runPermissionRequestWithReview(
     state.decision = response.decision;
 }
 
-fn runMcpElicitationRequest(state: *QuestionThreadState, runtime: *WorkerRuntime, entries: []const types.QuestionBatchEntry) void {
-    defer state.returned.set(io_mod.getIo());
-    state.answers = runtime.requestMcpElicitationAnswerBlocking(std.testing.allocator, entries) catch |err| {
-        state.err = err;
-        return;
-    };
-}
-
-/// Who asks the user a question: the agent's own question tool, an MCP
-/// server's elicitation, or the picker a failed request opens.
-const QuestionAsker = enum { agent, mcp_server, failed_request };
+/// Who asks the user a question: the agent's own question tool, or the
+/// picker a failed request opens.
+const QuestionAsker = enum { agent, failed_request };
 
 /// Starts the thread that puts `entries` to the user the way `asker` does.
 fn startQuestionAsker(asker: QuestionAsker, state: *QuestionThreadState, runtime: *WorkerRuntime, entries: []const types.QuestionBatchEntry) !std.Thread {
     return switch (asker) {
         .agent => std.Thread.spawn(.{}, runQuestionRequest, .{ state, runtime, entries }),
-        .mcp_server => std.Thread.spawn(.{}, runMcpElicitationRequest, .{ state, runtime, entries }),
         .failed_request => std.Thread.spawn(.{}, runRouteRecoveryRequest, .{ state, runtime, entries }),
     };
 }
@@ -12331,11 +12180,11 @@ test "a turn that waits for a question's answer says so until the wait ends, how
     }
 }
 
-test "an MCP server's question and the out-of-credits picker are waits for the user" {
+test "the out-of-credits picker is a wait for the user" {
     const alloc = std.testing.allocator;
     const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
-    for ([_]QuestionAsker{ .mcp_server, .failed_request }) |asker| {
+    for ([_]QuestionAsker{.failed_request}) |asker| {
         var runtime = WorkerRuntime{};
         defer runtime.deinit(alloc);
         var state = QuestionThreadState{};

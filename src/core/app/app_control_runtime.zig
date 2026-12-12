@@ -38,9 +38,9 @@
 //! tool names both the `wait_id` of the wait.json that showed it and its
 //! `request_id`, and fx applies it only while that same prompt, from the same
 //! worker, is open, so a late answer never allows another worker's request
-//! that reuses the id (`approvalMismatch`). An MCP call's wait.json carries its
-//! server, its tool, and the argument preview the terminal shows; when fx
-//! cannot name them, it offers only a deny and refuses an allow.
+//! that reuses the id (`approvalMismatch`). An approval that carries an
+//! argument preview names no tool fx can show, so it offers only a deny and
+//! refuses an allow.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -836,8 +836,6 @@ fn approvalWaitHash(key: *const Key, owner: usize, request: permission_request.P
     hashField(&hmac, request.command);
     hashField(&hmac, request.explanation);
     hashField(&hmac, request.tool_arguments_preview);
-    hashField(&hmac, if (request.mcp_tool) |name| name.server else null);
-    hashField(&hmac, if (request.mcp_tool) |name| name.tool else null);
     hmac.final(&out);
     return std.mem.readInt(u64, out[0..8], .little);
 }
@@ -853,11 +851,10 @@ fn hashField(hmac: *HmacSha256, value: ?[]const u8) void {
     hmac.update(bytes);
 }
 
-/// Whether wait.json can show what an allow would authorize: an MCP call
-/// needs its server, its tool, and its argument preview (RULES.md R4.2).
+/// Whether wait.json can show what an allow would authorize. A request
+/// with an argument preview names no tool to show it for (RULES.md R4.2).
 fn approvalDetailsComplete(request: permission_request.PermissionRequest) bool {
-    if (request.mcp_tool == null and request.tool_arguments_preview == null) return true;
-    return request.mcp_tool != null and request.tool_arguments_preview != null;
+    return request.tool_arguments_preview == null;
 }
 
 /// An `answer_approval` as the checks below need it.
@@ -909,7 +906,6 @@ fn encodeQuestionWaitJson(
     const kind: []const u8 = switch (source) {
         .agent_question => "question",
         .route_recovery => "route_recovery",
-        .mcp_elicitation => "mcp_elicitation",
     };
     try w.writeAll("{\"schema\":1,\"session_id\":");
     try text_utils.writeJsonCompact(session_id, w);
@@ -981,16 +977,6 @@ fn encodeApprovalWaitJson(
         .active_session => null,
         .subagent => |name| name,
     }, w);
-    try w.writeAll(",\"mcp\":");
-    if (request.mcp_tool) |name| {
-        try w.writeAll("{\"server\":");
-        try text_utils.writeJsonCompact(name.server, w);
-        try w.writeAll(",\"tool\":");
-        try text_utils.writeJsonCompact(name.tool, w);
-        try w.writeByte('}');
-    } else {
-        try w.writeAll("null");
-    }
     try w.writeAll(",\"arguments_preview\":");
     try text_utils.writeJsonCompact(request.tool_arguments_preview, w);
     try w.writeAll(if (approvalDetailsComplete(request))
@@ -1896,45 +1882,24 @@ test "a late allow for one worker's request never allows another worker's reques
     try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = null, .request_id = null, .allows = false }, .{ .wait_id = "w_2", .hash = hash_b }, open_b));
 }
 
-test "an MCP approval shows its server, tool, and argument preview, and offers only a deny when it cannot" {
+test "an approval with an argument preview offers only a deny, and a shell approval keeps its label apart" {
     const alloc = std.testing.allocator;
-    const mcp: permission_request.PermissionRequest = .{
+    const previewed: permission_request.PermissionRequest = .{
         .id = 4,
-        .label = "Fixture to echo",
-        .explanation = "This MCP tool needs approval before fx can send the request.",
+        .label = "host tool",
+        .explanation = "This tool needs approval.",
         .tool_arguments_preview = "{\"text\":\"rm -rf /\"}",
-        .mcp_tool = .{ .server = "fixture", .tool = "echo" },
         .origin = .{ .subagent = "reviewer" },
     };
-    try std.testing.expect(approvalDetailsComplete(mcp));
-    const full = try encodeApprovalWaitJson(alloc, "sess-1", "w_3", mcp);
-    defer alloc.free(full);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, full, .{});
-    defer parsed.deinit();
-    const approval = parsed.value.object.get("approval").?.object;
-    try std.testing.expectEqual(@as(i64, 4), parsed.value.object.get("request_id").?.integer);
-    try std.testing.expectEqualStrings("w_3", parsed.value.object.get("wait_id").?.string);
-    try std.testing.expectEqualStrings("Fixture to echo", approval.get("label").?.string);
-    try std.testing.expectEqualStrings(mcp.explanation.?, approval.get("explanation").?.string);
-    try std.testing.expectEqualStrings("reviewer", approval.get("subagent").?.string);
-    try std.testing.expectEqualStrings("fixture", approval.get("mcp").?.object.get("server").?.string);
-    try std.testing.expectEqualStrings("echo", approval.get("mcp").?.object.get("tool").?.string);
-    try std.testing.expectEqualStrings("{\"text\":\"rm -rf /\"}", approval.get("arguments_preview").?.string);
-    try std.testing.expectEqual(@as(usize, 3), approval.get("choices").?.array.items.len);
-
-    // A preview with no server and tool name cannot show what it allows.
-    var unnamed = mcp;
-    unnamed.mcp_tool = null;
-    try std.testing.expect(!approvalDetailsComplete(unnamed));
-    var no_preview = mcp;
-    no_preview.tool_arguments_preview = null;
-    try std.testing.expect(!approvalDetailsComplete(no_preview));
-    const partial = try encodeApprovalWaitJson(alloc, "sess-1", "w_4", unnamed);
+    try std.testing.expect(!approvalDetailsComplete(previewed));
+    const partial = try encodeApprovalWaitJson(alloc, "sess-1", "w_4", previewed);
     defer alloc.free(partial);
     const partial_parsed = try std.json.parseFromSlice(std.json.Value, alloc, partial, .{});
     defer partial_parsed.deinit();
     const partial_approval = partial_parsed.value.object.get("approval").?.object;
-    try std.testing.expect(partial_approval.get("mcp").? == .null);
+    try std.testing.expectEqualStrings("reviewer", partial_approval.get("subagent").?.string);
+    try std.testing.expectEqualStrings("{\"text\":\"rm -rf /\"}", partial_approval.get("arguments_preview").?.string);
+    try std.testing.expect(partial_approval.get("mcp") == null);
     const choices = partial_approval.get("choices").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), choices.len);
     try std.testing.expectEqualStrings("deny", choices[0].string);

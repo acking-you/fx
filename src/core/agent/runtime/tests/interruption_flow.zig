@@ -1097,7 +1097,7 @@ test "processQueuedPrompt cancellation during permission persists active tool ca
 }
 
 test "a cancel while a subagent's live check reads a tool's names ends the call as cancelled and saves the turn as interrupted" {
-    // The live check reads an MCP tool's names, which a cancel can stop. The first resolve is the check before the
+    // A cancel can stop the live check. The first resolve is the check before the
     // call's permission; the second is the check again after it. Either cancel ends the call unrun, saves the turn as
     // interrupted, and lets the next prompt go on.
     const Provider = struct {

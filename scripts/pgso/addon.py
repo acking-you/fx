@@ -89,7 +89,6 @@ TRAINING = (
     Scenario("hooks", ("node", "sdk/tests/test-hooks.mjs", "native")),
     Scenario("steering", ("node", "sdk/tests/test-agent-steering.mjs", "native"), (("LIBFX_TEST_HOOKS", "1"),)),
     Scenario("tool-cancel", ("node", "sdk/tests/test-host-tool-cancel.mjs", "native")),
-    Scenario("mcp-stdio", ("node", "sdk/tests/test-mcp-adapter.mjs", "stdio", "native")),
     Scenario("skills-disk", ("node", "sdk/tests/test-skills-adapter.mjs", "disk", "native")),
     Scenario(
         "bench-runtime",
