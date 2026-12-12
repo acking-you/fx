@@ -144,7 +144,7 @@ function addon({ functions = [], debugStrings = [], extra = [] } = {}) {
   ]);
 }
 
-const leftOutName = "core.mcp_host.host.Host.destroy";
+const leftOutName = "core.subagent.tool_host.Runtime.closeTree";
 
 test("a file with .symtab and no .debug_str is refused", () => {
   assertRefuses(run(elf64(symbolSections([])), "no-debug-str.node"), "has no .debug_str section");

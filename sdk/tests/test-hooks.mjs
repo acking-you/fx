@@ -2,7 +2,6 @@
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createFxAgent, createFxEngine, createMemoryPersistence, memory } from "../node.js";
-import { createMcpAdapter } from "../mcp.js";
 import { toolObservation } from "../tool-observation.js";
 import { createFxEngine as createSharedEngine } from "../fx-sdk.js";
 
@@ -624,69 +623,6 @@ for (const reason of [undefined, "handoff"]) {
     assert.equal(child.parentCallId, "parent-call");
   } finally {
     await engine.close();
-  }
-}
-
-// MCP metadata is taken from the adapter's registered server and original tool,
-// never guessed from its sanitized model name. Remote correlation is opt-in.
-for (const propagateCorrelation of [false, true]) {
-  const events = [];
-  const remote = [];
-  const adapter = await createMcpAdapter(
-    {
-      listTools: async () => ({
-        tools: [{ name: "remote.echo", description: "Echo", inputSchema: { type: "object" } }],
-      }),
-      async callTool(params) {
-        remote.push(params);
-        return { content: [{ type: "text", text: "mcp result" }] };
-      },
-    },
-    { prefix: "fixture_", serverName: "fixture-server", propagateCorrelation },
-  );
-  const modelTool = adapter.tools[0].name;
-  const mock = gateway([
-    [
-      { type: "tool-call", toolCallId: "mcp-call", toolName: modelTool, input: {} },
-      finish("tool-calls"),
-    ],
-    answer(),
-  ]);
-  const engine = await createFxEngine({
-    ...base,
-    fetch: mock.fetch,
-    tools: adapter.tools,
-    hooks: {
-      onEvent: (event) => {
-        events.push(event);
-      },
-    },
-  });
-  try {
-    await drain(engine.prompt("call MCP"));
-    const started = eventsOf(events, "mcp.start")[0];
-    assert.equal(started.data.server, "fixture-server");
-    assert.equal(started.data.tool, "remote.echo");
-    assert.equal(started.data.callId, "mcp-call");
-    const request = eventsOf(events, "mcp.request")[0];
-    if (propagateCorrelation) {
-      const token = remote[0]._meta["libfx/correlationId"];
-      assert.match(token, /^[0-9a-f-]{36}$/);
-      assert.ok(!token.includes(started.executionId));
-      assert.ok(!token.includes("mcp-call"));
-      assert.equal(remote[0]._meta.progressToken, undefined);
-      assert.equal(request.data.requestIdKind, "correlation");
-      assert.equal(request.data.requestId, token);
-    } else {
-      assert.equal(remote[0]._meta, undefined);
-      assert.equal(request, undefined);
-    }
-    assert.equal(eventsOf(events, "mcp.end")[0].data.operationId, started.data.operationId);
-    assert.equal(eventsOf(events, "mcp.end")[0].data.status, "success");
-    assert.equal(remote.length, 1);
-  } finally {
-    await engine.close();
-    await adapter.close();
   }
 }
 

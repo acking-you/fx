@@ -74,10 +74,6 @@
       "types": "./types/grok.d.ts",
       "default": "./grok-sign-in.js"
     },
-    "./mcp": {
-      "types": "./types/mcp.d.ts",
-      "default": "./mcp.js"
-    },
     "./skills": {
       "types": "./types/skills.d.ts",
       "default": "./skills.js"
@@ -120,7 +116,6 @@
     "google.js",
     "custom-provider.js",
     "fetch-cleanup.js",
-    "mcp.js",
     "skills.js",
     "skills-node.js",
     "fx-core.wasm",

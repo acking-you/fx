@@ -20,9 +20,8 @@
 // switches as constants (libfx_kernel in build.zig), so the branches that
 // hold that text are not compiled in.
 //
-// It also checks that they leave out fx's own MCP engine, since libfx hosts
-// get MCP through sdk/mcp.js, and the TLS client that engine needs; the
-// addon's model requests go through the host's fetch.
+// It also checks that they leave out Zig's TLS client; the addon's model
+// requests go through the host's fetch.
 //
 // It also checks that they leave out fx's own native features: terminals,
 // the subagent runtime, the skill loader, workspace capture, and command
@@ -105,9 +104,7 @@ function zigLibDirectory() {
 }
 // The TLS text is the label of the TLS 1.3 client key schedule, which the
 // addon's TLS client gets from Zig's standard library.
-const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const leftOutOfLibfx = [
-  { text: "Mcp-Session-Id", source: resolve(repoRoot, "src/mcp/protocol/http_headers.zig") },
   { text: "c hs traffic", source: join(zigLibDirectory(), "std/crypto/tls/Client.zig") },
 ];
 for (const { text, source } of leftOutOfLibfx) {
@@ -210,7 +207,7 @@ assert.deepEqual(miscompiled, [], `a native addon was built with the wrong code 
 assert.deepEqual(withTrace, [], `a native addon contains the trace log's environment settings; build it with trace_log false:\n${withTrace.join("\n")}`);
 assert.deepEqual(withTools, [], `a native addon contains fx's built-in tools; build it with builtin_tools false:\n${withTools.join("\n")}`);
 assert.deepEqual(withFullKernel, [], `libfx holds code that only the full ACP kernel runs; build it with libfx_kernel true:\n${withFullKernel.join("\n")}`);
-assert.deepEqual(withLeftOut, [], `libfx holds fx's own MCP engine or TLS client, which it never runs; gate them on the libfx kernel:\n${withLeftOut.join("\n")}`);
+assert.deepEqual(withLeftOut, [], `libfx holds Zig's TLS client, which it never runs; gate it on the libfx kernel:\n${withLeftOut.join("\n")}`);
 assert.deepEqual(withNativeFeatures, [], `libfx holds fx's own native features, which it never runs; gate them on the libfx kernel:\n${withNativeFeatures.join("\n")}`);
 
 if (process.argv.includes("--print")) {

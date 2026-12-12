@@ -23,9 +23,6 @@ import {
 
 const TOP_GROUP_COUNT = 30;
 const NEVER_RUN_NAMESPACES = [
-  "core.mcp_host",
-  "mcp",
-  "core.mcp",
   "core.terminal",
   "core.subagent",
   "core.skills",

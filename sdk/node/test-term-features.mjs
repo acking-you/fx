@@ -122,7 +122,6 @@ for (const text of ["/provider ", "/login "]) {
   await waitFor(() => !grid().includes(`┃ ${text.trimEnd()}`), `${text.trimEnd()} erased`);
 }
 await command("/resume", "Session resume is owned by the embedding SDK");
-await command("/mcp list", "MCP servers are unavailable in this host");
 await command("/skills list", "Skills are unavailable in this host");
 
 runtime.write("/model\r");
