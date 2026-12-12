@@ -5993,7 +5993,9 @@ pub const TranscriptRuntime = struct {
     staged_assistant_tail_id: u64 = 0,
     /// The unfinished assistant text and blocks, drawn after the committed rows.
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
-    stdout_file: std.Io.File = std.Io.File.stdout(),
+    /// Where the frames go; null is the process's stdout. Windows finds its
+    /// standard handles at run time, so stdout cannot be a default here.
+    stdout_file: ?std.Io.File = null,
     test_frame_sink: if (@import("builtin").is_test) ?render_engine.terminal_diff.FrameSink else void = if (@import("builtin").is_test) null else {},
     /// Plants the bug the resumed fill's busy-frame law must catch: every
     /// recovering frame defers, writes no row, flips a mark in the area's
@@ -6300,6 +6302,17 @@ pub const TranscriptRuntime = struct {
         holder.swapSlot(slot);
         defer holder.swapSlot(slot);
         return holder.stageAssistantTail(alloc, events);
+    }
+
+    /// The file the frames go to (`stdout_file`).
+    pub fn stdoutFile(self: *const TranscriptRuntime) std.Io.File {
+        return self.stdout_file orelse std.Io.File.stdout();
+    }
+
+    /// Whether the frames go to the process's own stdout.
+    pub fn writesProcessStdout(self: *const TranscriptRuntime) bool {
+        const file = self.stdout_file orelse return true;
+        return file.handle == std.Io.File.stdout().handle;
     }
 
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {

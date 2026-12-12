@@ -1360,6 +1360,39 @@ pub fn writeWakeByte(fd: std.posix.fd_t) void {
 
 /// A process id that prints as a number on every target: `std.posix.pid_t`
 /// on POSIX, the process id (not a handle) on Windows.
+/// The process's standard handles: the descriptors 0, 1, and 2, and on
+/// Windows the handles its process parameters name, which are known only at
+/// run time.
+pub fn stdinHandle() std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) return std.Io.File.stdin().handle;
+    return std.posix.STDIN_FILENO;
+}
+
+pub fn stdoutHandle() std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) return std.Io.File.stdout().handle;
+    return std.posix.STDOUT_FILENO;
+}
+
+pub fn stderrHandle() std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) return std.Io.File.stderr().handle;
+    return std.posix.STDERR_FILENO;
+}
+
+/// The longest host name `hostName` returns.
+pub const host_name_max = if (builtin.target.os.tag == .windows) 256 else std.posix.HOST_NAME_MAX;
+
+/// This machine's name: `gethostname`, or on Windows the computer name the
+/// environment gives.
+pub fn hostName(buffer: *[host_name_max]u8) ![]const u8 {
+    if (comptime builtin.target.os.tag == .windows) {
+        const name = getenv("COMPUTERNAME") orelse return error.Unexpected;
+        if (name.len > buffer.len) return error.NameTooLong;
+        @memcpy(buffer[0..name.len], name);
+        return buffer[0..name.len];
+    }
+    return std.posix.gethostname(buffer);
+}
+
 pub const ProcessId = if (builtin.target.os.tag == .windows) u32 else std.posix.pid_t;
 
 /// This process's id, as `ProcessId`.

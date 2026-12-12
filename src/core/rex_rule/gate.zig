@@ -83,6 +83,8 @@ fn envAllowsChecked(alloc: std.mem.Allocator, env: Env) !?EnvPass {
 /// `workspace_root`. Returns its real path, owned by the caller (allocated with
 /// `alloc`). Null when any check fails.
 pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) ?[]const u8 {
+    // Rex terminals run on macOS and Linux only.
+    if (comptime builtin.target.os.tag == .windows) return null;
     return rexPathChecked(alloc, rex_bin_dir, workspace_root) catch |err| {
         refuse(@errorName(err));
         return null;

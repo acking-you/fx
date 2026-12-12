@@ -29,14 +29,20 @@ const process_tree = @import("../execution/process_tree.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
+const console_ctrl = @import("../shared/console_ctrl.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const windows_process = @import("../shared/windows_process.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 
 const Allocator = std.mem.Allocator;
+const is_windows = builtin.target.os.tag == .windows;
+/// A check's process id. Windows: its process id, and the check runs in a
+/// kill-on-close job object instead of a process group (`process_group`).
+const Pid = if (is_windows) u32 else std.posix.pid_t;
 const Check = doctor_runtime.Check;
 const CheckStatus = doctor_runtime.CheckStatus;
 const appendCheck = doctor_runtime.appendCheckOwnedFix;
@@ -154,7 +160,11 @@ pub const ProcessProbe = struct {
     slot: process_group.Slot = undefined,
     /// Taken at spawn, before the waiter can reap the child. It is also the
     /// id of the child's process group.
-    pid: std.posix.pid_t = 0,
+    pid: Pid = 0,
+    /// Windows: the job the check and everything it starts run in, which
+    /// `stopTrees` and the waiter end. Left open to the process exit, like
+    /// the probe itself, so neither can end a closed handle.
+    job: if (is_windows) ?windows_process.Job else void = if (is_windows) null else {},
     spawn_error: ?anyerror = null,
     /// Killed at the deadline or at an ending signal, so it did not finish
     /// in time.
@@ -195,15 +205,20 @@ pub const ProcessProbe = struct {
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
-            .pgid = 0,
-        }, .{}) catch |err| {
+            .pgid = process_group.new_group,
+        }, .{ .windows_job = is_windows }) catch |err| {
             self.spawn_error = err;
             self.done.store(true, .release);
             return;
         };
         self.child = spawned.child;
         self.slot = spawned.slot;
-        self.pid = self.child.id.?;
+        if (comptime is_windows) {
+            self.job = spawned.job;
+            self.pid = windows_process.processId(self.child.id.?);
+        } else {
+            self.pid = self.child.id.?;
+        }
         waiters.concurrent(io, waitForExit, .{self}) catch |err| {
             // Nothing would read or reap it, so it stops now.
             debug_trace.logf("doctor", "check {s} has no task to wait for it err={s}; killing it with what it started", .{ self.name, @errorName(err) });
@@ -226,7 +241,12 @@ pub const ProcessProbe = struct {
         process_group.release(self.slot);
         // Whatever the child started in its group goes with it. The group id
         // stays taken while any member lives, so this reaches only them.
-        std.posix.kill(-self.pid, .KILL) catch {};
+        // Windows: its job holds the same.
+        if (comptime is_windows) {
+            if (self.job) |job| job.terminate();
+        } else {
+            std.posix.kill(-self.pid, .KILL) catch {};
+        }
         self.done.store(true, .release);
     }
 };
@@ -239,6 +259,7 @@ pub const ProcessProbe = struct {
 /// after doctor looked; then each tree is walked and killed. Their waiters
 /// then reap them.
 fn stopTrees(probes: []const *ProcessProbe) void {
+    if (comptime is_windows) return stopJobs(probes);
     for (probes) |p| if (!p.done.load(.acquire) and p.pid != 0) std.posix.kill(-p.pid, .STOP) catch {};
     const limit = io_mod.milliTimestamp() + stop_land_ms;
     while (true) {
@@ -259,6 +280,17 @@ fn stopTrees(probes: []const *ProcessProbe) void {
         if (p.done.load(.acquire) or p.pid == 0) continue;
         if (!p.stop_landed) debug_trace.logf("doctor", "check {s} did not stop within {d} ms; killing it with what it started anyway", .{ p.name, stop_land_ms });
         killTree(p.pid);
+    }
+}
+
+/// Windows: ends the job of each check still running, which ends the check
+/// and everything it started at once, so nothing needs stopping first. A
+/// check with no job (the job could not be made) is ended by itself.
+fn stopJobs(probes: []const *ProcessProbe) void {
+    for (probes) |p| {
+        if (p.done.load(.acquire) or p.pid == 0) continue;
+        p.stop_landed = true;
+        if (p.job) |job| job.terminate() else _ = windows_process.terminatePid(p.pid);
     }
 }
 
@@ -350,19 +382,25 @@ fn waitForStops(tree: *const process_tree.Tracker) usize {
 
 /// The signals that end doctor early. Each child is in its own group, so the
 /// terminal's Ctrl-C reaches only doctor, which then stops the children.
-const ending_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+/// Windows: the console's control events stand for them (`console_ctrl`).
+const ending_signals = if (is_windows) [_]std.posix.SIG{ .INT, .TERM, .BREAK } else [_]std.posix.SIG{ .INT, .TERM, .HUP };
 /// The first ending signal, or 0. The handler only records it. Doctor's own
 /// thread looks at it after each child it starts and in `wait`, stops every
 /// check, and then ends by it with the handler removed.
 var stop_signal: std.atomic.Value(@typeInfo(std.posix.SIG).@"enum".tag_type) = .init(0);
 /// Null for a signal doctor was started to ignore, which stays ignored (`signal_disposition.zig`).
-var previous_actions: [ending_signals.len]?std.posix.Sigaction = @splat(null);
+var previous_actions: if (is_windows) ?console_ctrl.Action else [ending_signals.len]?std.posix.Sigaction = if (is_windows) null else @splat(null);
 var handles_ending_signals = false;
 
 /// Only doctor's own thread calls this, before it starts a child.
 fn installStopHandler() void {
     if (handles_ending_signals or builtin.is_test) return;
     handles_ending_signals = true;
+    if (comptime is_windows) {
+        previous_actions = console_ctrl.current();
+        _ = console_ctrl.install(recordStopSignal);
+        return;
+    }
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = recordStopSignal },
         .mask = std.posix.sigemptyset(),
@@ -374,6 +412,11 @@ fn installStopHandler() void {
 fn restoreSignalActions() void {
     if (!handles_ending_signals) return;
     handles_ending_signals = false;
+    if (comptime is_windows) {
+        if (previous_actions) |previous| _ = console_ctrl.install(previous) else console_ctrl.remove();
+        previous_actions = null;
+        return;
+    }
     for (ending_signals, &previous_actions) |sig, *previous| {
         const old = previous.* orelse continue;
         std.posix.sigaction(sig, &old, null);
@@ -414,7 +457,9 @@ const terminal_open: std.atomic.Value(bool) = .init(false);
 /// Ends doctor by the signal `wait` returned, as the signal would have ended
 /// it without doctor's handler, which `wait` has removed. Returns only when
 /// what doctor found in place lets the process go on.
+/// Windows has no signal to end by, so doctor exits with 128 plus its number.
 pub fn endBySignal(sig: std.posix.SIG) void {
+    if (comptime is_windows) std.process.exit(128 + @as(u8, @intCast(@backingInt(sig))));
     _ = std.c.raise(sig);
 }
 

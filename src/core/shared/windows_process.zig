@@ -112,6 +112,19 @@ pub fn pidExited(pid: u32) bool {
     return WaitForSingleObject(handle, 0) == 0;
 }
 
+/// Waits at most `ms` milliseconds (forever at `std.math.maxInt(u32)`) for
+/// `process` to exit; returns whether it did.
+pub fn waitProcess(process: HANDLE, ms: u32) bool {
+    if (comptime !is_windows) return true;
+    return WaitForSingleObject(process, ms) == 0;
+}
+
+/// Ends `process` with status 1; returns whether TerminateProcess succeeded.
+pub fn terminateProcess(process: HANDLE) bool {
+    if (comptime !is_windows) return false;
+    return TerminateProcess(process, 1) != .FALSE;
+}
+
 /// Sleeps the calling thread without `std.Io`, as POSIX code uses nanosleep.
 pub fn sleepMs(ms: u32) void {
     if (comptime !is_windows) return;

@@ -119,7 +119,12 @@ const giveback = struct {
 pub fn giveBackTerminal() void {
     if (!giveback.prepared.load(.acquire)) return;
     const bytes = giveback.sequence(giveback.colors.load(.acquire));
-    // Signal context cannot recover from a failed write.
+    // Signal context cannot recover from a failed write. Windows calls this
+    // from its console's handler thread, not a signal.
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), bytes) catch {};
+        return;
+    }
     _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
 }
 
@@ -168,7 +173,7 @@ pub const Runtime = struct {
         header: ui_render.AskHeader,
         no_color: bool,
     ) !Runtime {
-        const raw_layout = try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0);
+        const raw_layout = try ui_terminal.queryLayout(io_mod.stdoutHandle(), 0);
         const layout = zeroFooterLayout(raw_layout);
         var terminal = shell_runtime.TerminalState{};
         var theme_notice: ThemeNotice = .{};
@@ -274,7 +279,7 @@ pub const Runtime = struct {
 
         self.terminal_prepared = true;
         try self.writeTerminalBytes(prepare_terminal_sequence);
-        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
+        if (self.shell.writesProcessStdout()) {
             giveback.prepared.store(true, .release);
             giveback.installSuspend();
         }
@@ -475,7 +480,7 @@ pub const Runtime = struct {
     /// shadow says, and with `writing` the theme's colors too, since a frame
     /// that goes out now can set them before the shadow knows.
     fn publishColors(self: *const Runtime, writing: bool) void {
-        if (self.shell.stdout_file.handle != std.posix.STDOUT_FILENO) return;
+        if (!self.shell.writesProcessStdout()) return;
         const shadow = self.shell.shadow_vt orelse return;
         var held = giveback.bits(shadow.default_foreground != null, shadow.default_background != null);
         if (writing) held |= giveback.bits(
@@ -630,8 +635,8 @@ pub const Runtime = struct {
     }
 
     fn writeTerminalBytes(self: *Runtime, bytes: []const u8) !void {
-        self.shell.stdout_file.writeStreamingAll(io_mod.getIo(), bytes) catch |err| {
-            if (terminal_hangup.terminalGone(self.shell.stdout_file.handle, err)) return error.TerminalHungUp;
+        self.shell.stdoutFile().writeStreamingAll(io_mod.getIo(), bytes) catch |err| {
+            if (terminal_hangup.terminalGone(self.shell.stdoutFile().handle, err)) return error.TerminalHungUp;
             return err;
         };
         self.metrics.ansi_bytes += bytes.len;
@@ -648,7 +653,7 @@ pub const Runtime = struct {
             try self.writeTerminalBytes(ui_terminal.themeColorsResetSequence(shadow.default_foreground != null, shadow.default_background != null));
         }
         try self.writeTerminalBytes(restore_terminal_sequence);
-        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
+        if (self.shell.writesProcessStdout()) {
             giveback.prepared.store(false, .release);
             giveback.uninstallSuspend();
         }
@@ -700,7 +705,7 @@ pub const Runtime = struct {
     /// changes. The lock, the pending error and the shared flags stay as they
     /// are, so the caller's lock still covers the new area.
     fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors) !void {
-        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held);
+        const next = try initBare(self.alloc, self.no_color, self.shell.stdoutFile(), layout, cursor, self.shell.sync_updates_enabled, held);
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
         self.metrics = next.metrics;
@@ -835,7 +840,9 @@ fn probeTerminal(
         const fallback_light = if (no_color) false else ui_render.explicitThemeOverride() orelse false;
         ui_render.initTheme(fallback_light, null);
     }
-    if (std.c.isatty(std.posix.STDIN_FILENO) == 0) return fallback;
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        if (!terminal_hangup.isTerminal(io_mod.stdinHandle())) return fallback;
+    } else if (std.c.isatty(std.posix.STDIN_FILENO) == 0) return fallback;
     terminal.captureOriginalTermios() catch return fallback;
     terminal.enableRawMode() catch return fallback;
     defer terminal.disableRawMode();

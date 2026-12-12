@@ -169,7 +169,7 @@ fn writeProgress(text: []const u8) !void {
 /// up. stdin and stdout are checked as `login` checks them; stderr is checked
 /// too, because the prompt goes there.
 fn failIfTerminalsHungUp() error{TerminalHungUp}!void {
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(std.Io.File.stdin().handle, std.Io.File.stdout().handle);
     if (terminal_hangup.terminalHungUp(std.Io.File.stderr().handle)) return error.TerminalHungUp;
 }
 

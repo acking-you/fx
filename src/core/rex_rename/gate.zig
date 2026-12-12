@@ -45,6 +45,8 @@ pub fn envTarget(env: Env) ?Target {
 /// `workspace_root`, so a repository cannot make fx run its own `rex`.
 /// Returns its real path, owned by the caller. Null when a check fails.
 pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) ?[]const u8 {
+    // Rex terminals run on macOS and Linux only (`envTarget`).
+    if (comptime builtin.target.os.tag == .windows) return null;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const real = checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, std.c.getuid()) catch |err| {
@@ -112,6 +114,8 @@ const PathStat = struct {
 
 /// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
 fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
+    // Windows has no owner or mode bits: no path passes the gate there.
+    if (comptime builtin.target.os.tag == .windows) return null;
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;

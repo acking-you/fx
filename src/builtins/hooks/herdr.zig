@@ -4,6 +4,7 @@
 //! ignored so the integration cannot block or terminate an fx session.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const poll_once = @import("../../core/shared/poll_once.zig");
@@ -137,7 +138,8 @@ pub const Client = struct {
     }
 
     fn sendReport(self: *Client, state: State, status: ?[]const u8, only_changes: bool) void {
-        if (comptime host_target.is_wasm) return;
+        // herdr is a POSIX terminal multiplexer; fx never talks to it on Windows.
+        if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return;
         if (!self.enabled) return;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -180,7 +182,8 @@ pub const Client = struct {
     }
 
     fn sendAll(self: *Client, requests: []const Request) void {
-        if (comptime host_target.is_wasm) return;
+        // herdr is a POSIX terminal multiplexer; fx never talks to it on Windows.
+        if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return;
         if (!self.enabled) return;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);

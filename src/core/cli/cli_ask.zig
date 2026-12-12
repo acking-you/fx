@@ -5656,13 +5656,13 @@ fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror
 fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         debug_trace.logf("core", "ask output write failed err={s}", .{@errorName(err)});
-        return classifyRealOutputError(std.posix.STDOUT_FILENO, err, error.OutputWriteFailed);
+        return classifyRealOutputError(io_mod.stdoutHandle(), err, error.OutputWriteFailed);
     };
 }
 
 fn writeRealStderr(_: ?*anyopaque, text: []const u8) !void {
     std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text) catch |err| {
-        return classifyRealOutputError(std.posix.STDERR_FILENO, err, err);
+        return classifyRealOutputError(io_mod.stderrHandle(), err, err);
     };
 }
 

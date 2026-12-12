@@ -106,6 +106,12 @@ fn windowsConsole(handle: std.posix.fd_t) bool {
 
 extern "kernel32" fn GetConsoleMode(handle: std.os.windows.HANDLE, mode: *std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL;
 
+/// Whether `fd` is a terminal now: a tty, or a Windows console.
+pub fn isTerminal(fd: std.posix.fd_t) bool {
+    if (comptime is_windows) return windowsConsole(fd);
+    return fdIsTerminal(fd);
+}
+
 /// Whether `fd` is a terminal now. A descriptor that stopped being one fails isatty.
 fn fdIsTerminal(fd: std.posix.fd_t) bool {
     return std.c.isatty(fd) != 0;

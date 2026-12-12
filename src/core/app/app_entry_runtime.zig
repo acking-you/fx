@@ -613,6 +613,9 @@ fn replaceProcessDefault(
     options: std.process.ReplaceOptions,
     keep_fd: ?i32,
 ) std.process.ReplaceError {
+    // Windows cannot replace a process image, so fx cannot relaunch itself
+    // there; the caller reports the failed relaunch.
+    if (comptime !std.process.can_replace) return error.OperationUnsupported;
     markFdsCloseOnExec();
     if (keep_fd) |fd| try keepAcrossExec(fd);
     return std.process.replace(zio, options);

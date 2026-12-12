@@ -148,6 +148,7 @@ extern "c" fn localtime_r(timer: *const std.c.time_t, result: *Tm) ?*Tm;
 /// away.
 fn localZoneAt(epoch_s: i64) Zone {
     if (builtin.is_test) return test_zone;
+    if (comptime builtin.target.os.tag == .windows) return windowsZoneAt(epoch_s);
     if (!builtin.link_libc or builtin.target.os.tag == .wasi) return .utc;
     const timer = std.math.cast(std.c.time_t, epoch_s) orelse return .utc;
     var tm: Tm = undefined;
@@ -158,6 +159,56 @@ fn localZoneAt(epoch_s: i64) Zone {
         .name = if (tm.zone) |name| std.mem.span(name) else "",
     };
 }
+
+/// Windows: the offset of the local zone at `epoch_s`, from the system's own
+/// zone rules (`SystemTimeToTzSpecificLocalTime`), or UTC when Windows cannot
+/// convert it. Windows names its zones in full ("Pacific Standard Time")
+/// rather than by abbreviation, so the reading carries no name.
+fn windowsZoneAt(epoch_s: i64) Zone {
+    const windows_epoch_offset_s: i64 = 11_644_473_600;
+    const ticks_per_s: i64 = 10_000_000;
+    const since_1601 = std.math.add(i64, epoch_s, windows_epoch_offset_s) catch return .utc;
+    if (since_1601 < 0) return .utc;
+    const ticks = std.math.mul(i64, since_1601, ticks_per_s) catch return .utc;
+    const utc_file: FileTime = .fromTicks(@intCast(ticks));
+    var utc_system: SystemTime = undefined;
+    if (FileTimeToSystemTime(&utc_file, &utc_system) == 0) return .utc;
+    var local_system: SystemTime = undefined;
+    if (SystemTimeToTzSpecificLocalTime(null, &utc_system, &local_system) == 0) return .utc;
+    var local_file: FileTime = undefined;
+    if (SystemTimeToFileTime(&local_system, &local_file) == 0) return .utc;
+    const local_ticks: i64 = @intCast(local_file.ticks());
+    const offset_s = std.math.cast(i32, @divFloor(local_ticks - ticks, ticks_per_s)) orelse return .utc;
+    return .{ .offset_s = offset_s, .name = "" };
+}
+
+const FileTime = extern struct {
+    low: u32,
+    high: u32,
+
+    fn fromTicks(value: u64) FileTime {
+        return .{ .low = @truncate(value), .high = @truncate(value >> 32) };
+    }
+
+    fn ticks(self: FileTime) u64 {
+        return (@as(u64, self.high) << 32) | self.low;
+    }
+};
+
+const SystemTime = extern struct {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+};
+
+extern "kernel32" fn FileTimeToSystemTime(file_time: *const FileTime, system_time: *SystemTime) callconv(.winapi) c_int;
+extern "kernel32" fn SystemTimeToFileTime(system_time: *const SystemTime, file_time: *FileTime) callconv(.winapi) c_int;
+extern "kernel32" fn SystemTimeToTzSpecificLocalTime(zone: ?*const anyopaque, utc: *const SystemTime, local: *SystemTime) callconv(.winapi) c_int;
 
 const ist: Zone = .{ .offset_s = 5 * 3600 + 30 * 60, .name = "IST" };
 

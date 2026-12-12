@@ -39,29 +39,51 @@ pub fn colorDisabled() bool {
 
 /// Whether stdout is a terminal, not a pipe or a file.
 pub fn stdoutIsTerminal() bool {
-    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return false;
+    if (comptime builtin.target.os.tag == .windows) return windowsConsoleColumns(io_mod.stdoutHandle()) != null;
+    if (comptime !builtin.link_libc) return false;
     return std.c.isatty(std.posix.STDOUT_FILENO) != 0;
 }
 
 /// The width of the terminal stdout writes to, in columns; null when stdout
 /// is not a terminal or the terminal does not say.
 pub fn stdoutColumns() ?usize {
-    return terminalColumns(std.posix.STDOUT_FILENO);
+    return terminalColumns(io_mod.stdoutHandle());
 }
 
 /// `stdoutColumns`, for the terminal stderr writes to.
 pub fn stderrColumns() ?usize {
-    return terminalColumns(std.posix.STDERR_FILENO);
+    return terminalColumns(io_mod.stderrHandle());
 }
 
 fn terminalColumns(fd: std.posix.fd_t) ?usize {
-    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return null;
+    if (comptime builtin.target.os.tag == .windows) return windowsConsoleColumns(fd);
+    if (comptime !builtin.link_libc) return null;
 
     var ws: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
     const req: c_int = @intCast(std.c.T.IOCGWINSZ);
     const rc = std.c.ioctl(fd, req, &ws);
     if (rc == -1 or ws.col == 0) return null;
     return @intCast(ws.col);
+}
+
+/// The width of the Windows console `handle` draws to, or null when it is not
+/// a console.
+fn windowsConsoleColumns(handle: std.posix.fd_t) ?usize {
+    const Coord = extern struct { x: i16, y: i16 };
+    const Info = extern struct {
+        size: Coord,
+        cursor_position: Coord,
+        attributes: u16,
+        window: extern struct { left: i16, top: i16, right: i16, bottom: i16 },
+        maximum_window_size: Coord,
+    };
+    const api = struct {
+        extern "kernel32" fn GetConsoleScreenBufferInfo(console: std.os.windows.HANDLE, info: *Info) callconv(.winapi) std.os.windows.BOOL;
+    };
+    var info: Info = undefined;
+    if (api.GetConsoleScreenBufferInfo(handle, &info) == .FALSE) return null;
+    const cols = @as(i32, info.window.right) - @as(i32, info.window.left) + 1;
+    return if (cols > 0) @intCast(cols) else null;
 }
 
 /// The terminal's mode that `COLORFGBG` ("fg;bg", palette numbers) gives:

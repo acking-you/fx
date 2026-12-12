@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const windows_console = @import("../shared/windows_console.zig");
 const io_mod = @import("../shared/io.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -1887,7 +1888,7 @@ const StdoutHangupWatch = struct {
     /// Looks at stdout once. A terminal that hung up is recorded and cancels
     /// the request; the caller then exits quietly.
     fn sawHangUp(self: *StdoutHangupWatch) bool {
-        login_flow.failIfTerminalHungUp(null, self.stdout orelse std.posix.STDOUT_FILENO) catch {
+        login_flow.failIfTerminalHungUp(null, self.stdout orelse io_mod.stdoutHandle()) catch {
             self.hung_up.store(true, .seq_cst);
             self.cancel.store(true, .seq_cst);
             return true;
@@ -3667,7 +3668,7 @@ fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunRe
 }
 
 fn promptYesNoConsentRetry(deps: RunDeps) !bool {
-    return promptYesNoConsentRetryFromFd(deps, std.posix.STDIN_FILENO);
+    return promptYesNoConsentRetryFromFd(deps, io_mod.stdinHandle());
 }
 
 fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
@@ -3678,7 +3679,7 @@ fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
         return false;
     };
     var buf: [64]u8 = undefined;
-    const read_len = std.posix.read(fd, &buf) catch |err| {
+    const read_len = readLineFrom(fd, &buf) catch |err| {
         if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
         return false;
     };
@@ -3689,6 +3690,13 @@ fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
     const line_end = std.mem.findScalar(u8, buf[0..read_len], '\n') orelse read_len;
     const trimmed = std.mem.trim(u8, buf[0..line_end], " \t\r\n");
     return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
+}
+
+/// One read of a typed line from `fd`: `read(2)`, or the console's line read
+/// on Windows.
+fn readLineFrom(fd: std.posix.fd_t, buf: []u8) !usize {
+    if (comptime builtin.target.os.tag == .windows) return windows_console.readLine(fd, buf);
+    return std.posix.read(fd, buf);
 }
 
 fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool {
@@ -3837,7 +3845,7 @@ fn readMaskedKeyDefault(
 
     while (input.items.len < 8 * 1024) {
         var byte: [1]u8 = undefined;
-        const n = std.posix.read(std.posix.STDIN_FILENO, &byte) catch |err| {
+        const n = readMaskedKeyByte(&byte) catch |err| {
             if (terminal_hangup.terminalGone(std.Io.File.stdin().handle, err)) return error.TerminalHungUp;
             return err;
         };
@@ -3871,17 +3879,27 @@ fn readMaskedKeyDefault(
     return error.SetupKeyTooLong;
 }
 
+/// Reads one byte of a masked key from stdin, through the console on
+/// Windows, so it comes as UTF-8 and a read waits for a key.
+fn readMaskedKeyByte(byte: *[1]u8) !usize {
+    if (comptime builtin.target.os.tag == .windows) return windows_console.read(io_mod.stdinHandle(), byte);
+    return std.posix.read(std.posix.STDIN_FILENO, byte);
+}
+
 const MaskedKeyRawMode = struct {
-    original: std.posix.termios = undefined,
-    stdin_fd: std.posix.fd_t = std.posix.STDIN_FILENO,
+    original: if (builtin.target.os.tag == .windows) windows_console.State else std.posix.termios = undefined,
+    stdin_fd: std.posix.fd_t = undefined,
     active: bool = false,
 
     fn enable() !MaskedKeyRawMode {
-        return enableFds(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO);
+        return enableFds(io_mod.stdinHandle(), io_mod.stderrHandle());
     }
 
     fn enableFds(stdin_fd: std.posix.fd_t, stderr_fd: std.posix.fd_t) !MaskedKeyRawMode {
         try terminal_hangup.requireTerminals(stdin_fd, stderr_fd);
+        if (comptime builtin.target.os.tag == .windows) {
+            return .{ .original = try windows_console.enterRaw(stdin_fd, stderr_fd), .stdin_fd = stdin_fd, .active = true };
+        }
 
         var self: MaskedKeyRawMode = .{ .stdin_fd = stdin_fd };
         self.original = io_mod.tcgetattr(stdin_fd) catch |err| {
@@ -3919,7 +3937,9 @@ const MaskedKeyRawMode = struct {
 
     fn disable(self: *MaskedKeyRawMode) void {
         if (!self.active) return;
-        io_mod.setTerminalMode(self.stdin_fd, self.original) catch {};
+        if (comptime builtin.target.os.tag == .windows) {
+            self.original.restore();
+        } else io_mod.setTerminalMode(self.stdin_fd, self.original) catch {};
         self.active = false;
     }
 };
@@ -6293,7 +6313,7 @@ const LogoutWaitLine = struct {
 /// Ends `fx login`, or the sign-in of `fx provider`, before its first request
 /// when its terminal hung up, with the same check each sign-in starts with.
 fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
 }
 
 /// Revokes the provider's sign-outs that earlier logouts kept because it did

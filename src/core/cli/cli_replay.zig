@@ -550,13 +550,13 @@ const ProcessOutput = struct {
 
     fn writeStdout(_: *@This(), text: []const u8) !void {
         std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
-            return classifyWriteError(std.posix.STDOUT_FILENO, err);
+            return classifyWriteError(io_mod.stdoutHandle(), err);
         };
     }
 
     fn writeStderr(_: *@This(), text: []const u8) !void {
         std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text) catch |err| {
-            return classifyWriteError(std.posix.STDERR_FILENO, err);
+            return classifyWriteError(io_mod.stderrHandle(), err);
         };
     }
 };

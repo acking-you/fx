@@ -6,6 +6,7 @@ const types = @import("../../core/shared/types.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
 const contracts = @import("../../core/terminal/contracts.zig");
+const windows_console = if (builtin.target.os.tag == .windows) @import("../../core/shared/windows_console.zig") else struct {};
 
 pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l";
 pub const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
@@ -83,6 +84,10 @@ pub fn bracketedPasteRearmSequence(tmux: ?[]const u8, paste_events_enabled: bool
 }
 
 pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
+    if (comptime builtin.target.os.tag == .windows) {
+        const size = try windows_console.querySize(fd);
+        return layoutFromSize(size.rows, size.cols, footer_rows);
+    }
     var ws: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
 
     const req: c_int = @intCast(std.c.T.IOCGWINSZ);

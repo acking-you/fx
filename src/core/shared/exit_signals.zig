@@ -28,6 +28,9 @@ fn slotOf(sig: std.posix.SIG) usize {
 /// as the TUI's abnormal-exit handler does. `fx ask`'s closer ends with it after its save (`closer.zig`).
 pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
     process_group.killLive();
+    // Windows has no default action to raise: fx ends with the status a
+    // shell gives a death by the signal.
+    if (comptime @import("builtin").target.os.tag == .windows) std.process.exit(@intCast(128 + @as(u32, @backingInt(sig))));
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),

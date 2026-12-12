@@ -20,6 +20,7 @@ const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
+const windows_console = @import("../shared/windows_console.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
@@ -1582,7 +1583,7 @@ pub fn runLogin(
     url_opener: host.UrlOpener,
 ) !void {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login vercel with stdin hung up and stdout captured prints no address and makes no request").
-    try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     var prepared = try prepareLogin(alloc, transport);
     defer prepared.deinit(alloc);
 
@@ -1767,9 +1768,9 @@ pub fn runTeams(
     var cancellable: oauth_transport.Cancellable = .{ .inner = transport, .cancel_flag = cancel_flag, .cancel_until_sent = true };
     var selection = try loadTeamSelection(alloc, cancellable.provider());
     defer selection.deinit(alloc);
-    if (teamsStopped(cancel_flag, std.posix.STDOUT_FILENO)) return error.Cancelled;
+    if (teamsStopped(cancel_flag, io_mod.stdoutHandle())) return error.Cancelled;
     if (checker) |value| try checkTeams(alloc, &selection, value, cancel_flag);
-    if (teamsStopped(cancel_flag, std.posix.STDOUT_FILENO)) return error.Cancelled;
+    if (teamsStopped(cancel_flag, io_mod.stdoutHandle())) return error.Cancelled;
 
     const selected_index = (try selectTeam(alloc, selection.teams.items, selection.currentTeam())) orelse
         return LoginError.NoTeams;
@@ -2191,7 +2192,7 @@ pub fn failIfTerminalHungUp(stdin: ?std.posix.fd_t, stdout: std.posix.fd_t) erro
 }
 
 fn realTerminalHungUp(_: ?*anyopaque) error{TerminalHungUp}!void {
-    return failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    return failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
 }
 
 fn unavailableTerminalHungUp(_: ?*anyopaque) error{TerminalHungUp}!void {}
@@ -2277,6 +2278,7 @@ fn unavailableWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp
 }
 
 fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
+    if (comptime builtin.target.os.tag == .windows) return windows_console.waitForEnter(io_mod.stdinHandle(), timeout_ms);
     return waitForEnterFrom(
         std.posix.STDIN_FILENO,
         timeout_ms,
@@ -2511,7 +2513,7 @@ fn selectTeam(alloc: Allocator, teams: []const Team, current: ?[]const u8) !?usi
     if (teams.len == 1) return 0;
     if (comptime !host_target.is_wasm) {
         // A hung-up terminal ends the choice before the picker writes its list (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-        try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        try failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     }
 
     const current_index = currentTeamIndex(teams, current);
@@ -2615,7 +2617,7 @@ fn selectTeamInteractive(alloc: Allocator, teams: []const Team, default_index: u
 
 fn canUseInteractiveTeamPicker() bool {
     const stdin_tty = std.Io.File.stdin().isTty(io_mod.getIo()) catch false;
-    return stdin_tty and std.c.isatty(std.posix.STDOUT_FILENO) != 0;
+    return stdin_tty and terminal_hangup.isTerminal(io_mod.stdoutHandle());
 }
 
 /// Writes `heading`, then `rows` as a numbered list, and returns the row the
@@ -2955,6 +2957,12 @@ const TeamPickerKey = union(enum) {
 };
 
 fn readTeamPickerKey() !TeamPickerKey {
+    if (comptime builtin.target.os.tag == .windows) {
+        var buf: [8]u8 = undefined;
+        const len = try windows_console.readKey(io_mod.stdinHandle(), &buf, escapeSequenceComplete);
+        if (len == 0) return error.TerminalHungUp;
+        return parseTeamPickerKey(buf[0..len]);
+    }
     return readTeamPickerKeyFromFd(std.posix.STDIN_FILENO);
 }
 
@@ -3034,11 +3042,14 @@ fn parseEscapeTeamPickerKey(bytes: []const u8) TeamPickerKey {
 }
 
 const TeamPickerRawMode = struct {
-    original: std.posix.termios = undefined,
+    original: if (builtin.target.os.tag == .windows) windows_console.State else std.posix.termios = undefined,
     active: bool = false,
 
     fn enable() !TeamPickerRawMode {
         try terminal_hangup.requireTerminals(std.Io.File.stdin().handle, std.Io.File.stdout().handle);
+        if (comptime builtin.target.os.tag == .windows) {
+            return .{ .original = try windows_console.enterRaw(io_mod.stdinHandle(), io_mod.stdoutHandle()), .active = true };
+        }
 
         var self = TeamPickerRawMode{};
         self.original = io_mod.tcgetattr(std.posix.STDIN_FILENO) catch |err| {
@@ -3075,7 +3086,9 @@ const TeamPickerRawMode = struct {
 
     fn disable(self: *TeamPickerRawMode) void {
         if (!self.active) return;
-        io_mod.setTerminalMode(std.posix.STDIN_FILENO, self.original) catch {};
+        if (comptime builtin.target.os.tag == .windows) {
+            self.original.restore();
+        } else io_mod.setTerminalMode(std.posix.STDIN_FILENO, self.original) catch {};
         self.active = false;
     }
 };

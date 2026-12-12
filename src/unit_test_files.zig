@@ -468,6 +468,7 @@ test {
     _ = @import("core/shared/close_latch.zig");
     _ = @import("core/shared/cold_blob.zig");
     _ = @import("core/shared/collections.zig");
+    _ = @import("core/shared/console_ctrl.zig");
     _ = @import("core/shared/cond_wait.zig");
     _ = @import("core/shared/darwin_process_spawn.zig");
     _ = @import("core/shared/debug_trace.zig");
@@ -534,6 +535,7 @@ test {
     _ = @import("core/shared/url_authority.zig");
     _ = @import("core/shared/url_reader.zig");
     _ = @import("core/shared/wildcard.zig");
+    _ = @import("core/shared/windows_console.zig");
     _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");

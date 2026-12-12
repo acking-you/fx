@@ -19,6 +19,17 @@ const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 const tmux_command = @import("tmux_command.zig");
 const wasm_terminal = if (builtin.target.os.tag == .wasi) @import("terminal/wasm_terminal.zig") else struct {};
+const windows_console = if (is_windows) @import("../core/shared/windows_console.zig") else struct {};
+
+const is_windows = builtin.target.os.tag == .windows;
+
+/// The terminal's input handle as `TerminalState` keeps it. Windows knows
+/// stdin's handle only at run time, so null stands for it there.
+pub const StdinFd = if (is_windows) ?std.posix.fd_t else std.posix.fd_t;
+const default_stdin_fd: StdinFd = if (is_windows) null else std.posix.STDIN_FILENO;
+
+/// A terminal's mode, to give back: termios, or the Windows console's modes.
+pub const TtyMode = if (is_windows) windows_console.State else std.posix.termios;
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
@@ -28,6 +39,9 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 pub const supports_resize_signal = resize_runtime.supports_resize_signal;
 pub const ResizeHandler = if (builtin.target.os.tag == .wasi)
     *const fn () callconv(.c) void
+else if (is_windows)
+    // Windows has no SIGWINCH: fx reads the console's size instead.
+    *const fn (std.posix.SIG) callconv(.c) void
 else
     std.posix.Sigaction.handler_fn;
 pub const ResizeApprovalInterlock = resize_runtime.ResizeApprovalInterlock;
@@ -110,8 +124,10 @@ pub const AlternateScreenOwner = enum {
 };
 
 pub const TerminalState = struct {
-    stdin_fd: std.posix.fd_t = std.posix.STDIN_FILENO,
-    original_termios: std.posix.termios = undefined,
+    stdin_fd: StdinFd = default_stdin_fd,
+    /// The terminal's mode before raw mode: its termios, or on Windows the
+    /// console's modes.
+    original_termios: TtyMode = if (is_windows) .{} else undefined,
     raw_enabled: bool = false,
     alternate_screen_owner: AlternateScreenOwner = .none,
     alternate_frame_layout: frame_layout.CommittedLayoutSnapshot = .{},
@@ -125,12 +141,19 @@ pub const TerminalState = struct {
     /// is still owed (`transcript_io.OwedBytes`); without it they write to
     /// stdout themselves.
     tty_writer: ?TtyWriter = null,
-    resize_wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+    resize_wake_pipe: if (is_windows) void else [2]std.posix.fd_t = if (is_windows) {} else .{ -1, -1 },
 
     const TtyWriter = struct {
         shell: *transcript_runtime.TranscriptRuntime,
         metrics: *types.Metrics,
     };
+
+    /// The terminal's input handle: `stdin_fd`, or stdin's on Windows when
+    /// that is null.
+    pub fn stdin(self: TerminalState) std.posix.fd_t {
+        if (comptime is_windows) return self.stdin_fd orelse std.Io.File.stdin().handle;
+        return self.stdin_fd;
+    }
 
     pub fn fileApprovalScreenActive(self: TerminalState) bool {
         return self.alternate_screen_owner == .file_approval;
@@ -148,18 +171,24 @@ pub const TerminalState = struct {
         if (comptime builtin.target.os.tag == .wasi) return;
         // A terminal that hung up before startup ends the launch quietly
         // (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
-        try terminal_hangup.requireTerminals(self.stdin_fd, std.Io.File.stdout().handle);
+        try terminal_hangup.requireTerminals(self.stdin(), std.Io.File.stdout().handle);
         // The session draws with cursor movement, which TERM=dumb lacks.
         if (terminal_env.dumbTerminal()) return error.DumbTerminal;
     }
 
     pub fn captureOriginalTermios(self: *TerminalState) !void {
         if (comptime builtin.target.os.tag == .wasi) return;
+        if (comptime is_windows) return self.original_termios.capture(self.stdin(), std.Io.File.stdout().handle);
         self.original_termios = try io_mod.tcgetattr(self.stdin_fd);
     }
 
     pub fn enableRawMode(self: *TerminalState) !void {
         if (comptime builtin.target.os.tag == .wasi) {
+            self.raw_enabled = true;
+            return;
+        }
+        if (comptime is_windows) {
+            try self.original_termios.enableRaw();
             self.raw_enabled = true;
             return;
         }
@@ -194,7 +223,9 @@ pub const TerminalState = struct {
 
     pub fn disableRawMode(self: *TerminalState) void {
         if (!self.raw_enabled) return;
-        if (comptime builtin.target.os.tag != .wasi) {
+        if (comptime is_windows) {
+            self.original_termios.restore();
+        } else if (comptime builtin.target.os.tag != .wasi) {
             io_mod.setTerminalMode(self.stdin_fd, self.original_termios) catch {};
         }
         self.raw_enabled = false;
@@ -244,7 +275,7 @@ pub const TerminalState = struct {
         return if (comptime builtin.target.os.tag == .wasi)
             wasm_terminal.queryLayout(footer_rows)
         else
-            ui_terminal.queryLayout(self.stdin_fd, footer_rows);
+            ui_terminal.queryLayout(self.stdin(), footer_rows);
     }
 
     /// Where the cursor is, for `fx ask`'s output, which waits for the
@@ -490,6 +521,7 @@ pub const TerminalState = struct {
         if (comptime builtin.target.os.tag == .wasi) {
             return std.Io.File.stdin().readStreaming(io_mod.getIo(), &.{out});
         }
+        if (comptime is_windows) return windows_console.read(self.stdin(), out);
         return std.posix.read(self.stdin_fd, out) catch |err| {
             if (terminal_hangup.terminalGone(self.stdin_fd, err)) return 0;
             return err;
@@ -507,6 +539,7 @@ pub const TerminalState = struct {
     /// loop's `pollInput`, and the loop still redraws after a resize.
     pub fn peekInput(self: TerminalState) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(0);
+        if (comptime is_windows) return windowsPollResult(self.stdin(), 0);
         return self.pollStdin(0);
     }
 
@@ -515,6 +548,7 @@ pub const TerminalState = struct {
     /// query, works out the time left again.
     pub fn pollInput(self: TerminalState, timeout_ms: i32) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        if (comptime is_windows) return windowsPollResult(self.stdin(), timeout_ms);
         const wake_fd = self.resize_wake_pipe[0];
         if (wake_fd < 0) return self.pollStdin(timeout_ms);
 
@@ -544,6 +578,8 @@ pub const TerminalState = struct {
     /// writable, and a terminal that stays full leaves it asleep.
     pub fn pollInputOrWritable(self: TerminalState, timeout_ms: i32, output: std.posix.fd_t) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        // A console write blocks until it is done, so it never owes bytes.
+        if (comptime is_windows) return windowsPollResult(self.stdin(), timeout_ms);
         const wake_fd = self.resize_wake_pipe[0];
         var fds = [_]std.posix.pollfd{
             .{ .fd = self.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
@@ -569,6 +605,13 @@ pub const TerminalState = struct {
         }};
         if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
         return pollResultFromRevents(fds[0].revents);
+    }
+
+    /// A resize while fx waits ends the wait with nothing to read, so the
+    /// loop reads the console's new size.
+    fn windowsPollResult(input: std.posix.fd_t, timeout_ms: i32) PollResult {
+        const ready = windows_console.waitForInput(input, timeout_ms);
+        return .{ .readable = ready.readable, .hung_up = ready.hung_up };
     }
 
     fn wasmPollResult(timeout_ms: i32) PollResult {

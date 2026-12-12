@@ -20,10 +20,97 @@ pub const Environment = command_environment.Environment;
 
 pub const ShellKind = enum { bash, zsh };
 
+/// Windows: the shell is Git Bash's (or another MSYS) `bash.exe`, matched
+/// without regard to case. cmd and PowerShell are not shells fx drives: its
+/// shell layer writes POSIX shell scripts (snapshots, bootstrap, preludes).
 pub fn shellKind(path: []const u8) ?ShellKind {
     const basename = std.Io.Dir.path.basename(path);
+    if (comptime builtin.target.os.tag == .windows) {
+        if (std.ascii.eqlIgnoreCase(basename, "bash") or std.ascii.eqlIgnoreCase(basename, "bash.exe")) return .bash;
+        if (std.ascii.eqlIgnoreCase(basename, "zsh") or std.ascii.eqlIgnoreCase(basename, "zsh.exe")) return .zsh;
+        return null;
+    }
     if (std.mem.eql(u8, basename, "bash")) return .bash;
     if (std.mem.eql(u8, basename, "zsh")) return .zsh;
+    return null;
+}
+
+/// Where Windows keeps the values Git Bash discovery reads.
+const WindowsGitBashEnvironment = struct {
+    program_files: ?[]const u8 = null,
+    program_w6432: ?[]const u8 = null,
+    program_files_x86: ?[]const u8 = null,
+    local_app_data: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+
+    fn fromProcess() WindowsGitBashEnvironment {
+        return .{
+            .program_files = io_mod.getenv("ProgramFiles"),
+            .program_w6432 = io_mod.getenv("ProgramW6432"),
+            .program_files_x86 = io_mod.getenv("ProgramFiles(x86)"),
+            .local_app_data = io_mod.getenv("LOCALAPPDATA"),
+            .path = io_mod.getenv("PATH"),
+        };
+    }
+};
+
+/// Says whether a file exists at an absolute path. Tests pass their own.
+const PathProbe = struct {
+    context: ?*anyopaque = null,
+    exists_fn: *const fn (?*anyopaque, []const u8) bool,
+
+    fn exists(self: PathProbe, path: []const u8) bool {
+        return self.exists_fn(self.context, path);
+    }
+};
+
+fn nativePathExists(_: ?*anyopaque, path: []const u8) bool {
+    if (!std.Io.Dir.path.isAbsolute(path)) return false;
+    const io = io_mod.getIo();
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind == .file;
+}
+
+fn candidateInto(buffer: []u8, root: []const u8, suffix: []const u8, probe: PathProbe) ?[]const u8 {
+    const trimmed_root = std.mem.trimEnd(u8, root, "\\/");
+    if (trimmed_root.len == 0) return null;
+    const candidate = std.fmt.bufPrint(buffer, "{s}\\{s}", .{ trimmed_root, suffix }) catch return null;
+    return if (probe.exists(candidate)) candidate else null;
+}
+
+/// Git Bash's `bash.exe` under the usual install roots (Program Files, the
+/// per-user install under LOCALAPPDATA), then next to a Git found on `PATH`
+/// (`...\\Git\\cmd\\git.exe` or `...\\Git\\bin`). Only a directory that holds Git's
+/// own `git.exe` counts, so an unrelated `bash.exe` on `PATH` (WSL's launcher
+/// in System32) is never picked.
+fn windowsGitBashIntoWith(buffer: []u8, environment_value: WindowsGitBashEnvironment, probe: PathProbe) ?[]const u8 {
+    const roots = [_]struct { value: ?[]const u8, suffix: []const u8 }{
+        .{ .value = environment_value.program_files, .suffix = "Git\\bin\\bash.exe" },
+        .{ .value = environment_value.program_w6432, .suffix = "Git\\bin\\bash.exe" },
+        .{ .value = environment_value.program_files_x86, .suffix = "Git\\bin\\bash.exe" },
+        .{ .value = environment_value.local_app_data, .suffix = "Programs\\Git\\bin\\bash.exe" },
+    };
+    for (roots) |root| {
+        const value = root.value orelse continue;
+        if (candidateInto(buffer, value, root.suffix, probe)) |path| return path;
+    }
+    const raw_path = environment_value.path orelse return null;
+    var entries = std.mem.splitScalar(u8, raw_path, ';');
+    var scratch: [4096]u8 = undefined;
+    while (entries.next()) |raw_entry| {
+        const unquoted = std.mem.trim(u8, raw_entry, " \t\"");
+        const entry = std.mem.trimEnd(u8, unquoted, "\\/");
+        if (entry.len == 0 or !std.Io.Dir.path.isAbsoluteWindows(entry)) continue;
+        const basename = std.Io.Dir.path.basenameWindows(entry);
+        const parent = std.Io.Dir.path.dirnameWindows(entry) orelse continue;
+        if (std.ascii.eqlIgnoreCase(basename, "cmd")) {
+            if (candidateInto(&scratch, entry, "git.exe", probe) == null) continue;
+            if (candidateInto(buffer, parent, "bin\\bash.exe", probe)) |path| return path;
+        } else if (std.ascii.eqlIgnoreCase(basename, "bin")) {
+            if (candidateInto(&scratch, parent, "cmd\\git.exe", probe) == null) continue;
+            if (candidateInto(buffer, entry, "bash.exe", probe)) |path| return path;
+        }
+    }
     return null;
 }
 
@@ -159,8 +246,13 @@ pub fn resolve(
     return result;
 }
 
+/// Windows has no login shell record, so the login shell is Git Bash, when
+/// it is installed (`windowsGitBashIntoWith`), and otherwise none.
 pub fn configuredLoginShellInto(buffer: []u8) ?[]const u8 {
-    if (comptime !builtin.link_libc or builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+    if (comptime builtin.target.os.tag == .windows) {
+        return windowsGitBashIntoWith(buffer, .fromProcess(), .{ .exists_fn = nativePathExists });
+    }
+    if (comptime !builtin.link_libc or builtin.target.os.tag == .wasi) {
         return null;
     }
     var entry: std.c.passwd = undefined;
@@ -291,7 +383,7 @@ pub fn capturedInvocation(
         },
         .user => |path| {
             var invocation = try resolve(path, .user_login);
-            if (std.mem.eql(u8, std.Io.Dir.path.basename(path), "bash")) {
+            if (shellKind(path) == .bash) {
                 removeInteractiveFlag(&invocation);
                 invocation.append("-O");
                 invocation.append("expand_aliases");
@@ -1162,4 +1254,44 @@ test "the runner launch is /bin/sh -c with the exec text unchanged, without a lo
 test "shell_resolver capture scripts inflate byte for byte" {
     try std.testing.expectEqualStrings(@embedFile("capture_zsh_script.txt"), cold_blob.shell_capture.slice(0));
     try std.testing.expectEqualStrings(@embedFile("capture_bash_script.txt"), cold_blob.shell_capture.slice(1));
+}
+
+test "Windows shell discovery finds Git Bash under its install roots and next to Git on PATH" {
+    const GitBashProbe = struct {
+        existing: []const []const u8,
+
+        fn exists(context: ?*anyopaque, path: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            for (self.existing) |candidate| {
+                if (std.ascii.eqlIgnoreCase(candidate, path)) return true;
+            }
+            return false;
+        }
+    };
+    var buffer: [4096]u8 = undefined;
+
+    var standard_probe = GitBashProbe{ .existing = &.{
+        "D:\\Apps\\Git\\bin\\bash.exe",
+        "E:\\Local\\Programs\\Git\\bin\\bash.exe",
+    } };
+    const standard = windowsGitBashIntoWith(&buffer, .{
+        .program_files = "D:\\Apps",
+        .local_app_data = "E:\\Local",
+    }, .{ .context = &standard_probe, .exists_fn = GitBashProbe.exists }) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("D:\\Apps\\Git\\bin\\bash.exe", standard);
+
+    var path_probe = GitBashProbe{ .existing = &.{
+        "F:\\Portable\\Git\\cmd\\git.exe",
+        "F:\\Portable\\Git\\bin\\bash.exe",
+        "C:\\Windows\\System32\\bash.exe",
+    } };
+    const from_path = windowsGitBashIntoWith(&buffer, .{
+        .path = "C:\\Windows\\System32;\"F:\\Portable\\Git\\cmd\"",
+    }, .{ .context = &path_probe, .exists_fn = GitBashProbe.exists }) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("F:\\Portable\\Git\\bin\\bash.exe", from_path);
+
+    var none_probe = GitBashProbe{ .existing = &.{"C:\\Windows\\System32\\bash.exe"} };
+    try std.testing.expect(windowsGitBashIntoWith(&buffer, .{
+        .path = "C:\\Windows\\System32",
+    }, .{ .context = &none_probe, .exists_fn = GitBashProbe.exists }) == null);
 }

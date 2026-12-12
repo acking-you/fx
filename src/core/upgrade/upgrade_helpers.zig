@@ -112,6 +112,10 @@ fn isLoopbackE2eUpgradeBase(url: []const u8) bool {
     return std.mem.eql(u8, host, "127.0.0.1");
 }
 
+/// Whether this build can replace itself with a release: no release is
+/// built for Windows, where a running executable cannot be replaced either.
+pub const can_upgrade = builtin.target.os.tag != .windows;
+
 pub const platform = platformFromTarget() orelse
     @compileError("unsupported platform for auto-upgrade (requires macOS or Linux, x86_64 or aarch64)");
 
@@ -119,6 +123,9 @@ fn platformFromTarget() ?[]const u8 {
     const os: ?[]const u8 = switch (builtin.target.os.tag) {
         .macos => "macos",
         .linux => "linux",
+        // No release is built for Windows: `can_upgrade` keeps every
+        // upgrade from reaching a download there.
+        .windows => "windows",
         else => null,
     };
     const arch: ?[]const u8 = switch (builtin.target.cpu.arch) {

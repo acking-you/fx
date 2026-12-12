@@ -1347,7 +1347,7 @@ fn writeAuthState(r: *Records, app: anytype) !void {
 /// unavailable, the object with a `status` that `/trace` gives a section it
 /// cannot read.
 fn writeProcess(r: *Records, how: Fill) !void {
-    const pid = std.c.getpid();
+    const pid = io_mod.currentProcessId();
     try r.beginValue();
     try r.number("pid", pid);
     if (countOpenFileDescriptors()) |fd_count| try r.number("open_fds", fd_count);
@@ -1429,7 +1429,9 @@ fn countOpenFileDescriptors() ?usize {
 /// waits for it at most this long.
 const ps_budget_ms: u32 = 2_000;
 
-fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
+fn processMemorySnapshot(alloc: std.mem.Allocator, pid: io_mod.ProcessId) ![]u8 {
+    // Windows has no `ps`; the report records no memory there.
+    if (comptime builtin.target.os.tag == .windows) return error.ProcessSnapshotFailed;
     const pid_text = try alloc.print("{d}", .{pid});
     defer alloc.free(pid_text);
     const result = try process_group.runChild(alloc, io_mod.getIo(), .{

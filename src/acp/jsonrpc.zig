@@ -469,7 +469,7 @@ pub const Reader = struct {
 
     pub fn init() Reader {
         if (comptime host_target.is_wasm) return .{ .read_fn = readStdin };
-        return .{ .read_fn = readStdin, .fd = std.posix.STDIN_FILENO };
+        return .{ .read_fn = readStdin, .fd = io_mod.stdinHandle() };
     }
 
     pub fn deinit(self: *Reader) void {
@@ -491,7 +491,7 @@ pub const Reader = struct {
     // child processes. WASI has no std.posix surface, so use the injected std.Io
     // backend and let the host's fd_read import suspend through JSPI.
     fn readStdin(_: ?*anyopaque, destination: []u8) usize {
-        if (comptime host_target.is_wasm) {
+        if (comptime host_target.is_wasm or @import("builtin").target.os.tag == .windows) {
             return std.Io.File.stdin().readStreaming(
                 io_mod.getIo(),
                 &.{destination},

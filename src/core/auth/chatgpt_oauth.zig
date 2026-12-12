@@ -366,7 +366,7 @@ pub fn runLogin(
     url_opener: host.UrlOpener,
 ) !void {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login codex with stdin hung up and stdout captured prints no address and makes no request").
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     var runtime: login_flow.SignInRuntime = .{};
     defer {
         // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
@@ -391,7 +391,7 @@ pub fn runLogin(
     while (true) {
         switch (runtime.pollTransition(alloc)) {
             .none => {
-                try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+                try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
             .succeeded => |completion| {

@@ -29,6 +29,20 @@ checked by reading, not by running on Windows.
 | Environment for libfx (`setLibcEnviron`) | libc `environ` | `getenv` uses the CRT's `getenv`; a full copy reads the wide environment block (`Environ.createMap(.global)`), never the CRT's ANSI `_environ` |
 | Append opens (`openRegularFileForAppend`, debug trace) | `O_APPEND`, `lseek` | no `O_APPEND`: the file's position is moved to its end after open (and again under the trace lock) |
 | Process id for logs and file names | `getpid()` | `GetCurrentProcessId()` (`io.currentProcessId`) |
+| Console (`shared/windows_console.zig`) | termios raw mode, `poll(2)` on stdin | raw mode is console modes (no line/echo/processed input, VT input; VT output, UTF-8 code pages), restored on exit. Input is read with `ReadConsoleW` and turned into UTF-8 (surrogate pairs kept whole); a wait is `WaitForSingleObject` on the input handle, dropping console records that carry no byte (focus, mouse, key-up). Pipes fall back to `PeekNamedPipe` and plain reads. VT output is also turned on for stdout and stderr at startup, so `fx ask` and other CLI output keep their colors. |
+| TUI terminal (`ui/shell_runtime.zig`) | termios, SIGWINCH + wake pipe | the console above. Resizes come from the existing polling path (`supports_resize_signal` is false), so a resize wakes the loop as an empty read. Writes never "would block", so no frame bytes are owed. |
+| Terminal size (`terminal_env.zig`, `ui/terminal/terminal.zig`) | `TIOCGWINSZ` | `GetConsoleScreenBufferInfo` (the window, not the buffer), trying stdout then stderr |
+| Masked key entry and yes/no prompts (`cli/cli_surface.zig`), team picker and Enter waits (`auth/login_flow.zig`), OAuth paste-back (`auth/google_oauth.zig`, `auth/grok_oauth.zig`) | termios raw mode, `poll(2)` | the console's raw mode, `readKey`, `readLine` and `waitForEnter` |
+| Close and Ctrl+C (`agent/runtime/closer.zig`, `shared/console_ctrl.zig`) | SIGTERM/SIGHUP/SIGINT handlers + a wake pipe | `SetConsoleCtrlHandler`: Ctrl+C is SIGINT, Ctrl+Break SIGBREAK, closing the console window / logoff / shutdown is SIGTERM. The closer thread waits on an auto-reset event instead of a pipe. For SIGTERM the console routine does not return (Windows would end fx at once); the closer saves and exits within its budget. |
+| Abnormal exit (`app/app_lifecycle.zig`, `shared/exit_signals.zig`) | re-raise the signal with its default action | restores the console and exits with `128 + signal`, since Windows has no default signal action to re-raise into. A hang-up is SIGTERM's closing of the console window, so `terminal_hung_up_exit_code` is 129 there as elsewhere. |
+| Crash records (`app/crash_panic.zig`) | `rename(2)` over a temp file | the same, through `std.Io` (temp file + rename) |
+| Process wait with a deadline (`shared/child_wait.zig`) | `waitpid(WNOHANG)` polling + SIGKILL | `WaitForSingleObject` on the process handle for the time left, then `TerminateProcess` |
+| `fx doctor` process checks (`cli/doctor_probes.zig`) | own process group, SIGSTOP the tree, kill it | each check runs in a kill-on-close Job object (`How.windows_job`); stopping it ends the job, which ends the check and everything it started at once. Ctrl+C and friends come through `console_ctrl` and are handed back on return. |
+| Local time zone (`shared/local_time.zig`) | `localtime_r` | `SystemTimeToTzSpecificLocalTime` gives the offset at that instant; Windows names zones in full, so readings show a numeric offset instead of an abbreviation |
+| Clipboard (`hosts/windows_clipboard.zig`) | `pbcopy`/`wl-copy`/`xclip` | `OpenClipboard`/`SetClipboardData(CF_UNICODETEXT)` and `GetClipboardData`; user32 is loaded at run time, so libfx still links with only kernel32/ntdll/crypt32/ucrt |
+| Host name (`io.hostName`) | `gethostname` | `COMPUTERNAME` |
+| Command line and environment (`main.zig`) | `argv`/`envp` | the PEB's UTF-16 command line and environment block (as byok), so non-ASCII arguments survive |
+| Login shell (`terminal/shell_resolver.zig`) | the passwd entry's shell | Git Bash's `bash.exe`, found under Program Files (and `ProgramW6432`, `ProgramFiles(x86)`), `%LOCALAPPDATA%\Programs\Git`, or next to a Git found on `PATH` (only a directory holding Git's own `git.exe` counts, so WSL's `System32\bash.exe` is never picked). Shell names match without regard to case and with `.exe`. Without Git Bash there is no login shell and shell commands fail with fx's usual missing-shell error. byok also drove cmd and PowerShell; this port does not, because upstream's shell layer now writes POSIX shell scripts (environment snapshots, bootstrap, zsh/bash preludes) that neither can run. |
 
 ## Stubs and no-ops, and why
 
@@ -57,3 +71,24 @@ fx exe on Windows; each fails closed or falls back to an existing path.
 - **Leftover process-group kill in `run_command`** (`execution/command_runner.zig`
   `terminateRemainingProcessGroup`): no-op on Windows, where children get no
   process group (`pgid` is null there).
+- **`--control-dir`** (`app/app_control_runtime.zig`): refused on Windows. It
+  hands the terminal over through a Unix socket with `SCM_RIGHTS` and checks
+  owner uids and modes, none of which exist there.
+- **Self-relaunch** (`app/app_entry_runtime.zig` `replaceProcessDefault`):
+  `error.OperationUnsupported`; Windows cannot replace a running process
+  image (`std.process.can_replace` is false). Callers already treat a failed
+  relaunch as "stay in this process".
+- **Self-upgrade and auto-upgrade** (`upgrade/*`): off on Windows
+  (`upgrade_helpers.can_upgrade`). There is no Windows release artifact to
+  fetch, and a running `.exe` cannot be replaced in place.
+- **rex rename/rule integration** (`rex_rename`, `rex_rule`): the gates find
+  no `rex` on Windows; their kill paths use `TerminateProcess` if ever reached.
+- **herdr pane reports** (`builtins/hooks/herdr.zig`): never sent on Windows.
+  herdr is a POSIX terminal multiplexer reached over a Unix socket.
+- **Process memory in crash and trace reports** (`app/trace_report.zig`):
+  recorded as unavailable on Windows (there is no `ps`); open fd counts were
+  already Linux/macOS-only.
+- **Terminal suspend (Ctrl+Z) and SIGWINCH**: not on Windows; already gated by
+  `supports_resize_signal`. `fx ask`'s Ctrl+C cancel was already off there
+  upstream (`supports_headless_interrupt`).
+- **Clipboard file copy**: stays macOS-only, as upstream.

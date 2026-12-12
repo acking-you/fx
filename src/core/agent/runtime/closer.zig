@@ -39,16 +39,30 @@ const io_mod = @import("../../shared/io.zig");
 const hold_marker = @import("../../shared/hold_marker.zig");
 const test_markers = @import("../../shared/test_markers.zig");
 const close_latch = @import("../../shared/close_latch.zig");
+const console_ctrl = @import("../../shared/console_ctrl.zig");
+
+const is_windows = builtin.target.os.tag == .windows;
+const windows = std.os.windows;
 
 /// A process that a signal ends exits with this plus the signal's number,
 /// as a shell reports it.
 pub const signal_exit_base = 128;
 
+/// The signal a terminal's hang-up closes fx by: SIGHUP, or on Windows,
+/// which has none, SIGTERM, as a closed console window does.
+pub const hangup_signal: std.posix.SIG = if (is_windows) .TERM else .HUP;
+
 /// The host's last step: it ends fx by `sig`, as a death by that signal
 /// would, and does not return. It runs on the closer thread, after the save,
 /// and is a signal handler too, so a host whose closer cannot start installs
-/// it directly.
-pub const Finish = std.posix.Sigaction.handler_fn;
+/// it directly. Windows has no `sigaction`; its console's control events
+/// reach a `Finish` of the same shape (`console_ctrl.zig`).
+pub const Finish = if (is_windows) console_ctrl.Action else std.posix.Sigaction.handler_fn;
+
+/// The closer's wake: a pipe's ends elsewhere, and on Windows one auto-reset
+/// event, kept as its handle's integer, whose both ends are the same.
+const WakeEnd = if (is_windows) usize else std.posix.fd_t;
+const no_wake: WakeEnd = if (is_windows) 0 else -1;
 
 /// How long an exit may take, from its start until fx ends, in
 /// milliseconds. The app's own exit and every close share it: its SessionEnd
@@ -130,7 +144,7 @@ const input_closed: i32 = std.math.maxInt(i32);
 /// and so before any host installs `handler`. They are atomic because a
 /// signal can run the handler on a thread that never synchronized with the
 /// start. The closer thread gets its own copies when it spawns.
-var wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1);
+var wake_write: std.atomic.Value(WakeEnd) = .init(no_wake);
 var host_finish: std.atomic.Value(?Finish) = .init(null);
 
 /// Set by `start` on the host's main thread, and read only there.
@@ -170,6 +184,11 @@ pub fn handler(sig: std.posix.SIG) callconv(.c) void {
 
 /// Wakes the closer thread. Async-signal-safe: one `write(2)`.
 fn wakeCloser() void {
+    if (comptime is_windows) {
+        const event = wake_write.load(.acquire);
+        if (event != no_wake) _ = SetEvent(@ptrFromInt(event));
+        return;
+    }
     const byte = [1]u8{1};
     _ = std.c.write(wake_write.load(.acquire), &byte, 1);
 }
@@ -359,6 +378,7 @@ pub fn stopEveryChild() void {
 /// by the signal without the save.
 pub fn start(finish: Finish) bool {
     if (started) return true;
+    if (comptime is_windows) return startWindows(finish);
     // Close-on-exec, so the commands and servers fx starts do not inherit it.
     const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
     const thread = io_mod.spawn(.{}, closerMain, .{ wake[0], finish }) catch |err| {
@@ -374,13 +394,36 @@ pub fn start(finish: Finish) bool {
     return true;
 }
 
+/// `start` on Windows: the wake is one auto-reset event, which no child
+/// inherits.
+fn startWindows(finish: Finish) bool {
+    const event = CreateEventW(null, .FALSE, .FALSE, null) orelse return false;
+    const thread = io_mod.spawn(.{}, closerMain, .{ @intFromPtr(event), finish }) catch |err| {
+        debug_trace.logf("app", "closer unavailable err={s}", .{@errorName(err)});
+        windows.CloseHandle(event);
+        return false;
+    };
+    thread.detach();
+    host_finish.store(finish, .release);
+    wake_write.store(@intFromPtr(event), .release);
+    started = true;
+    return true;
+}
+
 /// The signals that close a process with no terminal of its own, where an
 /// outside SIGINT is a close too (`fx acp`).
 const all_close_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
 
 /// What each signal had before `installAll` took it, so `restore` puts it
 /// back. Null for a signal the install left alone.
-pub const Installed = struct {
+pub const Installed = if (is_windows) struct {
+    console: bool = false,
+
+    pub fn restore(self: *Installed) void {
+        if (self.console) console_ctrl.remove();
+        self.console = false;
+    }
+} else struct {
     old: [all_close_signals.len]?std.posix.Sigaction = @splat(null),
 
     pub fn restore(self: *Installed) void {
@@ -397,6 +440,8 @@ pub const Installed = struct {
 /// (`signal_disposition.zig`). Without the closer, `finish` takes the
 /// signals itself.
 pub fn installAll(finish: Finish) Installed {
+    // Windows sends the console's control events instead (`console_ctrl.zig`).
+    if (comptime is_windows) return .{ .console = console_ctrl.install(if (start(finish)) handler else finish) };
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = if (start(finish)) handler else finish },
         .mask = std.posix.sigemptyset(),
@@ -407,9 +452,12 @@ pub fn installAll(finish: Finish) Installed {
     return installed;
 }
 
-/// Owns the read end of the wake pipe.
-fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
-    defer _ = std.c.close(wake_read);
+/// Owns the read end of the wake pipe. On Windows the event stays open:
+/// a test's reset may still set it.
+fn closerMain(wake_read: WakeEnd, finish: Finish) void {
+    defer if (comptime !is_windows) {
+        _ = std.c.close(wake_read);
+    };
     if (!waitForWake(wake_read, null)) return;
     var claim = end_claim.load(.seq_cst);
     if (claim == exit_running) claim = watchExit(wake_read) orelse exit_claimed;
@@ -456,7 +504,7 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
 /// exit was cut at `exitCutMs` or by `cutExit`, or the signal that cut it,
 /// or null when another ends fx: the host took its end, or a hang-up closes
 /// on the host's thread (`claimClose`), or a test's reset ended this thread.
-fn watchExit(wake_read: std.posix.fd_t) ?i32 {
+fn watchExit(wake_read: WakeEnd) ?i32 {
     while (true) {
         const cut_at = exitCutMs() orelse return null;
         const left = cut_at - io_mod.awakeMilliTimestamp();
@@ -480,7 +528,13 @@ fn watchExit(wake_read: std.posix.fd_t) ?i32 {
 /// Waits for the wake pipe's byte, for at most `timeout_ms` when it is set.
 /// Returns false only when a test's reset closed the write end. A timeout
 /// returns true, and the caller looks at the claim again.
-fn waitForWake(wake_read: std.posix.fd_t, timeout_ms: ?i64) bool {
+fn waitForWake(wake_read: WakeEnd, timeout_ms: ?i64) bool {
+    if (comptime is_windows) {
+        const wait_ms: u32 = if (timeout_ms) |ms| @intCast(std.math.clamp(ms, 0, std.math.maxInt(u32) - 1)) else std.math.maxInt(u32);
+        _ = WaitForSingleObject(@ptrFromInt(wake_read), wait_ms);
+        // Only a test's reset takes the event away.
+        return wake_write.load(.seq_cst) != no_wake;
+    }
     var byte: [1]u8 = undefined;
     while (true) {
         if (timeout_ms) |ms| {
@@ -519,8 +573,10 @@ fn holdBeforeFinish() void {
 /// back any claim on the end of fx, so the next `start` begins again.
 pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
-    const write_end = wake_write.swap(-1, .seq_cst);
-    if (write_end >= 0) _ = std.c.close(write_end);
+    const write_end = wake_write.swap(no_wake, .seq_cst);
+    if (comptime is_windows) {
+        if (write_end != no_wake) _ = SetEvent(@ptrFromInt(write_end));
+    } else if (write_end >= 0) _ = std.c.close(write_end);
     host_finish.store(null, .seq_cst);
     exit_finish.store(null, .seq_cst);
     exit_began.store(false, .seq_cst);
@@ -536,6 +592,10 @@ pub fn heldClaimsForTest() u32 {
     if (comptime !builtin.is_test) @compileError("heldClaimsForTest is test-only");
     return held_claims_for_test.load(.seq_cst);
 }
+
+extern "kernel32" fn CreateEventW(attributes: ?*anyopaque, manual_reset: windows.BOOL, initial_state: windows.BOOL, name: ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
+extern "kernel32" fn SetEvent(event: windows.HANDLE) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn WaitForSingleObject(handle: windows.HANDLE, milliseconds: u32) callconv(.winapi) u32;
 
 // Tests.
 
@@ -598,7 +658,7 @@ test "a close signal on a thread that never synchronized with the start reaches 
     // order, until the start published the wake pipe.
     const Signaller = struct {
         fn run() void {
-            while (wake_write.load(.monotonic) < 0) std.atomic.spinLoopHint();
+            while (wake_write.load(.monotonic) == no_wake) std.atomic.spinLoopHint();
             handler(.TERM);
         }
     };

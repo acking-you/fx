@@ -85,7 +85,7 @@ pub fn prepare(home: []const u8) void {
     _ = printPath(&tmp_path_buf, "{s}/{s}.{d}.tmp", .{
         dir,
         profile_paths.last_crash_report_file_name,
-        std.c.getpid(),
+        io_mod.currentProcessId(),
     }) orelse return;
     tmp_name_offset = dir.len + 1;
     if (computeImageRange()) |range| {
@@ -443,6 +443,7 @@ fn saveRecord(error_name: []const u8, msg: []const u8) void {
 
 fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
     if (path_len == 0) return;
+    if (comptime builtin.target.os.tag == .windows) return saveRecordWindows(error_name, msg, pc_offset);
     // Creates the fx folder, then the diagnostics folder, both private to the user,
     // when they are missing. The results are not checked: "already exists" is
     // expected, and any other failure shows up in the open below. Each folder is
@@ -491,6 +492,39 @@ fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?u
     writeNotice("fx: crash report saved to ", std.mem.sliceTo(&path_buf, 0), "\n");
 }
 
+/// `saveRecordWithPcOffset` on Windows, which has no `openat` family: the
+/// same temporary file and rename, through `std.Io` by absolute path.
+fn saveRecordWindows(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
+    const zio = io_mod.getIo();
+    const dir = std.mem.sliceTo(&dir_buf, 0);
+    std.Io.Dir.cwd().createDirPath(zio, dir) catch return noteRefused(dir);
+    const record = formatRecordWithPcOffset(
+        &record_buf,
+        build_options.app_version,
+        build_options.git_commit,
+        io_mod.milliTimestamp(),
+        error_name,
+        msg,
+        pc_offset,
+    );
+    if (record.len == 0) return noteNotSaved();
+    const tmp_path = std.mem.sliceTo(&tmp_path_buf, 0);
+    var file = std.Io.Dir.createFileAbsolute(zio, tmp_path, .{ .truncate = true }) catch return noteNotSaved();
+    const written = if (file.writeStreamingAll(zio, record)) |_| true else |_| false;
+    if (written) file.sync(zio) catch {};
+    file.close(zio);
+    const path = std.mem.sliceTo(&path_buf, 0);
+    if (!written) {
+        std.Io.Dir.deleteFileAbsolute(zio, tmp_path) catch {};
+        return noteNotSaved();
+    }
+    std.Io.Dir.renameAbsolute(tmp_path, path, zio) catch {
+        std.Io.Dir.deleteFileAbsolute(zio, tmp_path) catch {};
+        return noteNotSaved();
+    };
+    writeNotice("fx: crash report saved to ", path, "\n");
+}
+
 /// The flags that open a folder without following a link at its end.
 const folder_open_flags: std.c.O = .{ .DIRECTORY = true, .NOFOLLOW = true };
 
@@ -527,8 +561,14 @@ fn writeNotice(prefix: []const u8, path: []const u8, suffix: []const u8) void {
     _ = writeAll(2, line);
 }
 
-/// Writes all of `bytes` to `fd`. Returns false when a write fails.
+/// Writes all of `bytes` to `fd`. Returns false when a write fails. On
+/// Windows only stderr (2) is written, through its handle.
 fn writeAll(fd: c_int, bytes: []const u8) bool {
+    if (comptime builtin.target.os.tag == .windows) {
+        std.debug.assert(fd == 2);
+        std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), bytes) catch return false;
+        return true;
+    }
     var written: usize = 0;
     while (written < bytes.len) {
         const n = std.c.write(fd, bytes[written..].ptr, bytes.len - written);

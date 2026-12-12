@@ -173,6 +173,10 @@ pub const Stop = enum(u3) {
 pub const supervisor_stop_signal = std.posix.SIG.USR1;
 
 /// What a start asks of the door besides `std.process.spawn`'s options.
+/// The `pgid` that puts a child in a new process group it leads. Windows has
+/// no process groups, and a job takes their place (`How.windows_job`).
+pub const new_group: ?std.posix.pid_t = if (is_windows) null else 0;
+
 pub const How = struct {
     /// The child is a foreground supervisor (`Stop.supervisor`).
     supervisor: bool = false,

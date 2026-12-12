@@ -10,6 +10,7 @@ const google_refresh = @import("google_refresh.zig");
 const google_session = @import("google_session.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
+const windows_console = @import("../shared/windows_console.zig");
 const io_mod = @import("../shared/io.zig");
 const jwt_claims = @import("jwt_claims.zig");
 const leased_lock = @import("../shared/leased_lock.zig");
@@ -593,7 +594,7 @@ pub fn runLoginWithOptions(
     options: SignInOptions,
 ) ![]u8 {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login google with stdin hung up and stdout captured prints no address and makes no request").
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     var runtime: login_flow.SignInRuntime = .{};
     defer {
         // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
@@ -643,7 +644,7 @@ pub fn runLoginWithOptions(
             // The callback listener and the pasted URL have no event to wait on
             // together, so the wait polls both; 50 ms is fast enough to feel instant.
             .none => {
-                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) io_mod.stdinHandle() else null, io_mod.stdoutHandle());
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
             .succeeded => |completion| {
@@ -666,11 +667,21 @@ const StdinManualUrlReader = struct {
     closed: bool = false,
 
     fn poll(self: *StdinManualUrlReader) !?[]const u8 {
-        return self.pollFromFd(std.posix.STDIN_FILENO);
+        return self.pollFromFd(io_mod.stdinHandle());
     }
 
     fn pollFromFd(self: *StdinManualUrlReader, fd: std.posix.fd_t) !?[]const u8 {
         if (self.closed) return null;
+        // The console reads a line at a time: a read waits for Enter, so
+        // fx reads only once one came (`windows_console.pollLine`).
+        if (comptime builtin.target.os.tag == .windows) {
+            const ready = windows_console.pollLine(fd);
+            if (!ready.readable and !ready.hung_up) return null;
+            var chunk: [512]u8 = undefined;
+            defer std.crypto.secureZero(u8, &chunk);
+            const read_len = if (ready.readable) try windows_console.readLine(fd, &chunk) else 0;
+            return self.takeRead(chunk[0..read_len]);
+        }
         var fds = [_]std.posix.pollfd{.{
             .fd = fd,
             .events = std.posix.POLL.IN,
@@ -689,6 +700,15 @@ const StdinManualUrlReader = struct {
         };
         if (read_len == 0) {
             if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+        }
+        return self.takeRead(chunk[0..read_len]);
+    }
+
+    /// Takes one read's bytes: the end of input when there are none, else
+    /// the line so far, which it returns once its newline came.
+    fn takeRead(self: *StdinManualUrlReader, chunk: []const u8) !?[]const u8 {
+        const read_len = chunk.len;
+        if (read_len == 0) {
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }

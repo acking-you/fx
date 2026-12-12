@@ -10,6 +10,7 @@ const child_wait = @import("../shared/child_wait.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const windows_clipboard = if (builtin.target.os.tag == .windows) @import("windows_clipboard.zig") else struct {};
 
 pub const clipboard = host.Clipboard{
     .copy_fn = copyToClipboard,
@@ -20,6 +21,7 @@ pub const clipboard = host.Clipboard{
 pub const secret_store = native_secret_store.provider;
 
 fn copyToClipboard(_: ?*anyopaque, text: []const u8) host.ClipboardError!bool {
+    if (comptime builtin.target.os.tag == .windows) return windows_clipboard.copyText(text);
     const argv = clipboardCommand(builtin.target.os.tag) orelse return false;
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
@@ -377,6 +379,7 @@ fn runClipboardTextRead(
 }
 
 fn read_clipboard_text(_: ?*anyopaque, alloc: std.mem.Allocator) host.ClipboardError!?[]u8 {
+    if (comptime builtin.target.os.tag == .windows) return windows_clipboard.readText(alloc, max_clipboard_text_bytes);
     const argv = clipboardReadCommand(builtin.target.os.tag) orelse return null;
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,

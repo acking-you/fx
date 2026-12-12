@@ -9,6 +9,7 @@ const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const closer = @import("../agent/runtime/closer.zig");
+const console_ctrl = @import("../shared/console_ctrl.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -89,15 +90,32 @@ var exit_lines_claimed: std.atomic.Value(bool) = .init(false);
 
 /// The tty mode fx found at startup. Written once, before the close handlers
 /// are installed, and only read by them after that.
-var found_termios: ?std.posix.termios = null;
+var found_termios: ?shell_runtime.TtyMode = null;
+
+const is_windows = builtin.target.os.tag == .windows;
 
 /// Puts back the tty mode fx found at startup. It runs in signal context, so it
 /// uses the raw call, whose result cannot be reported from there, and TCSANOW,
 /// which does not wait for queued output the way DRAIN and FLUSH do.
 /// `tests/tla/tui_close/TuiClose.tla` `TtyRestored` pins this restore.
 fn restoreFoundTty(fd: std.posix.fd_t) void {
+    if (comptime is_windows) {
+        var found = found_termios orelse return;
+        return found.restore();
+    }
     const found = found_termios orelse return;
     _ = std.c.tcsetattr(fd, .NOW, &found);
+}
+
+/// Writes `bytes` to stdout from a close handler, where a failure cannot be
+/// reported: one `write(2)`, or on Windows, whose handler runs on a thread of
+/// its own, a plain write.
+fn writeStdoutRaw(bytes: []const u8) void {
+    if (comptime is_windows) {
+        std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), bytes) catch {};
+        return;
+    }
+    _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
 }
 
 /// Kills every child a signal stops, fx's runs in flight among them,
@@ -115,17 +133,16 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
     // The exit already gave the terminal back, as a third Ctrl+C during the
     // exit finds it: the restore again would move the shell's cursor.
     if (!terminal_given_back.load(.acquire)) {
-        restoreFoundTty(std.posix.STDIN_FILENO);
+        restoreFoundTty(io_mod.stdinHandle());
         // Signal context cannot recover from a failed async-signal-safe write.
-        _ = std.c.write(
-            std.posix.STDOUT_FILENO,
-            restore.ptr,
-            restore.len,
-        );
+        writeStdoutRaw(restore);
     }
     // A close signal after the exit kept its last words, such as one after
     // its own end claimed the exit, still says them.
     writeExitLines();
+    // Windows has no default action to raise: fx ends with the status a
+    // shell gives a death by the signal.
+    if (comptime is_windows) std.process.exit(@intCast(closer.signal_exit_base + @as(u32, @backingInt(sig))));
 
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -174,19 +191,19 @@ pub fn closeOnHangup(turn_running: bool) void {
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
     // closes: when the signal came first, its closer ends fx.
-    closer.claimClose(std.posix.SIG.HUP);
+    closer.claimClose(closer.hangup_signal);
     const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     if (io_mod.getenv("TMUX") != null) {
-        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
+        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, closer.hangup_signal);
     } else if (terminal_progress.supported()) {
-        abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, std.posix.SIG.HUP);
+        abnormalExitHandlerWithRestore(progress_abnormal_exit_restore, closer.hangup_signal);
     } else {
-        abnormalExitHandlerWithRestore(abnormal_exit_restore, std.posix.SIG.HUP);
+        abnormalExitHandlerWithRestore(abnormal_exit_restore, closer.hangup_signal);
     }
     // SIGHUP is blocked in this thread: end at once, with the status it
     // gives, as a death by SIGHUP would.
-    std.c._exit(closer.signal_exit_base + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
+    std.c._exit(closer.signal_exit_base + @as(c_int, @intCast(@backingInt(closer.hangup_signal))));
 }
 
 /// Installs handlers for SIGINT, SIGTERM, and SIGHUP, so an externally ended
@@ -195,16 +212,16 @@ pub fn closeOnHangup(turn_running: bool) void {
 /// here comes from outside. Called before raw mode turns on, with the tty
 /// mode fx found at startup. A signal that fx's parent ignored stays ignored
 /// (`signal_disposition.zig`).
-pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
+pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: shell_runtime.TtyMode) void {
     installAbnormalExitHandlersWithProgress(tmux, false, found);
 }
 
 fn installAbnormalExitHandlersWithProgress(
     tmux: ?[]const u8,
     progress_enabled: bool,
-    found: std.posix.termios,
+    found: shell_runtime.TtyMode,
 ) void {
-    if (!shell_runtime.supports_resize_signal) return;
+    if (!shell_runtime.supports_resize_signal and !is_windows) return;
     found_termios = found;
 
     // SIGINT, SIGTERM, and SIGHUP close fx through the closer: it saves
@@ -222,7 +239,14 @@ fn installAbnormalExitHandlersWithProgress(
         progress_abnormal_exit_restore
     else
         abnormal_exit_restore;
-    const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
+    const handler: closer.Finish = if (closer.start(finish)) closer.handler else finish;
+    // Windows sends the console's control events instead: a closed window,
+    // a logoff, or a shutdown closes fx through the closer, and an outside
+    // Ctrl+Break ends it as SIGINT does elsewhere (`console_ctrl.zig`).
+    if (comptime is_windows) {
+        close_handlers_installed = console_ctrl.install(handler);
+        return;
+    }
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },
         .mask = std.posix.sigemptyset(),
@@ -289,9 +313,9 @@ fn writeExitLines() void {
     if (exit_lines_claimed.swap(true, .acq_rel)) return;
     // Nothing is left to tell when these writes fail.
     const unsent_len = cut_unsent_line_len.load(.acquire);
-    if (unsent_len > 0) _ = std.c.write(std.posix.STDOUT_FILENO, &cut_unsent_line, unsent_len);
+    if (unsent_len > 0) writeStdoutRaw(cut_unsent_line[0..unsent_len]);
     const resume_len = cut_resume_line_len.load(.acquire);
-    if (resume_len > 0) _ = std.c.write(std.posix.STDOUT_FILENO, &cut_resume_line, resume_len);
+    if (resume_len > 0) writeStdoutRaw(cut_resume_line[0..resume_len]);
 }
 
 /// The line that says how many prompts the exit dropped before they started,
@@ -308,9 +332,9 @@ pub fn unsentPromptsLine(buffer: []u8, count: usize) ?[]const u8 {
 /// with status 0 for the deadline, or by the signal.
 fn exitCutFinish() void {
     if (!terminal_given_back.load(.acquire)) {
-        restoreFoundTty(std.posix.STDIN_FILENO);
+        restoreFoundTty(io_mod.stdinHandle());
         // Nothing is left to tell when this write fails.
-        _ = std.c.write(std.posix.STDOUT_FILENO, cut_restore.ptr, cut_restore.len);
+        writeStdoutRaw(cut_restore);
         // The signal's own handler then leaves the terminal as it is.
         terminal_given_back.store(true, .release);
     }
@@ -322,11 +346,17 @@ fn exitCutFinish() void {
 /// close handler: a Ctrl+C from here ends fx at once by the signal
 /// (`closer.handler`, `tests/tla/tui_close/TuiClose.tla` KeyExit).
 pub fn uninstallAbnormalExitHandlers() void {
-    if (!shell_runtime.supports_resize_signal) return;
+    if (!shell_runtime.supports_resize_signal and !is_windows) return;
     if (!close_handlers_installed) return;
     // fx ends next. A close signal that came first ends it instead, after its
     // save, and this waits for that (`closer.claimExit`).
     closer.claimExit();
+    // The console's handler stays, as SIGINT's does: a close from here ends
+    // fx at once.
+    if (comptime is_windows) {
+        close_handlers_installed = false;
+        return;
+    }
 
     if (old_sigterm_action) |old| {
         std.posix.sigaction(std.posix.SIG.TERM, &old, null);
@@ -1508,7 +1538,7 @@ test "lifecycle terminal writer updates bytes metrics and shadow" {
 
     var metrics = Metrics{};
     try writeLifecycleTerminalBytes(&shell, &metrics, "x");
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
@@ -1553,7 +1583,7 @@ test "approval alternate screen lifecycle restores the shadow terminal once" {
     try writeLifecycleTerminalBytes(&shell, &metrics, "approval");
     try leaveApprovalScreen(&terminal, &shell, &metrics);
     try leaveApprovalScreen(&terminal, &shell, &metrics);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
@@ -1636,7 +1666,7 @@ test "full transcript alternate screen preserves native selection and restores t
     try leaveFullTranscriptScreen(&terminal, &shell, &metrics);
     try std.testing.expectEqual(@as(u64, 0), terminal.alternate_frame_layout.layout_id);
     try leaveFullTranscriptScreen(&terminal, &shell, &metrics);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
@@ -1682,7 +1712,7 @@ test "skills menu alternate screen lifecycle restores the shadow terminal once" 
     try writeLifecycleTerminalBytes(&shell, &metrics, "skills");
     try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
     try leaveCatalogMenuScreen(&terminal, &shell, &metrics);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
@@ -1731,7 +1761,7 @@ test "full transcript handoff to approval reuses the alternate screen" {
     try std.testing.expect(terminal.alternate_mouse_tracking_active);
     try writeLifecycleTerminalBytes(&shell, &metrics, "approval");
     try leaveApprovalScreen(&terminal, &shell, &metrics);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
@@ -1830,7 +1860,7 @@ test "full transcript transitions own terminal and projection together" {
     try std.testing.expect(shell.transcript_band_dirty);
     try std.testing.expect(shell.render_requests.hasReason(.transcript));
 
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
     const bytes = try io_mod.readFileToEnd(alloc, &read_file, 512);
@@ -1882,7 +1912,7 @@ test "full transcript drift recovery is explicit and scoped to lifecycle" {
         FullTranscriptLifecycleState.inactive,
         fullTranscriptLifecycleState(&terminal_only, &terminal_only_shell),
     );
-    terminal_only_shell.stdout_file.close(io_mod.getIo());
+    terminal_only_shell.stdoutFile().close(io_mod.getIo());
 
     var terminal_only_read = try tmp.dir.openFile(io_mod.getIo(), terminal_only_path, .{});
     defer terminal_only_read.close(io_mod.getIo());
@@ -1921,7 +1951,7 @@ test "full transcript drift recovery is explicit and scoped to lifecycle" {
         FullTranscriptLifecycleState.inactive,
         fullTranscriptLifecycleState(&projection_only, &projection_only_shell),
     );
-    projection_only_shell.stdout_file.close(io_mod.getIo());
+    projection_only_shell.stdoutFile().close(io_mod.getIo());
 
     var projection_only_read = try tmp.dir.openFile(io_mod.getIo(), projection_only_path, .{});
     defer projection_only_read.close(io_mod.getIo());
@@ -2151,7 +2181,7 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
     defer before_disable_raw_test_hook = null;
 
     shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     try std.testing.expect(Probe.saw_term_during_raw);
     try std.testing.expect(Probe.saw_hup_during_raw);
@@ -2201,7 +2231,7 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
     };
 
     shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
     try std.testing.expect(!terminal.raw_enabled);
 
     var term_mid: std.posix.Sigaction = undefined;
@@ -2446,7 +2476,7 @@ test "launch scrollback push creates top-of-viewport space" {
 
     var metrics = Metrics{};
     try pushLaunchRowsIntoScrollback(&shell, &metrics, 3);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
@@ -2480,7 +2510,7 @@ test "prepare startup viewport scrolls only the rows that do not fit" {
     var metrics = Metrics{};
     var fits_launch_row: u16 = 6;
     const fits_reservation = try prepareStartupViewport(&fits_shell, &metrics, &fits_launch_row, 11);
-    fits_shell.stdout_file.close(io_mod.getIo());
+    fits_shell.stdoutFile().close(io_mod.getIo());
 
     var fits_read = try tmp.dir.openFile(io_mod.getIo(), fits_path, .{});
     defer fits_read.close(io_mod.getIo());
@@ -2501,7 +2531,7 @@ test "prepare startup viewport scrolls only the rows that do not fit" {
 
     var low_launch_row: u16 = 15;
     const low_reservation = try prepareStartupViewport(&low_shell, &metrics, &low_launch_row, 11);
-    low_shell.stdout_file.close(io_mod.getIo());
+    low_shell.stdoutFile().close(io_mod.getIo());
 
     var low_read = try tmp.dir.openFile(io_mod.getIo(), low_path, .{});
     defer low_read.close(io_mod.getIo());
@@ -2537,7 +2567,7 @@ test "prepare startup viewport with welcome reservation does not push ten blank 
     var metrics = Metrics{};
     var launch_row: u16 = 45;
     _ = try prepareStartupViewport(&shell, &metrics, &launch_row, ui_render.welcome_message_reserved_rows);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
@@ -2584,7 +2614,7 @@ test "shutdown cleanup erases from footer frame top after frame commit" {
 
     var metrics = Metrics{};
     emitShutdownCleanupAndResume(&shell, &metrics);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());
@@ -2622,7 +2652,7 @@ test "shutdown cleanup before first frame leaves existing screen untouched" {
 
     var metrics = Metrics{};
     emitShutdownCleanupAndResume(&shell, &metrics);
-    shell.stdout_file.close(io_mod.getIo());
+    shell.stdoutFile().close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
     defer read_file.close(io_mod.getIo());

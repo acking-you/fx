@@ -309,7 +309,7 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
                 vecs[vec_len] = rest;
                 vec_len += 1;
             }
-            break :blk shell.stdout_file.writeStreaming(io_mod.getIo(), &.{}, vecs[0..vec_len], 1);
+            break :blk outputFile(shell).writeStreaming(io_mod.getIo(), &.{}, vecs[0..vec_len], 1);
         }) catch |err| {
             if (owed_sent_total > 0) logOwedBytesSent(shell, owed_sent_total);
             return notePartialFrame(shell, metrics, bytes[0..accepted_bytes], writeError(shell, err));
@@ -460,7 +460,7 @@ pub fn owedOutputHandle(shell: anytype) ?std.posix.fd_t {
     else
         false;
     if (!shell.terminal_owed.hasOwed() and !pending_render) return null;
-    return shell.stdout_file.handle;
+    return outputFile(shell).handle;
 }
 
 /// Records the part of a frame the terminal took, and whether it stopped
@@ -505,8 +505,10 @@ pub fn oweFrameTail(shell: anytype, alloc: Allocator, bytes: []const u8) bool {
 /// counts as ready, so the next write ends fx as a hang-up does.
 pub fn terminalTakesBytes(shell: anytype) bool {
     if (!shell.terminal_owed.would_block) return true;
-    if (comptime builtin.target.os.tag == .wasi) return true;
-    var fds = [_]std.posix.pollfd{.{ .fd = shell.stdout_file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
+    // Windows console and pipe writes block rather than stop short, so the
+    // terminal always takes more.
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return true;
+    var fds = [_]std.posix.pollfd{.{ .fd = outputFile(shell).handle, .events = std.posix.POLL.OUT, .revents = 0 }};
     const ready = std.posix.poll(&fds, 0) catch return true;
     if (ready == 0) return false;
     shell.terminal_owed.setWouldBlock(false);
@@ -514,7 +516,7 @@ pub fn terminalTakesBytes(shell: anytype) bool {
 }
 
 fn writeError(shell: anytype, err: anyerror) anyerror {
-    return if (terminal_hangup.terminalGone(shell.stdout_file.handle, err)) error.TerminalHungUp else err;
+    return if (terminal_hangup.terminalGone(outputFile(shell).handle, err)) error.TerminalHungUp else err;
 }
 
 /// Owes a cut frame's cleanup to the terminal after what it still owes
@@ -536,6 +538,15 @@ fn recordCompleteFrame(metrics: *Metrics, bytes: []const u8) terminal_diff.Frame
     record_tape.recordStdout(bytes);
     metrics.ansi_bytes += bytes.len;
     return .complete;
+}
+
+/// The file `shell` writes to: its `stdout_file`, which a runtime may leave
+/// null for the process's stdout.
+fn outputFile(shell: anytype) std.Io.File {
+    return switch (@typeInfo(@TypeOf(shell.stdout_file))) {
+        .optional => shell.stdout_file orelse std.Io.File.stdout(),
+        else => shell.stdout_file,
+    };
 }
 
 test "writeFrameBytes writes the frame without feeding shadow" {

@@ -44,6 +44,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+/// Windows has no inherited Unix socket or owner and mode bits to check, so
+/// the control directory is refused there: the key never reads, and every
+/// folder counts as unsafe.
+const is_windows = builtin.target.os.tag == .windows;
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -291,6 +295,7 @@ fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_
 /// key reads once from its fd as 64 hex digits, and the fd is closed after").
 /// The caller owns the result and zeroes it before it frees it.
 pub fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
+    if (comptime is_windows) return error.ControlKeyUnreadable;
     defer _ = std.c.close(fd);
     const stat = ownerAndMode(fd) catch return error.ControlKeyUnreadable;
     if (stat.mode & file_type_mask != socket_file_type) return error.ControlKeyNotSocket;
@@ -335,6 +340,7 @@ const handoff_socket_buffer_bytes: c_int = 64 * 1024;
 /// end never blocks: a handoff that does not fit is an error, never a hang.
 /// Returns the read end; the write end is closed, so the reader sees the end.
 fn handoffSocket(bytes: []const u8) error{ HandoffChannelFailed, HandoffTooLarge }!i32 {
+    if (comptime is_windows) return error.HandoffChannelFailed;
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.HandoffChannelFailed;
     var keep_read = false;
@@ -389,7 +395,7 @@ pub const Handoff = struct {
     root_dir: []u8,
 
     pub fn deinit(self: *Handoff, alloc: Allocator) void {
-        _ = std.c.close(self.read_fd);
+        if (comptime !is_windows) _ = std.c.close(self.read_fd);
         alloc.free(self.root_dir);
         self.* = undefined;
     }
@@ -991,6 +997,7 @@ const file_type_mask: u32 = 0o170000;
 const socket_file_type: u32 = 0o140000;
 
 fn ownerAndMode(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
+    if (comptime is_windows) return error.ControlDirUnsafe;
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
         var buf = std.mem.zeroes(linux.Statx);
@@ -1004,6 +1011,7 @@ fn ownerAndMode(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
 }
 
 fn effectiveUid() u32 {
+    if (comptime is_windows) return 0;
     if (comptime builtin.target.os.tag == .linux) return std.os.linux.geteuid();
     return @intCast(std.c.geteuid());
 }
@@ -1114,7 +1122,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const read_fd = handoffSocket(bytes) catch |err| return .{ .failed = err };
             const root_copy = app.alloc.dupe(u8, root_dir) catch |err| {
-                _ = std.c.close(read_fd);
+                if (comptime !is_windows) _ = std.c.close(read_fd);
                 return .{ .failed = err };
             };
             debug_trace.logf("control", "handoff_ready seen={d} wait_seq={d}", .{ app.control.seen.count(), app.control.wait_seq });

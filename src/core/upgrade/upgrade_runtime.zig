@@ -50,6 +50,7 @@ fn runInner(
     channel: update_target.Channel,
     format: output_contracts.OutputFormat,
 ) RunError!RunResult {
+    if (comptime !helpers.can_upgrade) return error.FetchFailed;
     var done = std.atomic.Value(bool).init(false);
     var progress = ProgressState{};
     var worker_result = WorkerResult{};

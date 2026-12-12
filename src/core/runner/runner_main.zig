@@ -557,6 +557,11 @@ fn onStop(sig: std.posix.SIG) callconv(.c) void {
 /// that the runner's parent ignores, as under nohup, stays ignored, as fx's own close handlers
 /// leave it. SIGTERM is fx's stop, so it always stops the run.
 fn installStopHandler() void {
+    // Windows: the console's Ctrl+C, Ctrl+Break, and close start the stop.
+    if (comptime builtin.target.os.tag == .windows) {
+        _ = @import("../shared/console_ctrl.zig").install(onStop);
+        return;
+    }
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onStop },
         .mask = std.posix.sigemptyset(),
@@ -599,8 +604,8 @@ fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.
     defer state_dir.close();
     if (stop_requested.load(.seq_cst)) return stoppedBeforeSend(stderr);
 
-    var host_name_buffer: [std.posix.HOST_NAME_MAX]u8 = undefined;
-    const host_name = try std.posix.gethostname(&host_name_buffer);
+    var host_name_buffer: [io_mod.host_name_max]u8 = undefined;
+    const host_name = try io_mod.hostName(&host_name_buffer);
     const key = try vercel.isolated.hostKey(arena, command.user_id, host_name);
     var context: vercel.SandboxContext = .{
         .alloc = arena,

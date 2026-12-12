@@ -4822,7 +4822,7 @@ pub fn Runtime(comptime App: type) type {
             var path_buffer: [2 * std.Io.Dir.max_path_bytes]u8 = undefined;
             const executable: []const u8 = App.programResumeExecutable(&path_buffer) orelse "fx";
             const process = Reporter.Process{
-                .pid = @intCast(std.c.getpid()),
+                .pid = @intCast(io_mod.currentProcessId()),
                 .time_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s),
                 .executable = executable,
                 .cwd = app.workspace_root,
@@ -4870,7 +4870,7 @@ pub fn Runtime(comptime App: type) type {
                 .sessions_dir = sessions_dir,
                 .exe_path = ownExePath(alloc),
                 .setting_on = app.rex_resume_rule_enabled,
-                .pid = @intCast(std.c.getpid()),
+                .pid = @intCast(io_mod.currentProcessId()),
             });
         }
 
@@ -4907,7 +4907,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn clearProgramResume(app: *App) void {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
-            const pid: u32 = @intCast(std.c.getpid());
+            const pid: u32 = @intCast(io_mod.currentProcessId());
             const time_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
             const bytes = app.program_resume.clear(token, pid, time_s) orelse return;
             debug_trace.logf("program_resume", "report kind=clear bytes={d}", .{bytes.len});

@@ -88,7 +88,7 @@ pub const Cli = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
-            .pgid = 0,
+            .pgid = process_group.new_group,
         }, .{}) catch |err| {
             traceFailure("spawn", err);
             return null;
@@ -164,6 +164,11 @@ fn waitForLeader(pid: std.process.Child.Id) void {
 /// Kills every process in the group that the child leads. The child was spawned
 /// with `pgid = 0`, so the group id is the child's pid. ESRCH means the group is gone.
 fn killGroup(pid: std.process.Child.Id) void {
+    // Windows has no process group: the child itself ends.
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        _ = @import("../shared/windows_process.zig").terminateProcess(pid);
+        return;
+    }
     std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
         // macOS returns EPERM for a group whose only member has exited but is not reaped yet.
         error.ProcessNotFound, error.PermissionDenied => {},

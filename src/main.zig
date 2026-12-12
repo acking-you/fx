@@ -4,6 +4,7 @@ const wait = @import("core/wait/wait.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
+const windows_console = @import("core/shared/windows_console.zig");
 const exit_signals = @import("core/shared/exit_signals.zig");
 const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
@@ -4946,6 +4947,12 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     if (c_argc > 0) ui_program_resume.rememberProgramName(c_argv[0]);
     const raw_args = rawArgs(c_argc, c_argv);
     const raw_env: RawEnviron = @ptrCast(c_envp);
+    // Windows: color and cursor movement on a console stdout or stderr take
+    // escape sequences, as on every other terminal fx writes to.
+    if (comptime builtin.target.os.tag == .windows) {
+        windows_console.enableVirtualTerminalOutput(io_mod.stdoutHandle());
+        windows_console.enableVirtualTerminalOutput(io_mod.stderrHandle());
+    }
     // The built-in remote runner comes first (spec L4): no settings, update check, sessions or terminal setup.
     if (isBuiltinRunnerInvocation(raw_args)) runBuiltinRunner(raw_args, raw_env);
     // Before any mode runs, since terminal helpers write under fx's folder too.
@@ -5169,6 +5176,11 @@ fn rawArgs(c_argc: c_int, c_argv: [*][*:0]c_char) []const [*:0]const u8 {
 }
 
 fn argsFromRaw(raw_args: []const [*:0]const u8) std.process.Args {
+    // std's Windows Args is the UTF-16 command line, not the CRT's argv.
+    if (comptime builtin.target.os.tag == .windows) {
+        const command_line = std.os.windows.peb().ProcessParameters.CommandLine;
+        return .{ .vector = command_line.Buffer.?[0 .. command_line.Length / @sizeOf(u16)] };
+    }
     return .{ .vector = raw_args };
 }
 
@@ -5182,6 +5194,8 @@ fn processIoOptions(process_args: std.process.Args, env_block: std.process.Envir
 }
 
 fn environBlockFromRaw(raw_env: RawEnviron) std.process.Environ.Block {
+    // Windows reads the process's own wide environment block.
+    if (comptime builtin.target.os.tag == .windows) return .global;
     var count: usize = 0;
     while (raw_env[count] != null) : (count += 1) {}
     return .{ .slice = raw_env[0..count :null] };

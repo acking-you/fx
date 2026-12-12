@@ -1,6 +1,9 @@
 const std = @import("std");
 const io_mod = @import("io.zig");
 const debug_trace = @import("debug_trace.zig");
+const windows_process = @import("windows_process.zig");
+
+const is_windows = @import("builtin").target.os.tag == .windows;
 
 const poll_interval_ms = 10;
 
@@ -12,6 +15,7 @@ pub fn waitWithDeadline(
     deadline: std.Io.Clock.Timestamp,
 ) !std.process.Child.Term {
     const io = io_mod.getIo();
+    if (comptime is_windows) return waitWithDeadlineWindows(child, deadline);
     while (true) {
         if (try reapExited(child)) |term| return term;
 
@@ -22,11 +26,29 @@ pub fn waitWithDeadline(
     }
 }
 
+/// `waitWithDeadline` on Windows: waits on the process handle, then reaps
+/// the child through `Child.wait`, which no longer blocks.
+fn waitWithDeadlineWindows(child: *std.process.Child, deadline: std.Io.Clock.Timestamp) !std.process.Child.Term {
+    const io = io_mod.getIo();
+    const handle = child.id orelse return error.WaitFailed;
+    const now = std.Io.Clock.Timestamp.now(io, .awake);
+    const left_ns = now.durationTo(deadline).raw.toNanoseconds();
+    const left_ms: u32 = if (left_ns <= 0) 0 else @intCast(@min(@divFloor(left_ns, std.time.ns_per_ms), std.math.maxInt(u32) - 1));
+    if (!windows_process.waitProcess(handle, left_ms)) return error.Timeout;
+    return child.wait(io);
+}
+
 /// Kills a child that is still running and reaps it, so no owned process
 /// outlives the caller. `Child.kill` sends SIGTERM and then waits without a
 /// bound, so a child that ignores SIGTERM would block forever. SIGKILL cannot
 /// be ignored, so the blocking wait below returns.
 pub fn killAndReap(child: *std.process.Child, label: []const u8) void {
+    if (comptime is_windows) {
+        // TerminateProcess cannot be ignored either, and `kill` then waits.
+        if (child.id == null) return;
+        child.kill(io_mod.getIo());
+        return;
+    }
     const pid = child.id orelse return;
     std.posix.kill(pid, std.posix.SIG.KILL) catch |err| switch (err) {
         // ESRCH: no such process, so nothing is left to kill and waitpid returns at once.
@@ -45,6 +67,11 @@ pub fn killAndReap(child: *std.process.Child, label: []const u8) void {
 /// wait is interrupted. Only for a child that is sure to end, such as one
 /// sent SIGKILL.
 pub fn reapBlocking(pid: std.posix.pid_t) void {
+    // Windows keeps no zombie: waiting for the exit is all there is to reap.
+    if (comptime is_windows) {
+        _ = windows_process.waitProcess(pid, std.math.maxInt(u32));
+        return;
+    }
     var system: BlockingWaitpid = .{};
     reapBlockingWith(pid, &system);
 }
