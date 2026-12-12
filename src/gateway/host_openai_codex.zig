@@ -27,6 +27,9 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = responses_protocol.selectReplayParts,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        // fork(byok): the same remote compaction as the CLI's Codex route.
+        .provider_compaction_fn = openai_codex.agent_stream_provider.provider_compaction_fn,
+        .holds_compaction_block_fn = openai_codex.agent_stream_provider.holds_compaction_block_fn,
     };
 }
 

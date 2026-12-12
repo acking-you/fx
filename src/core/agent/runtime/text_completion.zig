@@ -357,7 +357,9 @@ pub const CompactorCaller = struct {
             // A Token Pass conversation of a team with Token Pass retries its
             // summary on Token Pass.
             .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
-            .provider_compaction = if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null,
+            // fork(byok): every route whose stream names a compaction
+            // (the AI Gateway's, Codex's remote compaction V2).
+            .provider_compaction = self.stream_provider.providerCompaction(self.model),
         };
     }
 
@@ -376,7 +378,7 @@ pub const CompactorCaller = struct {
     fn compactWithProvider(context: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         const sent = self.conversation orelse return providerFailed(alloc, .provider, "kind=no_conversation", .{});
-        const kind = (if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null) orelse
+        const kind = self.stream_provider.providerCompaction(self.model) orelse
             return providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model});
         var conversation = sent;
         if (call.older) |older| {
@@ -1419,4 +1421,75 @@ test "a marked 401 in the compactor replays once without loading a stored creden
         try testing.expectEqual(@as(usize, 2), fake.sends);
         try testing.expectEqual(@as(usize, 0), hooks.credential_refresh_modes.items.len);
     }
+}
+
+test "fork(byok): a Codex conversation compacts with its route's remote compaction, not only the AI Gateway's" {
+    const testing = std.testing;
+    const Fake = struct {
+        asked: ?model_capabilities.ProviderCompaction = null,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.asked = request.provider_options.compaction;
+            return .{ .completed = .{
+                .completion = .{
+                    .finish_reason = .stop,
+                    .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}]"),
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .responses_trigger;
+        }
+
+        fn holdsBlock(_: Allocator, parts: []const u8) bool {
+            return std.mem.find(u8, parts, "\"compaction\"") != null;
+        }
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+    const history = [_]types.ChatMessage{ .{ .role = .user, .content = "fix the build" }, .{ .role = .assistant, .content = "Fixed." } };
+    var fake: Fake = .{};
+    var summary_model: CompactorCaller = .{
+        .stream_provider = .{
+            .context = &fake,
+            .stream_fn = Fake.stream,
+            .provider_compaction_fn = Fake.providerCompaction,
+            .holds_compaction_block_fn = Fake.holdsBlock,
+        },
+        .provider = .codex,
+        .credential_source = .chatgpt_subscription,
+        .model = "gpt-5.4",
+        .api_key = "fixture-token",
+        .retry_count = 0,
+        .capabilities_context = &fake,
+        .capabilities_fn = Fake.capabilities,
+        .conversation = .{ .model = "gpt-5.4", .instructions = &instructions, .messages = &history, .tool_choice = .auto, .provider_options = .{} },
+    };
+    defer summary_model.deinit();
+    const caller = summary_model.caller();
+    try testing.expectEqual(@as(?model_capabilities.ProviderCompaction, .responses_trigger), caller.provider_compaction);
+    try testing.expect(caller.compactsWithProvider());
+    // fx's own fallback model is the AI Gateway's alone.
+    try testing.expect(caller.fallback_model == null);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+    const block = reply.block;
+    defer {
+        testing.allocator.free(block.provider);
+        testing.allocator.free(block.text);
+        testing.allocator.free(block.parts_json);
+    }
+    try testing.expectEqual(@as(?model_capabilities.ProviderCompaction, .responses_trigger), fake.asked);
+    try testing.expectEqualStrings("codex", block.provider);
+    // OpenAI's sealed item carries no text.
+    try testing.expectEqualStrings("", block.text);
+    try testing.expectEqualStrings("[{\"type\":\"compaction\",\"encrypted_content\":\"opaque\"}]", block.parts_json);
 }

@@ -215,6 +215,30 @@ composeSteeringMessageRows`, `src/core/app/app_render_runtime.zig buildSteeringP
 
 ---
 
+### B3. As built (stage 3c)
+
+- Codex (`src/gateway/openai_codex.zig`, and the host transport in `host_openai_codex.zig`) names
+  `.responses_trigger` for every model. A compaction request is the conversation's own streamed request
+  with `{"type":"compaction_trigger"}` as the last input item and `x-codex-beta-features:
+  remote_compaction_v2`. The reply's kept items (`provider_state_json`) must hold exactly one
+  `compaction` item, last, with non-empty `encrypted_content`, and no trigger (`validateCompactionReply`);
+  anything else is a failed block and fx writes its own summary.
+- `responses_protocol` keeps a `compaction` output item like a hosted search item (output order, beside
+  reasoning), keeps it under any replay selection, and writes it back verbatim; a stored trigger is refused,
+  so a request holds one trigger.
+- `CompactorCaller` asks any route whose stream names a compaction (no AI Gateway guard; the fallback
+  summary model stays the Gateway's). Consequence: on Codex, fx's own summary keeps no raw turns. The
+  TUI `/compact` defers to the next message for Codex too, so it gets the remote block; ACP `/compact`
+  has no conversation and writes fx's summary.
+- Checkpoint binding to the account (step 5) is not built: the ChatGPT account id is read from the
+  token in the transport, not known where the request body is built, and host-managed credentials carry
+  none. Replay stays filtered by provider and model.
+- Last resort (step 6): when the summary model fails (`ModelFailed`, `SummaryIncomplete`,
+  `SummaryTooLong`; never after a cancel), `compactor.compact` writes `summarize.compact(.notes = false)`,
+  traces `summary_fallback`, sets `Result.fallback_reason`, and the orchestrator pushes the session notice
+  "Context compacted with a bounded local fallback after the active model failed (<reason>). Recent
+  conversation evidence was kept."
+
 ## C. Remove MCP and user hooks from vercel/main
 
 ### C1. Scope and what to keep

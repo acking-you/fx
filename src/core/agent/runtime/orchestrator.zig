@@ -9942,7 +9942,25 @@ fn compactWithProgress(
         .stage = .publication,
         .publication = .committed,
     });
+    if (result.fallback_reason) |reason| noteSummaryFallback(deps, reason);
     return result;
+}
+
+/// fork(byok): tells the person that the summary model failed and fx kept
+/// its own model-free text of the compacted turns, through the session
+/// notice path every host wires.
+pub const summary_fallback_notice_topic = "compaction fallback";
+
+fn noteSummaryFallback(deps: *const AgentRuntimeDeps, reason: []const u8) void {
+    const push = deps.push_session_notice orelse return;
+    const text = compactor.summaryFallbackNotice(std.heap.c_allocator, reason) catch |err| {
+        debug_trace.logf("compaction", "summary fallback notice dropped err={s}", .{@errorName(err)});
+        return;
+    };
+    defer std.heap.c_allocator.free(text);
+    push(deps.ctx, summary_fallback_notice_topic, text) catch |err| {
+        debug_trace.logf("compaction", "summary fallback notice dropped err={s}", .{@errorName(err)});
+    };
 }
 
 /// Shows compaction progress. The activity starts once fx-compactor has chosen
@@ -10016,6 +10034,11 @@ test "compaction activity automatic error provenance excludes secondary finaliza
         fn settle(raw: *anyopaque, id: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void {
             from(raw).activity.settle(id, feedback, 1);
         }
+        // fork(byok): a failed summary falls back to fx's model-free text,
+        // so the compaction fails where it is saved.
+        fn commit(_: *anyopaque, _: types.CompactedSummaryHistoryTurn, _: ?types.AssistantHistoryTurn, _: ?types.ContextHistoryCut) !void {
+            return error.TestPersistenceFailure;
+        }
     };
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |bound| {
@@ -10041,20 +10064,22 @@ test "compaction activity automatic error provenance excludes secondary finaliza
             job.history = &history;
             var deps = host.fake.deps();
             deps.agent_stream_provider = gateway.provider();
+            deps.commit_context_compaction = .{ .commit = Host.commit };
             if (bound) deps.compaction_activity = .{ .begin = Host.begin, .running = Host.running, .settle = Host.settle };
             var provenance: ?compaction_activity.ErrorProvenance = null;
             deps.compaction_failure = &provenance;
             var agent: runtime_agent.Agent = .{};
             defer agent.deinit(alloc);
             try agent.restoreHistory(alloc, job.history);
-            // The conversation's model fails, then the fallback model does too.
-            const expected: anyerror = if (secondary_failure) error.ContextCapacityExceeded else error.ModelFailed;
+            // The conversation's model fails, then the fallback model does
+            // too, and fx's model-free text cannot be saved.
+            const expected: anyerror = if (secondary_failure) error.ContextCapacityExceeded else error.TestPersistenceFailure;
             try std.testing.expectError(expected, processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job));
             try std.testing.expectEqual(@as(usize, 2), gateway.index);
             if (bound) {
                 const op = host.activity.snapshot.operation.?;
                 try std.testing.expectEqual(compaction_activity.Origin.automatic, op.origin);
-                try std.testing.expectEqual(error.ModelFailed, op.phase.terminal.err.?);
+                try std.testing.expectEqual(error.TestPersistenceFailure, op.phase.terminal.err.?);
                 if (!secondary_failure) {
                     try std.testing.expectEqual(op.id, provenance.?.operation_id);
                     try std.testing.expectEqual(@as(?u64, 31), provenance.?.turn_id);
@@ -10259,7 +10284,9 @@ test "compaction activity transaction settles only after publication and preserv
         }
         fn commit(raw: *anyopaque, _: types.CompactedSummaryHistoryTurn, _: ?types.AssistantHistoryTurn, _: ?types.ContextHistoryCut) !void {
             const self = from(raw);
-            try std.testing.expect(self.provider_returned);
+            // fork(byok): a failed summary request is saved as fx's
+            // model-free text.
+            try std.testing.expect(self.provider_returned or self.provider_error != null);
             try std.testing.expectEqual(compaction_activity.Stage.publication, self.worker.compactionActivitySnapshot().operation.?.phase.running);
             if (self.cancel_at_commit) self.cancel.store(true, .seq_cst);
             if (self.commit_error) |err| return err;
@@ -10384,9 +10411,15 @@ test "compaction activity transaction settles only after publication and preserv
             try std.testing.expect(work.peak > 0);
             try std.testing.expectEqual(@as(usize, 0), work.live);
         }
-        if (case < 2 or case == 7) {
+        // fork(byok): a summary model that fails leaves fx's model-free text.
+        if (case < 2 or case == 5 or case == 7) {
             var outcome = (try result).?;
             defer outcome.deinit();
+            if (case == 5) {
+                try std.testing.expectEqualStrings("ModelFailed", outcome.fallback_reason.?);
+                try std.testing.expectEqual(@as(usize, 1), host.fake.session_notices.items.len);
+                try std.testing.expect(std.mem.startsWith(u8, host.fake.session_notices.items[0], "Context compacted with a bounded local fallback after the active model failed (ModelFailed)."));
+            } else try std.testing.expect(outcome.fallback_reason == null);
             // The pings' usage is saved with the session's when the summary
             // request stops them.
             try std.testing.expect(!warmer.state.armed);
@@ -10405,7 +10438,6 @@ test "compaction activity transaction settles only after publication and preserv
                 2 => error.SessionPersistenceUncertain,
                 3 => error.Aborted,
                 4 => error.TestPersistenceFailure,
-                5 => error.ModelFailed,
                 6 => error.Cancelled,
                 else => unreachable,
             };
