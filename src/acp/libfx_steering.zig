@@ -35,6 +35,8 @@ const Entry = struct {
     input_id: ?[]u8 = null,
     /// The v2 session log id recorded when an ACP steer enters the queue.
     v2_input_id: ?u64 = null,
+    /// fork(byok): queued by `fx/turn/steer`, which was answered at once.
+    direct: bool = false,
 };
 
 /// Steering drained at one boundary, allocated in the caller's allocator.
@@ -103,12 +105,19 @@ pub const Runtime = struct {
     /// A steer that cannot join the turn, such as one with images, waits to
     /// run next: the turn ends at its next safe point.
     handoff_pending: bool = false,
+    /// fork(byok): `fx/turn/steer` admission. `fx/turn/steer` answers at
+    /// once, so a steer it accepts must reach the model: admission closes at
+    /// the final boundary that found the queue empty, and a later direct
+    /// steer is refused instead of dropped at the turn's end. `_meta.fx.steer`
+    /// prompts, whose answer waits for the turn, keep `accepting`.
+    direct_accepting: bool = false,
 
     pub fn open(self: *Runtime, alloc: Allocator) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.clearLocked(alloc, "new_turn");
         self.accepting = true;
+        self.direct_accepting = true;
         self.step = null;
         self.phase = .reply;
         self.clearToolCallsLocked(alloc);
@@ -273,6 +282,7 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.accepting = false;
+        self.direct_accepting = false;
         self.user_cancelled = true;
         self.interrupt_pending = false;
         cancel_flag.store(true, .seq_cst);
@@ -287,6 +297,7 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.accepting = false;
+        self.direct_accepting = false;
         var count: usize = 0;
         for (self.messages.items) |entry| {
             if (entry.input_id != null) count += 1;
@@ -316,6 +327,66 @@ pub const Runtime = struct {
 
     pub fn enqueue(self: *Runtime, alloc: Allocator, text: []const u8) EnqueueError!void {
         return self.enqueueRequest(alloc, text, null);
+    }
+
+    /// fork(byok): queues an `fx/turn/steer` text, refused with
+    /// `SteeringNotActive` once the turn's final boundary closed direct
+    /// admission, so an accepted steer always reaches a model request.
+    pub fn enqueueDirect(self: *Runtime, alloc: Allocator, text: []const u8, v2_input_id: ?u64) EnqueueError!void {
+        if (text.len == 0) return error.EmptySteeringMessage;
+        if (text.len > max_message_bytes) return error.SteeringMessageTooLarge;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (!self.accepting or !self.direct_accepting or self.user_cancelled) return error.SteeringNotActive;
+        if (self.messages.items.len >= max_messages or
+            self.queued_bytes > max_queued_bytes - text.len)
+        {
+            return error.SteeringQueueFull;
+        }
+        try self.messages.ensureUnusedCapacity(alloc, 1);
+        const owned = try alloc.dupe(u8, text);
+        self.messages.appendAssumeCapacity(.{ .text = owned, .v2_input_id = v2_input_id, .direct = true });
+        self.queued_bytes += owned.len;
+    }
+
+    /// fork(byok): whether `fx/turn/steer` would be admitted now.
+    pub fn acceptsDirect(self: *Runtime) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return self.accepting and self.direct_accepting and !self.user_cancelled;
+    }
+
+    /// fork(byok): a further turn of the same prompt, such as one a
+    /// subagent's report starts, has boundaries of its own again: direct
+    /// admission reopens while the prompt still takes steering.
+    pub fn reopenDirect(self: *Runtime, turn_cancel: *const std.atomic.Value(bool)) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        // A cancel stores `turn_cancel` before it closes direct admission
+        // under this mutex, so either it is seen here or it closes after.
+        self.direct_accepting = self.accepting and !self.user_cancelled and !turn_cancel.load(.seq_cst);
+    }
+
+    /// fork(byok): a cancelled turn refuses `fx/turn/steer`.
+    pub fn closeDirect(self: *Runtime) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.direct_accepting = false;
+    }
+
+    /// fork(byok): what `fx/turn/status` reports of the queue.
+    pub const Snapshot = struct {
+        accepting: bool,
+        pending: usize,
+    };
+
+    pub fn snapshot(self: *Runtime) Snapshot {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return .{
+            .accepting = self.accepting and self.direct_accepting and !self.user_cancelled,
+            .pending = self.messages.items.len,
+        };
     }
 
     /// Queues a libfx input under `input_id`, which no queued entry may share.
@@ -476,6 +547,18 @@ pub const Runtime = struct {
         result_alloc: Allocator,
         close_if_empty: bool,
     ) Allocator.Error!Drained {
+        return self.takeAllAt(backing, result_alloc, close_if_empty, false);
+    }
+
+    /// `takeAll`, and with `close_direct_if_empty` (the turn's final
+    /// boundary) an empty queue also closes `fx/turn/steer` admission.
+    pub fn takeAllAt(
+        self: *Runtime,
+        backing: Allocator,
+        result_alloc: Allocator,
+        close_if_empty: bool,
+        close_direct_if_empty: bool,
+    ) Allocator.Error!Drained {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.user_cancelled) return .{ .texts = &.{}, .request_ids = &.{} };
@@ -485,6 +568,7 @@ pub const Runtime = struct {
         self.step = null;
         if (self.messages.items.len == 0) {
             if (close_if_empty) self.accepting = false;
+            if (close_direct_if_empty) self.direct_accepting = false;
             return .{ .texts = &.{}, .request_ids = &.{} };
         }
 
@@ -534,10 +618,16 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.accepting = false;
+        self.direct_accepting = false;
 
         var dropped_count: usize = 0;
+        var dropped_direct: usize = 0;
         for (self.messages.items) |entry| {
             if (entry.request_id != null) dropped_count += 1;
+            if (entry.direct) dropped_direct += 1;
+        }
+        if (dropped_direct > 0) {
+            debug_trace.logf("acp", "fx/turn/steer dropped direct steers={d} reason={s}", .{ dropped_direct, reason });
         }
         const absorbed = try result_alloc.alloc(RequestId, self.absorbed.items.len);
         errdefer result_alloc.free(absorbed);
@@ -564,6 +654,7 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         self.accepting = false;
+        self.direct_accepting = false;
         self.clearLocked(alloc, reason);
     }
 
@@ -945,4 +1036,46 @@ test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws reque
     try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
     try std.testing.expectEqualStrings("second", drained.texts[0]);
     try std.testing.expectEqual(@as(?u64, 102), drained.v2_input_ids[0]);
+}
+
+test "fork(byok): fx/turn/steer admission closes at the final empty boundary and nothing accepted is lost" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expectError(error.SteeringNotActive, runtime.enqueueDirect(alloc, "before", null));
+    runtime.open(alloc);
+    try std.testing.expect(runtime.acceptsDirect());
+    try runtime.enqueueDirect(alloc, "one", 7);
+    try runtime.enqueueRequest(alloc, "two", .{ .integer = 2 });
+    try std.testing.expectEqual(Runtime.Snapshot{ .accepting = true, .pending = 2 }, runtime.snapshot());
+    try std.testing.expectError(error.EmptySteeringMessage, runtime.enqueueDirect(alloc, "", null));
+
+    // A final boundary that finds steering takes it and stays open.
+    const drained = try runtime.takeAllAt(alloc, alloc, false, true);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 2), drained.texts.len);
+    try std.testing.expectEqual(@as(?u64, 7), drained.v2_input_ids[0]);
+    try std.testing.expect(runtime.acceptsDirect());
+
+    // An empty final boundary refuses later direct steers; prompts still join.
+    const empty = try runtime.takeAllAt(alloc, alloc, false, true);
+    defer freeDrained(alloc, empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.texts.len);
+    try std.testing.expectError(error.SteeringNotActive, runtime.enqueueDirect(alloc, "late", null));
+    try runtime.enqueueRequest(alloc, "prompt", .{ .integer = 3 });
+    try std.testing.expectEqual(Runtime.Snapshot{ .accepting = false, .pending = 1 }, runtime.snapshot());
+
+    // A further turn reopens it, a cancel closes it, and the turn's end too.
+    var turn_cancel: std.atomic.Value(bool) = .init(false);
+    runtime.reopenDirect(&turn_cancel);
+    try runtime.enqueueDirect(alloc, "again", null);
+    runtime.closeDirect();
+    try std.testing.expectError(error.SteeringNotActive, runtime.enqueueDirect(alloc, "after cancel", null));
+    turn_cancel.store(true, .seq_cst);
+    runtime.reopenDirect(&turn_cancel);
+    try std.testing.expect(!runtime.acceptsDirect());
+    const finished = try runtime.finishTurn(alloc, alloc, "test");
+    defer finished.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), finished.dropped.len);
+    try std.testing.expectEqual(Runtime.Snapshot{ .accepting = false, .pending = 0 }, runtime.snapshot());
 }

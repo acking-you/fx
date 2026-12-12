@@ -109,6 +109,10 @@ const AcpMethod = enum {
     fx_unified_exec_kill,
     /// fork(byok): bash-first tool mode for this connection.
     fx_tool_mode_set,
+    /// fork(byok): steer the running turn and read its state, answered at
+    /// once (`prompt.handleTurnSteer`, `prompt.handleTurnStatus`).
+    fx_turn_steer,
+    fx_turn_status,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -141,6 +145,8 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "fx/unifiedExec/writeStdin")) return .fx_unified_exec_write_stdin;
         if (std.mem.eql(u8, method, "fx/unifiedExec/kill")) return .fx_unified_exec_kill;
         if (std.mem.eql(u8, method, "fx/toolMode/set")) return .fx_tool_mode_set;
+        if (std.mem.eql(u8, method, "fx/turn/steer")) return .fx_turn_steer;
+        if (std.mem.eql(u8, method, "fx/turn/status")) return .fx_turn_status;
         return .unknown;
     }
 
@@ -184,6 +190,9 @@ const AcpMethod = enum {
             .fx_unified_exec_write_stdin,
             .fx_unified_exec_kill,
             .fx_tool_mode_set,
+            // fork(byok): turn control talks to the running turn.
+            .fx_turn_steer,
+            .fx_turn_status,
             => false,
             .session_list,
             .session_remove,
@@ -324,6 +333,10 @@ pub const ActiveSessionState = struct {
     yield_requested: std.atomic.Value(bool) = .init(false),
     pending_prompt_id: ?jsonrpc.RequestId,
     steering: libfx_steering.Runtime = .{},
+    /// fork(byok): the running turn's id for `fx/turn/*`, 0 until the
+    /// prompt worker assigned it (`noteActiveTurn`). Reset as each prompt
+    /// starts. `usize` keeps it atomic on wasm32, whose turn ids are 1.
+    active_turn_id: std.atomic.Value(usize) = .init(0),
     /// Images the host staged from its store for the journal it opens next.
     /// Owned by the server allocator; cleared once the journal opens.
     staged_images: session_codec.StagedImages = .{},
@@ -1848,7 +1861,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
     // credential are about to change, so only reads and cancels go on.
     if (provider_control.jobRunning(state)) {
         const allowed = switch (method) {
-            .session_cancel, .request_cancel, .fx_session_history => true,
+            .session_cancel, .request_cancel, .fx_session_history, .fx_turn_status => true,
             .fx_provider => provider_control.Method.parse(msg.method).?.allowedDuringJob(),
             else => method.isProcessControl(),
         };
@@ -1882,6 +1895,16 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         try prompt_handler.isProcessStatusPrompt(alloc, msg.params_raw))
     {
         return prompt_handler.handleProcessStatusPrompt(state, alloc, msg);
+    }
+
+    // fork(byok): turn control answers at once, a turn running or not.
+    if (method == .fx_turn_status) return prompt_handler.handleTurnStatus(state, alloc, msg);
+    if (method == .fx_turn_steer) {
+        if (comptime host_target.is_wasm) return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.method_not_found,
+            .message = "Method not found",
+        });
+        return prompt_handler.handleTurnSteer(state, alloc, msg);
     }
 
     if (method == .session_prompt and state.active_prompt != null) {
@@ -1945,6 +1968,8 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .fx_unified_exec_write_stdin => prompt_handler.handleUnifiedExecWriteStdin(state, alloc, msg),
         .fx_unified_exec_kill => prompt_handler.handleUnifiedExecKill(state, alloc, msg),
         .fx_tool_mode_set => handleToolModeSet(state, alloc, msg),
+        .fx_turn_steer => prompt_handler.handleTurnSteer(state, alloc, msg),
+        .fx_turn_status => prompt_handler.handleTurnStatus(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -2172,11 +2197,22 @@ pub fn takeSteering(
     state: *ServerState,
     result_alloc: Allocator,
     close_if_empty: bool,
+    close_direct_if_empty: bool,
 ) Allocator.Error!libfx_steering.Drained {
     const active = if (state.active_session) |*session| session else return .{ .texts = &.{}, .request_ids = &.{} };
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    return active.steering.takeAll(state.alloc, result_alloc, close_if_empty);
+    return active.steering.takeAllAt(state.alloc, result_alloc, close_if_empty, close_direct_if_empty);
+}
+
+/// fork(byok): the prompt worker names the turn it is about to run, which
+/// `fx/turn/steer` must name and `fx/turn/status` reports. A further turn
+/// of the same prompt reopens `fx/turn/steer` admission, unless the turn
+/// was cancelled.
+pub fn noteActiveTurn(state: *ServerState, turn_id: u64) void {
+    const session = if (state.active_session) |*active| active else return;
+    session.active_turn_id.store(@intCast(turn_id), .seq_cst);
+    session.steering.reopenDirect(&session.turn_cancel);
 }
 
 fn writePromptInProgress(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId) !void {
@@ -2960,6 +2996,7 @@ fn startPromptWithInputId(
     session.turn_cancel.store(false, .seq_cst);
     session.cancel_intent.store(false, .seq_cst);
     session.cancel_flag.store(false, .seq_cst);
+    session.active_turn_id.store(0, .seq_cst);
     if (session.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
     }
@@ -4395,6 +4432,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .provider_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .unified_exec = !host_target.is_wasm and !state.cfg.minimalKernel() and unified_exec_runtime.Manager.supported(),
         .process_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
+        .turn_steer = !host_target.is_wasm and !state.cfg.minimalKernel(),
+        .turn_status = !state.cfg.minimalKernel(),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
@@ -5243,6 +5282,8 @@ fn handleCancel(state: *ServerState, notify_client: bool) void {
         // A libfx turn keeps its queued steering until it ends, which hands
         // back what never reached the model.
         if (state.cfg.minimalKernel()) session.steering.cancelForUser(&session.cancel_flag);
+        // fork(byok): a cancelled turn takes no more `fx/turn/steer`.
+        session.steering.closeDirect();
     }
     cancelPendingOutbound(state, notify_client);
 }
@@ -6368,6 +6409,12 @@ test "ACP method parser classifies Unified Exec and tool mode methods" {
     try std.testing.expectEqual(AcpMethod.fx_unified_exec_write_stdin, AcpMethod.parse("fx/unifiedExec/writeStdin"));
     try std.testing.expectEqual(AcpMethod.fx_unified_exec_kill, AcpMethod.parse("fx/unifiedExec/kill"));
     try std.testing.expectEqual(AcpMethod.fx_tool_mode_set, AcpMethod.parse("fx/toolMode/set"));
+    try std.testing.expectEqual(AcpMethod.fx_turn_steer, AcpMethod.parse("fx/turn/steer"));
+    try std.testing.expectEqual(AcpMethod.fx_turn_status, AcpMethod.parse("fx/turn/status"));
+    try std.testing.expect(!AcpMethod.fx_turn_steer.waitsForActivePrompt());
+    try std.testing.expect(!AcpMethod.fx_turn_status.waitsForActivePrompt());
+    try std.testing.expect(!AcpMethod.fx_turn_steer.isLibfx());
+    try std.testing.expect(!AcpMethod.fx_turn_status.isLibfx());
     for ([_]AcpMethod{ .fx_background_terminals_list, .fx_unified_exec_write_stdin, .fx_unified_exec_kill, .fx_tool_mode_set }) |method| {
         try std.testing.expect(!method.waitsForActivePrompt());
         try std.testing.expect(method.isProcessControl());
@@ -8749,4 +8796,199 @@ test "ACP bash-first config option reports the effective state for the session m
     defer off.deinit();
     try sessions.writeBashFirstConfigOption(&off.writer, .off, .yolo);
     try std.testing.expect(std.mem.find(u8, off.written(), "\"currentValue\":\"off\"") != null);
+}
+
+test "fork(byok): fx/turn/steer and fx/turn/status follow the running turn, and a steer is never lost" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+
+    var store = try session_adapter.Store.open(alloc, home_path);
+    defer store.deinit(alloc);
+    var model = "m".*;
+    const v2 = try session_adapter.Session.create(alloc, &store, "/tmp", .acp, .{
+        .preferences = .{ .provider = .gateway, .model = &model, .effort = .auto, .fast_mode = false },
+        .language = session_runtime.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "turn-control.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = .{ .stdout = capture },
+    };
+    state.cfg.minimal_kernel = false;
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, v2.id()),
+        .sink = .{ .v2 = v2 },
+        .model = try alloc.dupe(u8, "m"),
+        .mode = "default",
+        .workspace_root = "/tmp",
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer destroyActiveSession(&state);
+    const session_id = state.active_session.?.session_id;
+
+    const Call = struct {
+        fn run(s: *ServerState, a: Allocator, id: i64, method: []const u8, params: []const u8) !void {
+            var msg = jsonrpc.Message{ .id = .{ .integer = id }, .method = method, .params_raw = params };
+            if (std.mem.eql(u8, method, "fx/turn/steer")) {
+                try prompt_handler.handleTurnSteer(s, a, &msg);
+            } else {
+                try prompt_handler.handleTurnStatus(s, a, &msg);
+            }
+        }
+    };
+    const status_params = try alloc.print("{{\"sessionId\":\"{s}\"}}", .{session_id});
+    defer alloc.free(status_params);
+    const steer = struct {
+        fn params(a: Allocator, sid: []const u8, turn: []const u8, text: []const u8) ![]u8 {
+            return a.print("{{\"sessionId\":\"{s}\",\"expectedTurnId\":{s},\"input\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}", .{ sid, turn, text });
+        }
+    };
+
+    // 1: idle status; 2: a steer with no turn.
+    try Call.run(&state, alloc, 1, "fx/turn/status", status_params);
+    const idle_steer = try steer.params(alloc, session_id, "\"turn-1\"", "early");
+    defer alloc.free(idle_steer);
+    try Call.run(&state, alloc, 2, "fx/turn/steer", idle_steer);
+
+    // A prompt runs; the worker has not named its turn yet.
+    try v2.beginTurn();
+    var fake_prompt: ActivePrompt = .{
+        .state = &state,
+        .alloc = alloc,
+        .msg = .{ .id = .{ .integer = 100 }, .method = "session/prompt" },
+        .mode = "default",
+        .permission_mode = .ask,
+    };
+    state.active_prompt = &fake_prompt;
+    defer state.active_prompt = null;
+    state.active_session.?.steering.open(alloc);
+    try Call.run(&state, alloc, 3, "fx/turn/status", status_params);
+    try Call.run(&state, alloc, 4, "fx/turn/steer", idle_steer);
+
+    noteActiveTurn(&state, 5);
+    const wrong_turn = try steer.params(alloc, session_id, "\"turn-4\"", "wrong");
+    defer alloc.free(wrong_turn);
+    try Call.run(&state, alloc, 5, "fx/turn/steer", wrong_turn);
+    const good = try steer.params(alloc, session_id, "\"turn-5\"", "use tabs");
+    defer alloc.free(good);
+    try Call.run(&state, alloc, 6, "fx/turn/steer", good);
+    const numeric = try steer.params(alloc, session_id, "5", "and spaces");
+    defer alloc.free(numeric);
+    try Call.run(&state, alloc, 7, "fx/turn/steer", numeric);
+    try Call.run(&state, alloc, 8, "fx/turn/status", status_params);
+    try Call.run(&state, alloc, 9, "fx/turn/steer", "{\"sessionId\":\"other\",\"expectedTurnId\":5,\"input\":[{\"type\":\"text\",\"text\":\"x\"}]}");
+    try Call.run(&state, alloc, 10, "fx/turn/status", "{\"sessionId\":\"other\"}");
+    const image = try alloc.print("{{\"sessionId\":\"{s}\",\"expectedTurnId\":5,\"input\":[{{\"type\":\"image\",\"data\":\"aGk=\",\"mimeType\":\"image/png\"}}]}}", .{session_id});
+    defer alloc.free(image);
+    try Call.run(&state, alloc, 11, "fx/turn/steer", image);
+    const no_turn = try alloc.print("{{\"sessionId\":\"{s}\",\"input\":[{{\"type\":\"text\",\"text\":\"x\"}}]}}", .{session_id});
+    defer alloc.free(no_turn);
+    try Call.run(&state, alloc, 12, "fx/turn/steer", no_turn);
+    const bad_turn = try steer.params(alloc, session_id, "\"turn-x\"", "x");
+    defer alloc.free(bad_turn);
+    try Call.run(&state, alloc, 13, "fx/turn/steer", bad_turn);
+
+    // A model-step boundary takes both steers; admission stays open.
+    {
+        const drained = try takeSteering(&state, alloc, false, false);
+        defer libfx_steering.freeDrained(alloc, drained);
+        try std.testing.expectEqual(@as(usize, 2), drained.texts.len);
+        try std.testing.expectEqualStrings("use tabs", drained.texts[0]);
+        try std.testing.expect(drained.v2_input_ids[0] != null);
+    }
+    // The final boundary finds nothing and closes direct admission, though
+    // `_meta.fx.steer` prompts still join until the turn returns.
+    {
+        const drained = try takeSteering(&state, alloc, false, true);
+        defer libfx_steering.freeDrained(alloc, drained);
+        try std.testing.expectEqual(@as(usize, 0), drained.texts.len);
+    }
+    try Call.run(&state, alloc, 14, "fx/turn/steer", good);
+    try Call.run(&state, alloc, 15, "fx/turn/status", status_params);
+    try std.testing.expect(state.active_session.?.steering.accepting);
+
+    // A report's turn reopens it; a cancel closes it.
+    noteActiveTurn(&state, 6);
+    const next_turn = try steer.params(alloc, session_id, "\"turn-6\"", "next");
+    defer alloc.free(next_turn);
+    try Call.run(&state, alloc, 16, "fx/turn/steer", next_turn);
+    state.active_session.?.cancel_intent.store(true, .seq_cst);
+    handleCancel(&state, false);
+    try Call.run(&state, alloc, 17, "fx/turn/steer", next_turn);
+    try Call.run(&state, alloc, 18, "fx/turn/status", status_params);
+
+    var pending = try v2.pendingAcceptedInputs(alloc);
+    defer pending.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), pending.texts.len);
+    try std.testing.expectEqualStrings("next", pending.texts[2]);
+
+    try capture.sync(io_mod.getIo());
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), "turn-control.jsonl", .{});
+    defer read_file.close(io_mod.getIo());
+    const out = try io_mod.readFileToEnd(alloc, &read_file, 64 * 1024);
+    defer alloc.free(out);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var by_id: [19]?std.json.Value = @splat(null);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const id = value.object.get("id") orelse continue;
+        if (id != .integer or id.integer < 1 or id.integer > 18) continue;
+        by_id[@intCast(id.integer)] = value;
+    }
+    const Expect = struct {
+        fn err(v: ?std.json.Value, code: i64, message: []const u8) !void {
+            const e = v.?.object.get("error").?.object;
+            try std.testing.expectEqual(code, e.get("code").?.integer);
+            try std.testing.expectEqualStrings(message, e.get("message").?.string);
+        }
+        fn status(v: ?std.json.Value, state_text: []const u8, turn: ?[]const u8, accepting: bool, pending_count: i64, cancel: bool) !void {
+            const r = v.?.object.get("result").?.object;
+            try std.testing.expectEqualStrings(state_text, r.get("state").?.string);
+            if (turn) |t| try std.testing.expectEqualStrings(t, r.get("activeTurnId").?.string) else try std.testing.expect(r.get("activeTurnId").? == .null);
+            try std.testing.expectEqual(accepting, r.get("acceptingSteers").?.bool);
+            try std.testing.expectEqual(pending_count, r.get("pendingSteers").?.integer);
+            try std.testing.expectEqual(cancel, r.get("cancelRequested").?.bool);
+        }
+    };
+    try Expect.status(by_id[1], "idle", null, false, 0, false);
+    try std.testing.expectEqualStrings(session_id, by_id[1].?.object.get("result").?.object.get("sessionId").?.string);
+    try Expect.err(by_id[2], ErrorCode.invalid_request, "No active turn");
+    try Expect.status(by_id[3], "running", null, true, 0, false);
+    try Expect.err(by_id[4], ErrorCode.invalid_request, "Active turn is not ready for steering");
+    try Expect.err(by_id[5], ErrorCode.invalid_request, "expectedTurnId does not match the active turn");
+    try std.testing.expectEqualStrings("turn-5", by_id[6].?.object.get("result").?.object.get("turnId").?.string);
+    try std.testing.expectEqualStrings("turn-5", by_id[7].?.object.get("result").?.object.get("turnId").?.string);
+    try Expect.status(by_id[8], "running", "turn-5", true, 2, false);
+    try Expect.err(by_id[9], ErrorCode.invalid_request, "Session does not own the active turn");
+    try Expect.err(by_id[10], ErrorCode.invalid_request, "Session does not match the active session");
+    try Expect.err(by_id[11], ErrorCode.invalid_params, "Steer input must contain text only");
+    try Expect.err(by_id[12], ErrorCode.invalid_params, "Missing expectedTurnId");
+    try Expect.err(by_id[13], ErrorCode.invalid_params, "Invalid expectedTurnId");
+    try Expect.err(by_id[14], ErrorCode.invalid_request, "Active turn no longer accepts steering");
+    try Expect.status(by_id[15], "running", "turn-5", false, 0, false);
+    try std.testing.expectEqualStrings("turn-6", by_id[16].?.object.get("result").?.object.get("turnId").?.string);
+    try Expect.err(by_id[17], ErrorCode.invalid_request, "Active turn no longer accepts steering");
+    try Expect.status(by_id[18], "running", "turn-6", false, 1, true);
 }

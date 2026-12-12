@@ -116,6 +116,23 @@
   and `private_host_tool_method_disconnects_only_the_requesting_peer` fail, on `fx/turn/status`
   "Method not found" (stage 3). Build matrix green (default, libfx ReleaseFast, wasm core ReleaseSmall,
   napi core, aarch64-macos). Next: stage 3.
+- Stage 3a (2026-12-12): `fx/turn/steer` and `fx/turn/status` as a thin adapter on upstream's per-session
+  steering queue (`ActiveSessionState.steering`), answered at once on the read loop (not `waitsForActivePrompt`;
+  status also during a provider job and on wasm, steer method-not-found on wasm). byok's params, results and
+  error texts. The prompt worker names the turn before it runs (`job.turn_id = nextTurnId()` or the recovery
+  checkpoint's id, also for a report's turn) and stores it in `ActiveSessionState.active_turn_id`
+  (`server.noteActiveTurn`; reset as each prompt starts, so no race with `state.active_prompt`). Steering
+  runtime: `direct_accepting` admission for `fx/turn/steer` (`enqueueDirect`, `takeAllAt(...,
+  close_direct_if_empty)`): the final boundary that finds the queue empty closes it, so an accepted steer always
+  reaches a model request; `_meta.fx.steer` prompts keep upstream's rule. A user cancel closes it
+  (`closeDirect`); a report's turn reopens it unless cancelled (`reopenDirect`). Accepted steers are recorded in the
+  v2 session log like `_meta.fx.steer` prompts and replayed as `user_message_chunk` (`requestId:null`).
+  `cancelRequested` reads `cancel_intent`. `/ps` prints `Turn: running (turn-N)`/`starting`/`idle` and
+  `Pending steers: N` as byok. Initialize advertises `_meta.fx.turnSteer`/`turnStatus` (non-kernel; status
+  also on wasm). Deviation: invalid image blocks are detected by shape only (`data`/`mimeType` strings), any
+  image is "Steer input must contain text only"; resource blocks are refused (byok folded resource text in).
+  Tests: method parser, steering runtime admission, steer text parsing, boundary drain + replay, handler
+  end-to-end over all error texts. Build matrix green.
 - infx after 2e-1 (`/tmp/libfx-s2` from this tree, `cargo test --offline --no-fail-fast --workspace
   --no-default-features --exclude 'infx-native-*'`): tools 3/3, native 2/2, cancellation 1/1 pass;
   acp 3/5 (`sdk_and_two_acp_peers_share_session_and_disconnect_independently` and

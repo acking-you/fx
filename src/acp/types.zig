@@ -403,6 +403,9 @@ pub const AgentCapabilities = struct {
     /// fork(byok): serves `fx/backgroundTerminals/list`, `fx/toolMode/set`
     /// and the `/ps` prompt.
     process_control: bool = false,
+    /// fork(byok): serves `fx/turn/steer` and `fx/turn/status`.
+    turn_steer: bool = false,
+    turn_status: bool = false,
 };
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
@@ -417,6 +420,8 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
     try w.writeByte('}');
     try w.print(",\"_meta\":{{\"fx\":{{\"steering\":{s}", .{if (capabilities.steering) "true" else "false"});
+    if (capabilities.turn_steer) try w.writeAll(",\"turnSteer\":true");
+    if (capabilities.turn_status) try w.writeAll(",\"turnStatus\":true");
     if (capabilities.history_pages) try w.writeAll(",\"historyPages\":true");
     if (capabilities.process_control) try w.writeAll(",\"backgroundTerminals\":true,\"processStatusCommand\":\"/ps\",\"toolModes\":{\"bashFirst\":true}");
     if (capabilities.unified_exec) try w.writeAll(",\"unifiedExec\":{\"writeStdin\":true,\"kill\":true}");
@@ -877,10 +882,12 @@ test "initialize advertises unifiedExec and process control" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .unified_exec = true, .process_control = true });
+    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .unified_exec = true, .process_control = true, .turn_steer = true, .turn_status = true });
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
     const fx_meta = parsed.value.object.get("agentCapabilities").?.object.get("_meta").?.object.get("fx").?.object;
+    try std.testing.expect(fx_meta.get("turnSteer").?.bool);
+    try std.testing.expect(fx_meta.get("turnStatus").?.bool);
     try std.testing.expect(fx_meta.get("backgroundTerminals").?.bool);
     try std.testing.expectEqualStrings("/ps", fx_meta.get("processStatusCommand").?.string);
     try std.testing.expect(fx_meta.get("toolModes").?.object.get("bashFirst").?.bool);
@@ -892,4 +899,5 @@ test "initialize advertises unifiedExec and process control" {
     defer plain.deinit();
     try writeInitializeResponse(&plain.writer, .{ .image_prompts = true });
     try std.testing.expect(std.mem.find(u8, plain.writer.buffered(), "unifiedExec") == null);
+    try std.testing.expect(std.mem.find(u8, plain.writer.buffered(), "turnSteer") == null);
 }

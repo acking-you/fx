@@ -2519,13 +2519,44 @@ pub fn isProcessStatusPrompt(
 }
 
 /// The `/ps` text: whether a turn runs and every live Unified Exec process.
+/// fork(byok): the running turn as `/ps` and `fx/turn/status` see it.
+const TurnSnapshot = struct {
+    running: bool = false,
+    /// 0 until the prompt worker named the turn.
+    turn_id: u64 = 0,
+    accepting_steers: bool = false,
+    pending_steers: usize = 0,
+    cancel_requested: bool = false,
+};
+
+fn turnSnapshot(state: *server.ServerState) TurnSnapshot {
+    const session = if (state.active_session) |*active| active else return .{};
+    if (state.active_prompt == null) return .{ .cancel_requested = session.cancel_intent.load(.seq_cst) };
+    const steering = session.steering.snapshot();
+    return .{
+        .running = true,
+        .turn_id = session.active_turn_id.load(.seq_cst),
+        .accepting_steers = steering.accepting,
+        .pending_steers = steering.pending,
+        .cancel_requested = session.cancel_intent.load(.seq_cst),
+    };
+}
+
 fn writeProcessStatusText(
     writer: *std.Io.Writer,
-    turn_running: bool,
+    turn: TurnSnapshot,
     commands: []const unified_exec_runtime.Manager.ProcessSnapshot,
 ) !void {
-    // fx/turn/* (stage 3) adds the turn id and its pending steers.
-    try writer.writeAll(if (turn_running) "Turn: running\n" else "Turn: idle\n");
+    if (!turn.running) {
+        try writer.writeAll("Turn: idle\nPending steers: 0\n");
+    } else {
+        if (turn.turn_id == 0) {
+            try writer.writeAll("Turn: starting\n");
+        } else {
+            try writer.print("Turn: running (turn-{d})\n", .{turn.turn_id});
+        }
+        try writer.print("Pending steers: {d}\n", .{turn.pending_steers});
+    }
     if (commands.len == 0) {
         try writer.writeAll("Background processes: none");
         return;
@@ -2559,7 +2590,7 @@ pub fn handleProcessStatusPrompt(
 
     var text: std.Io.Writer.Allocating = .init(alloc);
     defer text.deinit();
-    try writeProcessStatusText(&text.writer, state.active_prompt != null, commands);
+    try writeProcessStatusText(&text.writer, turnSnapshot(state), commands);
 
     var ctx = AcpContext{
         .alloc = alloc,
@@ -2571,6 +2602,185 @@ pub fn handleProcessStatusPrompt(
     var response: std.Io.Writer.Allocating = .init(alloc);
     defer response.deinit();
     try acp_types.writePromptResponse(&response.writer, .end_turn, .of(state.cfg.minimalKernel()));
+    try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+}
+
+fn writeTurnId(writer: *std.Io.Writer, turn_id: u64) !void {
+    try writer.print("\"turn-{d}\"", .{turn_id});
+}
+
+/// fork(byok): `expectedTurnId` is `"turn-<n>"` or `<n>`, never 0.
+fn parseExpectedTurnId(value: std.json.Value) ?u64 {
+    return switch (value) {
+        .integer => |turn_id| if (turn_id > 0) @intCast(turn_id) else null,
+        .string => |text| blk: {
+            const prefix = "turn-";
+            if (!std.mem.startsWith(u8, text, prefix)) break :blk null;
+            const turn_id = std.fmt.parseInt(u64, text[prefix.len..], 10) catch break :blk null;
+            break :blk if (turn_id > 0) turn_id else null;
+        },
+        else => null,
+    };
+}
+
+fn paramsNameActiveSession(state: *server.ServerState, params: std.json.Value) bool {
+    const active = state.active_session orelse return false;
+    if (params != .object) return false;
+    const value = params.object.get("sessionId") orelse return false;
+    return value == .string and std.mem.eql(u8, value.string, active.session_id);
+}
+
+const TurnSteerTextError = Allocator.Error || error{ TextOnly, InvalidImage };
+
+/// fork(byok): the text an `fx/turn/steer` carries in `input` (or `prompt`),
+/// its text blocks joined. Anything else, or no text at all, is refused.
+/// Caller owns the result.
+fn turnSteerText(alloc: Allocator, params: std.json.ObjectMap) TurnSteerTextError![]u8 {
+    if (acp_types.fxMetaField(params, "continueRecovery") != null) return error.TextOnly;
+    const blocks = params.get("input") orelse params.get("prompt") orelse return error.TextOnly;
+    if (blocks != .array) return error.TextOnly;
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (blocks.array.items) |block| {
+        if (block != .object) return error.TextOnly;
+        const kind = block.object.get("type") orelse return error.TextOnly;
+        if (kind != .string) return error.TextOnly;
+        if (std.mem.eql(u8, kind.string, "image")) {
+            const data = block.object.get("data");
+            const mime = block.object.get("mimeType");
+            if (data == null or data.? != .string or mime == null or mime.? != .string) return error.InvalidImage;
+            return error.TextOnly;
+        }
+        if (!std.mem.eql(u8, kind.string, "text")) return error.TextOnly;
+        const value = block.object.get("text") orelse return error.TextOnly;
+        if (value != .string) return error.TextOnly;
+        if (value.string.len == 0) continue;
+        if (text.items.len > 0) try text.append(alloc, '\n');
+        try text.appendSlice(alloc, value.string);
+    }
+    if (std.mem.trim(u8, text.items, " \t\r\n").len == 0) return error.TextOnly;
+    return text.toOwnedSlice(alloc);
+}
+
+fn writeTurnRpcError(state: *server.ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, code: i32, message: []const u8) !void {
+    return state.writer.writeError(alloc, id, .{ .code = code, .message = message });
+}
+
+/// fork(byok): `fx/turn/steer` queues text for the running turn and answers
+/// at once with the turn's id; the turn takes it at its next model-step
+/// boundary, after the step that streams now, and shows it as a
+/// `user_message_chunk`. Once the turn's final boundary found nothing queued
+/// it refuses, so an accepted steer always reaches the model.
+pub fn handleTurnSteer(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+) !void {
+    if (state.active_prompt == null) return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_request, "No active turn");
+    const params_raw = msg.params_raw orelse return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_params, "Missing params");
+    const params = std.json.parseFromSlice(std.json.Value, alloc, params_raw, .{}) catch
+        return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_params, "Invalid params");
+    defer params.deinit();
+    if (!paramsNameActiveSession(state, params.value)) {
+        return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_request, "Session does not own the active turn");
+    }
+    const expected_value = params.value.object.get("expectedTurnId") orelse
+        return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_params, "Missing expectedTurnId");
+    const expected_turn_id = parseExpectedTurnId(expected_value) orelse
+        return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_params, "Invalid expectedTurnId");
+    const text = turnSteerText(alloc, params.value.object) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidImage => return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_params, "Invalid image steer block"),
+        error.TextOnly => return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_params, "Steer input must contain text only"),
+    };
+    defer alloc.free(text);
+
+    const session = if (state.active_session) |*active| active else unreachable;
+    const active_turn_id: u64 = session.active_turn_id.load(.seq_cst);
+    if (active_turn_id == 0) {
+        return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_request, "Active turn is not ready for steering");
+    }
+    if (active_turn_id != expected_turn_id) {
+        return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_request, "expectedTurnId does not match the active turn");
+    }
+    // Checked before the session log numbers the steer, so a refused one
+    // leaves no record. The queue checks again as it takes it.
+    if (!session.steering.acceptsDirect()) {
+        return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_request, "Active turn no longer accepts steering");
+    }
+    const enqueue_err: ?libfx_steering.EnqueueError = blk: {
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        const accepted_id: ?u64 = if (session.sink.keeps(.inputs))
+            session.sink.inputAccepted(text, null, .steer) catch |err| err_blk: {
+                debug_trace.logf("session", "event=input_accepted_write_failed surface=acp kind=turn_steer bytes={d} err={s}", .{ text.len, @errorName(err) });
+                break :err_blk null;
+            }
+        else
+            null;
+        session.steering.enqueueDirect(state.alloc, text, accepted_id) catch |err| {
+            if (accepted_id) |id| {
+                session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
+                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
+                };
+            }
+            break :blk err;
+        };
+        break :blk null;
+    };
+    if (enqueue_err) |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.SteeringNotActive => writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_request, "Active turn no longer accepts steering"),
+        error.EmptySteeringMessage => writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_params, "Steer input must contain text only"),
+        error.SteeringMessageTooLarge => writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_params, "Steering prompt text exceeds the 64 KiB limit"),
+        error.SteeringQueueFull => writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_request, "Steering queue is full"),
+    };
+    debug_trace.logf("acp", "queued fx/turn/steer turn={d} bytes={d}", .{ expected_turn_id, text.len });
+
+    var response: std.Io.Writer.Allocating = .init(alloc);
+    defer response.deinit();
+    try response.writer.writeAll("{\"turnId\":");
+    try writeTurnId(&response.writer, expected_turn_id);
+    try response.writer.writeAll("}");
+    try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+}
+
+fn writeTurnStatusJson(writer: *std.Io.Writer, session_id: []const u8, turn: TurnSnapshot) !void {
+    try writer.writeAll("{\"sessionId\":");
+    try jsonrpc.writeJsonStr(session_id, writer);
+    if (turn.running) {
+        try writer.writeAll(",\"state\":\"running\",\"activeTurnId\":");
+        if (turn.turn_id == 0) try writer.writeAll("null") else try writeTurnId(writer, turn.turn_id);
+        try writer.print(",\"acceptingSteers\":{s},\"pendingSteers\":{d}", .{
+            if (turn.accepting_steers) "true" else "false",
+            turn.pending_steers,
+        });
+    } else {
+        try writer.writeAll(",\"state\":\"idle\",\"activeTurnId\":null,\"acceptingSteers\":false,\"pendingSteers\":0");
+    }
+    try writer.print(",\"cancelRequested\":{s}}}", .{if (turn.running and turn.cancel_requested) "true" else "false"});
+}
+
+/// fork(byok): `fx/turn/status` reports whether a turn runs, its id, and
+/// its steering, a turn running or not.
+pub fn handleTurnStatus(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+) !void {
+    const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, no_active_session_rpc_error);
+    const matches = blk: {
+        const raw = msg.params_raw orelse break :blk false;
+        const params = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch break :blk false;
+        defer params.deinit();
+        break :blk paramsNameActiveSession(state, params.value);
+    };
+    if (!matches) {
+        return writeTurnRpcError(state, alloc, msg.id, ErrorCode.invalid_request, "Session does not match the active session");
+    }
+    var response: std.Io.Writer.Allocating = .init(alloc);
+    defer response.deinit();
+    try writeTurnStatusJson(&response.writer, session.session_id, turnSnapshot(state));
     try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
 }
 
@@ -3230,7 +3440,8 @@ pub fn handlePromptWithInputId(
     const first_grants = try copySessionGrants(alloc, state, session);
     scope.first_grants = first_grants;
     var job: worker_runtime.QueuedPrompt = .{
-        .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else 0,
+        // fork(byok): named here, before the turn runs, for `fx/turn/*`.
+        .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else debug_trace.nextTurnId(),
         .input_id = scope.unused_v2_input_id,
         .prompt = @constCast(owned_prompt),
         .author = prompt_author,
@@ -3280,6 +3491,7 @@ pub fn handlePromptWithInputId(
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
     scope.unused_v2_input_id = null;
+    server.noteActiveTurn(state, job.turn_id);
     const first_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &deps, null, .{
         .view = state.lifecycle_view,
         .scope = .{
@@ -4292,7 +4504,9 @@ fn takeSteeringBoundary(
     // pending subagent can continue a turn past its final boundary, and a
     // steering prompt that arrives after input closes joins the worker from
     // the connection reader, which must never wait on work that needs it.
-    const drained = try server.takeSteering(ctx.state, arena, close_if_empty and kernel);
+    // fork(byok): the final boundary that finds nothing queued closes
+    // `fx/turn/steer`, whose answer is already sent, so none is lost.
+    const drained = try server.takeSteering(ctx.state, arena, close_if_empty and kernel, close_if_empty);
     // A steer's interrupt continues the turn even when the steer was
     // withdrawn meanwhile: the cut-off request goes out again.
     if (drained.texts.len == 0) return if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
@@ -5486,7 +5700,9 @@ fn runReportTurns(
         var job = base;
         sign_in.apply(&job);
         job.grants = report_grants;
-        job.turn_id = 0;
+        // fork(byok): a report's turn is a new turn, named for `fx/turn/*`.
+        job.turn_id = debug_trace.nextTurnId();
+        server.noteActiveTurn(state, job.turn_id);
         job.prompt = next.prompt;
         job.author = next.author;
         job.delivery = .continuation;
@@ -11033,10 +11249,84 @@ test "ACP process status text lists each live Unified Exec process" {
     }};
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeProcessStatusText(&out.writer, true, &commands);
-    try std.testing.expectEqualStrings("Turn: running\nBackground processes: 1\n- [#3] sleep 60 (running, pid 4242, codex)\n", out.written());
+    try writeProcessStatusText(&out.writer, .{ .running = true, .turn_id = 7, .pending_steers = 2 }, &commands);
+    try std.testing.expectEqualStrings("Turn: running (turn-7)\nPending steers: 2\nBackground processes: 1\n- [#3] sleep 60 (running, pid 4242, codex)\n", out.written());
+    var starting: std.Io.Writer.Allocating = .init(alloc);
+    defer starting.deinit();
+    try writeProcessStatusText(&starting.writer, .{ .running = true }, &.{});
+    try std.testing.expectEqualStrings("Turn: starting\nPending steers: 0\nBackground processes: none", starting.written());
     var idle: std.Io.Writer.Allocating = .init(alloc);
     defer idle.deinit();
-    try writeProcessStatusText(&idle.writer, false, &.{});
-    try std.testing.expectEqualStrings("Turn: idle\nBackground processes: none", idle.written());
+    try writeProcessStatusText(&idle.writer, .{}, &.{});
+    try std.testing.expectEqualStrings("Turn: idle\nPending steers: 0\nBackground processes: none", idle.written());
+}
+
+test "fork(byok): fx/turn/steer reads text input blocks and refuses anything else" {
+    const alloc = std.testing.allocator;
+    const Case = struct { params: []const u8, text: ?[]const u8 = null, err: ?TurnSteerTextError = null };
+    const cases = [_]Case{
+        .{ .params = "{\"input\":[{\"type\":\"text\",\"text\":\"steer now\"}]}", .text = "steer now" },
+        .{ .params = "{\"prompt\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]}", .text = "a\nb" },
+        .{ .params = "{\"input\":[]}", .err = error.TextOnly },
+        .{ .params = "{\"input\":[{\"type\":\"text\",\"text\":\"  \"}]}", .err = error.TextOnly },
+        .{ .params = "{}", .err = error.TextOnly },
+        .{ .params = "{\"input\":[{\"type\":\"image\",\"data\":\"aGk=\",\"mimeType\":\"image/png\"}]}", .err = error.TextOnly },
+        .{ .params = "{\"input\":[{\"type\":\"image\"}]}", .err = error.InvalidImage },
+        .{ .params = "{\"input\":[{\"type\":\"resource_link\",\"uri\":\"file:///x\"}]}", .err = error.TextOnly },
+        .{ .params = "{\"input\":[{\"type\":\"text\",\"text\":\"x\"}],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}", .err = error.TextOnly },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.params, .{});
+        defer parsed.deinit();
+        if (case.text) |expected| {
+            const text = try turnSteerText(alloc, parsed.value.object);
+            defer alloc.free(text);
+            try std.testing.expectEqualStrings(expected, text);
+        } else {
+            try std.testing.expectError(case.err.?, turnSteerText(alloc, parsed.value.object));
+        }
+    }
+    try std.testing.expectEqual(@as(?u64, 3), parseExpectedTurnId(.{ .string = "turn-3" }));
+    try std.testing.expectEqual(@as(?u64, 3), parseExpectedTurnId(.{ .integer = 3 }));
+    try std.testing.expectEqual(@as(?u64, null), parseExpectedTurnId(.{ .integer = 0 }));
+    try std.testing.expectEqual(@as(?u64, null), parseExpectedTurnId(.{ .string = "turn-0" }));
+    try std.testing.expectEqual(@as(?u64, null), parseExpectedTurnId(.{ .string = "3" }));
+}
+
+test "fork(byok): an fx/turn/steer joins the turn at the next model step as the user's words, and the final empty boundary closes it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    const Frames = struct {
+        var buf: std.ArrayList(u8) = .empty;
+        fn onFrame(_: ?*anyopaque, frame: []const u8) anyerror!void {
+            try buf.appendSlice(std.testing.allocator, frame);
+        }
+    };
+    defer Frames.buf.clearAndFree(std.testing.allocator);
+    state.writer = jsonrpc.Writer.initCallback(null, Frames.onFrame);
+    state.cfg.minimal_kernel = false;
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    try session.steering.enqueueDirect(alloc, "use tabs", null);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+
+    // A model step takes it, and the client sees it where it joined.
+    const taken = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .model);
+    try std.testing.expectEqual(@as(usize, 1), taken.continue_turn.len);
+    try std.testing.expectEqualStrings("use tabs", taken.continue_turn[0].text);
+    try std.testing.expect(std.mem.find(u8, Frames.buf.items, "\"sessionUpdate\":\"user_message_chunk\"") != null);
+    try std.testing.expect(std.mem.find(u8, Frames.buf.items, "use tabs") != null);
+
+    // A cancelled ACP turn stops; queued steering stays for the turn's end.
+    try session.steering.enqueueDirect(alloc, "late", null);
+    try std.testing.expect(try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .cancelled) == .interrupt);
+    _ = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .model);
+
+    // The final boundary with nothing queued ends the turn and closes it.
+    try std.testing.expect(try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .finalizing) == .none);
+    try std.testing.expectError(error.SteeringNotActive, session.steering.enqueueDirect(alloc, "too late", null));
+    try std.testing.expect(session.steering.accepting);
 }
