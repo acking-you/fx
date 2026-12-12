@@ -116,25 +116,38 @@ fn fetchCatalogForProvider(
     return catalogFromBody(alloc, response.body);
 }
 
-/// Parses a successful Codex models response. A catalog without the permission
-/// reviewer's model is malformed. The result owns its catalog.
+/// Parses a successful Codex models response. The result owns its catalog.
+///
+/// fork(byok): a catalog that does not list the permission reviewer's model
+/// still loads. Upstream refused it as malformed, which locked the whole
+/// subscription out whenever the account's list lacked that one model (infx's
+/// sign-in fixture lists byok's reviewer, `gpt-5.4-mini`, not upstream's).
+/// The reviewer still asks for `reviewer_model`; if the account cannot use it,
+/// that review is unavailable and holds only the reviewed action.
 pub fn catalogFromBody(alloc: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!model_catalog.ProviderResult {
-    var catalog = parseCatalog(alloc, body) catch |err| {
+    const catalog = parseCatalog(alloc, body) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = .{ .category = .malformed_response, .http_status = .ok } };
     };
-    var reviewer_available = false;
-    for (catalog.items) |entry| {
-        if (std.mem.eql(u8, entry.id, reviewer_model)) {
-            reviewer_available = true;
-            break;
-        }
-    }
-    if (!reviewer_available) {
-        model_catalog.freeModelCatalog(alloc, &catalog);
-        return .{ .failure = .{ .category = .malformed_response, .http_status = .ok } };
-    }
     return .{ .catalog = catalog };
+}
+
+test "fork(byok): a Codex catalog without the reviewer model still loads" {
+    const alloc = std.testing.allocator;
+    // The model list infx's sign-in fixture serves.
+    const body =
+        \\{"models":[{"slug":"gpt-5.6-sol","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"high"}],"context_window":272000,"additional_speed_tiers":[],"input_modalities":["text"]},
+        \\{"slug":"gpt-5.4-mini","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"high"}],"context_window":272000,"additional_speed_tiers":[],"input_modalities":["text"]}]}
+    ;
+    var result = try catalogFromBody(alloc, body);
+    switch (result) {
+        .catalog => |*catalog| {
+            defer model_catalog.freeModelCatalog(alloc, catalog);
+            try std.testing.expectEqual(@as(usize, 2), catalog.items.len);
+            try std.testing.expectEqualStrings("gpt-5.6-sol", catalog.items[0].id);
+        },
+        .failure => return error.TestExpectedCatalog,
+    }
 }
 
 const CatalogRequestAuth = struct {

@@ -77,6 +77,14 @@
   malformed host). Not changed: `permissions.zig` `domain:` rule matching stays (unused by admission
   for web_fetch now), `tests/tla/web/FetchAdmission.tla` and e2e TS tests still describe the old
   policy.
+- infx auth fix (2026-12-12): the two infx auth failures ("Codex subscription sent a model list fx
+  could not read (HTTP 200)") were not an environment-scope problem — every ACP/auth/provider-job/catalog
+  worker starts through `io_mod.spawn`, which carries `environment_scope`, and the request did reach the
+  fixture. Upstream's `openai_codex_models.catalogFromBody` refused any catalog that does not list its
+  permission reviewer `gpt-5.6-luna` as malformed (HTTP 200); infx's fixture lists byok's reviewer
+  `gpt-5.4-mini` and `gpt-5.6-sol`. Now a catalog without the reviewer model loads (the reviewer still
+  asks for `gpt-5.6-luna`; if the account cannot use it, that review is unavailable and holds only the
+  action). Regression test "fork(byok): a Codex catalog without the reviewer model still loads".
 - STOPPED HERE (2026-12-12): stage 2e-2, the single `web_search` (spec `docs/fork-port/exec-tools.md`
   §6), is not started; nothing of it is in the tree. Still upstream: `builtins/tools.zig` `web_search`
   is `provider_executed` with `writeWebSearchGatewayAdvertisement` (Vercel gateway provider tools),
