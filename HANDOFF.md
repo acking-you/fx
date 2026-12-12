@@ -62,6 +62,21 @@
   reply or bad/missing result is `Host tool request failed`. The `libfx` capability path and
   `libfx/tool_call` are unchanged. Several runtimes per process and ABI 1 were already in place
   from the provider port (`environment_scope`).
+- Stage 2e-1 (2026-12-12): `web_fetch` as byok. `url_policy` keeps only representability checks
+  (scheme http/https kept as written — no https upgrade —, length, control bytes, whitespace, percent
+  encoding, malformed host/port/IPv4); no credential, single-label, non-public, metadata-host or
+  port/protocol/host-change rejection. User info becomes `basic_credentials` (`Authorization: Basic`),
+  stays in `retrieval_url` (validate rewrites the input URL from it, so stripping it would drop the
+  credentials) and is hidden wherever a URL is shown (`url_reader.displayAlloc`); a relative redirect
+  keeps it. Redirects are followed across hosts/protocols/ports (`cross_host_redirect` result and
+  failure removed); `http_fetch` dials every DNS answer (no `NonPublicDnsAnswer`). Admission:
+  `requestPermissionOutcome` returns `.once` first for fx's `web_fetch` with a readable HTTP(S) URL,
+  so no rules, grants, session state, auto reviewer or prompt (an unreadable URL still goes through
+  admission and is refused). byok's description; Linux tool-contract hash updated. Kept: IPv6 zone
+  ids are refused (`ScopeIdRejected`) — an HTTP request cannot carry one (byok refuses them too, as a
+  malformed host). Not changed: `permissions.zig` `domain:` rule matching stays (unused by admission
+  for web_fetch now), `tests/tla/web/FetchAdmission.tla` and e2e TS tests still describe the old
+  policy.
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

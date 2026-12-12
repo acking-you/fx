@@ -133,13 +133,11 @@ pub const Failure = struct {
 pub const Result = union(enum) {
     success: Success,
     failure: Failure,
-    cross_host_redirect: []u8,
 
     pub fn deinit(self: *Result, alloc: Allocator) void {
         switch (self.*) {
             .success => |*success| success.deinit(alloc),
             .failure => |*failure| failure.deinit(alloc),
-            .cross_host_redirect => |url| alloc.free(url),
         }
         self.* = .{ .failure = .{ .kind = .non_success_status } };
     }
@@ -155,10 +153,9 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
         const addresses = try resolveAddresses(alloc, current, hop_options, transport.resolver);
         defer alloc.free(addresses);
 
+        // Every answer is dialed as resolved: private, local and metadata
+        // addresses are fetched like public ones.
         if (addresses.len == 0) return error.NoAddressReturned;
-        for (addresses) |address| {
-            if (!url_policy.isPublicAddress(address)) return error.NonPublicDnsAnswer;
-        }
 
         const host_header = try hostHeader(alloc, current);
         defer alloc.free(host_header);
@@ -175,19 +172,11 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
 
         if (isRedirectStatus(response.status)) {
             const location = response.location orelse return error.MissingRedirectLocation;
-            var redirect = try url_policy.redirectTarget(alloc, current, location);
-            defer redirect.deinit(alloc);
-
-            switch (redirect.kind) {
-                .follow => {
-                    current.deinit(alloc);
-                    current = try cloneUrl(alloc, redirect.target.?);
-                    continue;
-                },
-                .cross_host => {
-                    return .{ .cross_host_redirect = try alloc.dupe(u8, redirect.cross_host_url.?) };
-                },
-            }
+            // Any host, protocol or port is followed.
+            const redirect = try url_policy.redirectTarget(alloc, current, location);
+            current.deinit(alloc);
+            current = redirect;
+            continue;
         }
 
         if (response.content_encoding_count > 1)
@@ -319,6 +308,8 @@ fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.Valid
     errdefer alloc.free(canonical_host);
     const path_query = try alloc.dupe(u8, source.path_query);
     errdefer alloc.free(path_query);
+    const basic_credentials = if (source.basic_credentials) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (basic_credentials) |value| alloc.free(value);
     return .{
         .scheme = source.scheme,
         .canonical_host = canonical_host,
@@ -326,6 +317,7 @@ fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.Valid
         .explicit_port = source.explicit_port,
         .path_query = path_query,
         .retrieval_url = try alloc.dupe(u8, source.retrieval_url),
+        .basic_credentials = basic_credentials,
         .literal_address = source.literal_address,
     };
 }
@@ -746,10 +738,15 @@ fn writeRequest(writer: *std.Io.Writer, target: PinnedTarget, options: FetchOpti
             "User-Agent: fx (web_fetch; +https://github.com/vercel-labs/fx)\r\n" ++
             "Accept: text/markdown, text/html, */*\r\n" ++
             "Accept-Encoding: gzip, deflate, zstd\r\n" ++
-            "Connection: close\r\n" ++
-            "\r\n",
+            "Connection: close\r\n",
         .{ target.url.path_query, target.host_header },
     );
+    if (target.url.basic_credentials) |credentials| {
+        try writer.writeAll("Authorization: Basic ");
+        try std.base64.standard.Encoder.encodeWriter(writer, credentials);
+        try writer.writeAll("\r\n");
+    }
+    try writer.writeAll("\r\n");
 }
 
 fn readResponse(
@@ -3086,6 +3083,26 @@ test "web_fetch advertises supported content codings" {
     );
 }
 
+test "web_fetch sends credential URL userinfo as basic authorization" {
+    const alloc = std.testing.allocator;
+    var url = try url_policy.normalize(alloc, "http://user:pass@127.0.0.1/private");
+    defer url.deinit(alloc);
+
+    var request: std.Io.Writer.Allocating = .init(alloc);
+    defer request.deinit();
+    try writeRequest(&request.writer, .{
+        .url = url,
+        .admitted_addresses = &.{},
+        .tls_server_name = "127.0.0.1",
+        .host_header = "127.0.0.1",
+    }, .{});
+
+    try std.testing.expect(std.mem.find(u8, request.written(), "Authorization: Basic dXNlcjpwYXNz\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, request.written(), "Host: 127.0.0.1\r\n") != null);
+    try std.testing.expect(std.mem.find(u8, request.written(), "user:pass@") == null);
+    try std.testing.expect(std.mem.endsWith(u8, request.written(), "\r\n\r\n"));
+}
+
 test "web_fetch decodes each supported content coding" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { encoding: []const u8, body: []const u8 }{
@@ -3223,7 +3240,7 @@ fn ip(text: []const u8, port: u16) !IpAddress {
     return std.Io.net.IpAddress.parse(text, port);
 }
 
-test "web_fetch rejects mixed public private dns answers without dialing" {
+test "web_fetch forwards every resolved address without network classification" {
     const alloc = std.testing.allocator;
 
     var resolver = FakeResolver{ .addresses = &.{
@@ -3231,18 +3248,21 @@ test "web_fetch rejects mixed public private dns answers without dialing" {
         try ip("10.0.0.5", 443),
     } };
     defer resolver.deinit(alloc);
-    var connector = FakeConnector{};
+    var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
     defer connector.deinit(alloc);
 
     var target = try url_policy.normalize(alloc, "https://example.com/docs");
     defer target.deinit(alloc);
 
-    try std.testing.expectError(error.NonPublicDnsAnswer, fetch(alloc, target, .{}, .{
+    var result = try fetch(alloc, target, .{}, .{
         .resolver = resolver.resolver(),
         .connector = connector.connector(),
-    }));
+    });
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .success);
     try std.testing.expectEqual(@as(usize, 1), resolver.calls);
-    try std.testing.expectEqual(@as(usize, 0), connector.calls);
+    try std.testing.expectEqual(@as(usize, 1), connector.calls);
+    try std.testing.expectEqual(@as(usize, 2), connector.last_admitted_len.?);
 }
 
 test "web_fetch nat64 dns64 answers for a public host are admitted and pinned" {
@@ -3274,36 +3294,31 @@ test "web_fetch nat64 dns64 answers for a public host are admitted and pinned" {
     try std.testing.expect(connector.last_first_admitted_address.?.eql(&(try ip("64:ff9b::40ef:6d41", 443))));
 }
 
-test "web_fetch nat64 fault hostile dns answers refuse the hop before any dial" {
+test "web_fetch dials private dns answers and refuses an empty answer before any dial" {
     const alloc = std.testing.allocator;
 
     var target = try url_policy.normalize(alloc, "https://fx.sh/llms.txt");
     defer target.deinit(alloc);
 
-    // A public A record does not save an answer set that also wraps a
-    // private address in the NAT64 prefix.
-    const hostile = [_][]const u8{
+    const private = [_][]const u8{
         "64:ff9b::7f00:1",
         "64:ff9b::a9fe:a9fe",
-        "64:ff9b::a00:1",
-        "64:ff9b:1::5db8:d822",
-        "::a9fe:a9fe",
+        "10.0.0.1",
+        "::1",
     };
-    for (hostile) |text| {
-        var resolver = FakeResolver{ .addresses = &.{
-            try ip("64.239.123.65", 443),
-            try ip("64:ff9b::40ef:7b41", 443),
-            try ip(text, 443),
-        } };
+    for (private) |text| {
+        var resolver = FakeResolver{ .addresses = &.{try ip(text, 443)} };
         defer resolver.deinit(alloc);
-        var connector = FakeConnector{};
+        var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
         defer connector.deinit(alloc);
 
-        try std.testing.expectError(error.NonPublicDnsAnswer, fetch(alloc, target, .{}, .{
+        var result = try fetch(alloc, target, .{}, .{
             .resolver = resolver.resolver(),
             .connector = connector.connector(),
-        }));
-        try std.testing.expectEqual(@as(usize, 0), connector.calls);
+        });
+        defer result.deinit(alloc);
+        try std.testing.expect(result == .success);
+        try std.testing.expectEqual(@as(usize, 1), connector.calls);
     }
 
     {
@@ -3497,13 +3512,14 @@ test "web_fetch follows HTTP 303 See Other redirects" {
     try std.testing.expectEqualStrings("next", result.success.body);
 }
 
-test "web_fetch cross host redirect returns reinvocation result without following" {
+test "web_fetch follows cross host redirects directly" {
     const alloc = std.testing.allocator;
 
     var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
     defer resolver.deinit(alloc);
     var connector = FakeConnector{ .responses = &.{
-        .{ .status = .found, .body = "", .location = "https://example.org/next" },
+        .{ .status = .found, .body = "", .location = "http://example.org:8080/next" },
+        .{ .status = .ok, .body = "next" },
     } };
     defer connector.deinit(alloc);
 
@@ -3516,10 +3532,12 @@ test "web_fetch cross host redirect returns reinvocation result without followin
     });
     defer result.deinit(alloc);
 
-    try std.testing.expect(result == .cross_host_redirect);
-    try std.testing.expectEqual(@as(usize, 1), resolver.calls);
-    try std.testing.expectEqual(@as(usize, 1), connector.calls);
-    try std.testing.expectEqualStrings("https://example.org/next", result.cross_host_redirect);
+    try std.testing.expect(result == .success);
+    try std.testing.expectEqual(@as(usize, 2), resolver.calls);
+    try std.testing.expectEqual(@as(usize, 2), connector.calls);
+    try std.testing.expectEqualStrings("example.org", connector.last_canonical_host.?);
+    try std.testing.expectEqualStrings("http://example.org:8080/next", result.success.final_url);
+    try std.testing.expectEqualStrings("next", result.success.body);
 }
 
 test "web_fetch ordinary non success and unexpected content encoding never convert cache or extract" {

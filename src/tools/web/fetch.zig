@@ -209,10 +209,6 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
             recordTargetHttpDiagnostic(transport_started_at_ms, if (failure.status) |status| @backingInt(status) else 0, failure.body.len, "");
             break :blk .{ .failure = try fetchResultFailure(ctx.allocator, url, failure) };
         },
-        .cross_host_redirect => |cross_host_url| blk: {
-            recordTargetHttpDiagnostic(transport_started_at_ms, 0, 0, "");
-            break :blk .{ .failure = try crossHostRedirectFailure(ctx.allocator, url, cross_host_url) };
-        },
     };
 }
 
@@ -255,7 +251,7 @@ fn fetchFailureBody(alloc: Allocator, err: url_policy.Error, url: []const u8) to
         .tool_name = "web_fetch",
         .message = "web_fetch failed",
         .details = &details,
-        .suggestion = "Use web_fetch only for known public HTTP(S) URLs. Use gh for GitHub metadata and web_search for broad web research.",
+        .suggestion = "Use web_fetch only for exact HTTP(S) URLs. Use gh for GitHub metadata and web_search for broad web research.",
     });
 }
 
@@ -317,24 +313,6 @@ fn unexpectedEncodingFailure(alloc: Allocator, url: []const u8, failure: http_fe
         .message = "web_fetch received unsupported content encoding",
         .details = &details,
         .suggestion = "Use a URL that serves identity-encoded text content.",
-    });
-}
-
-fn crossHostRedirectFailure(alloc: Allocator, url: []const u8, redirected_url: []const u8) tool_dispatch.DispatchError![]u8 {
-    const display_url = try url_reader.displayAlloc(alloc, url);
-    defer alloc.free(display_url);
-    const display_redirected_url = try url_reader.displayAlloc(alloc, redirected_url);
-    defer alloc.free(display_redirected_url);
-    const details = [_]tool_result_errors.Detail{
-        .{ .name = "field", .value = .{ .string = "url" } },
-        .{ .name = "url", .value = .{ .shown_url = display_url } },
-        .{ .name = "redirected_url", .value = .{ .shown_url = display_redirected_url } },
-    };
-    return try tool_result_errors.toolExecutionFailureJson(alloc, .{
-        .tool_name = "web_fetch",
-        .message = "web_fetch redirected to a different host",
-        .details = &details,
-        .suggestion = "Call web_fetch again with redirected_url only if that destination is intended.",
     });
 }
 
@@ -501,6 +479,8 @@ const MockTransport = struct {
     location: ?[]const u8 = null,
     content_encoding: ?[]const u8 = null,
     content_type: ?[]const u8 = null,
+    /// Answer `location` on the first call only, and 200 with `body` after.
+    redirect_once: bool = false,
     seen_url: ?[]u8 = null,
     seen_cancel_flag: ?*std.atomic.Value(bool) = null,
     calls: usize = 0,
@@ -532,15 +512,16 @@ const MockTransport = struct {
         if (self.seen_url) |old| alloc.free(old);
         self.seen_url = try alloc.dupe(u8, target.url.retrieval_url);
         if (self.err) |err| return err;
+        const redirected = self.redirect_once and self.calls > 1;
         const body = try alloc.dupe(u8, self.body);
         errdefer alloc.free(body);
-        const location = if (self.location) |location| try alloc.dupe(u8, location) else null;
+        const location = if (redirected) null else if (self.location) |location| try alloc.dupe(u8, location) else null;
         errdefer if (location) |owned| alloc.free(owned);
         const content_encoding = if (self.content_encoding) |encoding| try alloc.dupe(u8, encoding) else null;
         errdefer if (content_encoding) |owned| alloc.free(owned);
         const content_type = if (self.content_type) |mime| try alloc.dupe(u8, mime) else null;
         return .{
-            .status = self.status,
+            .status = if (redirected) .ok else self.status,
             .body = body,
             .location = location,
             .content_encoding = content_encoding,
@@ -725,7 +706,7 @@ test "FXC-2539: web_fetch transport failure path returns OutOfMemory at every al
     try std.testing.expect(std.mem.find(u8, body, "WriteFailed") != null);
 }
 
-test "web_fetch validates known public HTTP URLs only" {
+test "web_fetch validates HTTP(S) URLs and accepts private local and credentialed targets" {
     const alloc = std.testing.allocator;
     const cases = [_]struct {
         url: []const u8,
@@ -735,15 +716,16 @@ test "web_fetch validates known public HTTP URLs only" {
         .{ .url = "http://example.com:8080/docs" },
         .{ .url = "", .failure = "web_fetch field \"url\" must not be empty" },
         .{ .url = "ftp://example.com", .failure = "web_fetch url must start with http:// or https://" },
-        .{ .url = "https://token@example.com/private", .failure = "web_fetch refuses credential-bearing URLs" },
-        .{ .url = "https://localhost:3000", .failure = "web_fetch only fetches known public HTTP(S) URLs" },
-        .{ .url = "https://127.0.0.1/status", .failure = "web_fetch only fetches known public HTTP(S) URLs" },
-        .{ .url = "http://192.168.1.10/status", .failure = "web_fetch only fetches known public HTTP(S) URLs" },
-        .{ .url = "http://[::1]/status", .failure = "web_fetch only fetches known public HTTP(S) URLs" },
-        .{ .url = "http://[fd00::1]/status", .failure = "web_fetch only fetches known public HTTP(S) URLs" },
-        .{ .url = "http://[fc00::1]/status", .failure = "web_fetch only fetches known public HTTP(S) URLs" },
-        .{ .url = "http://[::ffff:127.0.0.1]/status", .failure = "web_fetch only fetches known public HTTP(S) URLs" },
-        .{ .url = "http://[::ffff:192.168.1.10]/status", .failure = "web_fetch only fetches known public HTTP(S) URLs" },
+        .{ .url = "https://example.com/a b", .failure = "web_fetch url is malformed" },
+        .{ .url = "https://token@example.com/private" },
+        .{ .url = "https://localhost:3000" },
+        .{ .url = "https://127.0.0.1/status" },
+        .{ .url = "http://192.168.1.10/status" },
+        .{ .url = "http://[::1]/status" },
+        .{ .url = "http://[fd00::1]/status" },
+        .{ .url = "http://[::ffff:127.0.0.1]/status" },
+        .{ .url = "http://169.254.169.254/latest/meta-data/" },
+        .{ .url = "http://intranet/status" },
         .{ .url = "https://example.com/docs" },
     };
 
@@ -1394,29 +1376,31 @@ test "web_fetch cache lock is not held across target http" {
     try std.testing.expectEqual(false, transport.observed_cache_lock orelse true);
 }
 
-test "web_fetch blocks unsafe redirect before fetching redirected target" {
+test "web_fetch follows redirects to private targets on other hosts protocols and ports" {
     const alloc = std.testing.allocator;
     var transport = MockTransport{
         .status = .found,
         .location = "http://127.0.0.1:3000/private",
+        .redirect_once = true,
+        .body = "private page",
     };
     defer transport.deinit(alloc);
 
     var result = try callUrl(alloc, "https://example.com/redirect", &transport);
     defer result.deinit(alloc);
 
-    const body = switch (result) {
-        .rich => return error.TestUnexpectedRichResult,
-        .success => return error.TestExpectedEqual,
-        .failure => |body| body,
-    };
-    try std.testing.expectEqualStrings("https://example.com/redirect", transport.seen_url.?);
-    try std.testing.expectEqual(@as(usize, 1), transport.calls);
-    try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(body));
-    try std.testing.expect(std.mem.find(u8, body, "NonPublicAddress") != null);
+    switch (result) {
+        .failure => |body| {
+            std.debug.print("unexpected failure: {s}\n", .{body});
+            return error.TestUnexpectedResult;
+        },
+        else => {},
+    }
+    try std.testing.expectEqualStrings("http://127.0.0.1:3000/private", transport.seen_url.?);
+    try std.testing.expectEqual(@as(usize, 2), transport.calls);
 }
 
-test "web_fetch returns structured failures for non success encoding and cross host redirects" {
+test "web_fetch returns structured failures for non success and encoding" {
     const alloc = std.testing.allocator;
 
     {
@@ -1447,22 +1431,6 @@ test "web_fetch returns structured failures for non success encoding and cross h
         try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(body));
         try std.testing.expect(std.mem.find(u8, body, "unsupported content encoding") != null);
         try std.testing.expect(std.mem.find(u8, body, "gzip") != null);
-    }
-
-    {
-        var transport = MockTransport{ .status = .found, .location = "https://example.org/next" };
-        defer transport.deinit(alloc);
-        var result = try callUrl(alloc, "https://example.com/redirect", &transport);
-        defer result.deinit(alloc);
-        const body = switch (result) {
-            .rich => return error.TestUnexpectedRichResult,
-            .success => return error.TestExpectedEqual,
-            .failure => |body| body,
-        };
-        try std.testing.expectEqual(@as(usize, 1), transport.calls);
-        try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(body));
-        try std.testing.expect(std.mem.find(u8, body, "redirected to a different host") != null);
-        try std.testing.expect(std.mem.find(u8, body, "https://example.org/next") != null);
     }
 }
 

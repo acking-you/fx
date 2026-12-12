@@ -5095,7 +5095,7 @@ test "web_fetch permits valid public hosts by default" {
     }, .auto, &.{})).decision);
 }
 
-test "web_fetch exact session grant authorizes only matching canonical domain" {
+test "web_fetch runs without a session grant or rule decision" {
     var rt = TestRuntime{ .workspace_root = "/tmp/workspace", .permission_mode = .auto, .interactive = false };
     defer rt.deinit(std.testing.allocator);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5117,7 +5117,7 @@ test "web_fetch exact session grant authorizes only matching canonical domain" {
         .arguments_json = "{\"url\":\"https://example.com/docs\"}",
     }, .auto, &grants)).decision);
 
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "fetch_other",
         .name = "web_fetch",
         .arguments_json = "{\"url\":\"https://example.org/docs\"}",

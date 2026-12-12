@@ -9330,7 +9330,7 @@ test "ACP auto mode automatic review clears or cautions prepared external file m
     try std.testing.expectEqualStrings("test reviewer rationale", blocked_classifier.rationale);
 }
 
-test "ACP admits default-safe web fetch without a rule" {
+test "ACP admits web fetch without consulting ask or deny rules" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -9349,13 +9349,13 @@ test "ACP admits default-safe web fetch without a rule" {
     try std.testing.expect(default_outcome.execution_authority != null);
 
     state.active_session.?.permission_rules = try testPermissionRuleSet(alloc, "web_fetch", "domain:example.com", .ask);
-    const asked_outcome = try requestToolPermissionOutcome(&ctx, arena, call, .auto, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked_outcome.decision);
+    const asked_outcome = try requestToolPermissionOutcome(&ctx, arena, call, .ask, &.{}, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, asked_outcome.decision);
 
     state.active_session.?.permission_rules.deinit(alloc);
     state.active_session.?.permission_rules = try testPermissionRuleSet(alloc, "web_fetch", "domain:example.com", .deny);
     const denied_outcome = try requestToolPermissionOutcome(&ctx, arena, call, .auto, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied_outcome.decision);
+    try std.testing.expectEqual(ToolPermissionDecision.once, denied_outcome.decision);
     state.active_session.?.permission_rules.deinit(alloc);
     state.active_session.?.permission_rules = .{};
 }
