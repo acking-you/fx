@@ -47,8 +47,8 @@ const added_key = "added";
 const gave_up_key = "gave_up";
 const created_init_key = "created_init";
 const owner_write_mode = 0o200;
-const private_file_mode = std.Io.File.Permissions.fromMode(0o600);
-const private_dir_mode = std.Io.File.Permissions.fromMode(0o700);
+const private_file_mode = io_mod.permissionsFromMode(0o600);
+const private_dir_mode = io_mod.permissionsFromMode(0o700);
 
 pub fn run(alloc: std.mem.Allocator, rex: Rex, paths: Paths, pid: u32, setting_on: bool) Outcome {
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -274,7 +274,7 @@ fn observeInit(a: std.mem.Allocator, files: Files) !InitView {
 }
 
 fn plainInit(config_dir: []const u8, permissions: std.Io.File.Permissions, bytes: []const u8) InitView {
-    if ((permissions.toMode() & owner_write_mode) == 0 or !writable(config_dir)) {
+    if ((io_mod.permissionsMode(permissions) & owner_write_mode) == 0 or !writable(config_dir)) {
         return .{ .state = .read_only };
     }
     if (!plan.isText(bytes)) return .{ .state = .not_text };
@@ -1095,7 +1095,7 @@ test "rex apply: a read-only init.lua is skipped" {
     const init = try pathIn(a, p.config_dir, init_name);
     const fx_lua = try pathIn(a, p.config_dir, fx_lua_name);
     try makeDir(p.config_dir);
-    var file = try std.Io.Dir.cwd().createFile(io_mod.getIo(), init, .{ .permissions = std.Io.File.Permissions.fromMode(0o444) });
+    var file = try std.Io.Dir.cwd().createFile(io_mod.getIo(), init, .{ .permissions = io_mod.permissionsFromMode(0o444) });
     try file.writeStreamingAll(io_mod.getIo(), original_text);
     file.close(io_mod.getIo());
     var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
@@ -1361,7 +1361,7 @@ test "FXC-2664: a regular lock file is created with mode 0600 and released after
 
     try testing.expectEqual(Outcome.skipped, run(a, rex_state.rex(), p, test_pid, true));
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), lock_path, .{});
-    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
     var lock_file = try std.Io.Dir.cwd().openFile(io_mod.getIo(), lock_path, .{});
     defer lock_file.close(io_mod.getIo());
     try testing.expect(try lock_file.tryLock(io_mod.getIo(), .exclusive));
@@ -1403,7 +1403,7 @@ test "FXC-2689: a new state file is created private and records the added folder
 
     try testing.expectEqual(Outcome.added, run(a, rex_state.rex(), p, test_pid, true));
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), state, .{});
-    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
     try testing.expect(try stateLists(a, state, added_key, p.config_dir));
 }
 

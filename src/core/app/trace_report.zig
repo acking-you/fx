@@ -3810,7 +3810,7 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
 fn traceFilePermissions() std.Io.File.Permissions {
     return switch (builtin.target.os.tag) {
         .windows => .default_file,
-        else => std.Io.File.Permissions.fromMode(0o600),
+        else => io_mod.permissionsFromMode(0o600),
     };
 }
 
@@ -6245,7 +6245,7 @@ test "a trace has its final name only once it is whole and published, and a priv
     const stat = try file.stat(std.testing.io);
     try std.testing.expectEqual(@as(u64, 27), stat.size);
     if (builtin.target.os.tag != .windows) {
-        try std.testing.expectEqual(@as(std.posix.mode_t, 0), stat.permissions.toMode() & 0o077);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0), io_mod.permissionsMode(stat.permissions) & 0o077);
     }
 }
 

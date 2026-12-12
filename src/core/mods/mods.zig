@@ -1239,7 +1239,7 @@ test "mods front door runs real store lifecycle and enforces verified private lo
     var locks_dir = try tmp.dir.openDir(io_mod.getIo(), "mods/.locks", .{ .follow_symlinks = false });
     defer locks_dir.close(io_mod.getIo());
     const locks_stat = try locks_dir.stat(io_mod.getIo());
-    try std.testing.expectEqual(@as(u32, 0o700), locks_stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o700), io_mod.permissionsMode(locks_stat.permissions) & 0o777);
 
     // Contention while lock file is held returns `.busy` at deadline.
     {

@@ -686,7 +686,7 @@ test "a session whose log has a time far in the past lists at its own time, not 
     var home = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-discovery-mtime");
     defer home.deinit(alloc, io);
     const id = "11111111111111111111111111111111";
-    const private = std.Io.File.Permissions.fromMode(0o600);
+    const private = io_mod.permissionsFromMode(0o600);
     try home.dir.writeFile(io, .{
         .sub_path = "session.json",
         .flags = .{ .permissions = private },

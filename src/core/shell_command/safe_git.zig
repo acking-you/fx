@@ -1495,7 +1495,7 @@ fn inputFailed(io: std.Io, err: anyerror) BoundedRun {
 }
 
 fn writeInput(io: std.Io, path: []const u8, bytes: []const u8) !void {
-    var file = try std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    var file = try std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = io_mod.permissionsFromMode(0o600) });
     defer file.close(io);
     errdefer std.Io.Dir.deleteFileAbsolute(io, path) catch |err| keepCancel(io, err);
     try file.writeStreamingAll(io, bytes);
@@ -1658,7 +1658,7 @@ const SentinelRepo = struct {
 
     fn writeExecutable(self: SentinelRepo, absolute: []const u8) !void {
         const script = try self.arena.print("#!/bin/sh\necho ran >> '{s}'\ncat\n", .{self.log});
-        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = absolute, .data = script, .flags = .{ .permissions = .fromMode(0o755) } });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = absolute, .data = script, .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) } });
     }
 
     fn write(self: SentinelRepo, sub_path: []const u8, data: []const u8) !void {
@@ -2346,7 +2346,7 @@ test "safe git store commands for a scoped store list its hooks once, and anothe
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = wrapper,
         .data = try repo.arena.print("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{s}'\nexec '{s}' \"$@\"\n", .{ calls, fixture.ready.executable }),
-        .flags = .{ .permissions = .fromMode(0o755) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) },
     });
     fixture.ready.executable = wrapper;
     const listings = struct {
@@ -2434,7 +2434,7 @@ test "safe git capture store stops a slow trusted filter at its deadline" {
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = slow,
         .data = try repo.arena.print("#!/bin/sh\nsleep 2\ntouch '{s}'\ncat\n", .{marker}),
-        .flags = .{ .permissions = .fromMode(0o755) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) },
     });
     const system = try repo.path("system.gitconfig");
     try repo.write("system.gitconfig", try repo.arena.print("[filter \"slow\"]\n\tclean = {s}\n", .{slow}));
@@ -2466,7 +2466,7 @@ test "safe git capture store ends a running git when its cancel flag is set" {
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = slow,
         .data = "#!/bin/sh\nsleep 3\ncat\n",
-        .flags = .{ .permissions = .fromMode(0o755) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) },
     });
     const system = try repo.path("system.gitconfig");
     try repo.write("system.gitconfig", try repo.arena.print("[filter \"slow\"]\n\tclean = {s}\n", .{slow}));
@@ -2838,7 +2838,7 @@ test "safe git capture store records the user's file mode setting, not git's def
     // Permissions apply only when a file is created, so recreate it.
     const file = try repo.path("repo/a.txt");
     try std.Io.Dir.deleteFileAbsolute(std.testing.io, file);
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = file, .data = "one\n", .flags = .{ .permissions = .fromMode(0o755) } });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = file, .data = "one\n", .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) } });
     var fixture = try StoreFixture.init(repo);
 
     // Without the setting the store records the executable bit the user's git ignores.
@@ -2867,7 +2867,7 @@ test "safe git capture store uses a trusted global LFS filter and fails when a r
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = fake_lfs,
         .data = "#!/bin/sh\ncat > /dev/null\nprintf 'version https://git-lfs.github.com/spec/v1\\noid sha256:0\\nsize 4\\n'\n",
-        .flags = .{ .permissions = .fromMode(0o755) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) },
     });
     try repo.write("repo/.gitattributes", "big.bin filter=lfs\n");
     try repo.write("repo/big.bin", "data");
@@ -3052,7 +3052,7 @@ test "safe git repository facts never start a lazy fetch from a repository's pro
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = fetch_program,
         .data = try repo.arena.print("#!/bin/sh\necho ran >> '{s}'\nexit 1\n", .{repo.log}),
-        .flags = .{ .permissions = .fromMode(0o755) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) },
     });
     try repo.plain(repo.repo, &.{ "config", "core.repositoryformatversion", "1" });
     try repo.plain(repo.repo, &.{ "config", "extensions.partialClone", "origin" });
@@ -3189,7 +3189,7 @@ test "safe git repository facts report a timeout during the unborn check, not an
                 "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = '{s}' ]; then exec /bin/sleep 5; fi\ndone\nexec '{s}' \"$@\"\n",
                 .{ stall_on, ready.executable },
             ),
-            .flags = .{ .permissions = .fromMode(0o755) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) },
         });
         var stalled = ready;
         stalled.executable = stalling;
@@ -3234,7 +3234,7 @@ test "safe git capture store finds a filter named by bare command on the route's
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = try std.Io.Dir.path.join(repo.arena, &.{ bin, "git-lfs" }),
         .data = "#!/bin/sh\ncat > /dev/null\nprintf 'version https://git-lfs.github.com/spec/v1\\noid sha256:1\\nsize 4\\n'\n",
-        .flags = .{ .permissions = .fromMode(0o755) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o755) },
     });
     var fixture = try StoreFixture.init(repo);
     fixture.path = try repo.arena.print("{s}:{s}", .{ bin, capture_path });

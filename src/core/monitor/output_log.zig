@@ -240,7 +240,7 @@ test "FXC-2664: a regular monitor log is created with mode 0600 and appended to"
     const path = try filePath(alloc, home, "sess1", "shell-1");
     defer alloc.free(path);
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
     const bytes = try readAll(alloc, path, 1024);
     defer alloc.free(bytes);
     try std.testing.expectEqualStrings("one\ntwo\n", bytes);

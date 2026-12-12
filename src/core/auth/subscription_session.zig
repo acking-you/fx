@@ -151,7 +151,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             var file = current.file;
 
             const stat = current.stat;
-            if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
+            if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
                 debug_trace.logf("auth", spec.trace_label ++ " session load failed step=permissions err=InsecureAuthFile", .{});
                 return error.InsecureAuthFile;
             }
@@ -304,12 +304,12 @@ pub fn openExistingPrivateFxDir(home_dir: *io_mod.VerifiedDir) !io_mod.VerifiedD
 
     const initial_stat = try dir.stat(io_mod.getIo());
     if (initial_stat.kind != .directory) return error.DurablePathUnsafe;
-    if (initial_stat.permissions.toMode() & 0o200 == 0) return error.PrivateStatePermissionsUnsupported;
-    dir.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o700)) catch {
+    if (io_mod.permissionsMode(initial_stat.permissions) & 0o200 == 0) return error.PrivateStatePermissionsUnsupported;
+    dir.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(0o700)) catch {
         return error.PrivateStatePermissionsUnsupported;
     };
     const stat = try dir.stat(io_mod.getIo());
-    if (stat.kind != .directory or stat.permissions.toMode() & 0o777 != 0o700) {
+    if (stat.kind != .directory or !io_mod.permissionsModeIs(stat.permissions, 0o700)) {
         return error.PrivateStatePermissionsUnsupported;
     }
     return .{ .dir = dir };
@@ -459,7 +459,7 @@ test "saving and loading a subscription session gives back no block that still h
             defer secret.zeroAndFree(std.testing.allocator, text);
             var file = try tmp.dir.createFile(std.testing.io, "test-auth.json", .{
                 .truncate = true,
-                .permissions = std.Io.File.Permissions.fromMode(0o600),
+                .permissions = io_mod.permissionsFromMode(0o600),
             });
             defer file.close(std.testing.io);
             try file.writeStreamingAll(std.testing.io, text);

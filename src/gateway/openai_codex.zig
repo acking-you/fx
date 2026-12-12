@@ -1660,7 +1660,6 @@ test "fork(byok): FX_CODEX_BASE_URL names Codex's root, https or loopback http" 
     }
 }
 
-
 test "fork(byok): a Codex compaction request ends its input with one trigger and asks for the V2 beta" {
     const alloc = std.testing.allocator;
     const messages = [_]types.ChatMessage{

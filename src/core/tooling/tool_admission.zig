@@ -5788,17 +5788,19 @@ const FakeAutoClassifier = struct {
     }
 };
 
-const test_admission_registry = tool_dispatch.Registry{ .tools = &.{
-    test_builtin_tools.glob_files,
-    test_builtin_tools.shell,
-    test_builtin_tools.shell,
-    test_builtin_tools.monitor,
-    test_builtin_tools.write_file,
-    test_builtin_tools.edit_file,
-    // fork(byok): Unified Exec.
-    test_builtin_tools.exec_command,
-    test_builtin_tools.write_stdin,
-} };
+const test_admission_registry = tool_dispatch.Registry{
+    .tools = &.{
+        test_builtin_tools.glob_files,
+        test_builtin_tools.shell,
+        test_builtin_tools.shell,
+        test_builtin_tools.monitor,
+        test_builtin_tools.write_file,
+        test_builtin_tools.edit_file,
+        // fork(byok): Unified Exec.
+        test_builtin_tools.exec_command,
+        test_builtin_tools.write_stdin,
+    },
+};
 
 fn testInputWithClassifier(
     worker: *WorkerRuntime,
@@ -11084,7 +11086,7 @@ fn sandboxTestHome(arena: Allocator, dir: std.Io.Dir, provider_ready: bool) ![]c
         try dir.writeFile(io_mod.getIo(), .{
             .sub_path = "fxhome/fake-cli",
             .data = "#!/bin/sh\n",
-            .flags = .{ .permissions = .fromMode(0o700) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o700) },
         });
     }
     return io_mod.dirRealpathAlloc(arena, dir, "fxhome");

@@ -96,7 +96,7 @@ pub fn load(alloc: Allocator) !?Binding {
     var current = (try session_presence.openCurrent(fx_dir, auth_file_name)) orelse return null;
     defer current.file.close(io_mod.getIo());
     const stat = current.stat;
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
         debug_trace.logf("auth", "BYOK binding load failed step=permissions err=InsecureAuthFile", .{});
         return error.InsecureAuthFile;
     }

@@ -4,6 +4,7 @@
 //! files are gone, so the map holds only the watermarks of a batch in progress, plus any left by a failed removal.
 
 const std = @import("std");
+const perm_mode = @import("file_mode.zig");
 const testing = std.testing;
 const format = @import("format.zig");
 const reader = @import("reader.zig");
@@ -339,7 +340,7 @@ test "an absent summary loads empty and a written one reads back with its instan
 test "an unreadable summary is reported as one unreadable summary for readers" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var file = try tmp.dir.createFile(testing.io, file_name, .{ .truncate = true, .exclusive = false, .permissions = .fromMode(0o600) });
+    var file = try tmp.dir.createFile(testing.io, file_name, .{ .truncate = true, .exclusive = false, .permissions = perm_mode.permissionsFromMode(0o600) });
     try file.writeStreamingAll(testing.io, "{\"version\":1,\"segments\":");
     file.close(testing.io);
 
@@ -353,7 +354,7 @@ test "an unreadable summary is reported as one unreadable summary for readers" {
 test "a newer summary is never read as zero counts, and a reader gets the error" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var file = try tmp.dir.createFile(testing.io, file_name, .{ .truncate = true, .exclusive = false, .permissions = .fromMode(0o600) });
+    var file = try tmp.dir.createFile(testing.io, file_name, .{ .truncate = true, .exclusive = false, .permissions = perm_mode.permissionsFromMode(0o600) });
     try file.writeStreamingAll(testing.io, "{\"version\":2,\"segments\":7}");
     file.close(testing.io);
 
@@ -418,7 +419,7 @@ test "a summary the folder cannot open for a permission reason fails with that e
     try written.write(testing.allocator, tmp.dir, testing.io);
     var file = try tmp.dir.openFile(testing.io, file_name, .{});
     defer file.close(testing.io);
-    try file.setPermissions(testing.io, .fromMode(0));
+    try file.setPermissions(testing.io, perm_mode.permissionsFromMode(0));
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, file_name);
     if (!refused) return error.SkipZigTest;

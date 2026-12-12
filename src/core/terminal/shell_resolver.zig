@@ -625,7 +625,7 @@ fn expectOnlyFixedCandidates(candidates: []const []const u8, asked_paths: []cons
 fn writeTestFile(dir: std.Io.Dir, io: std.Io, name: []const u8, mode: std.posix.mode_t) !void {
     const file = try dir.createFile(io, name, .{});
     defer file.close(io);
-    try file.setPermissions(io, std.Io.File.Permissions.fromMode(mode));
+    try file.setPermissions(io, io_mod.permissionsFromMode(mode));
 }
 
 test "shell fallback keeps the platform default when it is executable" {

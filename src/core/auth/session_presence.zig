@@ -25,7 +25,7 @@ pub fn requireWritableProfileFile(file_name: []const u8, lock_name: []const u8) 
     }) catch |err| {
         if (err != error.FileNotFound) return error.CredentialStorageUnavailable;
         const stat = home_dir.stat(io_mod.getIo()) catch return error.CredentialStorageUnavailable;
-        if (stat.permissions.toMode() & 0o200 == 0) return error.CredentialStorageUnavailable;
+        if (io_mod.permissionsMode(stat.permissions) & 0o200 == 0) return error.CredentialStorageUnavailable;
         return false;
     };
     defer profile_dir.close(io_mod.getIo());
@@ -48,12 +48,12 @@ pub fn storageError(file_name: []const u8, err: anyerror) error{ OutOfMemory, Ca
 /// Borrows the verified store directory; checks metadata without changing it.
 pub fn requireWritableInDir(dir: std.Io.Dir, file_name: []const u8) error{CredentialStorageUnavailable}!bool {
     const dir_stat = dir.stat(io_mod.getIo()) catch return error.CredentialStorageUnavailable;
-    if (dir_stat.permissions.toMode() & 0o200 == 0) return error.CredentialStorageUnavailable;
+    if (io_mod.permissionsMode(dir_stat.permissions) & 0o200 == 0) return error.CredentialStorageUnavailable;
     const stat = dir.statFile(io_mod.getIo(), file_name, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return false;
         return error.CredentialStorageUnavailable;
     };
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o777 != 0o600) {
+    if (stat.kind != .file or stat.nlink != 1 or !io_mod.permissionsModeIs(stat.permissions, 0o600)) {
         return error.CredentialStorageUnavailable;
     }
     return true;
@@ -122,7 +122,7 @@ fn profileFileFromHome(
     const stat = current.stat;
     if (stat.kind != .file or
         stat.nlink != 1 or
-        stat.permissions.toMode() & 0o077 != 0 or
+        io_mod.permissionsMode(stat.permissions) & 0o077 != 0 or
         stat.size == 0 or
         stat.size > max_bytes)
     {
@@ -135,7 +135,7 @@ test "a login file another fx replaces after this one opened it is opened again"
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     // Another fx saves a new login over it, by rename, once.
     const Save = struct {
         var done = false;
@@ -143,7 +143,7 @@ test "a login file another fx replaces after this one opened it is opened again"
         fn run(dir: std.Io.Dir, name: []const u8) void {
             if (done) return;
             done = true;
-            dir.writeFile(std.testing.io, .{ .sub_path = "auth.json.new", .data = "new", .flags = .{ .permissions = .fromMode(0o600) } }) catch |err| {
+            dir.writeFile(std.testing.io, .{ .sub_path = "auth.json.new", .data = "new", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } }) catch |err| {
                 failed = err;
                 return;
             };
@@ -166,7 +166,7 @@ test "a login file another fx deletes after this one opened it is none" {
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     // Another fx signs out.
     const Logout = struct {
         var failed: ?anyerror = null;
@@ -185,14 +185,14 @@ test "a login file another fx replaces after every open is given up after the la
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     // Another fx saves a new login over it after each open.
     const Saves = struct {
         var count: usize = 0;
         var failed: ?anyerror = null;
         fn run(dir: std.Io.Dir, name: []const u8) void {
             count += 1;
-            dir.writeFile(std.testing.io, .{ .sub_path = "auth.json.new", .data = "new", .flags = .{ .permissions = .fromMode(0o600) } }) catch |err| {
+            dir.writeFile(std.testing.io, .{ .sub_path = "auth.json.new", .data = "new", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } }) catch |err| {
                 failed = err;
                 return;
             };
@@ -224,7 +224,7 @@ test "a private sign-in file is present, and a fifo in its place is unavailable 
     try tmp.dir.createDirPath(std.testing.io, ".fx");
     {
         var file = try tmp.dir.createFile(std.testing.io, ".fx/auth.json", .{
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
+            .permissions = io_mod.permissionsFromMode(0o600),
         });
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, "{}");
@@ -247,13 +247,13 @@ test "credential write admission accepts missing files and rejects read-only tar
     try std.testing.expect(!try requireWritableInDir(tmp.dir, "auth.json"));
     var file = try tmp.dir.createFile(std.testing.io, "auth.json", .{
         .read = true,
-        .permissions = std.Io.File.Permissions.fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
     defer file.close(std.testing.io);
     try std.testing.expect(try requireWritableInDir(tmp.dir, "auth.json"));
-    defer file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o600)) catch {};
+    defer file.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o600)) catch {};
     for ([_]std.posix.mode_t{ 0o400, 0o200, 0o700 }) |mode| {
-        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(mode));
+        try file.setPermissions(std.testing.io, io_mod.permissionsFromMode(mode));
         try std.testing.expectError(error.CredentialStorageUnavailable, requireWritableInDir(tmp.dir, "auth.json"));
     }
 }

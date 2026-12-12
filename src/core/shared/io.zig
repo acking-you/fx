@@ -12,6 +12,12 @@ pub const spawn = environment_scope.spawn;
 
 pub const RawEnviron = [*:null]const ?[*:0]const u8;
 
+const file_mode = @import("file_mode.zig");
+pub const PermissionMode = file_mode.PermissionMode;
+pub const permissionsFromMode = file_mode.permissionsFromMode;
+pub const permissionsMode = file_mode.permissionsMode;
+pub const permissionsModeIs = file_mode.permissionsModeIs;
+
 // Process globals are installed before threads start and remain read-only.
 var real_io: ?std.Io = null;
 
@@ -503,9 +509,9 @@ test "statFile returns NotDir when parent or ancestor is a regular file" {
         secret.close(io);
         const exec_dir = try std.Io.Dir.path.join(alloc, &.{ root, "exec_only" });
         defer alloc.free(exec_dir);
-        try std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o111), .{});
+        try std.Io.Dir.cwd().setFilePermissions(io, exec_dir, permissionsFromMode(0o111), .{});
         // Restore write/read permissions for tmpDir cleanup; ignore if already gone.
-        defer std.Io.Dir.cwd().setFilePermissions(io, exec_dir, std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+        defer std.Io.Dir.cwd().setFilePermissions(io, exec_dir, permissionsFromMode(0o755), .{}) catch {};
 
         const exec_file = try std.Io.Dir.path.join(alloc, &.{ exec_dir, "secret" });
         defer alloc.free(exec_file);
@@ -1073,7 +1079,7 @@ test "FXC-2689: openAppendNoFollow creates a missing file with mode 0600 and app
     second.close(getIo());
 
     const stat = try tmp.dir.statFile(getIo(), "journal.jsonl", .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), permissionsMode(stat.permissions) & 0o777);
     var read = try tmp.dir.openFile(getIo(), "journal.jsonl", .{});
     defer read.close(getIo());
     const bytes = try readFileToEnd(alloc, &read, 64);
@@ -1593,7 +1599,7 @@ pub fn writeFileAtomic(alloc: std.mem.Allocator, path: []const u8, text: []const
     e2eFailIfDurableMutationAttempted();
     const maybe_existing_permissions = existingFilePermissions(path);
     if (maybe_existing_permissions) |existing_permissions| {
-        if (existing_permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+        if (permissionsMode(existing_permissions) & 0o222 == 0) return error.AccessDenied;
     }
     const permissions = maybe_existing_permissions orelse .default_file;
     const temp_path = try alloc.print("{s}.tmp.{d}", .{ path, nanoTimestamp() });
@@ -1613,8 +1619,8 @@ pub fn writeFileAtomic(alloc: std.mem.Allocator, path: []const u8, text: []const
     cleanup_temp = false;
 }
 
-const private_dir_permissions = std.Io.File.Permissions.fromMode(0o700);
-const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+const private_dir_permissions = permissionsFromMode(0o700);
+const private_file_permissions = permissionsFromMode(0o600);
 
 pub const VerifiedDir = struct {
     dir: std.Io.Dir,
@@ -1689,13 +1695,13 @@ fn validateRelativeLeaf(name: []const u8) !void {
 fn verifyPrivateRegularFile(file: std.Io.File) !void {
     const stat = try file.stat(getIo());
     if (stat.kind != .file or stat.nlink != 1) return error.DurablePathUnsafe;
-    if (stat.permissions.toMode() & 0o777 != 0o600) return error.PrivateStatePermissionsUnsupported;
+    if (!permissionsModeIs(stat.permissions, 0o600)) return error.PrivateStatePermissionsUnsupported;
 }
 
 fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
     const stat = try dir.stat(getIo());
     if (stat.kind != .directory) return error.DurablePathUnsafe;
-    if (stat.permissions.toMode() & 0o777 != 0o700) return error.PrivateStatePermissionsUnsupported;
+    if (!permissionsModeIs(stat.permissions, 0o700)) return error.PrivateStatePermissionsUnsupported;
 }
 
 /// The handle must come from an `openDir` that requested iteration. Linux returns an
@@ -1799,7 +1805,7 @@ fn validateReplaceTarget(dir: std.Io.Dir, name: []const u8) !void {
         else => return err,
     };
     if (stat.kind != .file or stat.nlink != 1) return error.DurablePathUnsafe;
-    if (stat.permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+    if (permissionsMode(stat.permissions) & 0o222 == 0) return error.AccessDenied;
 }
 
 fn cleanupVerifiedTemp(dir: std.Io.Dir, name: []const u8) void {
@@ -1869,7 +1875,7 @@ pub fn durableReplaceVerifiedWithOps(
         return error.DurableReplacePostRenameFailed;
     };
     if (final_stat.kind != .file or final_stat.nlink != 1 or
-        final_stat.permissions.toMode() & 0o777 != 0o600)
+        !permissionsModeIs(final_stat.permissions, 0o600))
     {
         return error.DurableReplacePostRenameFailed;
     }
@@ -1893,13 +1899,13 @@ const others_write_bits = 0o022;
 /// older fx release left readable by others, which fx reads only while no
 /// one else can change it (D61 in `tests/tla/session_manager/system-design.md`).
 pub fn othersCanWrite(permissions: std.Io.File.Permissions) bool {
-    return permissions.toMode() & others_write_bits != 0;
+    return permissionsMode(permissions) & others_write_bits != 0;
 }
 
 /// `permissions` with the bits `othersCanWrite` checks cleared.
 pub fn withoutOthersWrite(permissions: std.Io.File.Permissions) std.Io.File.Permissions {
-    const mode = permissions.toMode();
-    return .fromMode(mode & ~@as(@TypeOf(mode), others_write_bits));
+    const mode = permissionsMode(permissions);
+    return permissionsFromMode(mode & ~@as(@TypeOf(mode), others_write_bits));
 }
 
 /// A regular file only its owner can write, though others may read it.
@@ -2093,7 +2099,7 @@ pub fn copyFileAtomic(alloc: std.mem.Allocator, source_path: []const u8, dest_pa
 
     const stat = try source.stat(zio);
     if (existingFilePermissions(dest_path)) |existing_permissions| {
-        if (existing_permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+        if (permissionsMode(existing_permissions) & 0o222 == 0) return error.AccessDenied;
     }
 
     const temp_path = try alloc.print("{s}.tmp.{d}", .{ dest_path, nanoTimestamp() });
@@ -2968,11 +2974,11 @@ test "writeFileAtomic preserves existing file permissions" {
     defer alloc.free(file_path);
 
     try writeFileAtomic(alloc, file_path, "first");
-    try std.Io.Dir.cwd().setFilePermissions(getIo(), file_path, std.Io.File.Permissions.fromMode(0o755), .{});
+    try std.Io.Dir.cwd().setFilePermissions(getIo(), file_path, permissionsFromMode(0o755), .{});
     try writeFileAtomic(alloc, file_path, "second");
 
     const stat = try std.Io.Dir.cwd().statFile(getIo(), file_path, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), permissionsMode(stat.permissions) & 0o777);
 }
 
 test "copyFileAtomic copies through temp file and cleans up" {
@@ -3210,7 +3216,7 @@ test "private durable file mode is exactly 0600" {
     try durableReplaceVerified(alloc, &dir, "settings.json", "{}\n");
 
     const stat = try dir.dir.statFile(getIo(), "settings.json", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), permissionsMode(stat.permissions) & 0o777);
 }
 
 test "private durable directory mode is exactly 0700" {
@@ -3223,7 +3229,7 @@ test "private durable directory mode is exactly 0700" {
     defer child.close();
 
     const stat = try child.dir.stat(getIo());
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), permissionsMode(stat.permissions) & 0o777);
 }
 
 test "caller-owned directory can create a verified private child" {
@@ -3237,7 +3243,7 @@ test "caller-owned directory can create a verified private child" {
 
     const stat = try child.dir.stat(getIo());
     try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), permissionsMode(stat.permissions) & 0o777);
 }
 
 test "caller-owned directory rejects unsafe private children" {
@@ -3267,8 +3273,8 @@ test "a folder that need not be private opens whatever its mode, but never throu
     var parent: VerifiedDir = .{ .dir = try tmp.dir.openDir(getIo(), ".", .{ .iterate = true, .follow_symlinks = false }) };
     defer parent.close();
 
-    try tmp.dir.createDir(getIo(), "readable", .fromMode(0o755));
-    try tmp.dir.setFilePermissions(getIo(), "readable", .fromMode(0o755), .{});
+    try tmp.dir.createDir(getIo(), "readable", permissionsFromMode(0o755));
+    try tmp.dir.setFilePermissions(getIo(), "readable", permissionsFromMode(0o755), .{});
     var readable = (try openRealDirIfPresent(&parent, "readable")).?;
     readable.close();
     try std.testing.expect((try openRealDirIfPresent(&parent, "missing")) == null);
@@ -3290,18 +3296,18 @@ test "a lock on an older release's file takes one others can read, keeps its mod
 
     try tmp.dir.writeFile(getIo(), .{ .sub_path = "readable.lock", .data = "" });
     var readable = try tmp.dir.openFile(getIo(), "readable.lock", .{});
-    try readable.setPermissions(getIo(), .fromMode(0o644));
+    try readable.setPermissions(getIo(), permissionsFromMode(0o644));
     readable.close(getIo());
     // The private lock refuses it, as before.
     try std.testing.expectError(error.PrivateStatePermissionsUnsupported, acquireTimedAdvisoryLock(&dir, "readable.lock", 0));
     var lock = try acquireTimedAdvisoryLockOnOlderFile(&dir, "readable.lock", 0);
     lock.release();
     const kept = try tmp.dir.statFile(getIo(), "readable.lock", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(kept.permissions.toMode() & 0o777)));
+    try std.testing.expectEqual(@as(u32, 0o644), @as(u32, @intCast(permissionsMode(kept.permissions) & 0o777)));
 
     try tmp.dir.writeFile(getIo(), .{ .sub_path = "shared.lock", .data = "" });
     var shared = try tmp.dir.openFile(getIo(), "shared.lock", .{});
-    try shared.setPermissions(getIo(), .fromMode(0o666));
+    try shared.setPermissions(getIo(), permissionsFromMode(0o666));
     shared.close(getIo());
     try std.testing.expectError(error.PrivateStatePermissionsUnsupported, acquireTimedAdvisoryLockOnOlderFile(&dir, "shared.lock", 0));
 
@@ -3309,7 +3315,7 @@ test "a lock on an older release's file takes one others can read, keeps its mod
     var made = try acquireTimedAdvisoryLockOnOlderFile(&dir, "new.lock", 0);
     made.release();
     const created = try tmp.dir.statFile(getIo(), "new.lock", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(created.permissions.toMode() & 0o777)));
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(permissionsMode(created.permissions) & 0o777)));
 }
 
 test "timed advisory lock returns busy after deadline" {

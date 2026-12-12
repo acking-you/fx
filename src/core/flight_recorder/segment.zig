@@ -3,6 +3,7 @@
 //! (.open -> .seg rename + unmap), and unlink.
 
 const std = @import("std");
+const perm_mode = @import("file_mode.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
 const format = @import("format.zig");
@@ -307,7 +308,7 @@ pub const Segment = struct {
             .read = true,
             .truncate = false,
             .exclusive = true,
-            .permissions = .fromMode(0o600),
+            .permissions = perm_mode.permissionsFromMode(0o600),
         });
         // A leftover .open file is harmless: readers treat it as unfinished, and no instance reuses its name.
         errdefer dir.deleteFile(io, open_name) catch {};
@@ -467,7 +468,7 @@ test "create preallocates, maps, seals, and unlinks a segment file" {
     const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0xABCD, 3, 4096, 12345, false);
     const stat = try tmp.dir.statFile(testing.io, "000000000000abcd-00000003.open", .{});
     try testing.expectEqual(@as(u64, 4096), stat.size);
-    try testing.expectEqual(@as(u64, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(u64, 0o600), perm_mode.permissionsMode(stat.permissions) & 0o777);
 
     const header = try format.decodeSegmentHeader(seg.memory);
     try testing.expectEqual(@as(u64, 0xABCD), header.instance);
@@ -514,7 +515,7 @@ test "a name is a regular file only when stat says so, whatever kind the entry r
         .read = true,
         .truncate = true,
         .exclusive = false,
-        .permissions = .fromMode(0o600),
+        .permissions = perm_mode.permissionsFromMode(0o600),
     });
     try file.writeStreamingAll(testing.io, "abc");
     file.close(testing.io);
@@ -534,7 +535,7 @@ test "a file over the size bound is refused before it is read" {
         .read = true,
         .truncate = true,
         .exclusive = false,
-        .permissions = .fromMode(0o600),
+        .permissions = perm_mode.permissionsFromMode(0o600),
     });
     try file.setLength(testing.io, 8192);
     file.close(testing.io);
@@ -698,17 +699,17 @@ test "a seal the folder refuses for a permission reason fails with that error, a
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0x7204, 0, 4096, 0, false);
-    try tmp.dir.setPermissions(testing.io, .fromMode(0o500));
+    try tmp.dir.setPermissions(testing.io, perm_mode.permissionsFromMode(0o500));
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.dirModeRefuses(tmp.dir, testing.io);
     if (!refused) {
-        try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+        try tmp.dir.setPermissions(testing.io, perm_mode.permissionsFromMode(0o700));
         seg.discardUnsealed(testing.allocator);
         return error.SkipZigTest;
     }
     const sealed = seg.seal(testing.allocator);
     // The folder is writable again before the cleanup above removes it, and before the open file is discarded below.
-    try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+    try tmp.dir.setPermissions(testing.io, perm_mode.permissionsFromMode(0o700));
     if (sealed) |_| {
         return error.TestUnexpectedResult;
     } else |err| {

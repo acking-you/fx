@@ -8759,7 +8759,7 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
         try home.tmp.dir.writeFile(io_mod.getIo(), .{
             .sub_path = try std.mem.print(&path_buf, ".fx/{s}", .{file_name}),
             .data = login,
-            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         });
     }
 
@@ -11132,7 +11132,6 @@ test "ACP command output preview truncates only at UTF-8 boundaries" {
     try std.testing.expect(preview.bytes.items.len <= max_acp_command_preview_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview.bytes.items));
 }
-
 
 test "ACP Unified Exec card streams an aggregate and sends one merged terminal update" {
     const alloc = std.testing.allocator;

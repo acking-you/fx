@@ -179,7 +179,7 @@ const Fake = struct {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer arena.deinit();
         try tmp.dir.writeFile(io, .{ .sub_path = "rex", .data = script });
-        try tmp.dir.setFilePermissions(io, "rex", std.Io.File.Permissions.fromMode(0o755), .{});
+        try tmp.dir.setFilePermissions(io, "rex", io_mod.permissionsFromMode(0o755), .{});
         const root = try io_mod.dirRealpathAlloc(arena.allocator(), tmp.dir, ".");
         const rex_path = try std.Io.Dir.path.join(arena.allocator(), &.{ root, "rex" });
         return .{ .tmp = tmp, .arena = arena, .rex_path = rex_path };

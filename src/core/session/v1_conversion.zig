@@ -2206,7 +2206,7 @@ test "an unreadable v1 root lists at its folder's time, held at the ends of i64"
     const id = "22222222222222222222222222222222";
     const folder = ".fx/sessions/" ++ id;
     try home.dir.createDirPath(io, folder);
-    try home.dir.writeFile(io, .{ .sub_path = folder ++ "/session.json", .data = "{", .flags = .{ .permissions = .fromMode(0o600) } });
+    try home.dir.writeFile(io, .{ .sub_path = folder ++ "/session.json", .data = "{", .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home.path, "/");
     defer store.deinit(alloc);
 

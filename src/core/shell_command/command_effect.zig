@@ -1,4 +1,5 @@
 const std = @import("std");
+const perm_mode = @import("../shared/file_mode.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
@@ -2356,7 +2357,7 @@ fn runParityShell(
         var file = try tmp.dir.createFile(io, "record", .{ .truncate = true });
         defer file.close(io);
         try file.writeStreamingAll(io, parity_recorder);
-        try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o700));
+        try file.setPermissions(io, perm_mode.permissionsFromMode(0o700));
     }
 
     var script: std.ArrayList(u8) = .empty;

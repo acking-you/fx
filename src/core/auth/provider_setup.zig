@@ -219,7 +219,7 @@ fn readSourceAuth(
     };
     defer file.close(io_mod.getIo());
     const stat = try file.stat(io_mod.getIo());
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) {
+    if (stat.kind != .file or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
         return error.InsecureSourceCredential;
     }
     return try io_mod.readFileToEnd(alloc, &file, max_source_auth_bytes);

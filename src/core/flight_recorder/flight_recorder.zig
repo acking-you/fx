@@ -1,6 +1,7 @@
 //! Front door for the flight recorder. Outside code imports only this file.
 
 const std = @import("std");
+const perm_mode = @import("file_mode.zig");
 const testing = std.testing;
 
 pub const format = @import("format.zig");
@@ -898,7 +899,7 @@ test "a sealed segment the reader cannot parse is evicted and counted as unreada
             .read = false,
             .truncate = true,
             .exclusive = false,
-            .permissions = .fromMode(0o600),
+            .permissions = perm_mode.permissionsFromMode(0o600),
         });
         defer file.close(testing.io);
         try file.writeStreamingAll(testing.io, &garbage);
@@ -1406,7 +1407,7 @@ test "an unreadable summary is replaced by a fresh one that counts it, and evict
         var file = try tmp.dir.createFile(testing.io, gaps.file_name, .{
             .truncate = true,
             .exclusive = false,
-            .permissions = .fromMode(0o600),
+            .permissions = perm_mode.permissionsFromMode(0o600),
         });
         defer file.close(testing.io);
         try file.writeStreamingAll(testing.io, "{\"version\":1,\"segm");
@@ -1558,7 +1559,7 @@ test "a summary the pass cannot open for a permission reason fails the pass clos
     try waitForTicks(rec, 1);
     var file = try tmp.dir.openFile(testing.io, gaps.file_name, .{});
     const size_before = (try file.stat(testing.io)).size;
-    try file.setPermissions(testing.io, .fromMode(0));
+    try file.setPermissions(testing.io, perm_mode.permissionsFromMode(0));
     file.close(testing.io);
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, gaps.file_name);
@@ -1814,7 +1815,7 @@ test "a FIFO named like a sealed or an open segment is skipped by eviction, and 
         .read = true,
         .truncate = true,
         .exclusive = false,
-        .permissions = .fromMode(0o600),
+        .permissions = perm_mode.permissionsFromMode(0o600),
     });
     try big.setLength(testing.io, cap_test_max_segments * cap_test_segment_bytes + 1);
     big.close(testing.io);
@@ -1880,7 +1881,7 @@ fn expectNewerSummaryRefusedAtStart(newer: []const u8) !void {
         var file = try tmp.dir.createFile(testing.io, gaps.file_name, .{
             .truncate = true,
             .exclusive = false,
-            .permissions = .fromMode(0o600),
+            .permissions = perm_mode.permissionsFromMode(0o600),
         });
         defer file.close(testing.io);
         try file.writeStreamingAll(testing.io, newer);

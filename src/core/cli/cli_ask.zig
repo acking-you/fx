@@ -13001,7 +13001,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
     try home.tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
         .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
-        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     var ctx: AskContext = undefined;
     ctx.alloc = alloc;

@@ -8534,7 +8534,7 @@ test "login --api-key stores a pasted key without a warning" {
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expectEqualStrings("Saved API key to profile file.\n", capture.stdout.written());
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
-    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
 }
 
 test "login arguments take one provider and --api-key only for vercel and google" {
@@ -10308,7 +10308,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/settings.json",
         .data = "{\"provider\":\"google\"}\n",
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
 
     const FakeGatewayCatalog = struct {

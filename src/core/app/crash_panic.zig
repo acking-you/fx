@@ -863,14 +863,14 @@ test "crash panic saves a private file over a leftover file of another mode" {
     // chmod ignores the umask, so the leftover file is 0644 even under a strict umask.
     if (std.c.chmod(&tmp_path_buf, 0o644) != 0) return error.TestChmodFailed;
     const before = try std.Io.Dir.cwd().statFile(std.testing.io, std.mem.sliceTo(&tmp_path_buf, 0), .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), before.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), io_mod.permissionsMode(before.permissions) & 0o777);
 
     saveRecord("panic", "saved over a leftover file");
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "saved over a leftover file") != null);
     const saved = try std.Io.Dir.cwd().statFile(std.testing.io, path_buf[0..path_len], .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), saved.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(saved.permissions) & 0o777);
 }
 
 test "crash panic creates the fx folder and the diagnostics folder when both are missing" {
@@ -888,7 +888,7 @@ test "crash panic creates the fx folder and the diagnostics folder when both are
     for ([_][]const u8{ std.mem.sliceTo(&fx_dir_buf, 0), std.mem.sliceTo(&dir_buf, 0) }) |folder| {
         const st = try std.Io.Dir.cwd().statFile(std.testing.io, folder, .{});
         try std.testing.expect(st.kind == .directory);
-        try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st.permissions.toMode() & 0o777);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), io_mod.permissionsMode(st.permissions) & 0o777);
     }
 }
 

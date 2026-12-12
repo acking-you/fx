@@ -613,11 +613,11 @@ test "the written folder is 0700 and the config file 0600" {
     try testing.expect(result == .written);
 
     const file_stat = try tmp.dir.statFile(testing.io, "fxhome/sandbox/config.json", .{});
-    try testing.expectEqual(0o600, file_stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(0o600, io_mod.permissionsMode(file_stat.permissions) & 0o777);
     var sandbox_dir = try tmp.dir.openDir(testing.io, "fxhome/sandbox", .{});
     defer sandbox_dir.close(testing.io);
     const dir_stat = try sandbox_dir.stat(testing.io);
-    try testing.expectEqual(0o700, dir_stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(0o700, io_mod.permissionsMode(dir_stat.permissions) & 0o777);
 }
 
 test "a stale temp file is deleted and a fresh one is kept" {

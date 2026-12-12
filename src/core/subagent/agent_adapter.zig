@@ -1472,7 +1472,7 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
     try home.tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
         .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
-        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
@@ -1571,7 +1571,7 @@ test "a cancel during a mid-turn Codex login refresh ends the refresh as a cance
     try home.tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
         .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
-        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
@@ -1842,7 +1842,7 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         try home.tmp.dir.writeFile(io_mod.getIo(), .{
             .sub_path = try std.mem.print(&path_buf, ".fx/{s}", .{file_name}),
             .data = login,
-            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         });
     }
     var parent: child_state.TestParent = undefined;

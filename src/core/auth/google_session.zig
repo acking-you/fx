@@ -648,7 +648,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
     defer current.file.close(io_mod.getIo());
 
     const stat = current.stat;
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
         debug_trace.logf("auth", "Google session load failed step=permissions err=InsecureAuthFile", .{});
         return error.InsecureAuthFile;
     }
@@ -1067,7 +1067,7 @@ test "Google session store round-trips two accounts and reads the active account
 
     try testing.expectEqual(host.SecretStorePresence.present, presence());
     const stat = try env.tmp.dir.statFile(testing.io, ".fx/" ++ auth_file_name, .{});
-    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
 
     var loaded = (try load(alloc)) orelse return error.TestUnexpectedMissingGoogleSession;
     defer loaded.deinit(alloc);
@@ -1322,7 +1322,7 @@ test "Google session damaged load errors and traces never include secrets" {
     try env.tmp.dir.writeFile(testing.io, .{
         .sub_path = ".fx/" ++ auth_file_name,
         .data = damaged,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
 
     const err_result = load(alloc);
@@ -1352,7 +1352,7 @@ test "Google session beginMutation and beginExistingMutation return InvalidGoogl
     try env.tmp.dir.writeFile(testing.io, .{
         .sub_path = ".fx/" ++ auth_file_name,
         .data = "{\"schema_version\":1}\n",
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
 
     try testing.expectError(error.InvalidGoogleSession, beginExistingMutation(alloc));
@@ -1456,7 +1456,7 @@ test "loading a saved Google session file gives back no block that still holds i
     // grows after it holds them.
     const record = comptime testSecretRecord(quoted_session_token);
     const padded = record ++ text_utils.repeat(" ", 3 * 8192);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = padded, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = padded, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     {
         var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
         const alloc = scan.allocator();
@@ -1470,7 +1470,7 @@ test "loading a saved Google session file gives back no block that still holds i
     defer testing.allocator.free(oversized);
     @memset(oversized, ' ');
     @memcpy(oversized[0..record.len], record);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = oversized, .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = oversized, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     {
         var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
         try testing.expectError(error.GoogleSessionTooLarge, loadFromDir(scan.allocator(), &tmp.dir));

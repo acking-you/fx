@@ -2489,7 +2489,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         try tmp_fx.writeFile(testing.io, .{
             .sub_path = google_session.auth_file_name,
             .data = "{\"schema_version\":1}\n",
-            .flags = .{ .permissions = .fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         });
         try testing.expectError(
             error.InvalidGoogleSession,
@@ -2879,7 +2879,7 @@ test "Google signOutOnDevice removes local login without revoking, and failed di
     defer alloc.free(record_json);
     var rec_file = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
     defer rec_file.close(io_mod.getIo());
     try rec_file.writeStreamingAll(io_mod.getIo(), record_json);
@@ -3141,7 +3141,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     defer alloc.free(record_json);
     var rec_file = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
     defer rec_file.close(io_mod.getIo());
     try rec_file.writeStreamingAll(io_mod.getIo(), record_json);
@@ -3155,7 +3155,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     // Clear the in-process lease on disk to simulate the next retry pass in a new process.
     var rec_file2 = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
     defer rec_file2.close(io_mod.getIo());
     try rec_file2.writeStreamingAll(io_mod.getIo(), record_json);

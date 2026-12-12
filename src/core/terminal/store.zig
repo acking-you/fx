@@ -6018,7 +6018,7 @@ test "a v2 session's terminal folder owns its terminal state, an unmoved side fo
     var terminal_root = io_mod.VerifiedDir{ .dir = try root.dir.openDir(std.testing.io, profile_paths.terminal_dir_name, .{ .iterate = true, .follow_symlinks = false }) };
     defer terminal_root.close();
     const made_stat = try terminal_root.dir.statFile(std.testing.io, "v2-new-owner", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o700), made_stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o700), io_mod.permissionsMode(made_stat.permissions) & 0o777);
     var found = try fixture.profile.open_capability("v2-new-owner", false, false);
     found.deinit();
     var side = try fixture.profile.open_capability("v2-side-owner", false, false);

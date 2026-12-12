@@ -98,7 +98,7 @@ pub fn build(b: *std.Build) void {
             // A sanitized build keeps its frame pointers and symbols, so race
             // reports show whole stacks and name the code.
             .omit_frame_pointer = !sanitize_thread,
-            .unwind_tables = .none,
+            .unwind_tables = if (target.result.os.tag == .windows) null else .none,
             .error_tracing = false,
             .strip = optimize != .debug and !sanitize_thread,
             .sanitize_thread = sanitize_thread,
@@ -629,7 +629,7 @@ fn addNapiArtifact(
             .stack_check = false,
             .stack_protector = false,
             .omit_frame_pointer = false,
-            .unwind_tables = .none,
+            .unwind_tables = if (target.result.os.tag == .windows) null else .none,
             .error_tracing = false,
             .strip = !keep_symbols,
         }),
@@ -689,7 +689,7 @@ fn addEmbeddedArtifact(
         .stack_check = false,
         .stack_protector = false,
         .omit_frame_pointer = false,
-        .unwind_tables = .none,
+        .unwind_tables = if (target.result.os.tag == .windows) null else .none,
         .error_tracing = false,
         .strip = b.option(bool, "embedded-strip", "Strip debug information from libfx_core") orelse false,
     });

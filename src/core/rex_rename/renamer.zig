@@ -332,7 +332,7 @@ const Lab = struct {
         };
         const a = lab.arena.allocator();
         try lab.rex_dir.dir.writeFile(io, .{ .sub_path = "rex", .data = fake_rex });
-        try lab.rex_dir.dir.setFilePermissions(io, "rex", std.Io.File.Permissions.fromMode(0o755), .{});
+        try lab.rex_dir.dir.setFilePermissions(io, "rex", io_mod.permissionsFromMode(0o755), .{});
         lab.rex_bin_dir = try io_mod.dirRealpathAlloc(a, lab.rex_dir.dir, ".");
         lab.workspace_root = try io_mod.dirRealpathAlloc(a, lab.work_dir.dir, ".");
         try lab.write("status.json", naming_on);

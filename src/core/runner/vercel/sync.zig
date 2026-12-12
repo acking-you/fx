@@ -326,7 +326,7 @@ fn addNode(repo: Repo, nodes: *NodeMap, rel: []const u8, stat: std.Io.File.Stat)
         .link = stat.kind == .sym_link,
         .size = stat.size,
         .mtime_ns = mtimeNs(stat),
-        .mode = stat.permissions.toMode() & 0o7777,
+        .mode = io_mod.permissionsMode(stat.permissions) & 0o7777,
     });
 }
 
@@ -663,7 +663,7 @@ fn openChunk(ctx: *sandbox.Context, name: []const u8) anyerror!std.Io.File {
     return ctx.state_dir.dir.createFile(io_mod.getIo(), name, .{
         .read = true,
         .exclusive = true,
-        .permissions = std.Io.File.Permissions.fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
 }
 
@@ -1631,7 +1631,7 @@ test "a staged chunk is created private, mode 0600 (V5)" {
     var file = try openChunk(&ctx, chunk_name);
     defer file.close(io);
     const stat = try file.stat(io);
-    try testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(u32, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
 }
 
 test "a chunk left by a crash is removed at the next push, before any request (V5)" {

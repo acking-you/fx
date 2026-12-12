@@ -4347,7 +4347,7 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     defer v1_dir.close();
     for ([_][]const u8{ "session.json", "events.jsonl", "permissions.json" }) |name| {
         const bytes = try fixture_dir.readFileAlloc(io, name, arena, .limited(1 << 24));
-        try v1_dir.dir.writeFile(io, .{ .sub_path = name, .data = bytes, .flags = .{ .permissions = .fromMode(0o600) } });
+        try v1_dir.dir.writeFile(io, .{ .sub_path = name, .data = bytes, .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) } });
     }
 
     const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");

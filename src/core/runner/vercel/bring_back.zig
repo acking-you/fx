@@ -1182,7 +1182,7 @@ fn writeTemp(parent: std.Io.Dir, name: []const u8, mode: std.posix.mode_t, file:
     const io = io_mod.getIo();
     var temp = try parent.createFile(io, name, .{
         .exclusive = true,
-        .permissions = std.Io.File.Permissions.fromMode(mode),
+        .permissions = io_mod.permissionsFromMode(mode),
     });
     defer temp.close(io);
     var buffer: [io_buffer_bytes]u8 = undefined;
@@ -1730,7 +1730,7 @@ test "a journal that cannot be removed after the manifest is written is reported
     apply.ctx = &context;
 
     // A folder where the journal file belongs cannot be removed as a file.
-    try state_dir.dir.createDir(io, journal.file_name, std.Io.File.Permissions.fromMode(0o700));
+    try state_dir.dir.createDir(io, journal.file_name, io_mod.permissionsFromMode(0o700));
     try testing.expectError(error.JournalNotRemoved, apply.finish());
 }
 
@@ -1760,7 +1760,7 @@ test "a failed manifest write keeps every covered pending record for the next ru
     const baseline = [_]sandbox.BringBackFile{.{ .rel = "out/app", .size = 7, .mtime_ns = 9 }};
     try notePending(&context, "0123456789abcdef", 42, &baseline, .{ .exited = 0 }, true);
     // A folder where manifest.json belongs makes the manifest write fail.
-    try state_dir.dir.createDir(io, "manifest.json", std.Io.File.Permissions.fromMode(0o700));
+    try state_dir.dir.createDir(io, "manifest.json", io_mod.permissionsFromMode(0o700));
     const ordered = try sandbox.readPending(arena, &context);
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};

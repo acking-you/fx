@@ -1013,7 +1013,7 @@ fn effectiveUid() u32 {
 /// others have any access, so no other account can plant or read a file there.
 fn openPrivateDir(parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
     const io = io_mod.getIo();
-    parent.createDir(io, name, std.Io.File.Permissions.fromMode(0o700)) catch |err| switch (err) {
+    parent.createDir(io, name, io_mod.permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -1824,12 +1824,12 @@ test "control folders are made private, and a symlinked or shared one is refused
     dirs.close();
     for ([_][]const u8{ "ctrl", "ctrl/sess-1", "ctrl/sess-1/inbox", "ctrl/sess-1/acks", "ctrl/sess-1/rejected" }) |sub| {
         const stat = try tmp.dir.statFile(io, sub, .{ .follow_symlinks = false });
-        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(io_mod.permissionsMode(stat.permissions) & 0o777)));
     }
 
     // A folder others can read is refused, not made private.
     try tmp.dir.createDirPath(io, "shared/sess-1");
-    try tmp.dir.setFilePermissions(io, "shared", std.Io.File.Permissions.fromMode(0o755), .{});
+    try tmp.dir.setFilePermissions(io, "shared", io_mod.permissionsFromMode(0o755), .{});
     const shared = try std.Io.Dir.path.join(alloc, &.{ base, "shared" });
     defer alloc.free(shared);
     try std.testing.expectError(error.ControlDirNotPrivate, openSessionDirs(shared, "sess-1"));

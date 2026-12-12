@@ -1635,13 +1635,13 @@ test "doctor reports command auth program resolution without running it" {
         var file = try tmp.dir.createFile(std.testing.io, "bin/glm-helper", .{});
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, script);
-        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o755));
+        try file.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o755));
     }
     {
         var file = try tmp.dir.createFile(std.testing.io, "bin/plain-file", .{});
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, script);
-        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o644));
+        try file.setPermissions(std.testing.io, io_mod.permissionsFromMode(0o644));
     }
 
     const helper_abs = try std.Io.Dir.path.join(alloc, &.{ bin_dir, "glm-helper" });

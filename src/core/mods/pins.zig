@@ -11,6 +11,7 @@
 //! standalone (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
+const perm_mode = @import("../shared/file_mode.zig");
 const manifest = @import("manifest.zig");
 
 pub const default_lock_deadline_ms: u64 = 2_000;
@@ -105,7 +106,7 @@ pub fn parseLinkTarget(target: []const u8, mod_name: []const u8) ?[token_hex_byt
 /// Opens or creates `<root>/.locks/pins` with private `0o700` permissions,
 /// rejecting symlinks. Caller owns the returned directory handle.
 pub fn openOrCreatePrivatePinsDir(root_dir: std.Io.Dir, io: std.Io) !std.Io.Dir {
-    root_dir.createDir(io, locks_dir_name, .fromMode(0o700)) catch |err| switch (err) {
+    root_dir.createDir(io, locks_dir_name, perm_mode.permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -115,7 +116,7 @@ pub fn openOrCreatePrivatePinsDir(root_dir: std.Io.Dir, io: std.Io) !std.Io.Dir 
     });
     defer locks_dir.close(io);
 
-    locks_dir.createDir(io, pins_dir_name, .fromMode(0o700)) catch |err| switch (err) {
+    locks_dir.createDir(io, pins_dir_name, perm_mode.permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -454,7 +455,7 @@ test "pin takes shared flock, rejects disabled/missing/bad links, and reload swa
     var pins_dir = try openOrCreatePrivatePinsDir(root_dir, std.testing.io);
     defer pins_dir.close(std.testing.io);
     const dir_stat = try pins_dir.stat(std.testing.io);
-    try std.testing.expectEqual(@as(u32, 0o700), dir_stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o700), perm_mode.permissionsMode(dir_stat.permissions) & 0o777);
 
     try std.testing.expectEqual(ExclusiveAttempt.busy, try tryAcquireExclusive(std.testing.io, pins_dir, "glm-0000000000000001"));
 

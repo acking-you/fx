@@ -597,7 +597,7 @@ fn pushLaunchRowsIntoScrollback(
 }
 
 const shutdown_hold_timeout_ms: i64 = 15_000;
-const shutdown_hold_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+const shutdown_hold_file_permissions = io_mod.permissionsFromMode(0o600);
 
 const ShutdownReleaseControls = struct {
     held_path: []const u8,

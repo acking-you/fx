@@ -739,7 +739,7 @@ const Mutation = struct {
         var current = (try session_presence.openCurrent(self.fx_dir.dir, self.place.source.files().record)) orelse return null;
         defer current.file.close(io_mod.getIo());
         const stat = current.stat;
-        if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return error.InsecureKeptSignOuts;
+        if (stat.kind != .file or stat.nlink != 1 or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) return error.InsecureKeptSignOuts;
         // The read buffer grows and shrinks around the tokens. Its result
         // comes straight from `alloc`.
         var wiping: secret.Wiping = .init(alloc);
@@ -1175,7 +1175,7 @@ fn writeRecord(tmp: *testing.TmpDir, name: []const u8, bytes: []const u8, mode: 
     if (mode != 0o600) {
         var file = try fx_dir.dir.openFile(io_mod.getIo(), name, .{ .mode = .read_only });
         defer file.close(io_mod.getIo());
-        try file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(@intCast(mode)));
+        try file.setPermissions(io_mod.getIo(), io_mod.permissionsFromMode(@intCast(mode)));
     }
 }
 
@@ -1200,7 +1200,7 @@ fn recordMode(tmp: *testing.TmpDir, name: []const u8) !?u32 {
     };
     defer file.close(io_mod.getIo());
     const stat = try file.stat(io_mod.getIo());
-    return @intCast(stat.permissions.toMode() & 0o777);
+    return @intCast(io_mod.permissionsMode(stat.permissions) & 0o777);
 }
 
 test "a fake fx login Keychain keeps the kept sign-outs out of the macOS Keychain" {

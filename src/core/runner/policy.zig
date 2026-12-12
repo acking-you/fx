@@ -601,7 +601,7 @@ fn programProblem(arena: Allocator, path_env: ?[]const u8, program: []const u8) 
 
 fn isExecutableFile(path: []const u8) bool {
     const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
-    return stat.kind == .file and stat.permissions.toMode() & 0o111 != 0;
+    return stat.kind == .file and io_mod.permissionsMode(stat.permissions) & 0o111 != 0;
 }
 
 fn invalid(self: *Policy, arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!void {
@@ -821,7 +821,7 @@ test "a bare provider name is looked up on the path" {
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "fxhome/bin/fx-sandbox-cli",
         .data = "#!/bin/sh\n",
-        .flags = .{ .permissions = .fromMode(0o700) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o700) },
     });
     const bin_dir = try std.Io.Dir.path.join(arena, &.{ fx_home, "bin" });
     try writeConfigFile(tmp.dir, "{\"provider\":[\"fx-sandbox-cli\"],\"rules\":[{\"command\":\"zig*\",\"runner\":\"remote\"}]}");
@@ -849,7 +849,7 @@ test "a placed command's launch carries the root, state folder, env, profile arg
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "fxhome/fake-cli",
         .data = "#!/bin/sh\n",
-        .flags = .{ .permissions = .fromMode(0o700) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o700) },
     });
     const provider_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "fake-cli" });
     const text = try arena.print(
@@ -884,7 +884,7 @@ test "a placed command's launch carries the root, state folder, env, profile arg
 
     // The state folder is created private.
     const state_stat = try std.Io.Dir.cwd().statFile(testing.io, state_dir, .{});
-    const state_mode: u32 = state_stat.permissions.toMode() & 0o777;
+    const state_mode: u32 = io_mod.permissionsMode(state_stat.permissions) & 0o777;
     try testing.expectEqual(@as(u32, 0o700), state_mode);
 
     const remote = try policy.place(arena, "/Users/example/repo", "zig build test", null, null);
@@ -974,7 +974,7 @@ test "remote setup prepares the built-in provider once the config exists, and pl
     try testing.expectEqualStrings(state_root, std.Io.Dir.path.dirname(run.state_dir).?);
     try testing.expectEqual(@as(usize, 16), std.Io.Dir.path.basename(run.state_dir).len);
     const state_stat = try std.Io.Dir.cwd().statFile(testing.io, run.state_dir, .{});
-    try testing.expectEqual(@as(u32, 0o700), state_stat.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(u32, 0o700), io_mod.permissionsMode(state_stat.permissions) & 0o777);
 }
 
 test "a built-in run with no checked login needs setup and places no launch" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const perm_mode = @import("../shared/file_mode.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -894,13 +895,13 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "external/readonly.txt",
         .data = "same\n",
-        .flags = .{ .permissions = .fromMode(0o444) },
+        .flags = .{ .permissions = perm_mode.permissionsFromMode(0o444) },
     });
     defer {
         if (tmp.dir.openFile(io_mod.getIo(), "external/readonly.txt", .{})) |file| {
             defer file.close(io_mod.getIo());
             // A failed chmod leaves a read-only file that the temp cleanup still deletes, since its folder is writable.
-            file.setPermissions(io_mod.getIo(), .fromMode(0o644)) catch {};
+            file.setPermissions(io_mod.getIo(), perm_mode.permissionsFromMode(0o644)) catch {};
         } else |_| {}
     }
     const ro_path = try std.Io.Dir.path.join(alloc, &.{ external, "readonly.txt" });

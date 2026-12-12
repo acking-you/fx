@@ -2958,15 +2958,15 @@ fn addV1SessionLeavingOut(home: *OpenTestHome, link_name: []const u8) ![]u8 {
     var walker = try source.walk(a);
     defer walker.deinit();
     while (try walker.next(io)) |entry| switch (entry.kind) {
-        .directory => try target.dir.createDir(io, entry.path, .fromMode(0o700)),
+        .directory => try target.dir.createDir(io, entry.path, io_mod.permissionsFromMode(0o700)),
         .file => try target.dir.writeFile(io, .{
             .sub_path = entry.path,
             .data = try source.readFileAlloc(io, entry.path, a, .limited(1 << 24)),
-            .flags = .{ .permissions = .fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
         }),
         else => return error.UnexpectedFixtureEntry,
     };
-    target.dir.createDir(io, "terminal", .fromMode(0o700)) catch |err| switch (err) {
+    target.dir.createDir(io, "terminal", io_mod.permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };

@@ -113,7 +113,7 @@ fn presenceInDir(fx_dir: std.Io.Dir) host.SecretStorePresence {
     const stat = fx_dir.statFile(io_mod.getIo(), profile_paths.api_key_file_name, .{
         .follow_symlinks = false,
     }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) return .unavailable;
+    if (stat.kind != .file or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) return .unavailable;
     // The same limit `loadFromDir` reads to, so a key it refuses is not present.
     if (stat.size > max_key_file_bytes) return .unavailable;
     return if (stat.size == 0) .missing else .present;
@@ -185,7 +185,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
         debug_trace.logf("stored_key", "load failed step=stat err={t}", .{err});
         return error.StoredKeyUnreadable;
     };
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) {
+    if (stat.kind != .file or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
         debug_trace.logf("stored_key", "load failed step=permissions err=StoredKeyInsecure", .{});
         return error.StoredKeyInsecure;
     }
@@ -337,7 +337,7 @@ test "stored key file of exactly max_key_file_bytes is present and loads, and on
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = profile_paths.api_key_file_name,
         .data = max_key,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     try std.testing.expectEqual(host.SecretStorePresence.present, presenceInDir(fx_dir.dir));
     const loaded = (try loadFromDir(alloc, &fx_dir.dir)) orelse return error.TestUnexpectedMissingStoredKey;
@@ -350,7 +350,7 @@ test "stored key file of exactly max_key_file_bytes is present and loads, and on
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = profile_paths.api_key_file_name,
         .data = over_key,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsFromMode(0o600) },
     });
     try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
     try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(alloc, &fx_dir.dir));
@@ -368,7 +368,7 @@ test "stored key file round-trips byte-identically at mode 0600" {
     try storeInDir(std.testing.allocator, &fx_dir, written);
 
     const stat = try tmp.dir.statFile(std.testing.io, profile_paths.api_key_file_name, .{});
-    try std.testing.expect(stat.permissions.toMode() & 0o777 == 0o600);
+    try std.testing.expect(io_mod.permissionsModeIs(stat.permissions, 0o600));
 
     const read_back = (try loadFromDir(std.testing.allocator, &fx_dir.dir)) orelse
         return error.TestUnexpectedMissingStoredKey;
@@ -389,7 +389,7 @@ test "stored key file refusal stays distinguishable from absence" {
     try storeInDir(std.testing.allocator, &fx_dir, "vt2-secret-value");
     for ([_]std.posix.mode_t{ 0o640, 0o604, 0o644 }) |mode| {
         var file = try tmp.dir.openFile(std.testing.io, profile_paths.api_key_file_name, .{ .mode = .read_write });
-        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(mode));
+        try file.setPermissions(std.testing.io, io_mod.permissionsFromMode(mode));
         file.close(std.testing.io);
 
         try std.testing.expectError(
@@ -444,7 +444,7 @@ test "stored key round-trips through ~/.fx/api-key at 0600 when FX_DISABLE_KEYCH
     try provider.store(alloc, sentinel);
 
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
-    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o600), io_mod.permissionsMode(stat.permissions) & 0o777);
     try std.testing.expectEqual(host.SecretStorePresence.present, provider.presence());
 
     const loaded = (try provider.load(alloc)) orelse return error.TestUnexpectedMissingStoredKey;

@@ -312,7 +312,7 @@ fn load(alloc: Allocator, dir: *io.VerifiedDir) !?Installation {
     };
     defer file.close(io.getIo());
     const stat = try file.stat(io.getIo());
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o777 != 0o600) return error.UnsafeSlackCredentialFile;
+    if (stat.kind != .file or stat.nlink != 1 or !io.permissionsModeIs(stat.permissions, 0o600)) return error.UnsafeSlackCredentialFile;
     const bytes = try io.readFileToEnd(alloc, &file, 65536);
     return try decode(alloc, bytes);
 }

@@ -235,7 +235,7 @@ const Fake = struct {
     fn writeRex(self: *Fake, script: []const u8) !void {
         const io = io_mod.getIo();
         try self.tmp.dir.writeFile(io, .{ .sub_path = "rex", .data = script });
-        try self.tmp.dir.setFilePermissions(io, "rex", std.Io.File.Permissions.fromMode(0o755), .{});
+        try self.tmp.dir.setFilePermissions(io, "rex", io_mod.permissionsFromMode(0o755), .{});
     }
 
     fn cli(self: *Fake, cancel: *std.atomic.Value(bool)) !Cli {

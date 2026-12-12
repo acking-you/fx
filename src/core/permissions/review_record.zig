@@ -117,7 +117,7 @@ fn homeFolder() ?[]const u8 {
 /// Its parent folders are created as usual.
 fn ensureReviewRecordsDir(io: std.Io, path: []const u8) !void {
     if (std.Io.Dir.path.dirname(path)) |parent| try io_mod.makeDirRecursive(parent);
-    std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |err| switch (err) {
+    std.Io.Dir.createDirAbsolute(io, path, io_mod.permissionsFromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -170,7 +170,7 @@ fn appendIn(io: std.Io, dir: std.Io.Dir, file_name: []const u8, send: Send, at_m
 
     var file = try dir.createFile(io, file_name, .{
         .truncate = false,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsFromMode(0o600),
     });
     defer file.close(io);
     try file.writePositionalAll(io, line.writer.buffered(), try file.length(io));
@@ -244,13 +244,13 @@ test "review records are private to the user" {
     try ensureReviewRecordsDir(io, records_dir);
     const folder = try std.Io.Dir.cwd().statFile(io, records_dir, .{});
     try testing.expect(folder.kind == .directory);
-    try testing.expectEqual(@as(std.posix.mode_t, 0o700), folder.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o700), io_mod.permissionsMode(folder.permissions) & 0o777);
 
     var dir = try std.Io.Dir.openDirAbsolute(io, records_dir, .{});
     defer dir.close(io);
     try appendIn(io, dir, "2024-02-29-1.jsonl", sample_send, 1);
     const file = try dir.statFile(io, "2024-02-29-1.jsonl", .{});
-    try testing.expectEqual(@as(std.posix.mode_t, 0o600), file.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), io_mod.permissionsMode(file.permissions) & 0o777);
 }
 
 test "two appends make two lines" {
