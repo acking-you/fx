@@ -784,3 +784,21 @@ fn discoveryCause(err: anyerror) DiscoveryCause {
         else => .invalid_manifest,
     };
 }
+
+test "a session whose manifest has another schema version is unsupported" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "11111111111111111111111111111111";
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "authority.json",
+        .data = "{\"schema_version\":1,\"storage_format\":\"event_log_v1\",\"session_id\":\"" ++ id ++
+            "\",\"authority_id\":\"22222222222222222222222222222222\",\"source\":\"native_create\"}",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "session.json",
+        .data = "{\"schema_version\":99,\"id\":\"" ++ id ++ "\"}",
+    });
+    var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
+    try std.testing.expectError(error.UnsupportedSessionSchema, classifyReadOnlyCandidate(alloc, &dir, id));
+}

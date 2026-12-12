@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const types = @import("../core/shared/types.zig");
@@ -404,6 +405,9 @@ pub const Reducer = struct {
                 limits.aggregate_bytes,
             );
         }
+        // fx serializes parts of an event, such as a reasoning item or a tool
+        // input, and std.json.Stringify aborts past 256 levels.
+        if (json_depth.exceeds(json_text)) return error.InvalidEvent;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch
             return error.InvalidEvent;
         defer parsed.deinit();

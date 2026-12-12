@@ -45,6 +45,15 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "git_commit", git_commit);
     build_options.addOption([]const u8, "app_version", app_version);
     build_options.addOption(WasmSurface, "wasm_surface", .none);
+    // Upstream's build switches. The fork builds one full kernel everywhere,
+    // so the fx binary keeps every built-in path.
+    build_options.addOption(bool, "libfx", false);
+    build_options.addOption(bool, "trace_log", true);
+    build_options.addOption(bool, "builtin_tools", true);
+    build_options.addOption(bool, "libfx_kernel", false);
+    build_options.addOption([]const u8, "update_channel", "stable");
+    build_options.addOption(u32, "build_number", 0);
+    build_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const exe = b.addExecutable(.{
         .name = "fx",
@@ -323,6 +332,16 @@ fn addEmbeddedArtifact(
     const options = b.addOptions();
     options.addOption([]const u8, "git_commit", git_commit);
     options.addOption([]const u8, "app_version", app_version);
+    options.addOption(WasmSurface, "wasm_surface", .none);
+    // The embedded library runs the fork's full ACP kernel with the host's
+    // tools beside fx's own, so it keeps the fx binary's switches.
+    options.addOption(bool, "libfx", false);
+    options.addOption(bool, "trace_log", true);
+    options.addOption(bool, "builtin_tools", true);
+    options.addOption(bool, "libfx_kernel", false);
+    options.addOption([]const u8, "update_channel", "stable");
+    options.addOption(u32, "build_number", 0);
+    options.addOption([]const u8, "google_oauth_client_secret", "");
     const root = b.createModule(.{
         .root_source_file = b.path("src/c_api_main.zig"),
         .target = target,

@@ -9,6 +9,28 @@ const writeJsonStr = jsonrpc.writeJsonStr;
 
 pub const protocol_version: u32 = 1;
 
+/// Returns the borrowed value at `_meta.fx.<key>` on an ACP params object.
+/// fx reads and writes its protocol extensions under that one namespace.
+pub fn fxMetaField(object: std.json.ObjectMap, key: []const u8) ?std.json.Value {
+    const meta = object.get("_meta") orelse return null;
+    if (meta != .object) return null;
+    const fx = meta.object.get("fx") orelse return null;
+    if (fx != .object) return null;
+    return fx.object.get(key);
+}
+
+/// Returns `_meta.fx.<key>` when it is a JSON boolean.
+pub fn fxMetaBool(object: std.json.ObjectMap, key: []const u8) ?bool {
+    const value = fxMetaField(object, key) orelse return null;
+    return if (value == .bool) value.bool else null;
+}
+
+/// Returns `_meta.fx.<key>` when it is a JSON integer.
+pub fn fxMetaInteger(object: std.json.ObjectMap, key: []const u8) ?i64 {
+    const value = fxMetaField(object, key) orelse return null;
+    return if (value == .integer) value.integer else null;
+}
+
 pub fn writeModelRecoveryInfoUpdate(
     writer: *std.Io.Writer,
     status: ?core_types.RouteRecoveryStatus,
@@ -283,6 +305,14 @@ pub fn writeCommandOutputUpdate(
     try w.writeAll(",\"truncated\":");
     try w.writeAll(if (truncated) "true" else "false");
     try w.writeAll("}}");
+}
+
+pub fn writeToolCallTitleUpdate(w: *std.Io.Writer, tool_call_id: []const u8, title: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"title\":");
+    try writeJsonStr(title, w);
+    try w.writeAll("}");
 }
 
 pub const InitializeOptions = struct {

@@ -22,7 +22,7 @@ const AuthoritySource = enum {
     legacy_migration,
 };
 
-const AuthorityMarker = struct {
+pub const AuthorityMarker = struct {
     session_id: []u8,
     authority_id: session_event.Identifier,
     source: AuthoritySource,
@@ -87,13 +87,30 @@ pub fn classifyAuthority(
     session_dir: *io_mod.VerifiedDir,
     session_id: []const u8,
 ) !AuthorityClassification {
-    if (try classifyMarker(alloc, session_dir, session_id)) |classification| {
-        return classification;
+    var marker = (try loadClassifiedAuthorityMarker(alloc, session_dir, session_id)) orelse return .legacy;
+    marker.deinit(alloc);
+    return .schema_v3;
+}
+
+/// `classifyAuthority` that keeps the schema-v3 marker it read, so the caller
+/// need not read `authority.json` again; null for a legacy session. Caller
+/// owns the returned marker.
+pub fn loadClassifiedAuthorityMarker(
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    session_id: []const u8,
+) !?AuthorityMarker {
+    try requireAuthorityFenceAbsent(alloc, session_dir, session_id);
+    if (try loadAuthorityMarkerOptional(alloc, session_dir)) |marker| {
+        var owned = marker;
+        errdefer owned.deinit(alloc);
+        if (!std.mem.eql(u8, owned.session_id, session_id)) return error.InvalidSessionFormat;
+        return owned;
     }
     if (try isPreparedCreationOrphan(alloc, session_dir, session_id)) {
         return error.SessionNotFound;
     }
-    return .legacy;
+    return null;
 }
 
 /// Like `classifyAuthority` but treats a marker-less directory as legacy without
