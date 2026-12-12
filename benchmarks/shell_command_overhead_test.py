@@ -22,79 +22,14 @@ SPEC.loader.exec_module(shell_command_overhead)
 
 
 class ShellCommandOverheadTests(unittest.TestCase):
-    def test_write_home_omits_mcp_config_by_default(self) -> None:
+    def test_write_home_writes_the_fixture_profile_and_startup_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp) / "home"
             shell_command_overhead.write_home(home, "marker-1", 0.0)
-            self.assertFalse((home / ".fx/mcp.json").exists())
-
-    def test_write_home_with_mcp_writes_stdio_server_config(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            home = pathlib.Path(tmp) / "home"
-            shell_command_overhead.write_home(home, "marker-1", 0.0, with_mcp=True)
-            mcp_path = home / ".fx/mcp.json"
-            self.assertTrue(mcp_path.is_file())
-            config = json.loads(mcp_path.read_text())
-            self.assertIn("mcpServers", config)
-            self.assertEqual(len(config["mcpServers"]), 1)
-            server = next(iter(config["mcpServers"].values()))
-            self.assertEqual(server["command"], "/bin/true")
-
-    def test_count_bridge_coverage_counts_registrations_and_real_owner_starts(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            trace_path = pathlib.Path(tmp) / "trace.log"
-            trace_path.write_text(
-                "\n".join(
-                    [
-                        "100 [mcp-call] bridge listening socket=/tmp/fx-mcp-1/s",
-                        "101 [mcp-call] bridge closed",
-                        "102 [mcp-call] bridge listening socket=/tmp/fx-mcp-2/s",
-                        "103 [mcp-call] bridge closed",
-                        "104 [mcp-owner] owner started pid=4321",
-                        "105 [mcp-owner] owner started without a pid",
-                    ]
-                )
-                + "\n"
-            )
-            counts = shell_command_overhead.count_bridge_coverage(trace_path)
-            self.assertEqual(counts["bridge_registrations"], 2)
-            self.assertEqual(counts["mcp_owner_starts"], 1)
-            self.assertNotIn("mcp_server_starts", counts)
-
-    def test_count_bridge_coverage_handles_invalid_utf8_bytes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            trace_path = pathlib.Path(tmp) / "trace.log"
-            trace_path.write_bytes(
-                b"100 [mcp-call] bridge listening socket=/tmp/fx-mcp-1/s\n"
-                b"101 [mcp] bad bytes \xff\xfe here\n"
-                b"102 [mcp-owner] owner started pid=99\n"
-            )
-            counts = shell_command_overhead.count_bridge_coverage(trace_path)
-            self.assertEqual(counts["bridge_registrations"], 1)
-            self.assertEqual(counts["mcp_owner_starts"], 1)
-
-    def test_count_bridge_coverage_missing_file_returns_zeroes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            counts = shell_command_overhead.count_bridge_coverage(pathlib.Path(tmp) / "missing.log")
-            self.assertEqual(counts["bridge_registrations"], 0)
-            self.assertEqual(counts["mcp_owner_starts"], 0)
-
-    def test_check_bridge_coverage_requires_every_shell_call(self) -> None:
-        ok, err = shell_command_overhead.check_bridge_coverage(
-            {"bridge_registrations": 101, "mcp_owner_starts": 0},
-            100,
-        )
-        self.assertTrue(ok)
-        self.assertIsNone(err)
-
-        ok, err = shell_command_overhead.check_bridge_coverage(
-            {"bridge_registrations": 0, "mcp_owner_starts": 0},
-            100,
-        )
-        self.assertFalse(ok)
-        self.assertIn("bridge_registrations", err)
-        self.assertIn("101", err)
-        self.assertIn("0", err)
+            settings = json.loads((home / ".fx/settings.json").read_text())
+            self.assertFalse(settings["session_titles"])
+            self.assertTrue((home / "marker-1").is_dir())
+            self.assertIn("rc-loads.log", (home / ".bashrc").read_text())
 
 
 def need_step_script() -> str:
@@ -138,7 +73,7 @@ def shell_job_problems(workflow: str) -> list[str]:
     if not re.search(r"^        id: need(?:[ \t]+(?:#.*)?)?$", steps[1], re.MULTILINE):
         problems.append("the second step is not the need step")
     later = steps[2:]
-    if len(later) <= 5:
+    if len(later) < 5:
         problems.append("the job lost its benchmark steps")
     for step in later:
         name = step.splitlines()[0]
@@ -258,8 +193,6 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "src/core/execution/run.zig",
             "src/core/shell_command/command_effect.zig",
             "src/core/tooling/tool_runtime.zig",
-            "src/core/tool_bridge/wire.zig",
-            "src/core/mcp_host/mcp_call_client.zig",
             "benchmarks/shell_command_overhead.py",
             ".github/workflows/bench.yml",
             "scripts/ci-diff-base.sh",
@@ -272,7 +205,6 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
     def test_other_paths_skip_the_benchmark_and_say_why(self) -> None:
         for path in (
             "docs/guide.md",
-            "src/core/mcp_host/host.zig",
             "src/tools/shell_other/x.zig",
             "docs/build.zig",
             "build.zig.bak",

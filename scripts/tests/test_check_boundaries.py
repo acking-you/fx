@@ -30,18 +30,16 @@ FRONT_DOORS = {
     "child-env": ("src/core/child_env", "child_env.zig"),
     "compactor": ("src/core/compactor", "compactor.zig"),
     "continuation": ("src/core/continuation", "continuation.zig"),
-    "hooks": ("src/hooks", "hooks.zig"),
     "image-fit": ("src/core/images/image_fit", "image_fit.zig"),
     "indexer": ("src/core/indexer", "indexer.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
-    "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
     "transcript-derived": ("src/ui/transcript/derived", "derived.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
-OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "recovery", "team-readiness")
-ACTING = ("continuation", "hooks", "recovery", "team-readiness")
+OWN_ONLY = ("child-env", "continuation", "indexer", "recovery", "team-readiness")
+ACTING = ("continuation", "recovery", "team-readiness")
 # The files that the rules name one by one, which every case's tree holds.
 NAMED_FILES = (
     "src/core/workspace/file_index.zig",
@@ -55,7 +53,6 @@ NAMED_FILES = (
     "src/core/tooling/toolbox.zig",
     "src/core/shared/net_proxy.zig",
     "src/core/shared/ipv6_loopback.zig",
-    "src/mcp/host.zig",
     "src/core/shared/net_connect.zig",
     "src/tools/web/http_fetch.zig",
     "src/core/session/session_adapter.zig",
@@ -85,8 +82,6 @@ NAMED_FILES = (
     "src/ui/transcript/runtime_tests.zig",
     "src/ui/transcript/runtime.zig",
     "benchmarks/approval_review.zig",
-    # The std-only regex front door that src/hooks/match.zig imports.
-    "src/core/regex/regex.zig",
 )
 # The files and folders the reach rules ban, each of which must be in the
 # tree; a folder gets a placeholder file.
@@ -657,38 +652,6 @@ class OwnImportsTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/core/mods/store.zig:1:@import("std:1:@import("pins.zig")', result.stderr)
 
-    def test_hooks_may_import_only_the_std_only_regex_front_door(self) -> None:
-        repo = Repo(self)
-        repo.write({
-            "src/core/regex/regex.zig": 'const std = @import("std");\n',
-            "src/core/regex/regex_fuzz.zig": "",
-            "src/hooks/match.zig": 'const regex = @import("../core/regex/regex.zig");\n',
-        })
-        self.assertEqual(0, repo.check("hooks").returncode)
-
-        # An inner file beside regex.zig is rejected.
-        repo.write({"src/hooks/match.zig": 'const fuzz = @import("../core/regex/regex_fuzz.zig");\n'})
-        result = repo.check("hooks")
-        self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn(b'src/hooks/match.zig:1:@import("../core/regex/regex_fuzz.zig")', result.stderr)
-
-        # regex.zig itself may not pull in non-std imports or perform I/O.
-        repo.write({
-            "src/hooks/match.zig": 'const regex = @import("../core/regex/regex.zig");\n',
-            "src/core/regex/regex.zig": 'const std = @import("std");\nconst other = @import("../shared/io.zig");\n',
-            "src/core/shared/io.zig": "",
-        })
-        result = repo.check("hooks")
-        self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn(b'src/core/regex/regex.zig:2:@import("../shared/io.zig")', result.stderr)
-
-        repo.write({
-            "src/core/regex/regex.zig": 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n',
-        })
-        result = repo.check("hooks")
-        self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn(b'src/core/regex/regex.zig:3:     std.debug.print("x", .{});', result.stderr)
-
 
 class NoReachTests(unittest.TestCase):
     """An agent reaches no screen, also through one file it imports."""
@@ -899,7 +862,7 @@ class ScanTests(unittest.TestCase):
         # FXC-3706: these rules read only the bytes before a file's first
         # top-level test, so code after it, outside every test, went
         # unchecked.
-        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING] + [("hooks", "src/core/regex/regex.zig")]
+        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING]
         for name, path in files:
             for text, line, shown in (
                 ('const std = @import("std");\ntest "t" {}\nconst io = std.Io;\n', 3, "const io = std.Io;"),
@@ -968,9 +931,9 @@ class ScanTests(unittest.TestCase):
                     "    fn toolDetailPtr(self: *T, id: u32) ?*D {\n"
                     "        return &self.notebook.tool_details.items[id];\n"
                     "    }\n"
-                    "    fn nameMcpTool(self: *T, id: u32) void {\n"
+                    "    fn setToolDetailEnd(self: *T, id: u32) void {\n"
                     "        const detail = self.toolDetailPtr(id) orelse return;\n"
-                    "        detail.mcp_tool = null;\n"
+                    "        detail.end = null;\n"
                     "    }\n"
                     "    fn attachCommandOutputEntryForLifecycle(self: *T) void {\n"
                     "        for (self.notebook.tool_details.items) |*detail| detail.x = 1;\n"
@@ -1265,7 +1228,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/gateway/send.zig:5:     try std.Io.net.HostName.lookup(host, io, &queue, .{});", result.stderr)
         self.assertIn(b"src/gateway/send.zig:6:     try std.posix.connect(fd, addr, len);", result.stderr)
         self.assertIn(b"src/gateway/send.zig:7:     var other = try client.request(verb, uri, .{}, .{});", result.stderr)
-        # Another function named request, such as the MCP wire writer's, is no HTTP request.
+        # Another function named request, such as a wire writer's, is no HTTP request.
         self.assertNotIn(b"send.zig:8:", result.stderr)
         self.assertNotIn(b"net_proxy.zig:", result.stderr)
         self.assertNotIn(b"fake.zig", result.stderr)
@@ -1933,7 +1896,7 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
                     imported = any(door in found.paths() for source in sources for found in tree.imports(source))
                     self.assertTrue(imported, f"{name}: no file outside the module imports its front door {door}")
                 checked += 1
-        self.assertGreater(checked, 10)
+        self.assertGreater(checked, 8)
 
     def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
         repo = Repo(self)

@@ -75,14 +75,6 @@
       "stability": "stable",
       "reader": "src/core/config/config_runtime.zig"
     },
-    "FX_MCP_CALL_SOCKET": {
-      "job": "internal",
-      "stability": "internal"
-    },
-    "FX_MCP_CALL_TOKEN": {
-      "job": "internal",
-      "stability": "internal"
-    },
     "FX_MODEL": {
       "job": "setting-override",
       "stability": "stable",
@@ -316,22 +308,6 @@
       "stability": "internal"
     },
     "FX_TEST_INSTANCES": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_MCP_CALL_TURN_WAIT_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_MCP_IDLE_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_MCP_OWNER_BUILD": {
       "job": "test",
       "stability": "internal"
     },
@@ -592,23 +568,18 @@
   },
   "not_env": {
     "FX_AI_GATEWAY_API_KEY": "Keychain service name for the AI Gateway API key, not an env var",
-    "FX_BIN": "Set for each program and hook to the fx that runs it; fx never reads it",
+    "FX_BIN": "Set for each program to the fx that runs it; fx never reads it",
     "FX_GEMINI_API_KEY": "Keychain service name for the Gemini API key, not an env var",
     "FX_GOOGLE_PENDING_REVOCATIONS_V1": "Keychain service name for Google logins' kept sign-outs, not an env var",
     "FX_GOOGLE_SESSION_V1": "Keychain service name for Google AI Ultra plan sessions, not an env var",
-    "FX_HOOK_EVENT": "Set for each hook process; fx never reads it",
-    "FX_MCP_OAUTH_CREDENTIALS_V3": "Keychain service name for MCP OAuth credentials, not an env var",
-    "FX_MCP_PENDING_REVOCATIONS_V1": "Keychain service name for MCP logins' kept sign-outs, not an env var",
     "FX_OAUTH_PENDING_REVOCATIONS_V1": "Keychain service name for the fx login's kept sign-outs, not an env var",
     "FX_OAUTH_SESSION_V1": "Keychain service name for the fx OAuth session, not an env var",
-    "FX_PARENT_SESSION_ID": "Set for each program and hook of an fx that another fx's command started, to that fx's chat; fx never reads it",
+    "FX_PARENT_SESSION_ID": "Set for each program of an fx that another fx's command started, to that fx's chat; fx never reads it",
     "FX_PARITY_LOG": "Set for the fake shell in a unit test; fx never reads it",
-    "FX_PROJECT_DIR": "Set for each hook process; fx never reads it",
     "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var",
-    "FX_TEST_MCP_OAUTH_CREDENTIALS_V1": "Keychain service name used by MCP keychain tests, not an env var"
+    "FX_TEST_SCRIPT_KEYCHAIN_V1": "Keychain service name used by the script keychain tests, not an env var"
   },
   "external_env": [
-    "AI_AGENT",
     "AI_GATEWAY_API_KEY",
     "CMUX_WORKSPACE_ID",
     "COLORFGBG",
@@ -618,7 +589,6 @@
     "ConEmuANSI",
     "ConEmuPID",
     "ConEmuTask",
-    "DISPLAY",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM",
     "GIT_CONFIG_SYSTEM",
@@ -650,7 +620,6 @@
     "USERPROFILE",
     "VERCEL_TOKEN",
     "VTE_VERSION",
-    "WAYLAND_DISPLAY",
     "WEZTERM_EXECUTABLE",
     "WT_SESSION",
     "XDG_CONFIG_HOME",

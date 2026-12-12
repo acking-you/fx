@@ -18,7 +18,6 @@ PLATFORM_LIST = "tests/e2e/macos-platform-tests.json"
 LABEL_WORKFLOW_LABELS = {
     "macos-label.yml": "ci:macos",
     "tla-configured-provider.yml": "ci:tla-configured-provider",
-    "tla-mcp-call.yml": "ci:tla-mcp-call",
     "tla-mods.yml": "ci:tla-mods",
 }
 
@@ -421,28 +420,28 @@ class DetectMacosNeedTests(unittest.TestCase):
         self.write(
             ".github/workflows/macos.yml",
             "jobs:\n  store-lock:\n    steps:\n"
-            "      - run: bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts\n",
+            "      - run: bun test ./tests/tla/drivers/keychain_store/store-lock-budget.test.ts\n",
         )
         self.write(
-            "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
+            "tests/tla/drivers/keychain_store/store-lock-budget.test.ts",
             'import { expect } from "bun:test";\n'
             'import { artifacts } from "../lib/context";\n'
             'import { traceOrder } from "./lock-trace";\n'
             'import { checkTrace, type TraceRecord } from "./trace";\n'
             'await checkTrace({ module: "StoreLockBudget" });\n',
         )
-        self.write("tests/tla/drivers/mcp_host/lock-trace.ts", 'import type { TraceRecord } from "./trace";\n')
-        self.write("tests/tla/drivers/mcp_host/trace.ts", 'import { runTlc } from "./tlc";\n')
-        self.write("tests/tla/drivers/mcp_host/tlc.ts", 'import { TLA_ROOT } from "../lib/tlc";\n')
+        self.write("tests/tla/drivers/keychain_store/lock-trace.ts", 'import type { TraceRecord } from "./trace";\n')
+        self.write("tests/tla/drivers/keychain_store/trace.ts", 'import { runTlc } from "./tlc";\n')
+        self.write("tests/tla/drivers/keychain_store/tlc.ts", 'import { TLA_ROOT } from "../lib/tlc";\n')
         self.write("tests/tla/drivers/lib/context.ts", 'import { outDir } from "./tlc";\n')
         self.write("tests/tla/drivers/lib/tlc.ts", "export const TLA_ROOT = 1;\n")
         self.write(
-            "tests/tla/drivers/mcp_host/refresh-lease.test.ts",
+            "tests/tla/drivers/keychain_store/refresh-lease.test.ts",
             'import { traceOrder } from "./lock-trace";\nawait checkTrace({ module: "RefreshLease" });\n',
         )
-        self.write("tests/tla/drivers/mcp_host/other.ts", "export const other = 1;\n")
-        self.write("tests/tla/mcp_host/StoreLockBudget.tla", "---- MODULE StoreLockBudget ----\n")
-        self.write("tests/tla/mcp_host/RefreshLease.tla", "---- MODULE RefreshLease ----\n")
+        self.write("tests/tla/drivers/keychain_store/other.ts", "export const other = 1;\n")
+        self.write("tests/tla/keychain_store/StoreLockBudget.tla", "---- MODULE StoreLockBudget ----\n")
+        self.write("tests/tla/keychain_store/RefreshLease.tla", "---- MODULE RefreshLease ----\n")
         self.base = self.commit("drivers")
 
     def change(self, path: str) -> None:
@@ -454,15 +453,15 @@ class DetectMacosNeedTests(unittest.TestCase):
     def test_macos_only_driver_its_imports_and_its_models_need_macos(self) -> None:
         self._macos_only_driver()
         for path in (
-            "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
-            "tests/tla/drivers/mcp_host/lock-trace.ts",
-            "tests/tla/drivers/mcp_host/trace.ts",
-            "tests/tla/drivers/mcp_host/tlc.ts",
+            "tests/tla/drivers/keychain_store/store-lock-budget.test.ts",
+            "tests/tla/drivers/keychain_store/lock-trace.ts",
+            "tests/tla/drivers/keychain_store/trace.ts",
+            "tests/tla/drivers/keychain_store/tlc.ts",
             "tests/tla/drivers/lib/context.ts",
             "tests/tla/drivers/lib/tlc.ts",
-            "tests/tla/mcp_host/StoreLockBudget.tla",
-            "tests/tla/mcp_host/StoreLockBudgetTrace.tla",
-            "tests/tla/mcp_host/StoreLockBudget.mutants.json",
+            "tests/tla/keychain_store/StoreLockBudget.tla",
+            "tests/tla/keychain_store/StoreLockBudgetTrace.tla",
+            "tests/tla/keychain_store/StoreLockBudget.mutants.json",
         ):
             with self.subTest(path=path):
                 self.change(path)
@@ -474,31 +473,31 @@ class DetectMacosNeedTests(unittest.TestCase):
         self._macos_only_driver()
         # The change drops the driver from macos.yml and edits a file it imported.
         self.write(".github/workflows/macos.yml", "jobs: {}\n")
-        self.change("tests/tla/drivers/mcp_host/lock-trace.ts")
+        self.change("tests/tla/drivers/keychain_store/lock-trace.ts")
         self.commit("drop the driver")
-        self.assertIn("tests/tla/drivers/mcp_host/lock-trace.ts", self.assert_needed(sdk_native=True))
+        self.assertIn("tests/tla/drivers/keychain_store/lock-trace.ts", self.assert_needed(sdk_native=True))
 
     def test_file_the_driver_imports_only_on_the_head_is_read_and_named(self) -> None:
         self._macos_only_driver()
         # One commit adds an import to the driver and the new file it imports,
         # which itself imports another new file.
-        driver = "tests/tla/drivers/mcp_host/store-lock-budget.test.ts"
+        driver = "tests/tla/drivers/keychain_store/store-lock-budget.test.ts"
         old = (self.root / driver).read_text(encoding="utf-8")
         self.write(driver, 'import { order } from "./trace-order";\n' + old)
-        self.write("tests/tla/drivers/mcp_host/trace-order.ts", 'import { rank } from "./trace-rank";\n')
-        self.write("tests/tla/drivers/mcp_host/trace-rank.ts", "export const rank = 1;\n")
+        self.write("tests/tla/drivers/keychain_store/trace-order.ts", 'import { rank } from "./trace-rank";\n')
+        self.write("tests/tla/drivers/keychain_store/trace-rank.ts", "export const rank = 1;\n")
         self.commit("new helper")
         text = self.assert_needed()
-        for path in ("tests/tla/drivers/mcp_host/trace-order.ts", "tests/tla/drivers/mcp_host/trace-rank.ts"):
+        for path in ("tests/tla/drivers/keychain_store/trace-order.ts", "tests/tla/drivers/keychain_store/trace-rank.ts"):
             with self.subTest(path=path):
                 self.assertIn(f"{path}: a TLA+ driver that only macOS runs uses it", text)
 
     def test_drivers_and_models_only_linux_runs_skip_macos(self) -> None:
         self._macos_only_driver()
         for path in (
-            "tests/tla/drivers/mcp_host/refresh-lease.test.ts",
-            "tests/tla/drivers/mcp_host/other.ts",
-            "tests/tla/mcp_host/RefreshLease.tla",
+            "tests/tla/drivers/keychain_store/refresh-lease.test.ts",
+            "tests/tla/drivers/keychain_store/other.ts",
+            "tests/tla/keychain_store/RefreshLease.tla",
         ):
             with self.subTest(path=path):
                 self.change(path)
@@ -1457,19 +1456,19 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             },
             "M5 block-sequence types, no open guard": {
                 **texts,
-                "tla-mcp-call.yml": edit(
-                    "tla-mcp-call.yml",
+                "tla-mods.yml": edit(
+                    "tla-mods.yml",
                     ("    types: [opened, synchronize, reopened, labeled]\n", "    types:\n      - opened\n      - synchronize\n      - reopened\n      - labeled\n"),
                     (open_guard + "\n", "(\n"),
                 ),
             },
             "M6 .yaml copy with no open guard": {
                 **texts,
-                "tla-mcp-call-copy.yaml": edit("tla-mcp-call.yml", (open_guard + "\n", "(\n")),
+                "tla-mods-copy.yaml": edit("tla-mods.yml", (open_guard + "\n", "(\n")),
             },
             "M7 push and workflow_dispatch branch dropped": {
                 **texts,
-                "tla-mcp-call.yml": edit("tla-mcp-call.yml", ("      github.event_name != 'pull_request' ||\n", "")),
+                "tla-mods.yml": edit("tla-mods.yml", ("      github.event_name != 'pull_request' ||\n", "")),
             },
         }
 
@@ -1491,7 +1490,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
 
     def test_f2_label_guard_fails_loudly_on_an_expression_it_cannot_evaluate(self) -> None:
         texts = self._label_workflow_texts()
-        texts["tla-mcp-call.yml"] = texts["tla-mcp-call.yml"].replace(
+        texts["tla-mods.yml"] = texts["tla-mods.yml"].replace(
             "(github.event.pull_request.state == 'open' &&", "(startsWith(github.ref, 'refs/') &&", 1
         )
         with self.assertRaises(AssertionError):

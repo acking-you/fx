@@ -60,7 +60,7 @@ class ShellcheckListTests(unittest.TestCase):
             '      - run: TLA2TOOLS_JAR="$jar" tests/tla/acp/check.sh --ci\n'
             "      - run: tests/tla/drivers/deep/check.sh\n"
             "      - run: ./benchmarks/startup.sh --ci\n"
-            "      # tests/tla/mcp/check.sh and benchmarks/by-hand.sh run by hand.\n"
+            "      # tests/tla/terminal/check.sh and benchmarks/by-hand.sh run by hand.\n"
             "      - run: python3 benchmarks/check_budgets.py\n"
         )
         self.assertEqual(

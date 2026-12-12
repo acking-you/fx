@@ -46,7 +46,6 @@ DEV_GATE_JOBS = {
     "sdk-node-napi",
     "sdk-browser-wasm",
     "e2e_mode",
-    "e2e_conformance",
     "e2e",
 }
 

@@ -195,7 +195,7 @@ class MergeGroupTests(unittest.TestCase):
 
     def test_a_newer_push_to_main_never_cancels_a_running_run(self) -> None:
         # Merges land faster than these runs finish. From Dec 7 to Dec 10,
-        # 2026, while tla-mcp-call.yml, tla-mods.yml, and bench.yml cancelled
+        # 2026, while tla-mcp-call.yml (since removed), tla-mods.yml, and bench.yml cancelled
         # on push, 656, 550, and 515 of about 690 push runs each ended
         # cancelled, so main almost never got their result. A newer push
         # waits instead, and GitHub keeps only the newest waiting run.
@@ -212,10 +212,10 @@ class MergeGroupTests(unittest.TestCase):
                 with self.subTest(workflow=path.name, event=event):
                     self.assertFalse(cancels_in_progress(workflow, event))
             checked.add(path.name)
-        self.assertLessEqual({"ci.yml", "bench.yml", "tla-mcp-call.yml", "tla-mods.yml"}, checked)
+        self.assertLessEqual({"ci.yml", "bench.yml", "tla-mods.yml"}, checked)
 
     def test_a_pull_request_still_cancels_its_running_run(self) -> None:
-        for file in ("ci.yml", "bench.yml", "tla-mcp-call.yml", "tla-mods.yml"):
+        for file in ("ci.yml", "bench.yml", "tla-mods.yml"):
             with self.subTest(file):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
                 self.assertTrue(cancels_in_progress(workflow, "pull_request"))

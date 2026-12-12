@@ -2749,8 +2749,6 @@ print('{{"pass": "merge-similar-cold"}}')""",
             "    settings = json.loads((fx_home / 'settings.json').read_text(encoding='utf-8'))\n"
             "    assert settings.get('model'), settings\n"
             "    assert settings.get('workspaces'), settings\n"
-            "    mcp = json.loads((fx_home / 'mcp.json').read_text(encoding='utf-8'))\n"
-            "    assert 'sample-stdio' in mcp.get('mcpServers', {}), mcp\n"
             "    assert (pathlib.Path.cwd() / '.fx.json').is_file(), pathlib.Path.cwd()\n"
             f"    with pathlib.Path({str(populated_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
             "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
@@ -2838,18 +2836,15 @@ print('{{"pass": "merge-similar-cold"}}')""",
             out_path.read_text(encoding="utf-8"),
         )
         merged_inputs = merged_inputs_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(12, len(merged_inputs), merged_inputs)
+        self.assertEqual(9, len(merged_inputs), merged_inputs)
         for tag in (
             "completion-zsh-",
-            "mcp-help-",
             "config-help-",
             "sessions-populated-json-",
             "sessions-populated-text-",
             "status-populated-json-",
             "status-populated-text-",
             "config-populated-json-",
-            "mcp-list-populated-json-",
-            "mcp-list-populated-text-",
             "tui-first-frame-",
             "tui-debug-record-",
         ):
@@ -2862,8 +2857,6 @@ print('{{"pass": "merge-similar-cold"}}')""",
                 "status --json",
                 "status",
                 "config --json",
-                "mcp list --json",
-                "mcp list",
             ],
             populated_ran,
         )
@@ -2872,7 +2865,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertNotIn("FX_DEBUG_RECORD=1", tui_invocations[0])
         self.assertIn("--env FX_DEBUG_RECORD=1", tui_invocations[1])
         summary = json.loads((self.paths.logs / "cold-rodata-probes-summary.json").read_text(encoding="utf-8"))
-        self.assertEqual(12, summary["raw_profiles"])
+        self.assertEqual(9, summary["raw_profiles"])
 
     def test_cold_rodata_exclude_fails_closed_when_populated_probe_writes_no_profile(self) -> None:
         from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
@@ -2969,7 +2962,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         fake_bin.write_text(
             "#!/usr/bin/env python3\n"
             "import os, pathlib, sys\n"
-            "if sys.argv[1:] == ['mcp', '--help']:\n"
+            "if sys.argv[1:] == ['config', '--help']:\n"
             "    sys.exit(0)\n"
             "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
             "if '%m-%p-%c.profraw' in pat:\n"
@@ -2983,7 +2976,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         (fake_repo / "benchmarks" / "first_frame.py").write_text("pass\n", encoding="utf-8")
         (fake_repo / "benchmarks" / "session_list_fixture.py").write_text("pass\n", encoding="utf-8")
 
-        with self.assertRaisesRegex(PgsoError, "mcp-help.*raw profile"):
+        with self.assertRaisesRegex(PgsoError, "config-help.*raw profile"):
             collect_cold_rodata_exclude_functions(
                 self.toolchain,
                 self.paths,
