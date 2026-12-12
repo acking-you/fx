@@ -148,7 +148,7 @@ pub const TerminalState = struct {
         if (comptime builtin.target.os.tag == .wasi) return;
         // A terminal that hung up before startup ends the launch quietly
         // (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
-        try terminal_hangup.requireTerminals(self.stdin_fd, std.posix.STDOUT_FILENO);
+        try terminal_hangup.requireTerminals(self.stdin_fd, std.Io.File.stdout().handle);
         // The session draws with cursor movement, which TERM=dumb lacks.
         if (terminal_env.dumbTerminal()) return error.DumbTerminal;
     }

@@ -160,7 +160,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
 fn writeProgress(text: []const u8) !void {
     std.Io.File.stderr().writeStreamingAll(io.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.Io.File.stderr().handle, err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -170,7 +170,7 @@ fn writeProgress(text: []const u8) !void {
 /// too, because the prompt goes there.
 fn failIfTerminalsHungUp() error{TerminalHungUp}!void {
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
-    if (terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(std.Io.File.stderr().handle)) return error.TerminalHungUp;
 }
 
 fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool) !void {

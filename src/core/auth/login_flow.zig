@@ -3038,11 +3038,11 @@ const TeamPickerRawMode = struct {
     active: bool = false,
 
     fn enable() !TeamPickerRawMode {
-        try terminal_hangup.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        try terminal_hangup.requireTerminals(std.Io.File.stdin().handle, std.Io.File.stdout().handle);
 
         var self = TeamPickerRawMode{};
         self.original = io_mod.tcgetattr(std.posix.STDIN_FILENO) catch |err| {
-            if (terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(std.Io.File.stdin().handle)) return error.TerminalHungUp;
             return err;
         };
         var raw = self.original;
@@ -3068,7 +3068,7 @@ const TeamPickerRawMode = struct {
             raw.cc[vtime_idx] = 0;
         }
 
-        try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, raw);
+        try terminal_hangup.tcsetattrOrHangUp(std.Io.File.stdin().handle, raw);
         self.active = true;
         return self;
     }
@@ -3425,7 +3425,7 @@ fn readTeamLine(alloc: Allocator, file: std.Io.File, reader: *std.Io.File.Reader
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.Io.File.stdout().handle, err)) return error.TerminalHungUp;
         return err;
     };
 }

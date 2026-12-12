@@ -405,7 +405,7 @@ fn stopping(hung_up: *const std.atomic.Value(bool)) bool {
 /// process's stdout): a hang-up the watch has not seen yet starts no check
 /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
 fn stoppingBeforeStart(hung_up: *const std.atomic.Value(bool), stdout: ?std.posix.fd_t) bool {
-    return stopping(hung_up) or terminal_hangup.terminalHungUp(stdout orelse std.posix.STDOUT_FILENO);
+    return stopping(hung_up) or terminal_hangup.terminalHungUp(stdout orelse std.Io.File.stdout().handle);
 }
 
 /// The `hung_up` of a run whose terminal never hangs up, such as a test's.

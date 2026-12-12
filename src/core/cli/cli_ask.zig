@@ -5569,10 +5569,10 @@ fn promptRealPermissionApproval(
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
     var reader = std.Io.File.stdin().reader(io_mod.getIo(), buffer);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
+        if (terminal_hangup.lineReadGone(std.Io.File.stdin().handle, err, reader.err)) return error.TerminalHungUp;
         return err;
     };
-    if (line == null and terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (line == null and terminal_hangup.terminalInputGone(std.Io.File.stdin().handle)) return error.TerminalHungUp;
     return line;
 }
 
@@ -5636,7 +5636,7 @@ fn realStdinIsTty(_: ?*anyopaque) bool {
 
 fn realStdinHungUp(_: ?*anyopaque) bool {
     if (comptime host_target.is_wasm) return false;
-    return terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO);
+    return terminal_hangup.terminalHungUp(std.Io.File.stdin().handle);
 }
 
 fn realStdoutIsTty(_: ?*anyopaque) bool {

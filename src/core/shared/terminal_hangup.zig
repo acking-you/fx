@@ -9,6 +9,8 @@ const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("io.zig");
 
+const is_windows = builtin.target.os.tag == .windows;
+
 /// Bounded re-poll delay when `EIO` surfaces before `POLLHUP`/`POLLNVAL`.
 pub const hangup_sign_wait_ms: i32 = 5;
 
@@ -35,6 +37,7 @@ fn nullDevice() ?u64 {
 /// and it never hangs up. Its device number tells it apart from a terminal: an
 /// inode number repeats across file systems, so a pty can share /dev/null's.
 pub fn isNullDevice(fd: std.posix.fd_t) bool {
+    if (comptime is_windows) return false;
     const null_number = nullDevice() orelse return false;
     const fd_number = fdDeviceNumber(fd) orelse return false;
     return fd_number == null_number;
@@ -94,6 +97,15 @@ fn isCharacterDeviceMode(mode: u32) bool {
     return mode & file_type_mask == character_device_type;
 }
 
+/// Whether a Windows handle is a console. Windows consoles do not hang up the
+/// way a pty does, so the checks above only ask whether a handle is one.
+fn windowsConsole(handle: std.posix.fd_t) bool {
+    var mode: std.os.windows.DWORD = undefined;
+    return GetConsoleMode(handle, &mode) != .FALSE;
+}
+
+extern "kernel32" fn GetConsoleMode(handle: std.os.windows.HANDLE, mode: *std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL;
+
 /// Whether `fd` is a terminal now. A descriptor that stopped being one fails isatty.
 fn fdIsTerminal(fd: std.posix.fd_t) bool {
     return std.c.isatty(fd) != 0;
@@ -103,6 +115,7 @@ fn fdIsTerminal(fd: std.posix.fd_t) bool {
 /// revoked, or no longer has fx's process group in the foreground
 /// (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
 pub fn terminalGone(fd: std.posix.fd_t, err: anyerror) bool {
+    if (comptime is_windows) return false;
     if (err != error.InputOutput) return false;
     return goneCheck(fd, true);
 }
@@ -152,6 +165,7 @@ fn foreignForeground(fd: std.posix.fd_t) bool {
 /// Whether terminal `fd` hung up when a read hit EOF (`0`) or `poll` reported
 /// `POLLHUP`/`POLLERR`/`POLLNVAL` (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
 pub fn terminalInputGone(fd: std.posix.fd_t) bool {
+    if (comptime is_windows) return false;
     return goneCheck(fd, false);
 }
 
@@ -165,6 +179,7 @@ pub fn terminalInputGone(fd: std.posix.fd_t) bool {
 /// side that is still a terminal, once and without a wait. A live terminal
 /// answers that poll at once, and two live terminals are never probed.
 pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATerminal, TerminalHungUp }!void {
+    if (comptime is_windows) return if (windowsConsole(in_fd) and windowsConsole(out_fd)) {} else error.NotATerminal;
     const in_is_terminal = fdIsTerminal(in_fd);
     const out_is_terminal = fdIsTerminal(out_fd);
     if (in_is_terminal and out_is_terminal) return;
@@ -184,6 +199,7 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
 /// is not /dev/null. A closed descriptor is never a hang-up. Other systems still
 /// call such a pty a terminal, so they poll only one that is.
 pub fn terminalHungUp(fd: std.posix.fd_t) bool {
+    if (comptime is_windows) return false;
     const is_terminal = fdIsTerminal(fd);
     if (comptime builtin.target.os.tag == .linux) {
         if (is_terminal) return false;
@@ -209,6 +225,7 @@ pub fn tcsetattrOrHangUp(fd: std.posix.fd_t, term: std.posix.termios) !void {
 /// `std.Io.Reader` reports a failed read as `ReadFailed` and keeps the real
 /// error in the file reader's `err`, so that stored error is the one to check.
 pub fn lineReadGone(fd: std.posix.fd_t, interface_err: anyerror, reader_err: ?anyerror) bool {
+    if (comptime is_windows) return false;
     return terminalGone(fd, reader_err orelse interface_err);
 }
 

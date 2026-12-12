@@ -3814,7 +3814,7 @@ fn runGoogleLogout(
 /// terminal that hung up is an error, so the command ends quietly instead of
 /// saying it needs a terminal.
 fn setupTerminalAvailableDefault(_: ?*anyopaque) error{TerminalHungUp}!bool {
-    terminal_hangup.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDERR_FILENO) catch |err| switch (err) {
+    terminal_hangup.requireTerminals(std.Io.File.stdin().handle, std.Io.File.stderr().handle) catch |err| switch (err) {
         error.NotATerminal => return false,
         error.TerminalHungUp => return error.TerminalHungUp,
     };
@@ -3838,11 +3838,11 @@ fn readMaskedKeyDefault(
     while (input.items.len < 8 * 1024) {
         var byte: [1]u8 = undefined;
         const n = std.posix.read(std.posix.STDIN_FILENO, &byte) catch |err| {
-            if (terminal_hangup.terminalGone(std.posix.STDIN_FILENO, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(std.Io.File.stdin().handle, err)) return error.TerminalHungUp;
             return err;
         };
         if (n == 0) {
-            if (terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(std.Io.File.stdin().handle)) return error.TerminalHungUp;
             return error.SetupCancelled;
         }
         switch (byte[0]) {
@@ -4063,7 +4063,7 @@ fn writeRealStdout(ctx: ?*anyopaque, text: []const u8) !void {
         std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
     written catch |err| {
         if (comptime builtin.target.os.tag != .windows) {
-            if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(std.Io.File.stdout().handle, err)) return error.TerminalHungUp;
         }
         OwnOutput.noteFailure(ctx, err);
         return err;
@@ -4077,7 +4077,7 @@ fn writeRealStderr(ctx: ?*anyopaque, text: []const u8) !void {
         std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text);
     written catch |err| {
         if (comptime builtin.target.os.tag != .windows) {
-            if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(std.Io.File.stderr().handle, err)) return error.TerminalHungUp;
         }
         OwnOutput.noteFailure(ctx, err);
         return err;
@@ -4122,7 +4122,7 @@ fn writeTopLevelUsage(command_catalog: CommandCatalog, deps: RunDeps, kind: TopL
 
 /// Whether the terminal that stdout or stderr writes to hung up, checked now. A closed descriptor, a pipe, a file, or /dev/null never counts.
 fn stdioHungUpDefault() bool {
-    return terminal_hangup.terminalHungUp(std.posix.STDOUT_FILENO) or terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO);
+    return terminal_hangup.terminalHungUp(std.Io.File.stdout().handle) or terminal_hangup.terminalHungUp(std.Io.File.stderr().handle);
 }
 
 /// What `fx mod` asks before each change (`verbs.HangUpProbe`): whether a write to stdout or stderr found a
