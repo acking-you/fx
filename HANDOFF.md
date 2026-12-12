@@ -20,8 +20,17 @@
 | `wip/remove-mcp-hooks` | 015417a3f | MCP + user hooks removed (5 commits, ~229k lines deleted). Plan part C of `turn-compaction-removal.md`. The agent was in its final verification build when work stopped: re-run the build matrix below and compare `zig build test` with upstream. |
 | `wip/provider-port` | 015417a3f | `provider.md` implemented (14 commits): fx/provider/* ACP methods, BYOK binding (`byok` configured connection, `~/.fx/gateway-auth.json`), device-code sign-in for Codex/Grok, Codex CLI / Grok Build import, usage JSON, per-runtime env scope, embedded config fields provider/model/api_key/responses_base_url, ABI version 1, `/provider gateway <url> <key>`, `/logout gateway`, session/remove. Its final verification report was lost; re-verify. |
 
+## Progress log
+- Stage 1 (done, 2026-12-12): `wip/upstream-rebuild` now merges `wip/remove-mcp-hooks` and
+  `wip/provider-port`. Builds: native, libfx, wasm core/term, napi, macOS arm64/x86_64, Linux arm64,
+  benchmarks all compile. Windows does NOT compile: upstream has no Windows support (byok had it), so
+  Windows is its own stage below. Unit tests (`zig build test -Doptimize=ReleaseSafe`): only the
+  failures upstream already has in a root container remain (permission/deadline tests). The macOS
+  hash in `src/builtins/tools.zig` ("model-facing tool contract stays byte exact") still needs updating
+  from a Mac or from macOS CI output.
+
 ## Remaining steps, in order
-1. Merge `wip/remove-mcp-hooks` and `wip/provider-port` into `wip/upstream-rebuild` (expect conflicts in `src/acp/server.zig`, CI files, `build.zig`).
+1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
    (port byok's exec engine wholesale; exec_command/write_stdin; fx/unifiedExec/{writeStdin,kill};
    fx/backgroundTerminals/list; bash-first auto|on|off + fx/toolMode/set; host tools via `_infx/tool/call`
@@ -30,6 +39,8 @@
 3. Port turn control + Codex compaction: `docs/fork-port/turn-compaction-removal.md` parts A and B
    (fx/turn/steer and fx/turn/status as adapters on upstream steering, steer admission flag;
    Codex remote compaction via `compact_with_provider`; codex headers/prompt_cache_key/FX_CODEX_BASE_URL).
+3b. Windows: upstream does not build for x86_64-windows; port byok's Windows support
+   (process spawning, console, shell discovery, pollfd/herdr, permissions) or decide to drop it.
 4. Bring CI in: upstream's `.github/workflows` minus MCP/hooks/TLA-for-removed-code jobs and
    upstream-only release/CDN/signing jobs that need secrets; push and make sure the runs are green.
 5. Verify: build matrix (below), `zig build test` vs upstream baseline (in a root container upstream
