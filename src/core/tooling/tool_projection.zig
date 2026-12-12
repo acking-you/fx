@@ -8,6 +8,8 @@ const permissions = @import("../permissions/permissions.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_set_contract = @import("tool_set.zig");
 const types = @import("../shared/types.zig");
+const builtin = @import("builtin");
+const exec_shell = @import("../execution/exec_shell.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -21,7 +23,18 @@ pub const Options = struct {
     subagent_profiles: []const profiles.Entry = &.{},
     /// Built-in tools fx lists in the toolbox menu instead of sending.
     behind_toolbox: []const []const u8 = &toolbox.default_behind,
+    /// fork(byok): the bash-first tool mode, resolved against
+    /// `permission_mode` (`bashFirstEffective`).
+    bash_first: types.BashFirstPreference = .auto,
+
+    pub fn bashFirstEffective(self: Options) bool {
+        return self.bash_first.resolve(self.permission_mode);
+    }
 };
+
+// fork(byok)
+const bash_first_guidance =
+    "Bash-first mode is active. Use exec_command for workspace discovery and code search; prefer `rg` for text and `rg --files` for file lists (fall back only when rg is unavailable). Specialized workspace discovery tools are intentionally hidden in this mode.";
 
 /// The longest profile description shown to the model, on one line.
 const max_profile_description_bytes = 160;
@@ -499,17 +512,52 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
     errdefer guidance_out.deinit();
 
     var first_custom_guidance = true;
+    // fork(byok): bash-first only makes sense when the model actually
+    // receives the shell it is told to use. A tool set without an advertised
+    // `exec_command` keeps the specialized discovery tools and skips the `rg`
+    // guidance.
+    const bash_first_active = options.bashFirstEffective() and toolSetAdvertisesExecCommand(tool_set, kind, options);
 
     for (tool_set.order) |tool_name| {
         const tool = tool_set.registry.lookup(tool_name) orelse continue;
-        try appendBuiltinTool(alloc, &advertised_names, &advertised_functions, &guidance_out.writer, &first_custom_guidance, tool.*, kind, tool_set, options);
+        try appendBuiltinTool(alloc, &advertised_names, &advertised_functions, &guidance_out.writer, &first_custom_guidance, tool.*, kind, tool_set, options, bash_first_active);
     }
 
     if (kind == .full) {
         for (tool_set.registry.tools) |tool| {
             if (isCanonicalToolName(tool_set, tool.name)) continue;
-            try appendBuiltinTool(alloc, &advertised_names, &advertised_functions, &guidance_out.writer, &first_custom_guidance, tool, kind, tool_set, options);
+            try appendBuiltinTool(alloc, &advertised_names, &advertised_functions, &guidance_out.writer, &first_custom_guidance, tool, kind, tool_set, options, bash_first_active);
         }
+    }
+
+    // fork(byok): name the default shell whenever the model gets exec_command.
+    if (containsName(advertised_names.items, "exec_command")) {
+        if (!first_custom_guidance) try guidance_out.writer.writeAll("\n\n");
+        first_custom_guidance = false;
+        var shell_buffer: [4096]u8 = undefined;
+        const shell = exec_shell.configuredOrDefaultLoginShellInto(&shell_buffer);
+        const syntax = exec_shell.commandSyntax(shell) orelse return error.UnsupportedShell;
+        const shell_name: []const u8 = switch (syntax) {
+            .bash => if (builtin.target.os.tag == .windows) "Git Bash" else "Bash",
+            .zsh => "Zsh",
+            .cmd => "Command Prompt",
+            .powershell => "PowerShell",
+        };
+        const syntax_name: []const u8 = switch (syntax) {
+            .bash => "Bash",
+            .zsh => "Zsh",
+            .cmd => "cmd.exe",
+            .powershell => "PowerShell",
+        };
+        try guidance_out.writer.print(
+            "The default shell for exec_command on this host is {s} ({s} syntax). Generate compatible cmd text unless the call explicitly supplies a different absolute shell path.",
+            .{ shell_name, syntax_name },
+        );
+    }
+
+    if (bash_first_active) {
+        if (!first_custom_guidance) try guidance_out.writer.writeAll("\n\n");
+        try guidance_out.writer.writeAll(bash_first_guidance);
     }
 
     const custom_guidance = try guidance_out.toOwnedSlice();
@@ -518,7 +566,7 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
     errdefer alloc.free(names);
     const functions = try advertised_functions.toOwnedSlice(alloc);
     errdefer alloc.free(functions);
-    const toolbox_builtins = try offeredBehindToolbox(alloc, tool_set, kind, options);
+    const toolbox_builtins = try offeredBehindToolbox(alloc, tool_set, kind, options, bash_first_active);
     return .{
         .advertised_names = names,
         .advertised_functions = functions,
@@ -530,11 +578,12 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
 /// The names in `options.behind_toolbox` whose tools this agent is offered,
 /// by the same rule as a direct tool (`builtinOffered`). Caller frees the
 /// slice.
-fn offeredBehindToolbox(alloc: Allocator, tool_set: tool_set_contract.ToolSet, kind: BuildKind, options: Options) Allocator.Error![]const []const u8 {
+fn offeredBehindToolbox(alloc: Allocator, tool_set: tool_set_contract.ToolSet, kind: BuildKind, options: Options, bash_first_active: bool) Allocator.Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     errdefer names.deinit(alloc);
     for (options.behind_toolbox) |name| {
         const tool = tool_set.registry.lookup(name) orelse continue;
+        if (bash_first_active and isBashFirstHiddenTool(tool.*)) continue;
         if (builtinOffered(tool.*, kind, tool_set, options)) try names.append(alloc, name);
     }
     return names.toOwnedSlice(alloc);
@@ -548,6 +597,9 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
+    // fork(byok): Unified Exec needs a host that spawns processes.
+    if ((tool.executor_kind == .exec_command or tool.executor_kind == .write_stdin) and
+        !unifiedExecSupported()) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
     if (options.permission_mode != .yolo) {
@@ -568,7 +620,9 @@ fn appendBuiltinTool(
     kind: BuildKind,
     tool_set: tool_set_contract.ToolSet,
     options: Options,
+    bash_first_active: bool,
 ) !void {
+    if (bash_first_active and isBashFirstHiddenTool(tool)) return;
     if (!builtinOffered(tool, kind, tool_set, options)) return;
     // toolbox opens and runs these, so they stay out of the tools list
     // (`tests/tla/toolbox/Toolbox.tla` ToolsFixed), and with toolbox denied
@@ -617,6 +671,25 @@ fn writeProfileGuidance(writer: *std.Io.Writer, entries: []const profiles.Entry)
         for (shown) |byte| try writer.writeByte(if (byte < 0x20 or byte == 0x7f) ' ' else byte);
         if (entry.description.len > shown.len) try writer.writeAll("...");
     }
+}
+
+/// fork(byok): whether the model receives `exec_command` itself, sent and
+/// not behind toolbox.
+fn toolSetAdvertisesExecCommand(tool_set: tool_set_contract.ToolSet, kind: BuildKind, options: Options) bool {
+    const tool = tool_set.registry.lookup("exec_command") orelse return false;
+    if (toolNameInSet(options.behind_toolbox, tool.name)) return false;
+    return builtinOffered(tool.*, kind, tool_set, options);
+}
+
+fn isBashFirstHiddenTool(tool: tool_dispatch.Tool) bool {
+    return switch (tool.executor_kind) {
+        .glob_files, .grep_files => true,
+        else => false,
+    };
+}
+
+fn unifiedExecSupported() bool {
+    return std.process.can_spawn and builtin.target.os.tag != .wasi;
 }
 
 /// A provider-executed tool is never dispatched locally, so an unsettled `ask`
@@ -932,4 +1005,136 @@ test "toolbox leaves out a tool behind it that a rule denies, as the tools list 
         for (case.listed) |name| try expectContainsName(projection.toolbox_builtins, name);
         for (case.left_out) |name| try expectNotContainsName(projection.toolbox_builtins, name);
     }
+}
+
+// fork(byok): bash-first and Unified Exec projection.
+const test_exec_command = blk: {
+    var spec = test_read_file;
+    spec.name = "exec_command";
+    spec.description = "Test exec command.";
+    spec.model_schema = .{
+        .name = "exec_command",
+        .description = spec.description,
+        .input_schema = model_tool_schema.ObjectSchema.pack(.{
+            .properties = &.{.{ .name = "cmd", .json_type = .string }},
+            .required = &.{"cmd"},
+            .additional_properties = false,
+        }),
+    };
+    spec.executor_kind = .exec_command;
+    spec.activity_kind = .command;
+    spec.requires_approval = true;
+    spec.action_label = "Running";
+    spec.completed_action_label = "Ran";
+    spec.label_arg_kind = .cmd;
+    spec.label_arg_default = "command";
+    spec.permission_target_kind = .command_cwd;
+    break :blk spec;
+};
+
+const test_exec_tools = test_all_tools ++ [_]tool_dispatch.Tool{test_exec_command};
+const test_exec_order = test_order ++ [_][]const u8{"exec_command"};
+
+fn testExecToolSet(tools: []const tool_dispatch.Tool) tool_set_contract.ToolSet {
+    return .{
+        .registry = .{ .tools = tools },
+        .order = test_exec_order[0..],
+        .read_only_tool_names = test_read_only_names[0..],
+    };
+}
+
+fn buildTestExecProjection(alloc: Allocator, options: Options) !EffectiveToolProjection {
+    return buildModelToolProjectionForSet(alloc, testExecToolSet(&test_exec_tools), options);
+}
+
+test "bash-first projection hides overlapping discovery tools and guides rg" {
+    var projection = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .on });
+    defer projection.deinit(std.testing.allocator);
+
+    try expectContainsName(projection.advertised_names, "exec_command");
+    try expectContainsName(projection.advertised_names, "read_file");
+    try expectNotContainsName(projection.advertised_names, "glob_files");
+    try expectNotContainsName(projection.advertised_names, "grep_files");
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "rg --files") != null);
+}
+
+test "model tool projection identifies the actual default command shell" {
+    var projection = try buildTestExecProjection(std.testing.allocator, .{});
+    defer projection.deinit(std.testing.allocator);
+    try expectContainsName(projection.advertised_names, "exec_command");
+
+    var shell_buffer: [4096]u8 = undefined;
+    const shell = exec_shell.configuredOrDefaultLoginShellInto(&shell_buffer);
+    const expected: []const u8 = switch (exec_shell.commandSyntax(shell).?) {
+        .bash => if (builtin.target.os.tag == .windows) "Git Bash (Bash syntax)" else "Bash (Bash syntax)",
+        .zsh => "Zsh (Zsh syntax)",
+        .cmd => "Command Prompt (cmd.exe syntax)",
+        .powershell => "PowerShell (PowerShell syntax)",
+    };
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, expected) != null);
+}
+
+test "bash-first off leaves the standard projection unchanged" {
+    var standard = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .off });
+    defer standard.deinit(std.testing.allocator);
+    var bash_first = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .on });
+    defer bash_first.deinit(std.testing.allocator);
+
+    try expectContainsName(standard.advertised_names, "grep_files");
+    try expectContainsName(standard.advertised_names, "glob_files");
+    try std.testing.expect(std.mem.find(u8, standard.custom_guidance, "Bash-first mode") == null);
+    try std.testing.expect(std.mem.find(u8, bash_first.custom_guidance, "Bash-first mode") != null);
+}
+
+test "bash-first auto follows the permission mode in the projection" {
+    var ask = try buildTestExecProjection(std.testing.allocator, .{ .permission_mode = .ask });
+    defer ask.deinit(std.testing.allocator);
+    try expectContainsName(ask.advertised_names, "grep_files");
+    try expectContainsName(ask.advertised_names, "glob_files");
+    try std.testing.expect(std.mem.find(u8, ask.custom_guidance, "Bash-first mode") == null);
+
+    var auto = try buildTestExecProjection(std.testing.allocator, .{ .permission_mode = .auto });
+    defer auto.deinit(std.testing.allocator);
+    try expectNotContainsName(auto.advertised_names, "grep_files");
+    try expectNotContainsName(auto.advertised_names, "glob_files");
+    try std.testing.expect(std.mem.find(u8, auto.custom_guidance, "rg --files") != null);
+
+    var yolo = try buildTestExecProjection(std.testing.allocator, .{ .permission_mode = .yolo });
+    defer yolo.deinit(std.testing.allocator);
+    try expectNotContainsName(yolo.advertised_names, "grep_files");
+    try expectContainsName(yolo.advertised_names, "exec_command");
+
+    var yolo_off = try buildTestExecProjection(std.testing.allocator, .{ .permission_mode = .yolo, .bash_first = .off });
+    defer yolo_off.deinit(std.testing.allocator);
+    try expectContainsName(yolo_off.advertised_names, "grep_files");
+
+    var ask_on = try buildTestExecProjection(std.testing.allocator, .{ .permission_mode = .ask, .bash_first = .on });
+    defer ask_on.deinit(std.testing.allocator);
+    try expectNotContainsName(ask_on.advertised_names, "grep_files");
+}
+
+test "bash-first is inert when the tool set has no exec_command" {
+    const tools = [_]tool_dispatch.Tool{ test_glob_files, test_grep_files, test_read_file };
+    var projection = try buildModelToolProjectionForSet(std.testing.allocator, testExecToolSet(&tools), .{
+        .permission_mode = .yolo,
+        .bash_first = .on,
+    });
+    defer projection.deinit(std.testing.allocator);
+
+    try expectNotContainsName(projection.advertised_names, "exec_command");
+    try expectContainsName(projection.advertised_names, "grep_files");
+    try expectContainsName(projection.advertised_names, "glob_files");
+    try std.testing.expectEqualStrings("", projection.custom_guidance);
+}
+
+test "bash-first hides discovery tools behind toolbox too" {
+    const behind = [_][]const u8{"grep_files"};
+    var projection = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .on, .behind_toolbox = &behind });
+    defer projection.deinit(std.testing.allocator);
+    try expectNotContainsName(projection.advertised_names, "grep_files");
+    try expectNotContainsName(projection.toolbox_builtins, "grep_files");
+
+    var standard = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .off, .behind_toolbox = &behind });
+    defer standard.deinit(std.testing.allocator);
+    try expectContainsName(standard.toolbox_builtins, "grep_files");
 }

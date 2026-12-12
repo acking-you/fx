@@ -809,6 +809,9 @@ const App = struct {
     terminal_client: terminal_client_runtime.Runtime = .{},
     /// fork(byok): the model's `exec_command`/`write_stdin` processes.
     unified_exec: unified_exec_runtime.Manager = unified_exec_runtime.Manager.init(std.heap.c_allocator),
+    /// fork(byok): session-local tool projection preference. `.auto` follows
+    /// the permission mode: approval-free modes run bash-first.
+    bash_first: types.BashFirstPreference = .auto,
 
     upgrader: auto_upgrade.AutoUpgrade = .{},
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
@@ -2745,6 +2748,7 @@ const App = struct {
             .monitor_available = self.runsMonitors(agent),
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
+            .bash_first = self.bash_first,
         }, .{ .runner = self.sandbox_policy != null });
     }
 

@@ -2384,7 +2384,24 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
         try w.writeAll(",");
         try writeUltrafastConfigOption(w, current);
     }
+    // fork(byok): the connection's bash-first tool projection preference.
+    try w.writeAll(",");
+    const permission_mode: types.PermissionMode = if (state.cfg.mode_registry.lookup(choice.mode)) |mode| mode.permission_mode else .ask;
+    try writeBashFirstConfigOption(w, state.bash_first, permission_mode);
     try w.writeByte(']');
+}
+
+pub fn writeBashFirstConfigOption(
+    writer: *std.Io.Writer,
+    current: types.BashFirstPreference,
+    permission_mode: types.PermissionMode,
+) !void {
+    const effective = current.resolve(permission_mode);
+    try writer.writeAll("{\"id\":\"bash_first\",\"name\":\"Bash-first mode\",\"description\":\"Prefer exec_command with rg for workspace discovery and code search (auto follows the permission mode; currently ");
+    try writer.writeAll(if (effective) "enabled" else "disabled");
+    try writer.writeAll(")\",\"category\":\"tools\",\"type\":\"select\",\"currentValue\":");
+    try writeJsonStr(current.label(), writer);
+    try writer.writeAll(",\"options\":[{\"value\":\"auto\",\"name\":\"Auto\"},{\"value\":\"off\",\"name\":\"Off\"},{\"value\":\"on\",\"name\":\"On\"}]}");
 }
 
 pub fn writeModelConfigOption(
