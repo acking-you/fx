@@ -798,6 +798,29 @@ pub fn handleRemoveWasmSession(state: *server.ServerState, alloc: Allocator, msg
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
+/// fork(byok): deletes a saved native session (`session/remove`). The
+/// active session closes first, so its writer lets go of the folder.
+pub fn handleRemoveSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+    const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing params" });
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
+    defer parsed.deinit();
+    const value = if (parsed.value == .object) parsed.value.object.get("sessionId") else null;
+    const session_id = if (value) |id| (if (id == .string and id.string.len > 0) id.string else null) else null;
+    const id = session_id orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
+    const store = if (state.sessions_v2) |*value_store| value_store else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = "Sessions are not saved in this host" });
+    if (state.active_session) |*active| {
+        if (sameSessionId(active.session_id, id)) try server.releaseActiveSession(state);
+    }
+    store.manager.delete(id) catch |err| return state.writer.writeError(alloc, msg.id, switch (err) {
+        error.InvalidArgument, error.NotFound => .{ .code = ErrorCode.invalid_params, .message = "Session not found" },
+        error.Busy => .{ .code = ErrorCode.invalid_request, .message = "Session is open in another fx" },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => .{ .code = ErrorCode.internal_error, .message = "Failed to remove session" },
+    });
+    try state.writer.writeResponse(alloc, msg.id, "null");
+}
+
 const RestoreKind = enum {
     load,
     reconnect,
