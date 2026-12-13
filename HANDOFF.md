@@ -219,6 +219,21 @@
   rename, no folder flush or folder chmod on Windows, byok's AFD abort for cancelling a silent stream.
   The full Linux ReleaseSafe run now fails only the root-container permission/deadline tests.
 
+- byok pushed (2026-12-13): `byok` = 29f98ebc4, a merge of the old byok (0dccefca, first parent) and
+  7896ed0dc with 7896ed0dc's tree. Release run 49089112295 tagged `v0.0.20` there with all 20 archives.
+
+- Stage 5b (2026-12-13, infx branch `zig-0.17.1-fx-rebuild`): vendor/fx -> 29f98ebc4; Zig 0.17.1 pins
+  taken from ziglang.org's index by `scripts/pin-zig.py` on a GitHub runner (each archive downloaded and
+  checked there); `native-release.json` -> v0.0.20; notebook smoke looks in `.fx/sessions/v2/<id>/log.jsonl`.
+  infx CI then failed only on Windows: `session/remove` answered "Failed to remove session".
+
+- Stage 5c (2026-12-13, branch `wip/windows-sessions`, CI run 49096731319 all 28 jobs green at 86187e1fc):
+  the v2 session store on Windows. Delete releases the lock before moving the folder to the trash; lock
+  PIDs start at byte 1 (Windows locks byte 0); blobs are sealed read-only after publish/copy; hard links
+  through NtSetInformationFile; the fault injector tracks files by path. Windows CI now runs
+  `zig build test-session-manager` (585 of 621 pass, 36 skip; skips listed in docs/fork-port/windows.md)
+  and two ACP session tests. Version 0.0.21 for the next byok release.
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
@@ -237,7 +252,7 @@
 6. Review rounds (fresh reviewer each round) until one finds nothing.
 7. Final commit = merge with `byok` as first parent and the rebuilt tree; push as a new branch;
    ask the owner before moving `byok`.
-8. infx: (done on branch zig-0.17.1-fx-rebuild except checksums/native release) bump
+8. infx: (on branch zig-0.17.1-fx-rebuild; checksums pinned, native release v0.0.20, next v0.0.21) bump
    `native-release.json` to the new fx; update OAuth fixture env names per `provider.md`; run its tests and CI.
    No infx change is needed for stages 2c-2e-1: `tools.rs`, `native.rs` (bashFirst, host tools,
    two runtimes) and `cancellation.rs` pass unchanged; the acp/auth failures are fx-side (above).

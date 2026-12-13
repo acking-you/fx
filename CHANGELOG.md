@@ -1,8 +1,21 @@
 # fx
 
-## 0.0.20
+## 0.0.21
 
 <!-- release:start -->
+
+**On Windows, fx can now delete saved sessions, and its session store passes its own test suite there.**
+
+### Fixes
+
+- Removing a saved session (`session/remove`) works on Windows, also for the session that was just prompted.
+- A session that another fx holds reports that fx's process ID on Windows too.
+- Saved attachments stay read-only on Windows, and copying a session links them instead of failing.
+
+<!-- release:end -->
+
+## 0.0.20
+
 
 **fx now runs Gemini on your Google AI Ultra plan or a Gemini API key. Long sessions use 3× less memory, and subagents auto-recover on resume.**
 
@@ -75,7 +88,6 @@
 
 - `fx acp --provider <name>` without `--model` refuses `initialize` when the settings name no model for that provider.
 
-<!-- release:end -->
 
 ## 0.0.19
 

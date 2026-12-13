@@ -119,8 +119,10 @@ runs on both pushes and pull requests), `bench.yml`, `binary-size.yml` and
 
 ## Notes
 
-- A push of this tree to `byok` will release `v0.0.20` (the upstream version in
-  `src/version.zig`), since the fork's newest tag is `v0.0.11`.
+- A push to `byok` releases the version in `src/version.zig` when no tag has
+  it yet: `v0.0.20` was the first release of the rebuilt tree, `v0.0.21` adds
+  the Windows session store fixes. Upstream's own versions keep counting too,
+  so a later upstream merge may need the fork's version raised past them.
 - `scripts/package-native.py`, `native-smoke.c`, `smoke-native-cancel.py`,
   `sign-macos-release.sh` and `fork-sign-and-notarize-macos.sh` come from byok
   (Zig 0.17.1, version read from `src/version.zig`). Upstream's
