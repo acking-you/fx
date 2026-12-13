@@ -198,7 +198,9 @@ jobs:
             -Dtest-filter="provider setup JSON never contains credentials" `
             -Dtest-filter="provider setup poll does not expose the completion transition as idle" `
             -Dtest-filter="snapshot round trips, rejects tampering" `
-            -Dtest-filter="device OAuth"
+            -Dtest-filter="device OAuth" `
+            -Dtest-filter="ACP session/remove deletes the session it just prompted" `
+            -Dtest-filter="ACP load and resume of a session another open holds are busy at once"
 
       - name: Smoke test CLI and ACP
         shell: pwsh
