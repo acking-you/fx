@@ -234,6 +234,31 @@
   `zig build test-session-manager` (585 of 621 pass, 36 skip; skips listed in docs/fork-port/windows.md)
   and two ACP session tests. Version 0.0.21 for the next byok release.
 
+- byok 46c8d5562 released as `v0.0.21` (run 49099237769). infx branch `zig-0.17.1-fx-rebuild` pins it
+  (afafea2, also redirects the ChatGPT revoke URL in its auth tests): infx CI run 49103387280 all green.
+
+- Stage 6, review round 1 (2026-12-13, reviewer read 511ac2ffa..46c8d5562 and the infx branch; nothing
+  confirmed by tests). Fixes go on branch `wip/review-1` (from c191e5f0b, same tree as byok):
+  - done: exec_command refused while the sandbox policy is on (2f0490a8b); libfx output waits for the
+    host instead of ending the runtime, oversize frames pass in pieces (ed39cccad, CI 49105669942 green);
+    writeStdin result cut to the preview size (be7318f87, CI pending).
+  - to do, in this order: release.yml tags only after the changelog check and the GitHub release, and
+    runs ci.yml (workflow_call) first; explicit runtime api_key/base URL vs a saved gateway-auth.json
+    binding (follow byok 0dccefca, else config wins); Windows cmd.exe fallback quoting (`/D /S /C "<cmd>"`)
+    and the ExecRequest/decoder default shell mismatch; owner-only DACL for credential files on Windows;
+    embedded runtime env isolation also strips AI_GATEWAY_*, VERCEL_OIDC_TOKEN, GEMINI_*, GOOGLE_*, XAI_*
+    (keep proxy vars); pass secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET in release/native-libraries and say
+    clearly when a build has no Google sign-in; fx_last_error set/cleared on every non-zero return;
+    environment_scope scopedAsync fails instead of running unscoped; drop `experimental.monitor`, warn
+    once when a hooks config exists; Windows storage helpers check the UTF-16 length (256);
+    device_oauth requires https verification_uri except loopback; SHA-pin actions in publishing
+    workflows; then infx MAX_FRAME (1 MiB, crates/infx/src/runtime.rs:18) raised to what fx can emit.
+  - lower, document or decide later: Windows trashSession unlock-before-rename window; Windows terminal
+    hang-up never detected; fx could derive the revoke URL from a loopback issuer override.
+  - owner's decision, not changed: web_fetch fetches any host (private, metadata) with no permission
+    review, as byok did.
+  Then a fresh reviewer for round 2.
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
