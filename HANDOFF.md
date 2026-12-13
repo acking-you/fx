@@ -211,6 +211,14 @@
   app_session_runtime ("a resumed cancelled command row..."), and the two acp.server "Token Pass wait ends as
   soon as..." tests hang (a thread spins). These are likely from the Unified Exec port (stage 2).
 
+- Stage 4c / step 4 done (2026-12-13, branch rb/ci pushed as `wip/ci`, CI run 49082473239 all 28 jobs
+  green at ec59eb866): the Linux test failures above are fixed (test fixtures moved to exec_command, the
+  Token Pass fixture got its steering queue, the 1 MiB-stack crash came from upstream's zstd fuzz TLS);
+  upstream's workflows are replaced by a byok-style set (`docs/fork-port/ci.md`: what runs, every dropped
+  job and why). Windows fixes found by CI: session publish closes the staged folder's handles for its
+  rename, no folder flush or folder chmod on Windows, byok's AFD abort for cancelling a silent stream.
+  The full Linux ReleaseSafe run now fails only the root-container permission/deadline tests.
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
@@ -222,7 +230,7 @@
    (fx/turn/steer and fx/turn/status as adapters on upstream steering, steer admission flag;
    Codex remote compaction via `compact_with_provider`; codex headers/prompt_cache_key/FX_CODEX_BASE_URL).
 3b. (done) Windows: see docs/fork-port/windows.md.
-4. Bring CI in: upstream's `.github/workflows` minus MCP/hooks/TLA-for-removed-code jobs and
+4. (done, see stage 4c) Bring CI in: upstream's `.github/workflows` minus MCP/hooks/TLA-for-removed-code jobs and
    upstream-only release/CDN/signing jobs that need secrets; push and make sure the runs are green.
 5. Verify: build matrix (below), `zig build test` vs upstream baseline (in a root container upstream
    itself fails ~20 permission/deadline tests), infx tests against the new libfx, `fx ask` and TUI smoke.
