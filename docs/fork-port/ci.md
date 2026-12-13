@@ -68,6 +68,14 @@ preparation and cancellation", "recovery markers are idempotent and clear
 durably", "cloneEnvironMap converts the native Windows environment to WTF-8",
 "native hosts still load project instruction files".
 
+Not run on Windows: the v2 session store's own tests (`zig build
+test-session-manager`). The store came from upstream after byok and was never
+ported to Windows; a trial run on windows-2025 failed 129 of its 621 tests
+(read-only blobs, folder renames and deletes with open handles, mode-bit
+checks, fault-injection traces). libfx's native smoke covers the path a
+prompt takes there: create, publish (the staged folder's handles close for
+the rename on Windows), append and reopen.
+
 byok's Windows smoke test also ran `fx setup --json` and the ACP
 `fx/provider/setup/*` methods; `fx setup` is removed upstream and ACP needs a
 credential at `initialize`, so the smoke test runs `help`, `status --json` and
