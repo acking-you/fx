@@ -1,0 +1,113 @@
+# Fork CI (GitHub Actions)
+
+The fork keeps a small workflow set modelled on byok's (`origin/byok`
+`.github/workflows`), adapted to this tree and Zig 0.17.1. Nothing in it needs a
+repository secret, signing, a CDN, PGSO evidence or a live model, except
+byok's release, which runs only on `byok`.
+
+## What runs
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| `ci.yml` | push to any branch but `main`/`byok`, pull request, manual | see below |
+| `native-libraries.yml` | `workflow_call` (CI and Release) | `scripts/package-native.py` on a runner of each infx target: builds `libfx_core` (`zig build libfx -Dcpu=baseline -Dembedded-strip=true`), links `scripts/native-smoke.c` against it, runs it and `scripts/smoke-native-cancel.py` (a cancel of a silent stream through the C ABI against a loopback fake), and packages `fx-native-<target>.tar.gz` + `.sha256` with a manifest (the archives infx pins) |
+| `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64, builds the native libraries, tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
+
+`ci.yml` jobs:
+
+- **Format and source checks**: `zig fmt --check` (src and the build files),
+  `check-public-surface.sh`, `check-indexer-boundary.sh`, and
+  `unit_test_shards check` (every named test in exactly one shard).
+- **Build (ReleaseSafe)** on linux-x86_64, linux-aarch64, macos-aarch64, then
+  `scripts/smoke-binary.sh` on the fresh binary.
+- **Unit tests (ReleaseSafe)** on linux-x86_64, linux-aarch64 and
+  macos-aarch64, four shards each (`scripts/unit_test_shards.py`, as upstream;
+  shard 0 runs `zig build test`, the others `zig build test-fx`), with
+  `--test-timeout 10m`. Linux installs zsh and tmux as upstream did.
+- **Windows (windows-2025)**: `zig fmt --check src/`, ReleaseSafe build, the
+  Windows runtime tests byok ran that still exist (filters below), and a CLI +
+  ACP `initialize` smoke test.
+- **Cross build**: x86_64-windows, aarch64-macos, x86_64-macos,
+  aarch64-linux (ReleaseSafe).
+- **Native libraries**: `native-libraries.yml` for x86_64/aarch64 linux-gnu,
+  x86_64/aarch64 apple-darwin and x86_64-pc-windows-msvc.
+- **WASM and N-API builds**: `-Dwasm-surface=core` and `term` (ReleaseSmall),
+  `-Dnapi-surface=core`.
+- **Benchmarks build**: `zig build bench-file-index bench-grep`.
+
+### Windows test filters
+
+Kept from byok's `full-ci.yml` `windows-native` job (the test still exists):
+"model tool projection identifies the actual default command shell",
+"browser callback survives a reset queued before accept", the six "unified exec
+..." tests (returns short commands synchronously, Windows resolver runs commands
+through installed Git Bash, keeps long process addressable and polls output,
+writes interactive input without blocking the caller, activates the observer
+before a direct write can fail, manager cleanup terminates a still-running
+process group), "Codex CLI parser validates the account bound to the access
+token", "Grok Build parser", "provider setup JSON never contains credentials",
+"provider setup poll does not expose the completion transition as idle",
+"snapshot round trips, rejects tampering", "device OAuth".
+
+Dropped because no test of that name exists in this tree (byok's Windows code
+they tested was not carried over, see `windows.md`): "resolver builds Windows
+command invocations", "Windows shell discovery prefers Git Bash installations
+and PATH roots", "Windows resize polling applies changed console geometry",
+"raw console setup restores captured modes after a partial failure", "platform
+temporary directory resolves to an existing absolute directory", "temporary
+image snapshots use the platform temporary directory", "web_fetch Windows
+connect control does not truncate a later deadline to one second", "Windows AFD
+listener accepts a connection arriving during the wait", "browser callback
+reads request bytes arriving after accept", "browser callback classifies the
+Windows AFD reset status as unrelated", "unified exec Windows reaps each
+completed stdin writer before replacement", "private file permissions accept
+owner-only read-only mode", "bounded native profile file is present", "Grok
+team refresh preserves the principal binding", "Grok team principal round trips
+for refresh", "ACP provider replies expose settled state", "device login
+preparation and cancellation", "recovery markers are idempotent and clear
+durably", "cloneEnvironMap converts the native Windows environment to WTF-8",
+"native hosts still load project instruction files".
+
+byok's Windows smoke test also ran `fx setup --json` and the ACP
+`fx/provider/setup/*` methods; `fx setup` is removed upstream and ACP needs a
+credential at `initialize`, so the smoke test runs `help`, `status --json` and
+an ACP `initialize` with a synthetic `AI_GATEWAY_API_KEY`.
+
+## What was dropped, and why
+
+Upstream workflows (vercel-labs/fx) removed from this tree:
+
+| Workflow | Why |
+|---|---|
+| `ci.yml` (upstream's) | replaced by the fork's `ci.yml`. Of its jobs, the fork keeps the sharded unit tests, formatting, public-surface/indexer checks and the WASM/N-API builds. Dropped: the other ~25 boundary/script checks and Python script test suites (they test upstream's release/CDN/PGSO/merge-queue tooling); the TLA+ model and driver jobs (`checks-recovery-*`, `checks-models`, `drivers`, `tla-transcript-window`, `tla-subagent*`, `tla-managed-execution`, `tla-acp`) — they need TLC downloads and several model the removed MCP/hooks code or upstream's `shell`/managed-execution path that exec_command replaced; `ci-need` (merge-queue/upstream infra); `sdk-napi-pgso` (PGSO evidence); the SDK Node/Bun/Browser test jobs, `sdk-model` and `sdk-package-guards` (upstream npm packaging); the deterministic E2E shards (TS tests written against upstream's `shell`/`monitor` tools, MCP and hooks, so they would first need porting to exec_command); `E2E ACP (live models)` (needs `AI_GATEWAY_API_KEY` and live calls); `lint-scripts` (upstream's script list) |
+| `release.yml` (upstream's) | replaced by byok's release: upstream's needs Vercel's Apple signing, `BLOB_READ_WRITE_TOKEN` (CDN), Google OAuth secret and PGSO evidence |
+| `dev-build.yml`, `dev-release.yml` | dev channel builds published to Vercel's CDN; need `BLOB_READ_WRITE_TOKEN`, `FX_GOOGLE_OAUTH_CLIENT_SECRET`, `FX_WEB_DEPLOY_HOOK_URL` |
+| `cdn-backfill.yml` | CDN upload; needs `BLOB_READ_WRITE_TOKEN` |
+| `release-dry-run.yml` | rehearses upstream's release (signing, CDN layout) |
+| `sign-macos-arm64-from-run.yml` | Vercel Developer ID signing (`apple-signing` secrets, Vercel identity) |
+| `publish-libfx.yml` | publishes the upstream `libfx` npm packages after CI/Release on `main`; needs npm publishing rights the fork does not have (byok carried it too, but it never ran for the fork) |
+| `pgso-*.yml` (bisect, bisect-round, linux-arm64, linux-x86_64, macos-arm64, stale-linux-arm64, stale-macos-arm64) | profile-guided size optimisation: needs PGSO evidence artifacts, LLVM setup and the Google OAuth secret |
+| `bench.yml` | upstream's latency gates (hyperfine download, TUI performance E2E, PGSO artifacts); the fork's CI only builds the benchmarks |
+| `binary-size.yml` | size comparison against upstream's main and PGSO estimates; the fork's cross build reports sizes in the job summary instead |
+| `examples.yml` | builds upstream's `examples/` against the npm SDK |
+| `fuzz.yml`, `fuzz-debug-search.yml` | nightly/PR fuzzing (long-running); the fuzz seed corpora still run as unit tests in shard 0 |
+| `macos.yml`, `macos-label.yml`, `macos-e2e.yml` | upstream's label-gated macOS jobs; the fork's CI always runs the macOS build and unit tests. macOS E2E dropped with the other E2E |
+| `tla-configured-provider.yml`, `tla-mods.yml` | TLA+ models (TLC download); not part of the fork's gate |
+| `tsan.yml` | Thread Sanitizer build of the whole suite (needs a separate LLVM toolchain setup and ~2 h) |
+
+Also removed: `.github/actions/*` (upstream's composite actions for its cache
+policy, PGSO, LLVM and binary-size reports); the fork uses `mlugg/setup-zig`
+directly, as byok did.
+
+byok workflows not carried over: `full-ci.yml` (merged into `ci.yml`, which now
+runs on both pushes and pull requests), `bench.yml`, `binary-size.yml` and
+`pgso-macos-arm64.yml` (same reasons as above), `publish-libfx.yml` (above).
+
+## Notes
+
+- A push of this tree to `byok` will release `v0.0.20` (the upstream version in
+  `src/version.zig`), since the fork's newest tag is `v0.0.11`.
+- `scripts/package-native.py`, `native-smoke.c`, `smoke-native-cancel.py`,
+  `sign-macos-release.sh` and `fork-sign-and-notarize-macos.sh` come from byok
+  (Zig 0.17.1, version read from `src/version.zig`). Upstream's
+  `sign-and-notarize-macos.sh` (Vercel's identity) is left as it was.
