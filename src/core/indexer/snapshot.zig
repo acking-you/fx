@@ -8,6 +8,7 @@
 //! skipped by name, so a listing reused from it would hide them silently.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const tree_mod = @import("tree.zig");
@@ -372,8 +373,11 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
 
     // A file others can read is not trusted.
     try save(alloc, path, &trees);
-    try std.Io.Dir.cwd().setFilePermissions(std.testing.io, path, io_mod.permissionsFromMode(0o644), .{});
-    try std.testing.expect((try load(alloc, path, &roots)) == null);
+    // fork(byok): Windows has no POSIX mode bits for others to read by.
+    if (builtin.target.os.tag != .windows) {
+        try std.Io.Dir.cwd().setFilePermissions(std.testing.io, path, io_mod.permissionsFromMode(0o644), .{});
+        try std.testing.expect((try load(alloc, path, &roots)) == null);
+    }
 
     try save(alloc, path, &.{ testTree("/w", &.{}), testTree("/extra", &.{}) });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, path, .{}));
