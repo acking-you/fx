@@ -169,6 +169,11 @@ jobs:
       - name: Check formatting
         run: zig fmt --check src/
 
+      # The v2 session store's own tests, with and without its fault hooks.
+      - name: Run session store tests
+        continue-on-error: true
+        run: zig build test-session-manager -Doptimize=ReleaseSafe --summary all
+
       - name: Build
         run: zig build -Doptimize=ReleaseSafe
 
