@@ -691,9 +691,12 @@ pub const Session = struct {
         const tmp = s.ensureDir(env.root, ".tmp") catch |io_err| return storage.ioFault(io_err);
         defer s.closeDir(tmp);
         // An import that staged blobs already has its folder.
-        const dir = if (session.staged) |staged| staged else try session.makeStaging(tmp);
+        var dir = if (session.staged) |staged| staged else try session.makeStaging(tmp);
         session.staged = null;
-        errdefer s.closeDir(dir);
+        // False only while the Windows publish below has the folder's
+        // handles closed for its rename.
+        var handles_open = true;
+        errdefer if (handles_open) s.closeDir(dir);
         {
             const blobs = s.ensureDir(dir, "blobs") catch |io_err| return storage.ioFault(io_err);
             defer s.closeDir(blobs);
@@ -703,19 +706,40 @@ pub const Session = struct {
             }
         }
         var log = Log.create(s, dir, "log.jsonl", .{}) catch |io_err| return storage.ioFault(io_err);
-        errdefer log.close();
+        errdefer if (handles_open) log.close();
         session.writeFramed(&log, 1, .header) catch |io_err| return storage.ioFault(io_err);
 
         const rename_first = env.isPlanted(.rename_before_fsync);
         if (rename_first) try session.publishRename(tmp);
         s.sync(log.file) catch |io_err| return storage.ioFault(io_err);
         session.observe(.publish_synced);
-        const lock = s.createFile(dir, "lock") catch |io_err| return storage.ioFault(io_err);
-        errdefer s.closeFile(lock);
+        var lock = s.createFile(dir, "lock") catch |io_err| return storage.ioFault(io_err);
+        errdefer if (handles_open) s.closeFile(lock);
         if (!(s.tryLock(lock) catch |io_err| return storage.ioFault(io_err))) return error.Io;
         s.writeLockPid(lock, currentPid());
         s.syncDir(dir) catch |io_err| return storage.ioFault(io_err);
-        if (!rename_first) try session.publishRename(tmp);
+        if (!rename_first) {
+            if (comptime builtin.target.os.tag == .windows) {
+                // fork(byok): Windows refuses to rename a folder while a
+                // handle is open in it (ACCESS_DENIED), so the staged
+                // folder's handles close for the rename and open again in
+                // place. The log is synced, so its counts still hold.
+                s.closeFile(lock);
+                s.closeFile(log.file);
+                s.closeDir(dir);
+                handles_open = false;
+                try session.publishRename(tmp);
+                dir = s.openDir(env.root, session.identity.id) catch |io_err| return storage.ioFault(io_err);
+                errdefer s.closeDir(dir);
+                log.file = s.openFile(dir, "log.jsonl", .read_write) catch |io_err| return storage.ioFault(io_err);
+                errdefer s.closeFile(log.file);
+                lock = s.openFile(dir, "lock", .read_write) catch |io_err| return storage.ioFault(io_err);
+                errdefer s.closeFile(lock);
+                if (!(s.tryLock(lock) catch |io_err| return storage.ioFault(io_err))) return error.Io;
+                s.writeLockPid(lock, currentPid());
+                handles_open = true;
+            } else try session.publishRename(tmp);
+        }
         s.syncDir(env.root) catch |io_err| return storage.ioFault(io_err);
         session.observe(.published);
         return .{ .dir = dir, .log = log, .lock = lock };

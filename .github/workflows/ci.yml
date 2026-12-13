@@ -200,7 +200,7 @@ jobs:
       - name: Run Windows session store tests
         if: always()
         shell: pwsh
-        run: zig build test-fx --summary all -Dtest-filter="session_manager"
+        run: zig build test-session-manager --summary all
 
       - name: Smoke test CLI and ACP
         shell: pwsh
