@@ -329,8 +329,13 @@ pub const Storage = struct {
     pub fn syncDir(s: Storage, dir: Dir) Error!void {
         try s.alive();
         try s.mutate();
-        const as_file: Io.File = .{ .handle = dir.handle.handle, .flags = .{ .nonblocking = false } };
-        as_file.sync(s.io) catch |err| return translate(err);
+        // fork(byok): Windows cannot flush a folder opened for reading
+        // (NtFlushBuffersFile answers ACCESS_DENIED), and NTFS journals the
+        // names in a folder, so there is nothing to make durable there.
+        if (comptime builtin.target.os.tag != .windows) {
+            const as_file: Io.File = .{ .handle = dir.handle.handle, .flags = .{ .nonblocking = false } };
+            as_file.sync(s.io) catch |err| return translate(err);
+        }
         if (hooks) if (s.fault) |f| try f.noteDirSync(s, dir);
     }
 

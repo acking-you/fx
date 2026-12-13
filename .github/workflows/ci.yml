@@ -195,6 +195,13 @@ jobs:
             -Dtest-filter="snapshot round trips, rejects tampering" `
             -Dtest-filter="device OAuth"
 
+      # The v2 session store came after byok, so byok never ran it on
+      # Windows; libfx's native smoke saves a session there.
+      - name: Run Windows session store tests
+        if: always()
+        shell: pwsh
+        run: zig build test-fx --summary all -Dtest-filter="session_manager"
+
       - name: Smoke test CLI and ACP
         shell: pwsh
         env:
