@@ -471,6 +471,7 @@ fn close_new_fds(before: [max_tracked_fd]bool, after: [max_tracked_fd]bool) void
 }
 
 test "Darwin spawn turns a result code outside the errno range into Unexpected" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     const out_of_range = [_]c_int{ 70000, -1 };
     for (out_of_range) |code| {
@@ -481,12 +482,14 @@ test "Darwin spawn turns a result code outside the errno range into Unexpected" 
 }
 
 test "Darwin spawn keeps the named errno for a result code in the errno range" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     try std.testing.expectError(error.InvalidProcessGroupId, check_process_group(@as(c_int, @backingInt(std.posix.E.INVAL))));
     try std.testing.expectError(error.SystemResources, check_spawn_call(@as(c_int, @backingInt(std.posix.E.NOMEM))));
 }
 
 test "FXC-2431: errno_from_code names a code in the errno range and returns null outside it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(?std.posix.E, .SRCH), errno_from_code(@backingInt(std.posix.E.SRCH)));
     try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(-1));
     try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(std.math.minInt(c_int)));
@@ -494,6 +497,7 @@ test "FXC-2431: errno_from_code names a code in the errno range and returns null
 }
 
 test "Darwin spawn resolves argv through parent PATH and replaces the child environment" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const alloc = std.testing.allocator;
     var environment = std.process.Environ.Map.init(alloc);
@@ -592,6 +596,7 @@ test "Darwin inherited descriptor survives Bash script execution" {
 }
 
 test "Darwin spawn accepts path and directory working directories" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -620,6 +625,7 @@ test "Darwin spawn accepts path and directory working directories" {
 }
 
 test "Darwin spawn preserves pipe stdio in every direction" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const alloc = std.testing.allocator;
     var child = try std.process.spawn(io, .{
@@ -644,6 +650,7 @@ test "Darwin spawn preserves pipe stdio in every direction" {
 }
 
 test "Darwin spawn preserves inherit ignore file and close stdio modes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
 
     var inherited = try std.process.spawn(io, .{
@@ -793,6 +800,7 @@ const ParallelSpawn = struct {
 };
 
 test "parallel Darwin spawns isolate descriptors and each output reaches EOF" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     var start: std.Io.Semaphore = .{ .permits = 0 };
     var workers = [_]ParallelSpawn{

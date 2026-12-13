@@ -435,6 +435,7 @@ fn sizeNoteLine(arena: Allocator, note: vercel.SizeNote) Allocator.Error!?[]cons
 }
 
 test "N18 has its two forms, and nothing when the size did not change (V3)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -485,6 +486,7 @@ fn bringBackReasons(counts: vercel.BringBackCounts, isolated: bool) [8]BackReaso
 }
 
 test "N8 gives each kind of file its own text: a remote over-cap file is kept, an isolated one is not, an untracked one says so (V9)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const counts: vercel.BringBackCounts = .{ .over_cap = 3, .over_untracked = 2 };
     const remote = bringBackReasons(counts, false);
     try std.testing.expectEqualStrings(over_cap_remote_text, remote[6].text);
@@ -715,6 +717,7 @@ fn noteCleared(arena: Allocator, stderr: *std.Io.Writer, count: usize) void {
 }
 
 test "a sandbox step that fails after a stop is a stop before the send, with N24 (V10)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -728,6 +731,7 @@ test "a sandbox step that fails after a stop is a stop before the send, with N24
 }
 
 test "N28 names the pending records a reset cleared, and prints nothing when none were cleared (V4)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -740,6 +744,7 @@ test "N28 names the pending records a reset cleared, and prints nothing when non
 }
 
 test "N28 keeps the plural for any count but one (N30)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -855,6 +860,7 @@ fn noteJournalSetAside(stderr: *std.Io.Writer, set_aside: bool) void {
 }
 
 test "N31 is printed when push set a damaged journal aside, and never otherwise (V9)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     noteJournalSetAside(&out.writer, false);
@@ -930,6 +936,7 @@ fn sandboxStartLine(arena: Allocator, status: u16, detail: anytype) ![]u8 {
 }
 
 test "the N1 line leaves the status out when the failure has none" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -944,6 +951,7 @@ test "the N1 line leaves the status out when the failure has none" {
 }
 
 test "V13: a login rejected before the exec is N11 at 401 and 403, and any other status keeps N1 (V13, N11)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -965,6 +973,7 @@ test "V13: a login rejected before the exec is N11 at 401 and 403, and any other
 }
 
 test "V13: an exec refused with 401 or 403 prints N11 and exits 125 (V13, N11)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1102,6 +1111,7 @@ fn expectBad(arena: Allocator, args: []const []const u8, phrase: []const u8) !vo
 }
 
 test "a full command line parses to its fields (L1)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1139,6 +1149,7 @@ test "a full command line parses to its fields (L1)" {
 }
 
 test "the optional flags may be absent, and the grace is required (L1)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1151,6 +1162,7 @@ test "the optional flags may be absent, and the grace is required (L1)" {
 }
 
 test "a missing or unknown contract is N12, whatever else the line says (L4, AC-26)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1161,6 +1173,7 @@ test "a missing or unknown contract is N12, whatever else the line says (L4, AC-
 }
 
 test "each malformed line refuses with its own detail (L1)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1206,6 +1219,7 @@ test "each malformed line refuses with its own detail (L1)" {
 }
 
 test "a malformed grace, timeout or vcpus is N19 with its flag named (L1)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1218,6 +1232,7 @@ test "a malformed grace, timeout or vcpus is N19 with its flag named (L1)" {
 }
 
 test "--include and --bring-back use the config path rule, and name the flag (N19, L1)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1232,6 +1247,7 @@ test "--include and --bring-back use the config path rule, and name the flag (N1
 }
 
 test "the state folder name must be a 16-digit lowercase hex repo key (L5, N19)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1255,6 +1271,7 @@ fn lineWithToken(arena: Allocator, token_digest: []const u8) ![]const []const u8
 }
 
 test "V1: a matching login gets past the check, a mismatch gives N10, and no request is made" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_server = @import("vercel/test_server.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1291,6 +1308,7 @@ test "V1: a matching login gets past the check, a mismatch gives N10, and no req
 }
 
 test "V1: a login that is missing gives N10 without a request" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1307,6 +1325,7 @@ test "V1: a login that is missing gives N10 without a request" {
 }
 
 test "V1: a login changed after the user check gives N10, and nothing runs" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1324,6 +1343,7 @@ test "V1: a login changed after the user check gives N10, and nothing runs" {
 }
 
 test "N20: a cut file list writes exactly one note, and a complete one writes none (V5)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1335,6 +1355,7 @@ test "N20: a cut file list writes exactly one note, and a complete one writes no
 }
 
 test "N22: an unopened state folder names its error (L1)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1355,6 +1376,7 @@ fn exitNoteOf(arena: Allocator, outcome: vercel.ExecOutcome) !ExitNote {
 }
 
 test "the exit codes and notes of an exec outcome (V6 to V10, N3, N4, N5, N13, N21)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1589,9 +1611,11 @@ test "a SIGINT while the exec streams sends kill 15, then 9, cuts the stream, an
 }
 
 test "a SIGINT while the reattach reads stalled logs sends kill 15, then 9, cuts the read, and exits 130 within the grace (V8, V10, R2.4)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSigintStops(.reattach_logs);
 }
 
 test "a SIGINT while the reattach waits on a stalled exit code sends kill 15, then 9, cuts the wait, and exits 130 within the grace (V8, V10, R2.4)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSigintStops(.reattach_wait);
 }

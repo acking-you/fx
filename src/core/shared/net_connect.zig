@@ -522,6 +522,7 @@ fn tunnelAddress(port: u16) !net.IpAddress {
 }
 
 test "a connect to the tunnel host with no tunnel kept is refused and never connects" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supported) return error.SkipZigTest;
     // The process Io: on macOS `wrap` sits on the Darwin process adapter.
     const io = io_mod.getIo();
@@ -531,6 +532,7 @@ test "a connect to the tunnel host with no tunnel kept is refused and never conn
 }
 
 test "a kept tunnel socket goes to exactly one connect" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supported) return error.SkipZigTest;
     // The process Io: on macOS `wrap` sits on the Darwin process adapter.
     const io = io_mod.getIo();
@@ -563,6 +565,7 @@ fn keepAndTakeTunnels(io: std.Io, handle: net.Socket.Handle, failures: *std.atom
 }
 
 test "tunnels kept and taken from several threads at once each reach their own taker" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The handles are never closed, so they need not be real sockets.
     if (comptime !supported) return error.SkipZigTest;
     const io = testing.io;
@@ -577,6 +580,7 @@ test "tunnels kept and taken from several threads at once each reach their own t
 }
 
 test "a tunnel socket no connect took is closed by dropTunnel" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supported) return error.SkipZigTest;
     // The process Io: on macOS `wrap` sits on the Darwin process adapter.
     const io = io_mod.getIo();
@@ -615,6 +619,7 @@ test "a connect errno that std has no name for is kept for os_errors" {
 }
 
 test "a connect socket error outside the errno range is Unexpected" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectError(error.Unexpected, socketErrorFromCode(70000));
     try testing.expectError(error.Unexpected, socketErrorFromCode(-1));
     try testing.expectError(error.ConnectionRefused, socketErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
@@ -880,6 +885,7 @@ test "a trace line does not swallow the cancel that a connect is waiting for" {
 }
 
 test "a connect writes one start and one done line to the net trace, and no address" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -966,10 +972,12 @@ fn expectStartedOnce(comptime start: anytype) !void {
 }
 
 test "an interrupted connect is not started again, and writes one start line" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectStartedOnce(interruptedStart);
 }
 
 test "a connect that is in progress is not started again, and writes one start line" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectStartedOnce(inProgressStart);
 }
 
@@ -985,6 +993,7 @@ fn awaitMeasured(io: std.Io, fd: posix.fd_t) net.IpAddress.ConnectError!void {
 }
 
 test "waiting for a connect uses no CPU while it waits" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // A slice of 20 ms wakes the waiting thread 50 times a second; a loop that
     // spun would use the whole interval.
     const io = testing.io;

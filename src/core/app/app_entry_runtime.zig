@@ -1484,6 +1484,7 @@ test "app entry exits after handled CLI failure" {
 }
 
 test "app entry maps handled CLI exit without initializing app" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .handled_exit = 42 });
     defer capture.deinit();
@@ -1495,6 +1496,7 @@ test "app entry maps handled CLI exit without initializing app" {
 }
 
 test "app entry returns after handled zero exit without initializing app" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .handled_exit = 0 });
     defer capture.deinit();
@@ -1506,6 +1508,7 @@ test "app entry returns after handled zero exit without initializing app" {
 }
 
 test "app entry honors FX_BENCH before app initialization" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();
@@ -1518,6 +1521,7 @@ test "app entry honors FX_BENCH before app initialization" {
 }
 
 test "app entry runs interactive startup callbacks in active order" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();

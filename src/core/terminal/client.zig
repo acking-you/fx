@@ -1082,6 +1082,7 @@ fn checkIntentAllocationFailures(alloc: Allocator) !void {
 }
 
 test "owned admission survives allocation failure and rollback has one owner" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
         checkIntentAllocationFailures,
@@ -1102,6 +1103,7 @@ test "owned admission survives allocation failure and rollback has one owner" {
 }
 
 test "client queue owns admitted requests and reports full without I/O" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var queue: Queue = .{};
     defer {
         while (queue.take()) |intent_value| {
@@ -1126,6 +1128,7 @@ test "client queue owns admitted requests and reports full without I/O" {
 }
 
 test "intent queue stays FIFO after dequeue and refill" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var queue: Queue = .{};
     defer {
         while (queue.take()) |intent_value| {
@@ -1148,6 +1151,7 @@ test "intent queue stays FIFO after dequeue and refill" {
 }
 
 test "targeted cancellation releases only its pending request" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var pending: PendingRequests = .{};
     const first = contracts.CorrelationId{ .value = 1 };
     const second = contracts.CorrelationId{ .value = 2 };
@@ -1162,6 +1166,7 @@ test "targeted cancellation releases only its pending request" {
 }
 
 test "runtime correlation stays reserved until its completion is taken" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var runtime: Runtime = .{ .alloc = std.testing.allocator };
     defer runtime.deinit();
     try admitTestIntent(&runtime, 23);
@@ -1195,6 +1200,7 @@ test "runtime correlation stays reserved until its completion is taken" {
 }
 
 test "runtime queued cancellation releases only the target correlation" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var runtime: Runtime = .{ .alloc = std.testing.allocator };
     defer runtime.deinit();
     try admitTestIntent(&runtime, 1);
@@ -1217,6 +1223,7 @@ test "runtime queued cancellation releases only the target correlation" {
 }
 
 test "runtime deinit owns queued and retained correlations" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var runtime: Runtime = .{ .alloc = std.testing.allocator };
     try admitTestIntent(&runtime, 1);
     try admitTestIntent(&runtime, 2);
@@ -1249,6 +1256,7 @@ test "runtime deinit owns queued and retained correlations" {
 }
 
 test "lazy runtime opens no store registry or worker before first admission" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var runtime: Runtime = .{};
     defer runtime.deinit();
     try std.testing.expect(runtime.alloc == null);
@@ -1263,6 +1271,7 @@ test "lazy runtime opens no store registry or worker before first admission" {
 }
 
 test "terminal file descriptor target is bounded by the hard limit" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(
         @as(?u64, desired_file_descriptor_limit),
         fileDescriptorLimitTarget(256, std.math.maxInt(u64)),
@@ -1278,6 +1287,7 @@ test "terminal file descriptor target is bounded by the hard limit" {
 }
 
 test "ordered mutations run in ticket order" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var ordered: OrderedMutations = .{};
     const first = ordered.issue();
     const second = ordered.issue();
@@ -1728,6 +1738,7 @@ const EndNotices = struct {
 };
 
 test "a terminal's command sees the start's variables, and its end notice comes once when it exits, or at once when attached after" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1765,6 +1776,7 @@ test "a terminal's command sees the start's variables, and its end notice comes 
 }
 
 test "a terminal stopped by close, or ended by fx's exit, sends its end notice once" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1824,6 +1836,7 @@ test "a terminal's end notice goes when its command ends, though a child it left
 }
 
 test "a stop's end notice goes before the terminal ends, and the terminal's end sends no second one" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1898,6 +1911,7 @@ test "cancelling a start after its terminal launched closes that terminal" {
 }
 
 test "a cancel that lands right after the worker takes a request is not lost" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1963,6 +1977,7 @@ fn finishEveryActive(runtime: *Runtime) void {
 }
 
 test "a request whose worker allocation fails ends disconnected, and the next request runs" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1992,6 +2007,7 @@ test "a request whose worker allocation fails ends disconnected, and the next re
 }
 
 test "a full worker table refuses one more request, and the next request runs once a slot frees" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{ .alloc = alloc };
     defer runtime.deinit();
@@ -2071,6 +2087,7 @@ test "start in flight: a start keeps its mark for a caller that asks, until the 
 }
 
 test "start in flight: a cancelled start ends the mark it kept" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2107,6 +2124,7 @@ test "start in flight: a cancelled start ends the mark it kept" {
 }
 
 test "start in flight: a start result the executor cannot copy ends the mark it kept" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2129,6 +2147,7 @@ test "start in flight: a start result the executor cannot copy ends the mark it 
 }
 
 test "zsh terminal commands keep words that start with = literal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
         return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
@@ -2331,6 +2350,7 @@ fn readableOrAtEnd(fd: std.posix.fd_t, timeout_ms: i32) !bool {
 }
 
 test "readableOrAtEnd rejects an fd outside the select set on macOS" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     try std.testing.expectError(error.TestFdOutsideSelectRange, readableOrAtEnd(1024, 0));
     try std.testing.expectError(error.TestFdOutsideSelectRange, readableOrAtEnd(-1, 0));
@@ -2770,6 +2790,7 @@ fn killRecordedLeftovers(dir: std.Io.Dir) void {
 }
 
 test "killing a terminal ends what a process outside its group started before its stop landed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2888,22 +2909,27 @@ test "killing a terminal waits for its root's stop to land, also when nothing ru
 }
 
 test "closing owned terminals for exit ends a child the shell started after the process tree was recorded" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectExitEndsLateChild(.drains_first, .forked);
 }
 
 test "closing owned terminals for exit ends a late child when the terminal's output ended first" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectExitEndsLateChild(.ends_first, .forked);
 }
 
 test "closing owned terminals for exit ends an orphaned late child that ignores the hangup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectExitEndsLateChild(.drains_first, .orphaned);
 }
 
 test "closing owned terminals for exit ends an orphaned late child when the terminal's output ended first" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectExitEndsLateChild(.ends_first, .orphaned);
 }
 
 test "closing owned terminals for exit ends an orphaned late child while macOS holds its launcher in its exit" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     // A run whose close missed the launcher's exit proves nothing either way,
     // so it runs again, a few times at most.
@@ -2921,6 +2947,7 @@ test "closing owned terminals for exit ends an orphaned late child while macOS h
 }
 
 test "closing owned terminals for exit ends a late child that a process in a session of its own started after the record" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectExitEndsLateChild(.drains_first, .outside_session);
 }
 

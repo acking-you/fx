@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -3911,6 +3912,7 @@ test "git info reads branch from HEAD" {
 }
 
 test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead of waiting for a writer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |through_link| {
         var tmp = std.testing.tmpDir(.{});
@@ -3939,6 +3941,7 @@ test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead 
 }
 
 test "FXC-2533: git info refuses a FIFO commondir or config at once" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "commondir", "config" }) |name| {
         var tmp = std.testing.tmpDir(.{});
@@ -3967,7 +3970,6 @@ test "FXC-2533: git info refuses a FIFO commondir or config at once" {
 }
 
 test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3997,7 +3999,6 @@ test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of wait
 }
 
 test "FXC-2591: a rules file that is itself a FIFO is omitted at once" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

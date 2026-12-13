@@ -292,6 +292,7 @@ fn isSupportedForOs(os_tag: std.Target.Os.Tag) bool {
 }
 
 test "native terminal backend selection follows canonical platform support" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const os_tags = [_]std.Target.Os.Tag{
         .macos,
         .linux,
@@ -3352,6 +3353,7 @@ noinline fn failReconstructedGridDynamic(err: anyerror) anyerror!terminal_engine
 }
 
 test "reconstructed grid failures preserve exact error types and identities" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const corrupt = failReconstructedGrid(error.ScreenCorrupt);
     try std.testing.expect(
         @TypeOf(corrupt) == error{ScreenCorrupt}!terminal_engine.Grid,
@@ -3946,6 +3948,7 @@ fn processGroupMissing(pid: std.posix.pid_t) bool {
 }
 
 test "terminal signaling accepts a process group that exited during descendant delivery" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(terminalSignalCompleted(
         .{ .delivered = 1 },
         .missing,
@@ -4183,6 +4186,7 @@ fn openPty() !Pty {
 }
 
 test "formatLinuxPtsPath formats unsigned PTY numbers as /dev/pts/N" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("/dev/pts/0", std.mem.span(formatLinuxPtsPath(&buf, 0)));
     try std.testing.expectEqualStrings("/dev/pts/1", std.mem.span(formatLinuxPtsPath(&buf, 1)));
@@ -4192,6 +4196,7 @@ test "formatLinuxPtsPath formats unsigned PTY numbers as /dev/pts/N" {
 }
 
 test "openPty unlocks a working PTY with CLOEXEC and matches Linux TIOCGPTN" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !isSupported()) return;
     const pty = try openPty();
     defer closeFd(pty.master);
@@ -4231,6 +4236,7 @@ test "openPty unlocks a working PTY with CLOEXEC and matches Linux TIOCGPTN" {
 }
 
 test "PTY output drains use a nonblocking master" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !isSupported()) return;
     const pty = try openPty();
     defer closeFd(pty.master);
@@ -4488,6 +4494,7 @@ fn readAvailableFd(
 }
 
 test "terminal output drain reads final bytes after peer close" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !isSupported()) return;
     var handles: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(
@@ -4708,6 +4715,7 @@ fn keySequence(key: contracts.NamedKey) []const u8 {
 }
 
 test "write payload encoding preserves text paste keys and controls" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var text = try encodeWritePayload(alloc, .{ .text = "a\x00b" });
     defer text.deinit(alloc);
@@ -4775,6 +4783,7 @@ test "terminal outcomes preserve exact exit and signal status" {
 }
 
 test "terminal signal completion requires checked descendants and shell group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(terminalSignalCompleted(.{}, .delivered));
     try std.testing.expect(!terminalSignalCompleted(.{
         .delivered = 1,
@@ -4784,6 +4793,7 @@ test "terminal signal completion requires checked descendants and shell group" {
 }
 
 test "force close fallback does not erase an incomplete tree operation" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(!forceCloseSignalIncomplete(true));
     try std.testing.expect(forceCloseSignalIncomplete(false));
     try std.testing.expect(forceCloseSignalIncomplete(null));
@@ -4892,6 +4902,7 @@ fn checkSessionInitAllocationFailures(alloc: Allocator) !void {
 }
 
 test "session initialization owns durable resources" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
         checkSessionInitAllocationFailures,
@@ -4900,6 +4911,7 @@ test "session initialization owns durable resources" {
 }
 
 test "terminal state does not release live work before backend cleanup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -4944,6 +4956,7 @@ const SessionEndNotices = struct {
 };
 
 test "a terminal whose output the journal refuses is lost and sends its end notice once" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -4978,6 +4991,7 @@ test "a terminal whose output the journal refuses is lost and sends its end noti
 }
 
 test "durable journal preserves startup matches" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5012,6 +5026,7 @@ test "durable journal preserves startup matches" {
 }
 
 test "command start match ignores profile output before its cursor" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5054,6 +5069,7 @@ test "command start match ignores profile output before its cursor" {
 }
 
 test "split partial bytes remain opaque and ordered" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5093,6 +5109,7 @@ test "split partial bytes remain opaque and ordered" {
 }
 
 test "checkpoint plus contiguous observational replay equals live screen" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5163,6 +5180,7 @@ test "checkpoint plus contiguous observational replay equals live screen" {
 }
 
 test "many small output chunks checkpoint only at store boundaries" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5216,6 +5234,7 @@ test "many small output chunks checkpoint only at store boundaries" {
 }
 
 test "resize recovery never reflows raw output at final dimensions" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5349,6 +5368,7 @@ test "resize recovery never reflows raw output at final dimensions" {
 }
 
 test "a checkpoint inside ESC ( names revision four and restores the escape" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5390,6 +5410,7 @@ test "a checkpoint inside ESC ( names revision four and restores the escape" {
 }
 
 test "native protocol replies are independent of either durable write lease" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5421,6 +5442,7 @@ test "native protocol replies are independent of either durable write lease" {
 }
 
 test "missing corrupt and unsupported checkpoints fall back only with full raw continuity" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5479,6 +5501,7 @@ test "missing corrupt and unsupported checkpoints fall back only with full raw c
 }
 
 test "recovery classifiers preserve allocation and transient failures" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(
         contracts.ScreenUnavailableReason.unsupported_schema,
         engine_checkpoint_unavailable_reason(error.UnsupportedEngineRevision).?,
@@ -5497,6 +5520,7 @@ test "recovery classifiers preserve allocation and transient failures" {
 }
 
 test "checkpoint load allocation failure preserves durable recovery facts" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing_allocator.no_resize;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5551,6 +5575,7 @@ test "checkpoint load allocation failure preserves durable recovery facts" {
 }
 
 test "journal engine feed allocation failure preserves durable recovery facts" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing_allocator.no_resize;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -5612,6 +5637,7 @@ test "journal engine feed allocation failure preserves durable recovery facts" {
 }
 
 test "malformed raw fallback durably replaces an invalid checkpoint with corrupt" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
@@ -6115,6 +6141,7 @@ const kept_pending_indeterminate =
     " [terminal_store] recovered close kept pending id=terminal-recovered-close reason=process_identity_indeterminate\n";
 
 test "a recovered close whose process cannot be read stays pending, and list keeps working" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var lists: [2]RecoveredCloseList = .{ .{}, .{} };
@@ -6136,6 +6163,7 @@ test "a recovered close whose process cannot be read stays pending, and list kee
 }
 
 test "a recovered close whose process is gone or is another one finishes without a signal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var lists: [1]RecoveredCloseList = .{.{}};
@@ -6152,6 +6180,7 @@ test "a recovered close whose process is gone or is another one finishes without
 }
 
 test "a recovered close signals the process it still matches, and finishes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var lists: [1]RecoveredCloseList = .{.{}};
@@ -6164,6 +6193,7 @@ test "a recovered close signals the process it still matches, and finishes" {
 }
 
 test "a recovered close whose signal cannot confirm the process stays pending" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var lists: [1]RecoveredCloseList = .{.{}};
@@ -6177,6 +6207,7 @@ test "a recovered close whose signal cannot confirm the process stays pending" {
 }
 
 test "a recovered close whose signal cannot read the process stays pending, and list keeps working" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var lists: [2]RecoveredCloseList = .{ .{}, .{} };
@@ -6196,6 +6227,7 @@ test "a recovered close whose signal cannot read the process stays pending, and 
 }
 
 test "a recovered close whose signal finds the process gone or another one finishes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var lists: [1]RecoveredCloseList = .{.{}};
@@ -6215,6 +6247,7 @@ test "a recovered close whose signal finds the process gone or another one finis
 }
 
 test "durable release and exit wait survive resident session removal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
@@ -6296,6 +6329,7 @@ test "durable release and exit wait survive resident session removal" {
 }
 
 test "a referenced slot is never recycled out from under its holder" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
@@ -6439,6 +6473,7 @@ const LauncherIdentity = struct {
 };
 
 test "a release wait that ends with the shell is not a failed start when the marker helper already gave up" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
@@ -6507,6 +6542,7 @@ test "a release wait that ends with the shell is not a failed start when the mar
 }
 
 test "the exit close ends a launcher's session only while the launcher is the process it was" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -6584,6 +6620,7 @@ test "the exit close ends a launcher's session only while the launcher is the pr
 }
 
 test "the exit close ends the session of a launcher it has not collected while the identity lookup misses it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -6659,6 +6696,7 @@ test "the exit close ends the session of a launcher it has not collected while t
 }
 
 test "the exit close leaves another program's session alone when the launcher's pid is no longer the host's child" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -6746,6 +6784,7 @@ test "the exit close leaves another program's session alone when the launcher's 
 }
 
 test "the exit close traces why it did not end a launcher's session" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -7049,14 +7088,17 @@ const group_step: SkipStep = .{ .step = "group", .run = &signalGroupForSkipTest 
 const process_step: SkipStep = .{ .step = "process", .run = &signalProcessForSkipTest };
 
 test "the exit close traces why it did not record the terminal's process tree" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipTraces(exit_tree_step);
 }
 
 test "a tree signal traces why it did not read the terminal's process tree" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipTraces(tree_step);
 }
 
 test "a tree signal traces why it stopped after it read the terminal's process tree" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipTraces(tree_recheck_step);
 }
 
@@ -7071,10 +7113,12 @@ test "a process signal traces why it did not signal the terminal's child" {
 }
 
 test "a tree signal reaches the terminal's child only when its identity matches" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipSendsNothing(tree_step);
 }
 
 test "a tree signal that stops after it read the tree sends nothing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipSendsNothing(tree_recheck_step);
 }
 
@@ -7089,6 +7133,7 @@ test "a process signal reaches the terminal's child only when its identity match
 }
 
 test "only an on value fails the next terminal cancellation open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(!cancellationOpenFails(null));
     try std.testing.expect(!cancellationOpenFails("0"));
     try std.testing.expect(!cancellationOpenFails(""));

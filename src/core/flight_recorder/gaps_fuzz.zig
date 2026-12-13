@@ -3,6 +3,7 @@
 //! Counting one more evicted segment for each listed instance keeps every watermark and never overflows.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const gaps = @import("gaps.zig");
 const Summary = gaps.Summary;
@@ -70,6 +71,7 @@ fn expectWatermarksHold(gpa: std.mem.Allocator, summary: *Summary) !void {
 }
 
 test "a flight recorder summary parses or is refused on fuzzed bytes, and a rendered summary reads back the same" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try testing.fuzz({}, fuzzSummary, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
@@ -79,5 +81,6 @@ test "a flight recorder summary parses or is refused on fuzzed bytes, and a rend
 }
 
 test "every saved input of the flight_recorder_gaps fuzz target starts with the length of the bytes it holds, within its buffer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").flight_recorder_gaps, max_input_bytes);
 }

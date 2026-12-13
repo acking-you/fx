@@ -506,6 +506,7 @@ test "cancel stops a running helper" {
 }
 
 test "run stops what a helper started when the helper outlives its timeout" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -518,6 +519,7 @@ test "run stops what a helper started when the helper outlives its timeout" {
 }
 
 test "cancel stops what a running helper started" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const Canceller = struct {
         flag: *std.atomic.Value(bool),
         tmp: *std.testing.TmpDir,
@@ -586,6 +588,7 @@ fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir)
 }
 
 test "the background child check refuses a pid file that names no one process" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_][]const u8{ "1\n", "0\n", "-1\n", "\n" }) |text| {

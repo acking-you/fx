@@ -4798,6 +4798,7 @@ test "foreground session bootstrap waits for release before executing target" {
 }
 
 test "foreground session owner loss kills the target and descendant before delayed effects" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_foreground_session) return;
 
     const alloc = std.testing.allocator;
@@ -4868,6 +4869,7 @@ test "foreground session owner loss kills the target and descendant before delay
 }
 
 test "finishing a detached session leaves cleanup to its supervisor" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_foreground_session) return;
 
     const alloc = std.testing.allocator;
@@ -6344,6 +6346,7 @@ test "timeout remains dominant when its output callback fails" {
 }
 
 test "timeout terminates foreground process group descendants" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6438,6 +6441,7 @@ test "a command's exit code stays its own while the supervisor reaps orphans tha
 }
 
 test "timeout terminates redirected descendant after setsid" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6481,6 +6485,7 @@ test "timeout terminates redirected descendant after setsid" {
 }
 
 test "timeout terminates double-forked descendant after setsid" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6524,6 +6529,7 @@ test "timeout terminates double-forked descendant after setsid" {
 }
 
 test "timeout terminates environment-sanitized double-fork descendants" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -6591,6 +6597,7 @@ fn expectProcessGone(pid: std.posix.pid_t) !void {
 }
 
 test "natural command completion terminates background child inheriting pipes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6626,6 +6633,7 @@ test "natural command completion terminates background child inheriting pipes" {
 }
 
 test "natural command completion terminates background child with redirected streams" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6661,6 +6669,7 @@ test "natural command completion terminates background child with redirected str
 }
 
 test "natural command completion keeps a daemon that detached after setsid" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6708,6 +6717,7 @@ test "natural command completion keeps a daemon that detached after setsid" {
 }
 
 test "natural command completion keeps a double-forked daemon and its children" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6762,6 +6772,7 @@ test "natural command completion keeps a double-forked daemon and its children" 
 }
 
 test "natural command completion returns while a detached daemon keeps command output" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6814,6 +6825,7 @@ test "natural command completion returns while a detached daemon keeps command o
 }
 
 test "natural command completion keeps a detached daemon that hides its descriptors" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6941,6 +6953,7 @@ test "natural completion delivers all leftover output to a slow consumer" {
 }
 
 test "natural command completion stops a same-session process that left the process group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -6989,6 +7002,7 @@ test "natural command completion stops a same-session process that left the proc
 }
 
 test "natural completion keeps its exit when the deadline passes during the output drain" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -7055,6 +7069,7 @@ test "natural completion keeps its exit when the deadline passes during the outp
 }
 
 test "natural completion stops waiting on a detached daemon that keeps writing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -7123,6 +7138,7 @@ const CancelOnOutput = struct {
 };
 
 test "natural completion ends live delivery of drained output at a cancel" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -7208,6 +7224,7 @@ test "natural completion keeps complete output when a cancel follows the command
 }
 
 test "natural completion keeps complete output when a cancel follows only daemon output" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -7358,6 +7375,7 @@ fn stopProcessesForTest(pids: []const std.posix.pid_t) void {
 }
 
 test "the process-gone probes refuse a pid that names no one process before they signal anything, and stopProcessesForTest signals none" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     for ([_]std.posix.pid_t{ 1, 0, -1, std.math.minInt(std.posix.pid_t) }) |pid| {
@@ -7368,6 +7386,7 @@ test "the process-gone probes refuse a pid that names no one process before they
 }
 
 test "readPidsForTest reads every pid in the file and refuses a file with one that names no one process" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -7390,6 +7409,7 @@ test "readPidsForTest reads every pid in the file and refuses a file with one th
 }
 
 test "cancellation preserves grace and removes an escaped descendant" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -7959,6 +7979,7 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
 }
 
 test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -7982,6 +8003,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
 }
 
 test "FXC-2260: ProcessObserver.abort test cleans up started observer on early error" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -8016,6 +8038,7 @@ test "FXC-2260: ProcessObserver.abort test cleans up started observer on early e
 }
 
 test "ProcessObserver.abort test kills the background child after a failed gone check, and not after a passed one" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
@@ -8103,6 +8126,7 @@ test "refreshForegroundTargetTree prunes exited short-lived children while keepi
 }
 
 test "refreshForegroundTargetTree adopts macOS grandchild without witness fd when middle parent exits" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;

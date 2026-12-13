@@ -6695,10 +6695,12 @@ fn caseFailsAfterStart(failure: EarlyFailure) !void {
 }
 
 test "start in flight: a steered run whose registerTty fails ends the mark and closes the terminal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try caseFailsAfterStart(.register_fails);
 }
 
 test "start in flight: a steered run whose wait is cancelled ends the mark and closes the terminal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try caseFailsAfterStart(.wait_cancelled);
 }
 

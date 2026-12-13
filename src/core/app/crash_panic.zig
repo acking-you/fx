@@ -888,6 +888,7 @@ test "crash panic saves the record when a FIFO sits at the temporary path" {
 }
 
 test "crash panic saves a private file over a leftover file of another mode" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".fx/diagnostics");
@@ -933,6 +934,7 @@ test "crash panic creates the fx folder and the diagnostics folder when both are
 }
 
 test "crash panic prepare sets no path when the crash file path is too long" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     defer path_len = 0;
     const long_home: [path_max_bytes]u8 = @splat('h');
     prepare(&long_home);

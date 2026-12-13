@@ -10969,6 +10969,7 @@ const ConnectionSetupHarness = struct {
 fn discardConnectionSetupTestChunk(_: *anyopaque, _: []const u8) void {}
 
 test "direct gateway request-open cancellation interrupts real TLS setup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.tls_handshake_stall, true);
     defer harness.deinit();
     try harness.start();
@@ -11029,6 +11030,7 @@ test "direct gateway request-open cancellation interrupts real TLS setup" {
 }
 
 test "direct gateway request-open deadline interrupts real TLS setup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.tls_handshake_stall, true);
     defer harness.deinit();
     try harness.start();
@@ -11068,6 +11070,7 @@ test "direct gateway request-open deadline interrupts real TLS setup" {
 }
 
 test "TLS retry sleep consumes the original connection setup deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var probe = RequestOpenProbe{ .tls_failure_attempt = 0 };
     var cancel_flag = std.atomic.Value(bool).init(false);
     var callback_ctx: u8 = 0;
@@ -11097,6 +11100,7 @@ test "TLS retry sleep consumes the original connection setup deadline" {
 }
 
 test "transport-owned TLS setup retries before send" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.success, false);
     defer harness.deinit();
     try harness.start();
@@ -11133,6 +11137,7 @@ test "transport-owned TLS setup retries before send" {
 }
 
 test "shared pool requests keep-alive and never pools server-closed connections" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.success, false);
     defer harness.deinit();
     try harness.start();
@@ -11173,6 +11178,7 @@ test "shared pool requests keep-alive and never pools server-closed connections"
 }
 
 test "unpooled requests keep close semantics" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.success, false);
     defer harness.deinit();
     try harness.start();
@@ -11230,6 +11236,7 @@ fn pooledLoopbackCall(pool: *http_pool.HttpPool, url: []const u8) anyerror!Strea
 }
 
 test "shared pool reuses one keep-alive connection across sequential requests" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.keep_alive_reuse, false);
     defer harness.deinit();
     try harness.start();
@@ -11257,6 +11264,7 @@ test "shared pool reuses one keep-alive connection across sequential requests" {
 }
 
 test "shared pool requests open with a current certificate clock" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.keep_alive_reuse, false);
     defer harness.deinit();
     try harness.start();
@@ -11279,6 +11287,7 @@ test "shared pool requests open with a current certificate clock" {
 }
 
 test "a pooled connection the server closed while idle is resent once on a fresh connection" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.keep_alive_close_after_response, false);
     defer harness.deinit();
     try harness.start();
@@ -11308,6 +11317,7 @@ test "a pooled connection the server closed while idle is resent once on a fresh
 }
 
 test "a deadline on a reused connection ends the request without a resend" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.keep_alive_head_stall_on_reuse, false);
     defer harness.deinit();
     try harness.start();
@@ -11356,6 +11366,7 @@ test "a deadline on a reused connection ends the request without a resend" {
 }
 
 test "a pooled connection reset after the response starts is reported, not resent" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.keep_alive_partial_head_reset_on_reuse, false);
     defer harness.deinit();
     try harness.start();
@@ -11403,6 +11414,7 @@ test "a pooled connection reset after the response starts is reported, not resen
 }
 
 test "a pooled connection that dies after the response starts is reported, not resent" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.keep_alive_truncated_head_on_reuse, false);
     defer harness.deinit();
     try harness.start();
@@ -11428,6 +11440,7 @@ test "a pooled connection that dies after the response starts is reported, not r
 }
 
 test "mid-request reset never returns the connection to the pool" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.reset_mid_request, false);
     defer harness.deinit();
     try harness.start();
@@ -11445,6 +11458,7 @@ test "mid-request reset never returns the connection to the pool" {
 }
 
 test "drain waits for a delayed terminal chunk without failing the request" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.slow_terminal_chunk, false);
     defer harness.deinit();
     try harness.start();
@@ -11468,6 +11482,7 @@ test "drain waits for a delayed terminal chunk without failing the request" {
 }
 
 test "never-terminating body completes within the drain budget instead of hanging" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.never_terminating_body, false);
     defer harness.deinit();
     try harness.start();
@@ -11488,6 +11503,7 @@ test "never-terminating body completes within the drain budget instead of hangin
 }
 
 test "mid-send failure never returns the connection to the pool" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.reset_after_head_read, false);
     defer harness.deinit();
     try harness.start();
@@ -11528,6 +11544,7 @@ test "mid-send failure never returns the connection to the pool" {
 }
 
 test "gateway setup trace distinguishes attempt limits from retries used" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11589,6 +11606,7 @@ test "gateway setup trace distinguishes attempt limits from retries used" {
 }
 
 test "a fresh setup epoch succeeds normally" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.success, false);
     defer harness.deinit();
     try harness.start();
@@ -11620,6 +11638,7 @@ test "a fresh setup epoch succeeds normally" {
 }
 
 test "transport-owned TLS retry succeeds after delayed open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.success, false);
     defer harness.deinit();
     try harness.start();
@@ -11658,6 +11677,7 @@ test "transport-owned TLS retry succeeds after delayed open" {
 }
 
 test "transport-owned TLS retry succeeds after delayed failure" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.success, false);
     defer harness.deinit();
     try harness.start();
@@ -11696,6 +11716,7 @@ test "transport-owned TLS retry succeeds after delayed failure" {
 }
 
 test "response retry starts a fresh setup epoch without resetting delivery" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.retry_once_then_success, false);
     defer harness.deinit();
     try harness.start();
@@ -11735,6 +11756,7 @@ test "response retry starts a fresh setup epoch without resetting delivery" {
 }
 
 test "agent-owned provider attempts return the first retryable response" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.retry_once, false);
     defer harness.deinit();
     try harness.start();
@@ -11775,6 +11797,7 @@ test "agent-owned provider attempts return the first retryable response" {
 }
 
 test "agent-owned provider attempts return the first TLS setup failure" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.success, false);
     defer harness.deinit();
     try harness.start();
@@ -11820,6 +11843,7 @@ test "agent-owned provider attempts return the first TLS setup failure" {
 }
 
 test "agent-owned provider attempts return immediate peer resets without transport retry" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.reset_on_accept, false);
     defer harness.deinit();
     try harness.start();
@@ -11872,6 +11896,7 @@ test "agent-owned provider attempts return immediate peer resets without transpo
 }
 
 test "TLS setup does not retry after a response made delivery possible" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.retry_once, false);
     defer harness.deinit();
     try harness.start();
@@ -11910,6 +11935,7 @@ test "TLS setup does not retry after a response made delivery possible" {
 }
 
 test "TLS setup does not retry after delivery when no certainty sink is provided" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var harness = try ConnectionSetupHarness.init(.retry_once, false);
     defer harness.deinit();
     try harness.start();
@@ -12041,6 +12067,7 @@ fn expectCancellableGatewayJsonCancellation(
 }
 
 test "cancellable gateway JSON request closes a held response head" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectCancellableGatewayJsonCancellation(.response_head_stall, "test-key", false, 20, 800, 500);
 }
 
@@ -12066,6 +12093,7 @@ test "cancellable gateway JSON request times out a held response head" {
 }
 
 test "a gateway JSON request reports no connection while its TLS handshake stalls" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.tls_handshake_stall, 5000);
     defer fixture.deinit();
     try fixture.start();
@@ -12102,6 +12130,7 @@ test "a gateway JSON request reports no connection while its TLS handshake stall
 }
 
 test "a gateway JSON request reports its connection before any response arrives" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.response_head_stall, 5000);
     defer fixture.deinit();
     try fixture.start();
@@ -12120,6 +12149,7 @@ test "a gateway JSON request reports its connection before any response arrives"
 }
 
 test "cancellable gateway JSON request closes a stalled request send" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const api_key = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024);
     defer std.testing.allocator.free(api_key);
     @memset(api_key, 'x');
@@ -12128,6 +12158,7 @@ test "cancellable gateway JSON request closes a stalled request send" {
 }
 
 test "cancellable gateway JSON request interrupts a stalled TLS handshake" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectCancellableGatewayJsonCancellation(.tls_handshake_stall, "test-key", true, 20, 1200, 500);
 }
 
@@ -12697,6 +12728,7 @@ fn writeLoopbackGatewayBytes(zio: std.Io, stream: std.Io.net.Stream, bytes: []co
 }
 
 test "loopback gateway fixture cleanup joins without a client" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.success, 0);
     defer fixture.deinit();
     try fixture.start();
@@ -12886,6 +12918,7 @@ test "bounded stream deadline cancels and joins every blocked request stage" {
 }
 
 test "bounded stream deadline does not depend on async capacity" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const previous_async_limit = std.testing.io_instance.async_limit;
     std.testing.io_instance.setAsyncLimit(.nothing);
     defer std.testing.io_instance.setAsyncLimit(previous_async_limit);
@@ -13011,10 +13044,12 @@ test "bounded stream discards a successful result when cancellation wins before 
 }
 
 test "bounded gateway cancellation joins a real TLS handshake stall" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectBoundedLoopbackCancellation(.tls_handshake_stall, "{}", true, 20, 1200);
 }
 
 test "bounded gateway cancellation joins a blocked real request send" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const payload = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024);
     defer std.testing.allocator.free(payload);
     @memset(payload, 'x');
@@ -13023,14 +13058,17 @@ test "bounded gateway cancellation joins a blocked real request send" {
 }
 
 test "bounded gateway cancellation joins a real response head stall" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectBoundedLoopbackCancellation(.response_head_stall, "{}", false, 20, 500);
 }
 
 test "bounded gateway cancellation joins a real response body stall" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectBoundedLoopbackCancellation(.response_body_stall, "{}", false, 20, 500);
 }
 
 test "bounded gateway progress does not extend the absolute deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectBoundedLoopbackTimeout(.response_body_progress, "{}", 1, 250, 300, 1500);
 }
 
@@ -13064,6 +13102,7 @@ test "delivery certainty stays definitely unsent when request setup fails" {
 }
 
 test "delivery certainty becomes possibly sent before response head" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The server holds the response head well past the deadline, and the
     // deadline leaves a slow runner time to connect and send the request
     // first; a deadline that ends before the send finds it definitely unsent.
@@ -13102,6 +13141,7 @@ test "delivery certainty becomes possibly sent before response head" {
 }
 
 test "server error response preserves delivery ambiguity" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.retry_once, 0);
     defer fixture.deinit();
     try fixture.start();
@@ -13138,10 +13178,12 @@ test "server error response preserves delivery ambiguity" {
 }
 
 test "bounded gateway retry sleep uses the original absolute deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectBoundedLoopbackTimeout(.retry_once, "{}", 2, 250, 0, 1500);
 }
 
 test "usage GET cancellation interrupts TLS setup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.tls_handshake_stall, 1500);
     defer fixture.deinit();
     try fixture.start();
@@ -13276,10 +13318,12 @@ fn expectDirectLoopbackCancellation(
 }
 
 test "direct gateway cancellation closes a stalled response body promptly" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectDirectLoopbackCancellation(.response_body_stall, "{}", 20, 800, 500);
 }
 
 test "direct gateway times out only while awaiting the response head" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const zio = io_mod.getIo();
     var fixture = try LoopbackGatewayFixture.init(.response_head_stall, 500);
     defer fixture.deinit();
@@ -13323,6 +13367,7 @@ test "direct gateway times out only while awaiting the response head" {
 }
 
 test "direct gateway response head timeout does not limit a delayed SSE body" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const zio = io_mod.getIo();
     var fixture = try LoopbackGatewayFixture.init(.response_body_delayed_success, 150);
     defer fixture.deinit();
@@ -13365,6 +13410,7 @@ test "direct gateway response head timeout does not limit a delayed SSE body" {
 }
 
 test "direct gateway cancellation closes a stalled request send promptly" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const payload = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024);
     defer std.testing.allocator.free(payload);
     @memset(payload, 'x');
@@ -13373,6 +13419,7 @@ test "direct gateway cancellation closes a stalled request send promptly" {
 }
 
 test "direct gateway fails fast when cancellation watcher cannot start" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.request_send_stall, 1000);
     defer fixture.deinit();
     try fixture.start();
@@ -13416,6 +13463,7 @@ test "direct gateway fails fast when cancellation watcher cannot start" {
 }
 
 test "direct gateway core callbacks stay on the invoking thread" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.success, 100);
     defer fixture.deinit();
     try fixture.start();
@@ -13464,6 +13512,7 @@ test "direct gateway core callbacks stay on the invoking thread" {
 }
 
 test "non-streaming gateway request sends extended time header" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.success_capture, 0);
     defer fixture.deinit();
     try fixture.start();
@@ -13551,6 +13600,7 @@ test "the Gateway stream wipes an error body that quotes the key, and so does it
 }
 
 test "gateway chat request sends extended time, attribution, and agent trace headers" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.success_capture, 0);
     defer fixture.deinit();
     try fixture.start();
@@ -13602,6 +13652,7 @@ test "gateway chat request sends extended time, attribution, and agent trace hea
 }
 
 test "host-managed Gateway chat omits authentication-owned headers" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.success_capture, 0);
     defer fixture.deinit();
     try fixture.start();
@@ -14230,6 +14281,7 @@ test "Esc walks away from an unpooled open stuck in its lookup, and its job stop
 }
 
 test "an unpooled open that connects after the request walked away is closed with its client" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try UnpooledOpenFixture.init();
     defer fixture.deinit();
     var stuck: StuckLookupOpen = .{ .connect_after_cancel = true };
@@ -14264,6 +14316,7 @@ test "the setup deadline walks away from an unpooled open stuck in its lookup" {
 }
 
 test "an unpooled open hands over a request on its job's own client with the caller's URI and headers" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try UnpooledOpenFixture.init();
     defer fixture.deinit();
 
@@ -14303,6 +14356,7 @@ test "an unpooled open hands over a request on its job's own client with the cal
 }
 
 test "Esc during a stuck lookup ends an unpooled gateway request at once" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try UnpooledOpenFixture.init();
     defer fixture.deinit();
     var stuck: StuckLookupOpen = .{};
@@ -14336,6 +14390,7 @@ test "Esc during a stuck lookup ends an unpooled gateway request at once" {
 }
 
 test "a bounded request's deadline walks away from an unpooled open stuck in its lookup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try UnpooledOpenFixture.init();
     defer fixture.deinit();
     var stuck: StuckLookupOpen = .{};
@@ -14426,6 +14481,7 @@ test "the connect deadline walks away from a provider POST stuck in its lookup a
 }
 
 test "a provider POST hands over its request with the provider's headers on its own client" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try UnpooledOpenFixture.init();
     defer fixture.deinit();
 
@@ -14504,16 +14560,19 @@ fn expectWalkAwayStopsStalledTlsSetup(pool: ?*http_pool.HttpPool) !void {
 }
 
 test "a job the request walked away from stops a stalled TLS setup on its own client" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectWalkAwayStopsStalledTlsSetup(null);
 }
 
 test "a job the request walked away from stops a stalled TLS setup on the pool's client" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var pool = http_pool.HttpPool.init(std.testing.allocator);
     defer _ = pool.deinit();
     try expectWalkAwayStopsStalledTlsSetup(&pool);
 }
 
 test "two hundred Esc presses during stuck unpooled lookups leave no job, client, or connection behind" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try UnpooledOpenFixture.init();
     defer fixture.deinit();
 

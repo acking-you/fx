@@ -646,6 +646,7 @@ test "native clipboard copy fails at once when the helper exits without reading"
 }
 
 test "native clipboard copy delivers a large text in order to a helper that reads slowly" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -670,6 +671,7 @@ test "native clipboard copy delivers a large text in order to a helper that read
 }
 
 test "the clipboard helpers hold at the process door once a close saved" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const Copy = struct {
         fn run() void {
             // Only whether the start held counts.

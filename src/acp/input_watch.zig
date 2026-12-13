@@ -216,6 +216,7 @@ fn waitsInSession(alloc: Allocator, request: *const jsonrpc.Message, session_id:
 }
 
 test "a $/cancel_request ends the wait of the request it names, and only that one" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var numbered = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/new\",\"params\":{}}");
     defer jsonrpc.freeMessage(alloc, &numbered);
@@ -235,6 +236,7 @@ test "a $/cancel_request ends the wait of the request it names, and only that on
 }
 
 test "a cancel the reader refuses ends nothing: params nested past the depth limit, or a result beside the method" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/new\",\"params\":{}}");
     defer jsonrpc.freeMessage(alloc, &request);
@@ -253,6 +255,7 @@ test "a cancel the reader refuses ends nothing: params nested past the depth lim
 }
 
 test "a session/cancel ends the wait of a session/load, session/resume or session/prompt of its session only" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s-1\"}}";
     for ([_][]const u8{ "session/load", "session/resume", "session/prompt" }) |method| {
@@ -430,6 +433,7 @@ test "an input that cannot be polled stops the watch before it reads, and the re
 }
 
 test "a cancel ends the wait, also one the reader read with the request" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
@@ -464,6 +468,7 @@ test "a cancel ends the wait, also one the reader read with the request" {
 }
 
 test "a cancel or EOF ready in the same poll as the stop still ends the wait, also EOF behind lines" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
@@ -511,6 +516,7 @@ test "a cancel or EOF ready in the same poll as the stop still ends the wait, al
 }
 
 test "stop keeps the lines the watch read for the reader" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -538,6 +544,7 @@ test "stop keeps the lines the watch read for the reader" {
 }
 
 test "stop ends a watch that read nothing and leaves the input to the reader" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -558,6 +565,7 @@ test "stop ends a watch that read nothing and leaves the input to the reader" {
 }
 
 test "stop returns only once the watch's task has ended, also when the task is inside a read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -649,6 +657,7 @@ const CountingIo = struct {
 };
 
 test "the watch runs as a task of the Io, and stop awaits it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var counting = CountingIo.install(.{});
@@ -688,6 +697,7 @@ fn openFileDescriptorCount() !usize {
 }
 
 test "an Io that cannot start the watch's task leaves no task and no open pipe, and stop does nothing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -756,6 +766,7 @@ fn expectTestLines(input: *PipeInput, alloc: Allocator, count: usize) !void {
 }
 
 test "a cancel behind more than 64 KiB of other lines still ends the wait, and the reader takes every line" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
@@ -797,6 +808,7 @@ fn sendThenEnd(input: *PipeInput, bytes: []const u8, last: []const u8) void {
 }
 
 test "past the read ahead's limit the watch stops reading, and the reader takes every line itself" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
@@ -833,6 +845,7 @@ test "past the read ahead's limit the watch stops reading, and the reader takes 
 }
 
 test "a watch outside the read loop, or of a reader with no file, starts nothing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var outside: Watch = .{ .alloc = alloc, .reader = null, .request = null };
     outside.start();

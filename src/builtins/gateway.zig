@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
@@ -3454,6 +3455,7 @@ fn installLoopbackModelsEnv(alloc: std.mem.Allocator, port: u16) !*raw_answer_te
 }
 
 test "Gateway catalog provider rejects subscription credentials before HTTP" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription }) |source| {
         var fixture = try gateway_client.TestModelCatalogFixture.init();

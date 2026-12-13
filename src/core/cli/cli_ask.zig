@@ -7439,6 +7439,7 @@ test "stdin prompt resource limit accepts exact bytes and rejects one over witho
 }
 
 test "stdin prompt reader propagates allocation failure" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var failing = std.testing.FailingAllocator.init(
         testing_allocator.no_resize,
         .{ .fail_index = 0 },

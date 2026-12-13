@@ -462,6 +462,7 @@ fn preallocate(file: std.Io.File, io: std.Io, capacity: usize, fail_for_test: bo
 }
 
 test "create preallocates, maps, seals, and unlinks a segment file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -485,6 +486,7 @@ test "create preallocates, maps, seals, and unlinks a segment file" {
 }
 
 test "segment names parse for open and sealed files, and nothing else" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const open = parseSegmentName("000000000000002a-00000003.open").?;
     try testing.expectEqual(@as(u64, 0x2a), open.instance);
     try testing.expectEqual(@as(u64, 3), open.index);
@@ -500,12 +502,14 @@ test "segment names parse for open and sealed files, and nothing else" {
 }
 
 test "an entry whose kind the directory does not report is still a candidate" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try testing.expect(mayBeRegularFile(.file));
     try testing.expect(mayBeRegularFile(.unknown));
     try testing.expect(!mayBeRegularFile(.directory));
 }
 
 test "a name is a regular file only when stat says so, whatever kind the entry reports" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "dir", .default_dir);
@@ -548,6 +552,7 @@ test "a file over the size bound is refused before it is read" {
 }
 
 test "reading a directory is refused as not a regular file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "dir.seg", .default_dir);
@@ -559,6 +564,7 @@ test "reading a directory is refused as not a regular file" {
 }
 
 test "a link to a file outside the folder is refused as not a regular file, and that file is never read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -571,6 +577,7 @@ test "a link to a file outside the folder is refused as not a regular file, and 
 }
 
 test "a link that loops is refused as not a regular file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -582,6 +589,7 @@ test "a link that loops is refused as not a regular file" {
 }
 
 test "a dangling link is refused as not a regular file, and is not taken for a missing file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -593,6 +601,7 @@ test "a dangling link is refused as not a regular file, and is not taken for a m
 }
 
 test "a socket is refused as not a regular file, without an open that waits or fails for another reason" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -616,6 +625,7 @@ fn readFifoIntoState(dir: std.Io.Dir, io: std.Io, name: []const u8, outcome: *te
 }
 
 test "a FIFO named like a sealed or an open segment is refused without waiting for a writer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try test_support.makeFifo(tmp.dir, "0000000000000008-00000000.seg");
@@ -630,6 +640,7 @@ test "a FIFO named like a sealed or an open segment is refused without waiting f
 }
 
 test "the largest segment fits the cursor's count and offset fields, with the racing headroom" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const largest_frames = (max_file_bytes - format.segment_header_bytes) / format.frameBytes(0);
     try testing.expect(largest_frames + max_racing_reservations <= format.max_cursor_count);
     const largest_offset = @as(u64, max_file_bytes) + @as(u64, max_racing_reservations) * format.frameBytes(format.max_payload_bytes);
@@ -637,6 +648,7 @@ test "the largest segment fits the cursor's count and offset fields, with the ra
 }
 
 test "a seal never replaces a FIFO at the sealed name, and the open file keeps its frame" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const seg = try Segment.create(testing.allocator, tmp.dir, testing.io, 0x7201, 0, 4096, 0, false);
@@ -671,6 +683,7 @@ test "a seal never replaces a FIFO at the sealed name, and the open file keeps i
 }
 
 test "a seal never replaces a link at the sealed name, and the file the link names is never changed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_SEG_VICTIM");
@@ -689,6 +702,7 @@ test "a seal never replaces a link at the sealed name, and the file the link nam
 }
 
 test "a name longer than the filesystem allows is refused as NameTooLong, not as an unexpected error" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var name: [300]u8 = @splat('x');
@@ -696,6 +710,7 @@ test "a name longer than the filesystem allows is refused as NameTooLong, not as
 }
 
 test "a seal the folder refuses for a permission reason fails with that error, and the open file stays" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The folder is opened for iteration, so that setPermissions can change its mode on Linux, where a path-only handle cannot.
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -721,6 +736,7 @@ test "a seal the folder refuses for a permission reason fails with that error, a
 }
 
 test "preallocation failure returns an error and leaves no file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 

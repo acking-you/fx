@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const build_options = @import("build_options");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
@@ -865,7 +866,6 @@ test "grep_files clips a long match line at a whole UTF-8 character" {
 }
 
 test "FXC-2428: context read of a match swapped for a FIFO returns no context without hanging" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -890,7 +890,6 @@ test "FXC-2428: context read of a match swapped for a FIFO returns no context wi
 }
 
 test "FXC-2533: context_lines shows the lines around a match in a workspace symlink to a regular file" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -915,7 +914,6 @@ test "FXC-2533: context_lines shows the lines around a match in a workspace syml
 }
 
 test "FXC-2533: a symlink to a FIFO gives no context lines and does not hang" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

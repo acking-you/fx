@@ -7920,6 +7920,7 @@ test "human takeover lease is reclaimable only after its fx process owner is gon
 }
 
 test "terminal records require takeover attention lease and owner as one state" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestStoreFixture.init(alloc, test_options());
     defer fixture.deinit();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -1785,7 +1786,6 @@ test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
 }
 
 test "FXC-2591: installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

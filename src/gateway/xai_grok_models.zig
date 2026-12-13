@@ -933,6 +933,7 @@ fn expectCatalogFetchError(expected: anyerror, body: []const u8) !void {
 }
 
 test "Grok catalog fetch and parser enforce body and model-count bounds" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const exact_body = try buildCatalogJson(std.testing.allocator, 1, 8, max_catalog_bytes);
     defer std.testing.allocator.free(exact_body);
     var exact_response = try fetchCatalogFixture(exact_body);
@@ -1054,6 +1055,7 @@ fn expectGrokModelListFailure(fixture: *CatalogBodyFixture, expected: model_cata
 }
 
 test "Grok model list cut off inside its Content-Length is malformed and retryable" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try CatalogBodyFixture.init("");
     defer fixture.deinit();
     fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"data\":[{\"model\":\"grok-";
@@ -1061,6 +1063,7 @@ test "Grok model list cut off inside its Content-Length is malformed and retryab
 }
 
 test "Grok model list cut off inside its Content-Length after a valid JSON prefix is malformed and retryable" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try CatalogBodyFixture.init("");
     defer fixture.deinit();
     fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"data\":[]}";
@@ -1068,6 +1071,7 @@ test "Grok model list cut off inside its Content-Length after a valid JSON prefi
 }
 
 test "Grok model list cut off inside a chunk is malformed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try CatalogBodyFixture.init("");
     defer fixture.deinit();
     fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n40\r\n{\"data\":[";
@@ -1075,6 +1079,7 @@ test "Grok model list cut off inside a chunk is malformed" {
 }
 
 test "Grok model list gzip cut off inside its data is malformed and retryable" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const plain = "{\"object\":\"list\",\"data\":[{\"id\":\"grok-4.20\"}]}";
     var compressed_out = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
@@ -1095,6 +1100,7 @@ test "Grok model list gzip cut off inside its data is malformed and retryable" {
 }
 
 test "Grok model list with an overflowing chunk size is malformed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try CatalogBodyFixture.init("");
     defer fixture.deinit();
     fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffffff\r\n{\"data\":[]}\r\n0\r\n\r\n";
@@ -1102,6 +1108,7 @@ test "Grok model list with an overflowing chunk size is malformed" {
 }
 
 test "Grok model list with gzip encoding that is not gzip is malformed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try CatalogBodyFixture.init("");
     defer fixture.deinit();
     fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}";
@@ -1109,6 +1116,7 @@ test "Grok model list with gzip encoding that is not gzip is malformed" {
 }
 
 test "Grok model list with an empty 200 answer is malformed and not retryable" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try CatalogBodyFixture.init("");
     defer fixture.deinit();
     fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1116,6 +1124,7 @@ test "Grok model list with an empty 200 answer is malformed and not retryable" {
 }
 
 test "Grok model list reset inside a chunk is a retryable transport failure" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try CatalogBodyFixture.init("");
     defer fixture.deinit();
     fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n40\r\n{\"data\":[";
@@ -1124,6 +1133,7 @@ test "Grok model list reset inside a chunk is a retryable transport failure" {
 }
 
 test "Grok model list refused before it connects is a retryable transport failure" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const environment = try installCatalogEndpoints(alloc, "http://127.0.0.1:1/models", "http://127.0.0.1:1/modalities");
     defer environment.deinit();

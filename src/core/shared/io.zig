@@ -1053,6 +1053,7 @@ test "append open follows a symlink to a regular file, but not under no_follow" 
 }
 
 test "FXC-2689: openAppendNoFollow refuses a FIFO at once and never waits for a reader" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }

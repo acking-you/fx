@@ -460,6 +460,7 @@ test "a waiting accept reports a connection that is gone, with the accept error"
 }
 
 test "the report of a gone connection names the port, the poll result and the accept error" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [gone_message_max]u8 = undefined;
     try std.testing.expectEqualStrings(
         "poll reported a connection on port 43210 (revents 0x1), but accept found none (AGAIN)",

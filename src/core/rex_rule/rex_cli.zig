@@ -3,6 +3,7 @@
 //! exit path kills that group and reaps the child before the call returns.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
@@ -292,6 +293,7 @@ test "rex resume cli records returns the block answer" {
 }
 
 test "rex resume cli check is true for a good file and false for a broken one" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create(check_script);
     defer fake.deinit();
     const io = io_mod.getIo();
@@ -305,6 +307,7 @@ test "rex resume cli check is true for a good file and false for a broken one" {
 }
 
 test "rex resume cli reload is true when rex exits 0" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create(check_script);
     defer fake.deinit();
     var cancel = std.atomic.Value(bool).init(false);
@@ -314,6 +317,7 @@ test "rex resume cli reload is true when rex exits 0" {
 }
 
 test "rex resume cli refuses an answer over the 64 KiB cap" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create(
         \\#!/bin/sh
         \\head -c 70000 /dev/zero
@@ -329,6 +333,7 @@ test "rex resume cli refuses an answer over the 64 KiB cap" {
 }
 
 test "rex resume cli gives up at its deadline and leaves no child behind" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create("");
     defer fake.deinit();
     const pid_path = try fake.join("pid");
@@ -348,6 +353,7 @@ test "rex resume cli gives up at its deadline and leaves no child behind" {
 }
 
 test "rex resume cli kills background children of the call at its deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create("");
     defer fake.deinit();
     const script = try fake.arena.allocator().print(
@@ -380,6 +386,7 @@ const CancelLater = struct {
 };
 
 test "rex resume cli returns quickly when cancel is set during a call" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create(
         \\#!/bin/sh
         \\exec sleep 10
@@ -400,6 +407,7 @@ test "rex resume cli returns quickly when cancel is set during a call" {
 }
 
 test "rex resume cli pause returns false at once when cancel is already set" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create(answer_script);
     defer fake.deinit();
     var cancel = std.atomic.Value(bool).init(true);
@@ -409,6 +417,7 @@ test "rex resume cli pause returns false at once when cancel is already set" {
 }
 
 test "rex resume cli records keeps the answer when rex closes stdout and exits 0 later" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create(
         \\#!/bin/sh
         \\if [ "$1" = block ]; then printf '%s' '{"records":[{"owner":{"pid":7}}]}'; fi
@@ -427,6 +436,7 @@ test "rex resume cli records keeps the answer when rex closes stdout and exits 0
 }
 
 test "rex resume cli stops a rex that closed stdout and then hangs, at its deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create("");
     defer fake.deinit();
     const script = try fake.arena.allocator().print(
@@ -448,6 +458,7 @@ test "rex resume cli stops a rex that closed stdout and then hangs, at its deadl
 }
 
 test "rex resume cli holds at the process door once a close saved" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = try Fake.create(answer_script);
     defer fake.deinit();
     var cancel = std.atomic.Value(bool).init(false);

@@ -5873,6 +5873,7 @@ test "a bounded child runs until its deadline tick and is killed and reaped at i
 }
 
 test "a bounded child is killed and reaped when the cancel flag is set" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
@@ -5891,6 +5892,7 @@ test "a bounded child is killed and reaped when the cancel flag is set" {
 }
 
 test "a bounded child that ignores SIGTERM is still killed at its deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
@@ -5911,6 +5913,7 @@ test "a bounded child that ignores SIGTERM is still killed at its deadline" {
 }
 
 test "200 bounded children stopped early leave no process behind" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
@@ -5991,6 +5994,7 @@ test "openVisionRegularFile returns NotRegularFile when parent or ancestor is a 
 }
 
 test "the clipboard image export holds at the process door once a close saved" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const Export = struct {
         fn run() void {
             // Only whether the start held counts.

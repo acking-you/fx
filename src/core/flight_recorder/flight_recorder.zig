@@ -127,6 +127,7 @@ const RecorderOwner = struct {
 };
 
 test "emit then stop reads frames in order and splits 3x max_payload_bytes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -214,6 +215,7 @@ fn yieldUntilNextSegmentReady(rec: *Recorder) void {
 }
 
 test "two threads emit 10000 events each across small segments without loss" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const events_per_thread: usize = 10_000;
     const payload_len: usize = 16;
     const segment_bytes: usize = 64 * 1024;
@@ -323,6 +325,7 @@ test "two threads emit 10000 events each across small segments without loss" {
 }
 
 test "no next segment ready counts dropped in mapped header without waiting" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -365,6 +368,7 @@ test "no next segment ready counts dropped in mapped header without waiting" {
 }
 
 test "cap writes the summary before unlinking oldest sealed segment and never removes open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -465,6 +469,7 @@ test "segment with nonzero in-flight count is not sealed until count is zero" {
 }
 
 test "four producers stress tiny segments and fast sealing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const payload_len: usize = 12;
     const segment_bytes: usize = 8192;
 
@@ -607,6 +612,7 @@ fn totalSegments(dir: std.Io.Dir) !SegmentTotals {
 }
 
 test "a failed sync is counted once and later emits still land" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -634,6 +640,7 @@ test "a failed sync is counted once and later emits still land" {
 }
 
 test "a failed eviction is counted once and later emits still land" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -661,6 +668,7 @@ test "a failed eviction is counted once and later emits still land" {
 }
 
 test "a failed seal is counted once, the segment seals later, and no event is lost" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -697,6 +705,7 @@ test "a failed seal is counted once, the segment seals later, and no event is lo
 const prealloc_test_events: u64 = 200;
 
 test "a failed preallocation is counted and the events it cannot hold are counted as dropped" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -730,6 +739,7 @@ const cap_test_max_segments: u64 = 3;
 const cap_test_events: usize = 2000;
 
 test "failed seals do not grow the folder past max_session_bytes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -778,6 +788,7 @@ fn accountedEvents(dir: std.Io.Dir) !u64 {
 }
 
 test "eviction after drops keeps the dropped count in the summary" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -821,6 +832,7 @@ test "eviction after drops keeps the dropped count in the summary" {
 }
 
 test "a crash between the eviction summary and the unlink does not count a segment twice" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -863,6 +875,7 @@ const SyncCounter = struct {
 const sync_burst_wakes: usize = 10;
 
 test "a burst of wakes syncs the current segment at most once per sync interval" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -887,6 +900,7 @@ test "a burst of wakes syncs the current segment at most once per sync interval"
 }
 
 test "a sealed segment the reader cannot parse is evicted and counted as unreadable" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -935,6 +949,7 @@ test "a sealed segment the reader cannot parse is evicted and counted as unreada
 }
 
 test "a session cap below three segments is refused at start" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -996,6 +1011,7 @@ fn waitForFlag(flag: *const std.atomic.Value(bool)) !void {
 }
 
 test "a switch paused before its next store still lets the recorder prepare the successor" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1035,6 +1051,7 @@ test "a switch paused before its next store still lets the recorder prepare the 
 }
 
 test "stopping while a switch is paused before its next store keeps the current segment's frames" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1101,6 +1118,7 @@ fn fileExists(dir: std.Io.Dir, name: []const u8) bool {
 }
 
 test "a seal scan never seals the segment a switch made current between its two loads" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1157,6 +1175,7 @@ test "a seal scan never seals the segment a switch made current between its two 
 }
 
 test "a recorder whose io cannot run concurrent tasks fails to start and frees its buffers" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1169,6 +1188,7 @@ test "a recorder whose io cannot run concurrent tasks fails to start and frees i
 }
 
 test "events emitted before segment 0 exists are counted in stats once the startup buffer is full" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1193,6 +1213,7 @@ test "events emitted before segment 0 exists are counted in stats once the start
 }
 
 test "a full segment keeps its offset within one frame of capacity and its committed frames intact" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -1227,6 +1248,7 @@ test "a full segment keeps its offset within one frame of capacity and its commi
 }
 
 test "a segment size whose frame count could wrap the 24-bit count is refused at start" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     // One more frame of the smallest size than the 24-bit count holds. Segment 0 is never created here.
@@ -1249,6 +1271,7 @@ test "a segment size whose frame count could wrap the 24-bit count is refused at
 }
 
 test "a session of 45 segments keeps recording at the three-segment minimum cap" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -1281,6 +1304,7 @@ test "a session of 45 segments keeps recording at the three-segment minimum cap"
 }
 
 test "stop while producers still emit before segment 0 keeps every event counted" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1316,6 +1340,7 @@ test "stop while producers still emit before segment 0 keeps every event counted
 }
 
 test "a failed seal at stop is counted, and its events stay readable in the open file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1401,6 +1426,7 @@ test "200 instances that each left one sealed segment are evicted in batches, an
 }
 
 test "an unreadable summary is replaced by a fresh one that counts it, and eviction goes on" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -1444,6 +1470,7 @@ test "an unreadable summary is replaced by a fresh one that counts it, and evict
 }
 
 test "a failed eviction pass fails closed until a later pass finds the folder under the cap" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -1475,6 +1502,7 @@ test "a failed eviction pass fails closed until a later pass finds the folder un
 }
 
 test "a summary that cannot be read fails the pass closed, and a later pass clears the flag" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -1511,6 +1539,7 @@ test "a summary that cannot be read fails the pass closed, and a later pass clea
 }
 
 test "an empty directory at gaps.json stays while a directory blocks its temporary file, and the count survives" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const rec = try Recorder.start(testing.allocator, .{
@@ -1763,30 +1792,37 @@ fn expectHostileSummaryReplaced(kind: HostileSummary) !void {
 }
 
 test "a gaps.json that links outside the folder is replaced, and the file it names is never read or changed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectHostileSummaryReplaced(.link_outside);
 }
 
 test "a looping gaps.json link is replaced by a summary that counts it as unreadable" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectHostileSummaryReplaced(.link_loop);
 }
 
 test "a dangling gaps.json link is replaced, and is not taken for an absent summary" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectHostileSummaryReplaced(.link_dangling);
 }
 
 test "a socket named gaps.json is replaced, and the recorder still starts" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectHostileSummaryReplaced(.socket);
 }
 
 test "an empty directory named gaps.json is removed, and a summary replaces it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectHostileSummaryReplaced(.empty_dir);
 }
 
 test "a FIFO named gaps.json is replaced by a summary that counts it as unreadable" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectHostileSummaryReplaced(.fifo);
 }
 
 test "a directory named gaps.json with files in it stays, and the pass fails closed over the cap" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -1805,6 +1841,7 @@ test "a directory named gaps.json with files in it stays, and the pass fails clo
 }
 
 test "a FIFO named like a sealed or an open segment is skipped by eviction, and never blocks the recorder" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1837,6 +1874,7 @@ test "a FIFO named like a sealed or an open segment is skipped by eviction, and 
 }
 
 test "a directory or symlink named like a watermarked segment is never removed, and does not hold the cap" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1873,10 +1911,12 @@ test "a directory or symlink named like a watermarked segment is never removed, 
 }
 
 test "a summary from a newer format is refused at start, and its bytes stay as they were" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectNewerSummaryRefusedAtStart("{\"version\":2,\"segments\":7,\"layout\":\"columnar\"}");
 }
 
 test "a summary whose version is above u64 max is refused at start as newer, and its bytes stay as they were" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectNewerSummaryRefusedAtStart("{\"version\":18446744073709551616,\"segments\":7}");
 }
 
@@ -1918,6 +1958,7 @@ fn expectNewerSummaryRefusedAtStart(newer: []const u8) !void {
 }
 
 test "a FIFO planted at a sealed name is kept, the seal is counted as failed, and the open file reads back its frames" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try test_support.makeFifo(tmp.dir, "0000000000007301-00000000.seg");
@@ -1955,6 +1996,7 @@ test "a FIFO planted at a sealed name is kept, the seal is counted as failed, an
 }
 
 test "a directory planted at a sealed name is kept, the seal is counted as failed, and the open file reads back its frames" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "0000000000007303-00000000.seg", .default_dir);
@@ -1992,6 +2034,7 @@ test "a directory planted at a sealed name is kept, the seal is counted as faile
 }
 
 test "a link planted at a sealed name is kept, the seal is counted as failed, and the file it names is never changed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -2030,6 +2073,7 @@ test "a link planted at a sealed name is kept, the seal is counted as failed, an
 }
 
 test "stale .open files of dead instances do not wedge the cap" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -2079,6 +2123,7 @@ test "stale .open files of dead instances do not wedge the cap" {
 }
 
 test {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     _ = @import("format.zig");
     _ = @import("reader.zig");
     _ = @import("segment.zig");

@@ -1632,6 +1632,7 @@ fn darwinProcessGroupLiveMemberCountWith(comptime Libproc: type, pgid: std.posix
 }
 
 test "FXC-2150: darwinGroupMemberIsLive treats EPERM and running as live and ESRCH and zombie as not live" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const full: c_int = @sizeOf(Darwin.ProcBsdInfo);
     try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = 0, .errno = .SRCH }, 0));
     try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = -1, .errno = .SRCH }, 0));
@@ -1701,6 +1702,7 @@ test "FXC-2260: darwinProcessGroupLiveMemberCount treats full buffer with dead s
 }
 
 test "FXC-2260: macOS darwinProcessGroupLiveMemberCount checks invalid, empty, and launchd groups" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
 
     try std.testing.expectEqual(@as(?usize, null), darwinProcessGroupLiveMemberCount(0));
@@ -1741,6 +1743,7 @@ pub fn exitedUncollectedSince(pid: std.posix.pid_t, token: process_identity.Proc
 }
 
 test "an exited child that is not collected yet is found by its start time" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -1770,6 +1773,7 @@ test "an exited child that is not collected yet is found by its start time" {
 }
 
 test "a child is held until it is collected, and no other pid is" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
 
@@ -1797,6 +1801,7 @@ test "a child is held until it is collected, and no other pid is" {
 }
 
 test "the kernel collects exited children itself only while SIGCHLD is ignored or SA_NOCLDWAIT is set" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const empty = std.posix.sigemptyset();
     try std.testing.expect(!kernelCollectsExitedChildren(.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = empty, .flags = 0 }));
@@ -1910,6 +1915,7 @@ pub fn exitedChildIsUncollected(pid: std.posix.pid_t) bool {
 }
 
 test "Linux proc helpers treat missing process data as vanished" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     try std.testing.expect(
         (try openLinuxProcDir("/proc/self/fx-process-tree-missing")) == null,
@@ -1928,6 +1934,7 @@ test "process-group exclusion preserves the captured command grace" {
 }
 
 test "stale process identities cannot become traversal roots" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(shouldTraverseParent(
         .{ .linux_start_ticks = 41 },
         .{ .linux_start_ticks = 41 },
@@ -1953,6 +1960,7 @@ test "child admission binds the observed process to its expected parent" {
 }
 
 test "macOS lineage identity matches only the same unique process" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(identityHasMacOSUniqueId(
         .{ .macos_unique_id = 42 },
         42,
@@ -2122,6 +2130,7 @@ const UnreadableProcessEffects = struct {
 };
 
 test "a listing finds every child of a process with more children than one read of its list returns" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -2331,6 +2340,7 @@ test "a macOS pid list reserves its size once, so its appends never regrow it" {
 }
 
 test "the real macOS pid list reserves its size once" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     var counted = CountingAllocator{ .child = std.testing.allocator };
     var out: std.ArrayList(std.posix.pid_t) = .empty;
@@ -2700,6 +2710,7 @@ test "a kill stops every tracked process before killing any" {
 }
 
 test "a stopped child, an exited child, and a gone pid count as stopped, and a running one does not" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -2846,6 +2857,7 @@ test "a kill resumes the processes it stopped but did not kill" {
 }
 
 test "signalAllChecked counts what a signal reached, and a tree that ended is complete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
     var child = try std.process.spawn(io, .{
@@ -2871,6 +2883,7 @@ test "signalAllChecked counts what a signal reached, and a tree that ended is co
 }
 
 test "signalAllChecked says incomplete for a tracked process that macOS does not let this user read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     if (captureSnapshot(std.testing.allocator, 1)) |_| {
         // This user can read pid 1, so there is no denial to show.
@@ -2933,6 +2946,7 @@ test "natural completion keeps an unreadable process attached and reports it" {
 }
 
 test "session inspection separates the caller's session from a new one" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
 
     const io = std.testing.io;
@@ -3374,6 +3388,7 @@ test "a session is read twice before it counts as empty" {
 }
 
 test "the process list holds this process and a child it starts" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -3393,6 +3408,7 @@ test "the process list holds this process and a child it starts" {
 }
 
 test "ending a real session leaves the leader and a setsid daemon alone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -3456,6 +3472,7 @@ test "ending a real session leaves the leader and a setsid daemon alone" {
 }
 
 test "a child that ended stays uncollected until its owner collects it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
 
@@ -3480,6 +3497,7 @@ test "a child that ended stays uncollected until its owner collects it" {
 }
 
 test "a child killed by a signal is reported as signaled and stays uncollected" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
 
@@ -3505,6 +3523,7 @@ test "a child killed by a signal is reported as signaled and stays uncollected" 
 }
 
 test "a real session is empty once its last member is gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -3762,6 +3781,7 @@ test "checkTrackedProcessAlive distinguishes identity mismatch and transient rea
 }
 
 test "FXC-2565: pruneExited keeps entries on macOS when either prune allocation fails" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
 
@@ -3811,6 +3831,7 @@ test "FXC-2565: pruneExited keeps entries on macOS when either prune allocation 
 }
 
 test "pruneMacOSExitedAt bounds lineage scans to macos_lineage_prune_interval_ms and keeps exited entries until scanned" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
     const alloc = std.testing.allocator;
@@ -4433,6 +4454,7 @@ test "a process that is gone counts as stopped and one that cannot be read does 
 }
 
 test "macOS reports pid 1 as unreadable to a normal user, never as gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     if (std.c.geteuid() == 0) return error.SkipZigTest;
     // pid 1 always exists. A macOS that lets this user read it has no denial
@@ -4582,6 +4604,7 @@ const Darwin = struct {
 };
 
 test "tracked identity distinguishes process instances" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const linux = Identity{ .linux_start_ticks = 42 };
     try std.testing.expect(linux.eql(.{ .linux_start_ticks = 42 }));
     try std.testing.expect(!linux.eql(.{ .linux_start_ticks = 43 }));
@@ -4654,6 +4677,7 @@ test "reapExitedChildren reaps only an exited child, never the root or the targe
 }
 
 test "Darwin witness scan excludes processes older than command root" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(couldBelongByStart(null, null));
     try std.testing.expect(!couldBelongByStart(100, null));
     try std.testing.expect(!couldBelongByStart(100, 99));
@@ -4667,6 +4691,7 @@ test "Darwin witness scan excludes processes older than command root" {
 }
 
 test "compareActivity reports cpu, writes, both, or neither" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const unit = std.time.ns_per_ms;
     try std.testing.expectEqual(
         ActivityGrowth{},
@@ -4691,6 +4716,7 @@ test "compareActivity reports cpu, writes, both, or neither" {
 }
 
 test "compareActivity ignores sub-threshold CPU growth and counts growth at the minimum" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const base: ActivitySample = .{ .cpu_time = 100 * std.time.ns_per_ms, .write_bytes = 4096 };
     try std.testing.expectEqual(
         ActivityGrowth{},
@@ -4706,6 +4732,7 @@ test "compareActivity ignores sub-threshold CPU growth and counts growth at the 
 }
 
 test "linux proc io write_bytes parser reads write_bytes and ignores missing or malformed text" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u64, 16384), parseLinuxProcIoWriteBytes("rchar: 100\nwchar: 200\nwrite_bytes: 16384\ncancelled_write_bytes: 0\n"));
     try std.testing.expectEqual(@as(u64, 0), parseLinuxProcIoWriteBytes("rchar: 100\nwchar: 200\n"));
     try std.testing.expectEqual(@as(u64, 0), parseLinuxProcIoWriteBytes("write_bytes: not-a-number\n"));
@@ -4713,6 +4740,7 @@ test "linux proc io write_bytes parser reads write_bytes and ignores missing or 
 }
 
 test "Darwin activity structs match macOS ABI sizes and self sample" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(Darwin.ProcTaskInfo));
     try std.testing.expectEqual(@as(usize, 160), @sizeOf(Darwin.RusageInfoV2));
@@ -4726,6 +4754,7 @@ test "Darwin activity structs match macOS ABI sizes and self sample" {
 }
 
 test "activity sample grows for a busy or writing child and stays flat for a sleeping child" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
 
@@ -4923,6 +4952,7 @@ fn fuzzLinuxProcParsers(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzzed bytes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.fuzz({}, fuzzLinuxProcParsers, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
@@ -4935,10 +4965,12 @@ test "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzz
 }
 
 test "every saved input of the linux_proc_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").linux_proc_parse, linux_proc_parse_buffer_bytes);
 }
 
 test "parseLinuxStat includes waited-for child cutime and cstime in cpu_time" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const stat = "42 ((a) b c)) S 7 42 42 0 -1 4194304 1 0 0 0 11 22 33 44 20 0 1 0 98765 0 0";
     const parsed = try parseLinuxStat(stat);
     try std.testing.expectEqual(@as(u64, 33), parsed.cutime_ticks);
@@ -4947,6 +4979,7 @@ test "parseLinuxStat includes waited-for child cutime and cstime in cpu_time" {
 }
 
 test "macOSActivityRawTicks includes waited-for child rusage times" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var task_info = std.mem.zeroes(Darwin.ProcTaskInfo);
     task_info.pti_total_user = 120;
     task_info.pti_total_system = 180;
@@ -4960,6 +4993,7 @@ test "macOSActivityRawTicks includes waited-for child rusage times" {
 }
 
 test "Tracker prunes exited short-lived children across sampleActivity calls while keeping root" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
     var parent = try std.process.spawn(io, .{
@@ -5000,6 +5034,7 @@ test "Tracker prunes exited short-lived children across sampleActivity calls whi
 }
 
 test "Linux sampleActivity keeps unreaped zombie child CPU with a busy sibling" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;

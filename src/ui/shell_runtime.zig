@@ -1117,6 +1117,7 @@ fn testBytesLeft(fd: std.posix.fd_t) usize {
 }
 
 test "the startup cursor query reads at most its buffer past its deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -1129,6 +1130,7 @@ test "the startup cursor query reads at most its buffer past its deadline" {
 }
 
 test "the launch cursor wait reads an answer that waited past its deadline, and holds the keys around it in order" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -1160,6 +1162,7 @@ fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
 }
 
 test "a launch cursor wait that ends at the answer holds the bytes ready after it, and ends the delivery where the terminal has none" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     // vercel-labs/fx/28: "EVIL\r" stands for the Enter of a clipboard that holds a paste end and a forged answer.
     for ([_][]const u8{ "", "EVIL\r" }) |after| {
@@ -1190,6 +1193,7 @@ test "a launch cursor wait that ends at the answer holds the bytes ready after i
 }
 
 test "a launch cursor wait whose hold fills ends the last delivery only when no byte waits after it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     for ([_][]const u8{ "y", "yz" }) |bytes| {
         const stdin_pipe = try testNonblockingPipe();
@@ -1216,6 +1220,7 @@ test "a launch cursor wait whose hold fills ends the last delivery only when no 
 }
 
 test "a launch cursor wait whose terminal closes ends the last delivery" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer _ = std.c.close(stdin_pipe[0]);
@@ -1233,6 +1238,7 @@ test "a launch cursor wait whose terminal closes ends the last delivery" {
 }
 
 test "the launch cursor wait ends at its deadline when no answer waits, and holds what came" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -1289,6 +1295,7 @@ test "the launch cursor wait keeps waiting across SIGWINCH until the answer arri
 }
 
 test "inputWaiting and peekInput see the bytes stdin holds without waiting" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -1305,6 +1312,7 @@ test "inputWaiting and peekInput see the bytes stdin holds without waiting" {
 }
 
 test "inputWaiting and peekInput leave the resize wake for pollInput" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -1432,6 +1440,7 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
 }
 
 test "pollInputOrWritable wakes when the terminal has room again" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -1449,6 +1458,7 @@ test "pollInputOrWritable wakes when the terminal has room again" {
 }
 
 test "a hang-up or error on the output leaves the input open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);

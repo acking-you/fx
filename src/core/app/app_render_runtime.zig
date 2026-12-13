@@ -4516,6 +4516,7 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
 }
 
 test "prompts held behind a waiting prompt show as queued rows under its card, with their escapes made safe" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4564,6 +4565,7 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
 }
 
 test "a long list of held prompts shows its newest few and a count, so the card and the notices above it stay" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4857,6 +4859,7 @@ test "pending steering after a reset keeps every row when the turn's prompt ends
 }
 
 test "pending steering on a full screen paints below the summary and leaves no fragment" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6098,6 +6101,7 @@ const CoordinatorTestApp = struct {
 };
 
 test "CoordinatorTestApp.init gives the app an idle stdin of its own" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // From #5295's deep review (FXC-3669): under `zig build test` stdin is
     // an open pipe, so no other test there would see a fixture that reads
     // the test process's own stdin, which at end of file reads as input

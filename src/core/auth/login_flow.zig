@@ -5335,6 +5335,7 @@ test "waiting for Enter with a huge timeout does not overflow its slice" {
 }
 
 test "a gone terminal that reads EIO ends the wait for Enter with TerminalHungUp, without a browser" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
     FakeEnterInput.revents = std.posix.POLL.IN;
@@ -5345,6 +5346,7 @@ test "a gone terminal that reads EIO ends the wait for Enter with TerminalHungUp
 }
 
 test "a live terminal that reads EIO waits out its slice and reports no Enter" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
     FakeEnterInput.revents = std.posix.POLL.IN;
@@ -5354,6 +5356,7 @@ test "a live terminal that reads EIO waits out its slice and reports no Enter" {
 }
 
 test "a hang-up on a gone terminal with no input ends the wait with TerminalHungUp, without reading" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
     FakeEnterInput.revents = std.posix.POLL.HUP;

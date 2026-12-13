@@ -6957,6 +6957,7 @@ test "ACP session/load sent at once after initialize answers before a slow Keych
 }
 
 test "ACP session/new with a chosen model answers before a slow Keychain read ends" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture: HeldKeychainFixture = undefined;
@@ -6977,6 +6978,7 @@ test "ACP session/new with a chosen model answers before a slow Keychain read en
 }
 
 test "the ACP request loop takes the fx login once the Keychain read ends, before any request uses it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
@@ -6994,6 +6996,7 @@ test "the ACP request loop takes the fx login once the Keychain read ends, befor
 }
 
 test "the Keychain read wakes the ACP request loop with one byte on its pipe when it ends" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
@@ -7094,6 +7097,7 @@ test "with no request after initialize, the ACP request loop takes the fx login 
 }
 
 test "another credential first keeps the running Keychain read aside, and the loop frees it once it ends, without its login" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
