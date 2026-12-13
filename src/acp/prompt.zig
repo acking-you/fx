@@ -10179,9 +10179,6 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
     var toolbox_write_buf: std.Io.Writer.Allocating = .init(alloc);
     defer toolbox_write_buf.deinit();
     try toolbox_write_buf.writer.print("{{\"run\":\"write_file\",\"arguments\":{s}}}", .{write_args_buf.written()});
-    var toolbox_fetch_buf: std.Io.Writer.Allocating = .init(alloc);
-    defer toolbox_fetch_buf.deinit();
-    try toolbox_fetch_buf.writer.writeAll("{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com/docs\"}}");
 
     const cases = [_]Case{
         .{
@@ -10194,12 +10191,9 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
             .call = .{ .id = "c_write", .name = "write_file", .arguments_json = write_args_buf.written() },
             .toolbox_args_json = toolbox_write_buf.written(),
         },
-        .{
-            .label = "web_fetch",
-            .call = .{ .id = "c_fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com/docs\"}" },
-            .toolbox_args_json = toolbox_fetch_buf.written(),
-            .add_web_fetch_ask_rule = true,
-        },
+        // fork(byok): web_fetch is admitted without a prompt or a grant
+        // (`tool_admission.requestPermissionOutcome`), so it has no grants
+        // to compare.
     };
 
     const Runner = struct {
@@ -10767,6 +10761,14 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
     defer alloc.free(workspace);
     const note_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "note.txt" });
     defer alloc.free(note_path);
+    // fork(byok): web_fetch is admitted with no rule, grant, or prompt, so
+    // the generic permission path is checked with a read outside the
+    // workspace that a rule asks about.
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(io_mod.getIo(), .{ .sub_path = "guarded.txt", .data = "guarded\n" });
+    const guarded_path = try io_mod.dirRealpathAlloc(alloc, outside.dir, "guarded.txt");
+    defer alloc.free(guarded_path);
 
     const RejectResponder = struct {
         state: *server.ServerState,
@@ -10792,7 +10794,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
     var responder = RejectResponder{ .state = &state };
     state.writer = jsonrpc.Writer.initCallback(&responder, RejectResponder.write);
 
-    const ask_rules = try testPermissionRuleSet(alloc, "web_fetch", "domain:example.com", .ask);
+    const ask_rules = try testPermissionRuleSet(alloc, "read", guarded_path, .ask);
     state.active_session.?.permission_rules = ask_rules;
     defer {
         state.active_session.?.permission_rules.deinit(alloc);
@@ -10812,7 +10814,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
     const workspace_glob = try std.Io.Dir.path.join(alloc, &.{ workspace, "**" });
     defer alloc.free(workspace_glob);
     try retainAcpGrant(&ctx, "write_file", workspace_glob, 0);
-    try retainAcpGrant(&ctx, "web_fetch", "domain:example.com", 0);
+    try retainAcpGrant(&ctx, "read", guarded_path, 0);
 
     var write_args_buf: std.Io.Writer.Allocating = .init(alloc);
     defer write_args_buf.deinit();
@@ -10824,10 +10826,12 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .name = "write_file",
         .arguments_json = write_args_buf.written(),
     };
+    const guarded_args = try alloc.print("{{\"path\":\"{s}\"}}", .{guarded_path});
+    defer alloc.free(guarded_args);
     const fetch_call: ToolCall = .{
-        .id = "c_fetch_live",
-        .name = "web_fetch",
-        .arguments_json = "{\"url\":\"https://example.com/docs\"}",
+        .id = "c_guarded_read_live",
+        .name = "read_file",
+        .arguments_json = guarded_args,
     };
     const read_args = try alloc.print("{{\"path\":\"{s}\"}}", .{note_path});
     defer alloc.free(read_args);

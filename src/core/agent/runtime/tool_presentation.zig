@@ -1219,8 +1219,8 @@ test "read_tool_result rows name the earlier call whose output they read" {
     const current_turn = [_]types.ChatMessage{
         .{ .role = .assistant, .tool_calls = &.{.{
             .id = "run-1",
-            .name = "shell",
-            .arguments_json = "{\"action\":\"run\",\"command\":\"zig build test\"}",
+            .name = "exec_command",
+            .arguments_json = "{\"cmd\":\"zig build test\"}",
         }} },
         .{ .role = .tool, .tool_call_id = "run-1", .tool_result_memory = .{
             .command_output_replay = .{ .available = .{ .handle = replay, .framed_bytes = 64 } },

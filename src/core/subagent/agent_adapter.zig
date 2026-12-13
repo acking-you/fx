@@ -1403,7 +1403,10 @@ test "a yielded command that prints after its subagent's run returns never reach
             .worker = turn.workerRuntime(),
             .session = turn.sessionRuntime(),
             .context_registry = registry,
-            .tool_registry = builtin_tools.registry,
+            // fork(byok): the model registry has exec_command, not `shell`;
+            // `shell` and its managed executions stay compiled, so the run's
+            // detach is still checked with a registry that holds it.
+            .tool_registry = .{ .tools = &.{builtin_tools.shell} },
             .managed_executions = &managed,
             .output_chunk_ctx = undefined,
             .on_output_chunk = Hooks.output,

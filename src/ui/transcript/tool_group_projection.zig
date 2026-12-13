@@ -1880,7 +1880,7 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("skill:\n{s}\n", .{text});
-    try std.testing.expectEqualStrings("● Searched skills and tools, ran a command, opened a skill, and more", firstLineForTest(text));
+    try std.testing.expectEqualStrings("● Searched skills and tools, ran a command, opened a skill, and more ✓", firstLineForTest(text));
     try std.testing.expect(std.mem.find(u8, text, "├ Opened ste-english\n") != null);
 
     // An open of a tool opens a tool.
@@ -1888,7 +1888,7 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     details[3].result = @constCast("{\"tool\":\"linear\"}");
     const tool = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(tool);
-    try std.testing.expectEqualStrings("● Searched skills and tools, ran a command, opened a tool, and more", firstLineForTest(tool));
+    try std.testing.expectEqualStrings("● Searched skills and tools, ran a command, opened a tool, and more ✓", firstLineForTest(tool));
 }
 
 /// What a row of main's `subagent` calls says its latest call did, which

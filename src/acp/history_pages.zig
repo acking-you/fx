@@ -545,14 +545,14 @@ const io_mod = @import("../core/shared/io.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const host_target = @import("../core/hosts/target.zig");
 
-/// A shell step whose output fx saved as command replay `number`, which a
+/// An exec_command step whose output fx saved as command replay `number`, which a
 /// later read row names.
 fn shellStep(a: Allocator, number: usize) !types.ToolExecutionStep {
     const id = try a.print("run_{d}", .{number});
-    const calls = try a.dupe(types.ToolCall, &.{.{ .id = id, .name = "shell", .arguments_json = try a.print("{{\"action\":\"run\",\"command\":\"make test {d}\"}}", .{number}) }});
+    const calls = try a.dupe(types.ToolCall, &.{.{ .id = id, .name = "exec_command", .arguments_json = try a.print("{{\"cmd\":\"make test {d}\"}}", .{number}) }});
     const results = try a.dupe(types.PersistedToolResult, &.{.{
         .tool_call_id = id,
-        .tool_name = @constCast("shell"),
+        .tool_name = @constCast("exec_command"),
         .status = .success,
         .output = try a.print("{{\"exit_code\":0,\"run\":{d}}}", .{number}),
         .output_handle = try a.print("result-run-{d}.txt", .{number}),

@@ -3677,6 +3677,8 @@ const TokenPassFixture = struct {
         var active: ActiveSessionState = undefined;
         active.cancel_flag = .init(false);
         active.turn_cancel = .init(false);
+        // fork(byok): a cancel also closes the turn's steering queue.
+        active.steering = .{};
         self.state.active_session = active;
         return &self.state.active_session.?;
     }

@@ -12930,8 +12930,8 @@ test "a resumed cancelled command row has the live row's command metadata, for i
         .user = .{ .text = @constCast("cancel it") },
         .tool_call = .{
             .id = "cancelled-run",
-            .name = "shell",
-            .arguments_json = "{\"action\":\"run\",\"command\":\"touch .ready && sleep 30\"}",
+            .name = "exec_command",
+            .arguments_json = "{\"cmd\":\"touch .ready && sleep 30\"}",
         },
         .cancelled_command = .{},
     } }};

@@ -374,7 +374,21 @@ fn largeReadArguments(alloc: Allocator) ![]u8 {
 
 test "a started command's row reads the call's own command, and a call that acts on a session names the session" {
     const alloc = std.testing.allocator;
-    const registry = test_builtin_tools.advertisement_set.registry;
+    // fork(byok): `shell` is compiled but no longer advertised to the model,
+    // so its rows are read against a registry that still holds it.
+    const registry = test_tool_registry;
+    // The model's command tool, exec_command, names its `cmd` the same way.
+    const exec: ToolCall = .{ .id = "exec", .name = "exec_command", .arguments_json =
+        \\{"cmd":"API_KEY=FAKEVALUE1 python3 /work/rexboard/board.py send 925 \"hi\""}
+    };
+    switch (startedCommandRow(alloc, test_builtin_tools.advertisement_set.registry, "/work", null, exec)) {
+        .named => |row| {
+            defer alloc.free(row.display);
+            try std.testing.expectEqualStrings("API_KEY=FAKEVALUE1 python3 ./rexboard/board.py send 925 \"hi\"", row.display);
+            try std.testing.expectEqualStrings("Ran", row.action_label);
+        },
+        else => return error.TestExpectedNamedRow,
+    }
     const run: ToolCall = .{ .id = "run", .name = "shell", .arguments_json =
         \\{"action":"run","command":"API_KEY=FAKEVALUE1 python3 /work/rexboard/board.py send 925 \"hi\""}
     };
