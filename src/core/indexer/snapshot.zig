@@ -373,7 +373,7 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
 
     // A file others can read is not trusted.
     try save(alloc, path, &trees);
-    // fork(byok): Windows has no POSIX mode bits for others to read by.
+    // Fork (byok) change: Windows has no POSIX mode bits for others to read by.
     if (builtin.target.os.tag != .windows) {
         try std.Io.Dir.cwd().setFilePermissions(std.testing.io, path, io_mod.permissionsFromMode(0o644), .{});
         try std.testing.expect((try load(alloc, path, &roots)) == null);
