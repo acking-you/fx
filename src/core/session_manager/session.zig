@@ -2965,13 +2965,22 @@ pub fn trashSession(env: *const Env, id_: []const u8) DeleteError!void {
         error.NotFound => null,
         else => |io_err| return storage.ioFault(io_err),
     };
-    defer if (lock) |l| s.closeFile(l);
+    var lock_open = lock != null;
+    defer if (lock_open) s.closeFile(lock.?);
     if (lock) |l| if (!(s.tryLock(l) catch |io_err| return storage.ioFault(io_err))) return error.Busy;
     const trash = s.ensureDir(env.root, ".trash") catch |io_err| return storage.ioFault(io_err);
     defer s.closeDir(trash);
     s.deleteTree(trash, id_) catch |io_err| return storage.ioFault(io_err);
     s.closeDir(dir);
     dir_open = false;
+    // fork(byok): Windows will not rename a folder while a file inside it
+    // is open, so the lock lets go first there. Another process that
+    // opens the session in between still blocks the rename, which then
+    // fails instead of moving a session in use.
+    if (comptime builtin.target.os.tag == .windows) if (lock_open) {
+        s.closeFile(lock.?);
+        lock_open = false;
+    };
     s.rename(env.root, id_, trash, id_) catch |err| return notFoundOr(err);
     s.syncDir(env.root) catch |io_err| return storage.ioFault(io_err);
     env.observeCatalog(id_, .trashed);
