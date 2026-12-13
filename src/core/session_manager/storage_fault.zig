@@ -72,9 +72,16 @@ pub const Fault = struct {
 
     const Tracked = struct {
         inode: Io.File.INode,
-        dup: Io.File,
+        /// How a power loss reaches the file later. POSIX: a duplicate
+        /// handle. Windows: its path, kept current through renames, because
+        /// Windows refuses to rename a folder while any handle is open in it,
+        /// and a duplicate would hold every session folder open.
+        at: if (by_path) []u8 else Io.File,
         synced: u64,
     };
+
+    /// fork(byok): Windows tracks written files by path, not by handle.
+    const by_path = builtin.target.os.tag == .windows;
 
     const NameOp = struct {
         kind: enum { create, rename },
@@ -116,6 +123,9 @@ pub const Fault = struct {
         for (f.files.items) |tracked| {
             if (cutUnsynced(f.io, random, tracked)) damaged += 1;
         }
+        // Windows: a folder with a file open in it cannot be renamed or
+        // removed, so an undo below may fail while the process still holds
+        // the session open; the name then stays, as if it were durable.
         var i = f.ops.items.len;
         while (i > 0) {
             i -= 1;
@@ -209,12 +219,22 @@ pub const Fault = struct {
         }
         const st = file.handle.stat(s.io) catch return error.Io;
         if (f.find(st.inode) != null) return;
-        const fd = dupHandle(file.handle.handle) orelse return error.Io;
-        const dup: Io.File = .{ .handle = fd, .flags = file.handle.flags };
-        f.files.append(f.gpa, .{ .inode = st.inode, .dup = dup, .synced = st.size }) catch {
-            dup.close(f.io);
-            return error.Io;
-        };
+        if (by_path) {
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const n = file.handle.realPath(s.io, &buffer) catch return error.Io;
+            const path = f.gpa.dupe(u8, buffer[0..n]) catch return error.Io;
+            f.files.append(f.gpa, .{ .inode = st.inode, .at = path, .synced = st.size }) catch {
+                f.gpa.free(path);
+                return error.Io;
+            };
+        } else {
+            const fd = dupHandle(file.handle.handle) orelse return error.Io;
+            const dup: Io.File = .{ .handle = fd, .flags = file.handle.flags };
+            f.files.append(f.gpa, .{ .inode = st.inode, .at = dup, .synced = st.size }) catch {
+                dup.close(f.io);
+                return error.Io;
+            };
+        }
     }
 
     pub fn noteSync(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
@@ -271,8 +291,23 @@ pub const Fault = struct {
         errdefer f.gpa.free(parent);
         const path = try join(f.gpa, parent, new_name);
         errdefer f.gpa.free(path);
+        if (by_path) try f.moveTracked(from, path);
         f.ops.append(f.gpa, .{ .kind = .rename, .parent = parent, .path = path, .from = from }) catch
             return error.Io;
+    }
+
+    /// Windows: every tracked file at `from`, or inside the folder `from`,
+    /// is now at `to`.
+    fn moveTracked(f: *Fault, from: []const u8, to: []const u8) storage.Error!void {
+        for (f.files.items) |*tracked| {
+            const old = tracked.at;
+            if (!std.mem.startsWith(u8, old, from)) continue;
+            const rest = old[from.len..];
+            if (rest.len != 0 and !std.Io.Dir.path.isSep(rest[0])) continue;
+            const moved = std.mem.concat(f.gpa, u8, &.{ to, rest }) catch return error.Io;
+            f.gpa.free(old);
+            tracked.at = moved;
+        }
     }
 
     pub fn noteDirSync(f: *Fault, s: storage.Storage, dir: storage.Dir) storage.Error!void {
@@ -296,7 +331,9 @@ pub const Fault = struct {
     }
 
     fn forget(f: *Fault) void {
-        for (f.files.items) |tracked| tracked.dup.close(f.io);
+        for (f.files.items) |tracked| {
+            if (by_path) f.gpa.free(tracked.at) else tracked.at.close(f.io);
+        }
         f.files.clearRetainingCapacity();
         for (f.ops.items) |op| freeOp(f.gpa, op);
         f.ops.clearRetainingCapacity();
@@ -307,32 +344,38 @@ pub const Fault = struct {
 /// current length. Sometimes the cut snaps to a line end, and sometimes zero
 /// bytes follow it, as on file systems that zero-fill unwritten blocks.
 fn cutUnsynced(io: Io, random: std.Random, tracked: Fault.Tracked) bool {
-    const len = tracked.dup.length(io) catch return false;
+    // Windows reopens the file by its path; one removed since is gone.
+    const file: Io.File = if (Fault.by_path)
+        Io.Dir.cwd().openFile(io, tracked.at, .{ .mode = .read_write, .follow_symlinks = false }) catch return false
+    else
+        tracked.at;
+    defer if (Fault.by_path) file.close(io);
+    const len = file.length(io) catch return false;
     if (len <= tracked.synced) return false;
     var keep = random.intRangeAtMost(u64, tracked.synced, len);
-    if (random.uintLessThan(u8, 3) == 0) keep = lastLineEnd(io, tracked, keep);
-    tracked.dup.setLength(io, keep) catch return false;
+    if (random.uintLessThan(u8, 3) == 0) keep = lastLineEnd(io, file, tracked.synced, keep);
+    file.setLength(io, keep) catch return false;
     if (keep < len and random.uintLessThan(u8, 4) == 0) {
         const zeros_len = random.intRangeAtMost(u64, 1, @min(len - keep, 64));
         const zeros: [64]u8 = @splat(0);
-        tracked.dup.writePositionalAll(io, zeros[0..@intCast(zeros_len)], keep) catch {};
+        file.writePositionalAll(io, zeros[0..@intCast(zeros_len)], keep) catch {};
     }
     return true;
 }
 
 /// The offset just after the last newline at or before `limit`, but never
 /// below the synced length.
-fn lastLineEnd(io: Io, tracked: Fault.Tracked, limit: u64) u64 {
+fn lastLineEnd(io: Io, file: Io.File, synced: u64, limit: u64) u64 {
     var buffer: [4096]u8 = undefined;
     var end = limit;
-    while (end > tracked.synced) {
-        const start = @max(tracked.synced, end -| buffer.len);
+    while (end > synced) {
+        const start = @max(synced, end -| buffer.len);
         const len: usize = @intCast(end - start);
-        const n = tracked.dup.readPositional(io, &.{buffer[0..len]}, start) catch return limit;
+        const n = file.readPositional(io, &.{buffer[0..len]}, start) catch return limit;
         if (std.mem.findScalarLast(u8, buffer[0..n], '\n')) |at| return start + at + 1;
         end = start;
     }
-    return tracked.synced;
+    return synced;
 }
 
 fn undo(io: Io, op: Fault.NameOp) void {
@@ -363,9 +406,19 @@ fn join(gpa: std.mem.Allocator, parent: []const u8, name: []const u8) storage.Er
 /// A read-only blob (D49) is made writable for the flip and then restored.
 pub fn flipBit(io: Io, dir: storage.Dir, name: []const u8, offset: u64, bit: u3) !void {
     const before = try dir.handle.statFile(io, name, .{ .follow_symlinks = false });
-    const read_only = perm_mode.permissionsMode(before.permissions) & 0o200 == 0;
-    if (read_only) try dir.handle.setFilePermissions(io, name, perm_mode.permissionsFromMode(storage.file_mode), .{ .follow_symlinks = false });
-    defer if (read_only) dir.handle.setFilePermissions(io, name, before.permissions, .{ .follow_symlinks = false }) catch {};
+    // Windows: `statFile` reports no read-only attribute, so an open for
+    // writing tells.
+    const read_only = if (comptime builtin.target.os.tag == .windows) blk: {
+        const probe = dir.handle.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false }) catch |err| switch (err) {
+            error.AccessDenied => break :blk true,
+            else => |e| return e,
+        };
+        probe.close(io);
+        break :blk false;
+    } else perm_mode.permissionsMode(before.permissions) & 0o200 == 0;
+    const mode_before = if (comptime builtin.target.os.tag == .windows) storage.blob_mode else perm_mode.permissionsMode(before.permissions) & 0o777;
+    if (read_only) try storage.setFileModeForTest(io, dir.handle, name, storage.file_mode);
+    defer if (read_only) storage.setFileModeForTest(io, dir.handle, name, mode_before) catch {};
     var file = try dir.handle.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false });
     defer file.close(io);
     var byte: [1]u8 = undefined;
@@ -380,7 +433,6 @@ pub fn flipBit(io: Io, dir: storage.Dir, name: []const u8, offset: u64, bit: u3)
 const testing = std.testing;
 
 test "a power loss never loses a synced byte" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var seed: u64 = 0;
     while (seed < 200) : (seed += 1) {
@@ -549,26 +601,9 @@ test "flipBit changes exactly one bit" {
     try testing.expectEqualStrings("AC", after);
 }
 
-/// A second handle on the open file `handle`, or null.
+/// A second handle on the open file `handle`, or null. POSIX only: Windows
+/// tracks files by path (`Fault.by_path`).
 fn dupHandle(handle: std.posix.fd_t) ?std.posix.fd_t {
-    if (comptime builtin.target.os.tag == .windows) {
-        const process = std.os.windows.GetCurrentProcess();
-        var out: std.os.windows.HANDLE = undefined;
-        if (DuplicateHandle(process, handle, process, &out, 0, .FALSE, duplicate_same_access) == .FALSE) return null;
-        return out;
-    }
     const fd = std.c.dup(handle);
     return if (fd < 0) null else fd;
 }
-
-const duplicate_same_access: u32 = 0x2;
-
-extern "kernel32" fn DuplicateHandle(
-    source_process: std.os.windows.HANDLE,
-    source: std.os.windows.HANDLE,
-    target_process: std.os.windows.HANDLE,
-    target: *std.os.windows.HANDLE,
-    access: u32,
-    inherit: std.os.windows.BOOL,
-    options: u32,
-) callconv(.winapi) std.os.windows.BOOL;

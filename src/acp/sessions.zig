@@ -3411,7 +3411,6 @@ test "a history page keeps each turn's replay frames only while it makes that tu
 }
 
 test "ACP load and resume of a session another open holds are busy at once and name the holder's PID" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3474,7 +3473,7 @@ test "ACP load and resume of a session another open holds are busy at once and n
     for (elapsed_ms, 0..) |ms, index| {
         // A request that waited the default 2 s for the lock would take that long.
         try std.testing.expect(ms < 1000);
-        const want = try alloc.print("\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{{\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}}}}}", .{ index + 2, std.c.getpid() });
+        const want = try alloc.print("\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{{\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}}}}}", .{ index + 2, io_mod.currentProcessId() });
         defer alloc.free(want);
         try std.testing.expect(std.mem.find(u8, captured, want) != null);
     }
@@ -3546,6 +3545,92 @@ test "a busy answer leaves data out when the holder's PID cannot be read" {
         try std.testing.expect(std.mem.find(u8, captured, want) != null);
     }
     try std.testing.expect(std.mem.find(u8, captured, "holderPid") == null);
+}
+
+/// Sends `session/remove` for `session_id` as request `id`.
+fn removeSessionForTest(state: *server.ServerState, arena: Allocator, id: i64, session_id: []const u8) !void {
+    var params: std.Io.Writer.Allocating = .init(arena);
+    try params.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, &params.writer);
+    try params.writer.writeAll("}");
+    var msg = jsonrpc.Message{ .id = .{ .integer = id }, .method = "session/remove", .params_raw = params.writer.buffered() };
+    try handleRemoveSession(state, arena, &msg);
+}
+
+test "ACP session/remove deletes the session it just prompted, and refuses one another open holds until it closes" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io, "acp-remove.jsonl", .{ .read = true });
+    defer capture.close(io);
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    // The active session, after a turn: its folder is published and open,
+    // with its log and its lock, as a prompt leaves it.
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    try state.active_session.?.sink.v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("remove me") },
+        .assistant = @constCast("removed"),
+    } }, types.ConversationLanguage.default());
+    const active_id = try arena.dupe(u8, state.active_session.?.session_id);
+    const active_folder = try std.Io.Dir.path.join(arena, &.{ "home", ".fx", "sessions", "v2", active_id });
+    _ = try tmp.dir.statFile(io, active_folder, .{});
+
+    // The server lets go of it, and the delete takes its folder.
+    try removeSessionForTest(&state, arena, 2, active_id);
+    try std.testing.expect(state.active_session == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, active_folder, .{}));
+    const trashed = try std.Io.Dir.path.join(arena, &.{ "home", ".fx", "sessions", "v2", ".trash", active_id });
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, trashed, .{}));
+
+    // A saved session that another open holds, as another fx would.
+    try handleNewSession(&state, arena, &new_msg);
+    try state.active_session.?.sink.v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("hold me") },
+        .assistant = @constCast("held"),
+    } }, types.ConversationLanguage.default());
+    const held_id = try arena.dupe(u8, state.active_session.?.session_id);
+    try server.releaseActiveSession(&state);
+    const held_folder = try std.Io.Dir.path.join(arena, &.{ "home", ".fx", "sessions", "v2", held_id });
+    {
+        const holder = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = held_id }, workspace_path, .acp);
+        defer holder.close();
+        try removeSessionForTest(&state, arena, 3, held_id);
+        _ = try tmp.dir.statFile(io, held_folder, .{});
+    }
+    // Once it closes, the same request deletes it.
+    try removeSessionForTest(&state, arena, 4, held_id);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, held_folder, .{}));
+    // An id the store does not have is not found.
+    try removeSessionForTest(&state, arena, 5, active_id);
+
+    const captured = try readCaptured(&capture, arena);
+    for ([_]i64{ 2, 4 }) |id| {
+        const want = try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":null}}", .{id});
+        if (std.mem.find(u8, captured, want) == null) {
+            std.debug.print("no null result for request {d} in:\n{s}\n", .{ id, captured });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(std.mem.find(u8, captured, "\"id\":3,\"error\":{\"code\":-32600,\"message\":\"Session is open in another fx\"}") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "\"id\":5,\"error\":{\"code\":-32602,\"message\":\"Session not found\"}") != null);
 }
 
 test "the history replay sends no empty agent chunk" {

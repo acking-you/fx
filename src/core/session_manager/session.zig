@@ -870,11 +870,18 @@ pub const Session = struct {
             .file => |from| try copyBlobFrom(env, file, from.file, from.len),
         };
         s.sync(file) catch |io_err| return storage.ioFault(io_err);
-        s.closeFile(file);
-        file_open = false;
+        // fork(byok): Windows marks a blob read-only through its handle,
+        // once it has its name (`Storage.sealReadOnly`), so the handle stays
+        // open over the rename there.
+        const seal_after_rename = comptime builtin.target.os.tag == .windows;
+        if (!seal_after_rename) {
+            s.closeFile(file);
+            file_open = false;
+        }
         if (known == null) if (s.stat(dir, &hash)) |_| return hash else |_| {};
         s.rename(dir, name, dir, &hash) catch |io_err| return storage.ioFault(io_err);
         renamed = true;
+        if (seal_after_rename) s.sealReadOnly(file);
         s.syncDir(dir) catch |io_err| return storage.ioFault(io_err);
         return hash;
     }
@@ -1373,6 +1380,7 @@ fn copyBlob(env: *const Env, source: storage.Dir, target: storage.Dir, name: []c
     defer s.closeFile(to);
     s.writeAt(to, bytes, 0) catch |io_err| return storage.ioFault(io_err);
     s.sync(to) catch |io_err| return storage.ioFault(io_err);
+    s.sealReadOnly(to);
 }
 
 /// Whether a line records work in the session: a turn's start or end, or an
@@ -2965,13 +2973,22 @@ pub fn trashSession(env: *const Env, id_: []const u8) DeleteError!void {
         error.NotFound => null,
         else => |io_err| return storage.ioFault(io_err),
     };
-    defer if (lock) |l| s.closeFile(l);
+    var lock_open = lock != null;
+    defer if (lock_open) s.closeFile(lock.?);
     if (lock) |l| if (!(s.tryLock(l) catch |io_err| return storage.ioFault(io_err))) return error.Busy;
     const trash = s.ensureDir(env.root, ".trash") catch |io_err| return storage.ioFault(io_err);
     defer s.closeDir(trash);
     s.deleteTree(trash, id_) catch |io_err| return storage.ioFault(io_err);
     s.closeDir(dir);
     dir_open = false;
+    // fork(byok): Windows will not rename a folder while a file inside it
+    // is open, so the lock lets go first there. Another process that
+    // opens the session in between still blocks the rename, which then
+    // fails instead of moving a session in use.
+    if (comptime builtin.target.os.tag == .windows) if (lock_open) {
+        s.closeFile(lock.?);
+        lock_open = false;
+    };
     s.rename(env.root, id_, trash, id_) catch |err| return notFoundOr(err);
     s.syncDir(env.root) catch |io_err| return storage.ioFault(io_err);
     env.observeCatalog(id_, .trashed);
@@ -7027,6 +7044,9 @@ const session_model_tests = struct {
     }
 
     test "Lifecycle trace: planted bug, rename before the log sync" {
+        // The planted rename runs while the staged folder's log is open,
+        // which Windows refuses (AccessDenied), so the bug cannot happen there.
+        if (builtin.target.os.tag == .windows) return error.SkipZigTest;
         try runLifecycleTrace("planted-rename_before_fsync", .rename_before_fsync, false);
     }
 

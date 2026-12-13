@@ -169,6 +169,11 @@ jobs:
       - name: Check formatting
         run: zig fmt --check src/
 
+      # The v2 session store's own tests, with and without its fault hooks
+      # (docs/fork-port/windows.md lists the ones that skip on Windows).
+      - name: Run session store tests
+        run: zig build test-session-manager -Doptimize=ReleaseSafe --summary all
+
       - name: Build
         run: zig build -Doptimize=ReleaseSafe
 
@@ -193,7 +198,9 @@ jobs:
             -Dtest-filter="provider setup JSON never contains credentials" `
             -Dtest-filter="provider setup poll does not expose the completion transition as idle" `
             -Dtest-filter="snapshot round trips, rejects tampering" `
-            -Dtest-filter="device OAuth"
+            -Dtest-filter="device OAuth" `
+            -Dtest-filter="ACP session/remove deletes the session it just prompted" `
+            -Dtest-filter="ACP load and resume of a session another open holds are busy at once"
 
       - name: Smoke test CLI and ACP
         shell: pwsh
