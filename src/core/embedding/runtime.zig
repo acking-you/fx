@@ -183,6 +183,8 @@ pub const Runtime = struct {
     pub fn destroy(self: *Runtime) void {
         const allocator = self.allocator;
         self.input.abort();
+        // fork(byok): a worker waiting for output room (`writeWait`) ends too.
+        self.output.abort();
         if (self.thread) |thread| thread.join();
         // A thread fx left running, such as a connect that never returned,
         // keeps its own reference.
@@ -260,9 +262,12 @@ pub const Runtime = struct {
         return self.input.read(buffer) catch 0;
     }
 
+    /// fork(byok): output waits for the host to read (backpressure), and a
+    /// frame larger than the queue limit goes through in pieces. Only a
+    /// closed queue or a failed allocation ends the runtime.
     fn writeOutput(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
         const self: *Runtime = @ptrCast(@alignCast(raw.?));
-        self.output.write(bytes) catch |err| {
+        self.output.writeWait(bytes) catch |err| {
             self.exit_code.store(1, .release);
             self.input.abort();
             self.output.close();
