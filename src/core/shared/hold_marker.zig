@@ -4,6 +4,7 @@
 //! a FIFO for writing would block fx until something reads it, and a stale
 //! file or a symlink would be written through.
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 
 const private_file_permissions = io_mod.permissionsFromMode(0o600);
@@ -22,6 +23,7 @@ pub fn write(path: []const u8, contents: []const u8) !void {
 }
 
 test "a hold marker is never opened where a FIFO already sits" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };

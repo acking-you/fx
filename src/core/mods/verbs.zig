@@ -207,6 +207,7 @@ test "a terminal that hung up before the install question ends the verb with 129
 }
 
 test "stdin is a terminal while its pty is open, and a hang-up once the pty's master closed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("../shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
@@ -1787,6 +1788,7 @@ test "mods verbs exercise cli and shell add preview, list, show, on/off, update,
 }
 
 test "add and show refuse a mod.json that is a link or named pipe without hanging" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -2091,6 +2093,7 @@ test "mods update confirmation paths cover no-tty, tty yes/no, --yes, batch skip
 }
 
 test "scanModAssets ignores linked profile.json and links to named pipes without hanging" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var arena_state = std.heap.ArenaAllocator.init(alloc);

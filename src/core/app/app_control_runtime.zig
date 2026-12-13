@@ -1743,6 +1743,7 @@ test "an upgrade relaunch hands the same key, the counts, and the seen ids to th
 }
 
 test "the handoff's read end is a socket that /proc cannot reopen, and the largest handoff fits" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const largest = try alloc.alloc(u8, max_key_input_bytes);
     defer alloc.free(largest);

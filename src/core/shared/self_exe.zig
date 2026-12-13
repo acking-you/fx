@@ -157,6 +157,7 @@ test "programs get one absolute path to fx, the same on every call" {
 }
 
 test "linux re-exec paths name the live inode, not the replaced on-disk file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux) return;
     const alloc = std.testing.allocator;
 

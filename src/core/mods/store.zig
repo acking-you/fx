@@ -11,6 +11,7 @@
 //! module standalone (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const perm_mode = @import("../shared/file_mode.zig");
 const manifest = @import("manifest.zig");
 pub const pins = @import("pins.zig");
@@ -1652,6 +1653,7 @@ test "missing, busy, bad_name and ambiguous outcomes are returned" {
 }
 
 test "copy refusals: no_manifest, bad_manifest, name_mismatch, symlink, special_file and too_large" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1965,6 +1967,7 @@ test "a source that ships its own source record is refused as reserved" {
 }
 
 test "readManifestFromDir refuses links and named pipes without blocking" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

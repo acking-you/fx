@@ -960,6 +960,7 @@ test "direct Apple Terminal uses RIS for terminal history resets" {
 }
 
 test "enableRawMode preserves already queued input" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -1003,6 +1004,7 @@ test "enableRawMode preserves already queued input" {
 }
 
 test "enableRawMode preserves carriage return input" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
     const pty = try test_pty.TestPty.open();
@@ -1260,6 +1262,7 @@ test "the launch cursor wait ends at its deadline when no answer waits, and hold
 }
 
 test "the launch cursor wait keeps waiting across SIGWINCH until the answer arrives" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_resize_signal) return error.SkipZigTest;
 
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -1399,6 +1402,7 @@ pub const test_winch = if (builtin.is_test) struct {
 } else struct {};
 
 test "pollInput wakes promptly on SIGWINCH during a long timeout" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_resize_signal) return error.SkipZigTest;
 
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -1485,6 +1489,7 @@ test "a hang-up or error on the output leaves the input open" {
 }
 
 test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_resize_signal) return error.SkipZigTest;
 
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -1519,6 +1524,7 @@ test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
 }
 
 test "TerminalState.read returns 0 when the terminal hangs up" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
 

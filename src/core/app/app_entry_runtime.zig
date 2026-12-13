@@ -1359,6 +1359,8 @@ const TestApp = struct {
     pub fn takeControlHandoff(_: *TestApp) app_control_runtime.HandoffResult {
         if (active_capture.?.control_handoff_fails) return .{ .failed = error.HandoffTooLarge };
         const root = active_capture.?.control_handoff_root orelse return .off;
+        // Windows has no control handoff (`app_control_runtime`).
+        if (comptime builtin.target.os.tag == .windows) return .{ .failed = error.HandoffPipeFailed };
         var fds: [2]std.c.fd_t = undefined;
         if (std.c.pipe(&fds) != 0) return .{ .failed = error.HandoffPipeFailed };
         _ = std.c.close(fds[1]);
@@ -1545,6 +1547,7 @@ test "a cooperative launch rebinds the app at its final address before running i
 }
 
 test "app entry reports persistence failure after teardown instead of a successful handoff" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
     defer capture.deinit();

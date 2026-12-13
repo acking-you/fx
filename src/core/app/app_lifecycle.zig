@@ -870,6 +870,7 @@ fn readLastShutdownReportAt(alloc: Allocator, path: []const u8) io_mod.FileRead 
 }
 
 test "last shutdown report read refuses a FIFO at once and reads a regular file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
@@ -2005,6 +2006,7 @@ fn restoreCloseSignalsForTest(saved: [test_close_signals.len]std.posix.Sigaction
 const at_default_for_test: [test_close_signals.len]?std.posix.Sigaction.handler_fn = @splat(std.posix.SIG.DFL);
 
 test "installed close handlers cover SIGINT as they cover SIGTERM" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
     const saved = startCloseSignalsForTest(at_default_for_test);
     defer restoreCloseSignalsForTest(saved);
@@ -2021,6 +2023,7 @@ test "installed close handlers cover SIGINT as they cover SIGTERM" {
 }
 
 test "uninstalling the close handlers keeps SIGINT's close handler" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
     const saved = startCloseSignalsForTest(at_default_for_test);
     defer restoreCloseSignalsForTest(saved);
@@ -2072,6 +2075,7 @@ test "uninstalling the close handlers waits for the closer once fx took a close 
 }
 
 test "the close handlers leave each close signal that fx's parent ignored, and the uninstall keeps it ignored" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!shell_runtime.supports_resize_signal) return error.SkipZigTest;
     const ignored: [test_close_signals.len]?std.posix.Sigaction.handler_fn = @splat(std.posix.SIG.IGN);
     const saved = startCloseSignalsForTest(ignored);
@@ -2100,6 +2104,7 @@ test "with SIGTERM and SIGHUP ignored, the uninstall still waits for the closer 
 }
 
 test "the close path puts back the tty mode fx found at startup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.master);
@@ -2130,6 +2135,7 @@ test "shutdown release test controls require both absolute paths" {
 }
 
 test "shutdownInteractiveShell keeps TERM and HUP close handlers until after disableRawMode" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const pty = try test_pty.TestPty.open();
@@ -2203,6 +2209,7 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
 }
 
 test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers until uninstall" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const pty = try test_pty.TestPty.open();
@@ -2264,6 +2271,7 @@ test "every exit and suspend gives the terminal its own background back" {
 }
 
 test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced before the raise" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

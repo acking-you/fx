@@ -1477,6 +1477,7 @@ fn mkfifoForTest(alloc: Allocator, path: []const u8) !void {
 }
 
 test "trace log refuses a FIFO at startup without blocking" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1494,6 +1495,7 @@ test "trace log refuses a FIFO at startup without blocking" {
 }
 
 test "trace log refuses a symlink to a FIFO without blocking" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1536,6 +1538,7 @@ test "trace log refuses a FIFO that has a reader open" {
 }
 
 test "refused trace file still starts the stderr sink" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1577,6 +1580,7 @@ test "oversized trace log is truncated in place before the first line" {
 }
 
 test "trace append refuses a FIFO that replaces the log after startup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

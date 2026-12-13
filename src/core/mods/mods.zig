@@ -4,6 +4,7 @@
 //! contracts and provides the production `Ops` backed by `src/core/shared/io.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const io_mod = @import("../shared/io.zig");
@@ -1459,6 +1460,7 @@ test "prepareUpdate refuses a mod.json that became a link" {
 }
 
 test "install and prepareInstall refuse a mod.json link or named pipe without hanging" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});

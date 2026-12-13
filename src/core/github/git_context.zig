@@ -626,6 +626,7 @@ test "trace git whose job was cancelled starts no git and says so" {
 }
 
 test "a trace git command ends when its job is cancelled while it runs" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!direct_supported) return error.SkipZigTest;
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;

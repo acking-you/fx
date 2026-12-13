@@ -98,6 +98,7 @@
 //! `Admission.refusal` says why a capture was refused; nothing is deleted
 //! beyond whole inactive sessions.
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
@@ -1363,6 +1364,7 @@ test "capture retention: a usage file with times out of range is no cache and no
 }
 
 test "capture retention: a FIFO at captures/usage is no cache and does not block" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

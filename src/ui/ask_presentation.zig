@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const types = @import("../core/shared/types.zig");
@@ -1032,6 +1033,7 @@ test "a close signal or a suspend gives back what the presentation's normal end 
 }
 
 test "a SIGTSTP that fx ask's parent ignored stays ignored" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !giveback.handles_suspend) return error.SkipZigTest;
     const ignore = giveback.actionOf(std.posix.SIG.IGN);
     var inherited: std.posix.Sigaction = undefined;
@@ -1046,6 +1048,7 @@ test "a SIGTSTP that fx ask's parent ignored stays ignored" {
 }
 
 test "an install that returns early under an ignored SIGTSTP keeps no forecast from the install before it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !giveback.handles_suspend) return error.SkipZigTest;
     const pid = std.c.fork();
     if (pid < 0) return error.Unexpected;

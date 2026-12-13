@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const net_connect = @import("net_connect.zig");
+const select_watch = @import("select_watch.zig");
 
 const posix = std.posix;
 const Threaded = std.Io.Threaded;
@@ -13,7 +14,8 @@ const log = std.log.scoped(.testing_listener);
 /// again.
 const stop_check_ms = 10;
 
-pub const AcceptError = posix.PollError || std.Io.net.Server.AcceptError;
+pub const AcceptError = posix.PollError || std.Io.net.Server.AcceptError ||
+    (if (builtin.target.os.tag == .windows) std.Io.ConcurrentError else error{});
 
 /// Accepts the next connection on `server`, or returns null once `stopping`
 /// is set. A test server's thread uses this in place of a blocking `accept`,
@@ -48,6 +50,7 @@ fn acceptUntilStop(
     stopping: *const std.atomic.Value(bool),
     on_gone: OnGone,
 ) AcceptError!?std.Io.net.Stream {
+    if (comptime builtin.target.os.tag == .windows) return acceptUntilStopWindows(server, io, stopping);
     var fds = [_]posix.pollfd{.{
         .fd = server.socket.handle,
         .events = posix.POLL.IN,
@@ -60,6 +63,82 @@ fn acceptUntilStop(
             .stream => |stream| return stream,
             .gone => |errno| if (on_gone == .report) {
                 reportGone(server.socket.address.getPort(), fds[0].revents, errno);
+            },
+        }
+    }
+    return null;
+}
+
+/// The stop flag, as a select watch reads it.
+const StopCondition = struct {
+    stopping: *const std.atomic.Value(bool),
+
+    pub fn cancelled(self: StopCondition) bool {
+        return self.stopping.load(.seq_cst);
+    }
+
+    pub fn expired(_: StopCondition, _: std.Io) bool {
+        return false;
+    }
+};
+
+const StopWatch = select_watch.Watch(StopCondition);
+
+const WindowsAcceptEvent = union(enum) {
+    connection: std.Io.net.Server.AcceptError!std.Io.net.Stream,
+    watch: std.Io.Cancelable!select_watch.Outcome,
+};
+
+fn acceptConnection(io: std.Io, server: *std.Io.net.Server) std.Io.net.Server.AcceptError!std.Io.net.Stream {
+    return server.accept(io);
+}
+
+fn cancelWindowsAccept(io: std.Io, select: *std.Io.Select(WindowsAcceptEvent)) void {
+    while (select.cancel()) |event| switch (event) {
+        .connection => |result| {
+            const stream = result catch continue;
+            stream.close(io);
+        },
+        .watch => {},
+    };
+}
+
+/// `acceptUntilStop` on Windows, whose listener is an AFD handle that
+/// poll(2) cannot wait on: a blocking accept raced against a watch over
+/// `stopping`, cancelled when the stop comes first (as `browser_callback`
+/// accepts there). Nothing else takes a connection from it, so no connection
+/// is ever gone.
+fn acceptUntilStopWindows(
+    server: *std.Io.net.Server,
+    io: std.Io,
+    stopping: *const std.atomic.Value(bool),
+) AcceptError!?std.Io.net.Stream {
+    while (!stopping.load(.seq_cst)) {
+        var watch: StopWatch = .{};
+        var buffer: [2]WindowsAcceptEvent = undefined;
+        var select: std.Io.Select(WindowsAcceptEvent) = .init(io, &buffer);
+        try select.concurrent(.watch, StopWatch.run, .{ &watch, io, .{ .stopping = stopping } });
+        select.concurrent(.connection, acceptConnection, .{ io, server }) catch |err| {
+            watch.finish(&select);
+            return err;
+        };
+        const event = select.await() catch |err| {
+            watch.stop(io);
+            cancelWindowsAccept(io, &select);
+            return err;
+        };
+        switch (event) {
+            .connection => |result| {
+                watch.finish(&select);
+                return result catch |err| switch (err) {
+                    error.ConnectionAborted, error.WouldBlock => continue,
+                    else => return err,
+                };
+            },
+            .watch => |result| {
+                cancelWindowsAccept(io, &select);
+                _ = try result;
+                return null;
             },
         }
     }

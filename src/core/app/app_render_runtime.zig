@@ -4431,6 +4431,7 @@ inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
 }
 
 test "a pending card keeps the blank row above the thinking row" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const message = "it's really nice now . were u able to animate favicon?";
     const summary = "  6m 25s (↑14 ↓30k)\n";
     const card = "┃ it's really nice now . were u able to animate favicon?\n";
@@ -4457,6 +4458,7 @@ test "a pending card keeps the blank row above the thinking row" {
 }
 
 test "a pending card on an empty transcript keeps the blank row above the thinking row" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const message = "the first prompt of the session";
     inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
         // The card starts at the top row, with no separator above it, and the
@@ -4474,6 +4476,7 @@ test "a pending card on an empty transcript keeps the blank row above the thinki
 }
 
 test "a wrapped pending card keeps its rows when the transcript writes it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
     inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
         const card_to_footer =
@@ -4733,6 +4736,7 @@ fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Colo
 }
 
 test "a new terminal background on the same side repaints sent messages in its fill" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     ui_render.setTruecolorSupport(true);
     ui_render.initTheme(false, .{ .r = 20, .g = 80, .b = 140 });
@@ -4753,6 +4757,7 @@ test "a new terminal background on the same side repaints sent messages in its f
 }
 
 test "a theme change to the other side repaints sent messages in its fill" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     ui_render.setTruecolorSupport(true);
     ui_render.initTheme(false, .{ .r = 20, .g = 80, .b = 140 });
@@ -4773,6 +4778,7 @@ test "a theme change to the other side repaints sent messages in its fill" {
 }
 
 test "turning the message background on repaints the sent messages on screen at once" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     ui_render.setTruecolorSupport(false);
     ui_render.initTheme(false, .{ .r = 30, .g = 30, .b = 30 });
@@ -4804,6 +4810,7 @@ test "turning the message background on repaints the sent messages on screen at 
 }
 
 test "pending steering keeps every row above the thinking row after a terminal reset" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     // Two queued messages, stacked.
@@ -4835,6 +4842,7 @@ test "pending steering keeps every row above the thinking row after a terminal r
 }
 
 test "pending steering after a reset keeps every row when the turn's prompt ends the transcript" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const wrapped_message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
     const prompt_to_footer = "\n┃ run the tests\n\n";
@@ -4912,6 +4920,7 @@ test "pending steering on a full screen paints below the summary and leaves no f
 }
 
 test "pending prompt taller than a near-empty transcript reaches scrollback through adoption" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The short terminal leaves the preview no row below the flow endpoint.
     for ([_]struct { rows: u16, preview_tail: usize }{
         .{ .rows = 24, .preview_tail = 1 },
@@ -6387,6 +6396,7 @@ fn initCoordinatorProjectionTestApp(
 }
 
 test "file picker real frame receipt promotes only visible rows and preserves prepared identity" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(std.testing.io);
@@ -6432,6 +6442,7 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
 }
 
 test "core.app_render_runtime keeps Generating with turn start and tokens during paced response tail" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const progress: types.TurnTokenProgress = .{
         .input_tokens = 50_000,
@@ -6502,6 +6513,7 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
 }
 
 test "core.app_render_runtime switches footer from Generating to done in the same tick the summary row is written" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6593,6 +6605,7 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
 }
 
 test "core.app_render_runtime hides loading after active tool cancellation" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6634,6 +6647,7 @@ test "core.app_render_runtime hides loading after active tool cancellation" {
 }
 
 test "core.app_render_runtime keeps loading while cancellation continues the turn" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6661,6 +6675,7 @@ test "core.app_render_runtime keeps loading while cancellation continues the tur
 }
 
 test "core.app_render_runtime keeps configured controls visible while model capabilities load" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6705,6 +6720,7 @@ test "core.app_render_runtime keeps configured controls visible while model capa
 }
 
 test "core.app_render_runtime hides an effort a listed model does not offer while its catalog reloads" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6735,6 +6751,7 @@ test "core.app_render_runtime hides an effort a listed model does not offer whil
 }
 
 test "core.app_render_runtime footer fast indicator follows the agent in context, not the screen's fast mode" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6764,6 +6781,7 @@ test "core.app_render_runtime footer fast indicator follows the agent in context
 }
 
 test "core.app_render_runtime reads the active model's capabilities once for the footer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6790,6 +6808,7 @@ test "core.app_render_runtime reads the active model's capabilities once for the
 }
 
 test "core.app_render_runtime reads the visible model's capabilities once for the effort picker" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
     var app = try CoordinatorTestApp.init(.{
@@ -6818,6 +6837,7 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
 }
 
 test "core.app_render_runtime reads the visible model's capabilities once for the speed picker" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
     var app = try CoordinatorTestApp.init(.{
@@ -6846,6 +6866,7 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
 }
 
 test "core.app_render_runtime keeps the screen model's fast support in the settings menu during a pick for another model" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6875,6 +6896,7 @@ test "core.app_render_runtime keeps the screen model's fast support in the setti
 }
 
 test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hydration" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const cases = [_]struct {
         model: []const u8,
         fast_mode: bool,
@@ -6920,6 +6942,7 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
 }
 
 test "core.app_render_runtime keeps a bound fast preference stable after catalog hydration" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var app = try CoordinatorTestApp.init(.{
         .alloc = std.testing.allocator,
         .shell = .{},
@@ -6946,6 +6969,7 @@ test "core.app_render_runtime keeps a bound fast preference stable after catalog
 }
 
 test "core.app_render_runtime projects only the visible inline completion suffix" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -6981,6 +7005,7 @@ test "core.app_render_runtime projects only the visible inline completion suffix
 }
 
 test "core.app_render_runtime projects an inline slash completion suffix after text" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -7009,6 +7034,7 @@ test "core.app_render_runtime projects an inline slash completion suffix after t
 }
 
 test "core.app_render_runtime projects Opus 4.8 one million token context to footer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -7043,6 +7069,7 @@ test "core.app_render_runtime projects Opus 4.8 one million token context to foo
 }
 
 test "core.app_render_runtime uses Gateway context window from resolved capabilities" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -7064,6 +7091,7 @@ test "core.app_render_runtime uses Gateway context window from resolved capabili
 }
 
 test "core.app_render_runtime request owner authorizes explicit frame causes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
@@ -7090,10 +7118,12 @@ test "core.app_render_runtime request owner authorizes explicit frame causes" {
 }
 
 test "core.app_render_runtime exposes one requested-frame flush boundary" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(@hasDecl(Runtime(CoordinatorTestApp), "flushRequestedFrame"));
 }
 
 test "core.app_render_runtime requested-frame flush commits and acknowledges one snapshot" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7134,6 +7164,7 @@ test "core.app_render_runtime requested-frame flush commits and acknowledges one
 }
 
 test "core.app_render_runtime inline frame omits background terminal chrome and animation" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7240,6 +7271,7 @@ fn flushRebasedPublicationFrame(app: *CoordinatorTestApp, file: std.Io.File, phy
 }
 
 test "core.app_render_runtime consolidation rebases before publishing followup rows" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7328,6 +7360,7 @@ test "core.app_render_runtime consolidation rebases before publishing followup r
 }
 
 test "core.app_render_runtime keeps a cancelled row painted through its late end and pin cleanup" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7688,26 +7721,32 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
 }
 
 test "rewrite publication command retention preserves finalized rows through coordinator" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationThroughCoordinator(.command_retention);
 }
 
 test "rewrite publication lifecycle retention preserves finalized rows through coordinator" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationThroughCoordinator(.status_retention);
 }
 
 test "rewrite publication lifecycle shrink without pruning preserves finalized rows through coordinator" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationThroughCoordinator(.status_shrink);
 }
 
 test "rewrite publication exports pruned finalized conversation rows before replacement" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationThroughCoordinator(.removed_conversation);
 }
 
 test "rewrite publication retains finalized rows across mutations before the next frame" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationRetry(.removed_conversation, .{ .mutate_before_frame = true, .drain = true });
 }
 
 test "rewrite publication retries accepted prefixes without duplicating finalized rows" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     for ([_]usize{ 0, 1, 16, 64, 128, 256 }) |cut| {
         errdefer std.debug.print("publication cut={d}\n", .{cut});
         try checkRewritePublicationRetry(.removed_conversation, .{ .accepted_bytes = cut, .mutate_before_retry = true, .drain = true });
@@ -7715,37 +7754,45 @@ test "rewrite publication retries accepted prefixes without duplicating finalize
 }
 
 test "rewrite publication pending rows survive width changes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationRetry(.removed_conversation, .{ .resize_cols = 60, .drain = true });
     try checkRewritePublicationRetry(.removed_conversation, .{ .accepted_bytes = 64, .mutate_before_retry = true, .resize_cols = 100, .drain = true });
 }
 
 test "rewrite publication cancellation follows accepted export without losing finalized rows" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationRetry(.removed_conversation, .{ .cancel = true, .accepted_bytes = 64, .mutate_before_retry = true, .drain = true });
 }
 
 test "rewrite publication first retirement survives the full transcript owner" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationRetry(.removed_conversation, .{ .viewer = true, .drain = true });
     try checkRewritePublicationRetry(.removed_conversation, .{ .viewer = true, .resize_cols = 100, .drain = true });
 }
 
 test "rewrite publication preserves wrapped UTF8 through pending resize" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationRetry(.removed_conversation, .{ .utf8 = true, .resize_cols = 40, .drain = true });
 }
 
 test "rewrite publication survives generic projection invalidation" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationRetry(.removed_conversation, .{ .invalidate = true, .drain = true });
 }
 
 test "rewrite publication replaces a still mutable status after the drop" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationRetry(.removed_conversation, .{ .update_status = true, .drain = true });
 }
 
 test "rewrite publication does not delay explicit clear or resume" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .clear });
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .session_resume });
 }
 
 test "core.app_render_runtime a resumed history keeps the rows above fx's start row and writes every owed row through the coordinator" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cases = [_]struct { origin: u16, rows: u16, post_top: u16 }{
         .{ .origin = 1, .rows = 3, .post_top = 1 },
@@ -8008,6 +8055,7 @@ fn expectHistoryRightAfterFirstFrame(frame_rows: []const u32) !void {
 }
 
 test "core.app_render_runtime a prompt sent while resumed history is owed gets it written in the next frame" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
@@ -8022,6 +8070,7 @@ test "core.app_render_runtime a prompt sent while resumed history is owed gets i
 }
 
 test "core.app_render_runtime a composer of several lines while resumed history is owed gets it written in the next frame" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
@@ -8035,6 +8084,7 @@ test "core.app_render_runtime a composer of several lines while resumed history 
 }
 
 test "core.app_render_runtime a notice right after resumed history is written leaves every history row in scrollback" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
@@ -8048,6 +8098,7 @@ test "core.app_render_runtime a notice right after resumed history is written le
 }
 
 test "core.app_render_runtime resumed history larger than one byte budget writes one budget a frame" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var frame_rows: std.ArrayList(u32) = .empty;
     defer frame_rows.deinit(alloc);
@@ -8070,6 +8121,7 @@ test "core.app_render_runtime resumed history larger than one byte budget writes
 }
 
 test "core.app_render_runtime first requested startup frame commits through the ordinary coordinator" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8115,6 +8167,7 @@ test "core.app_render_runtime first requested startup frame commits through the 
 }
 
 test "core.app_render_runtime main skill menu origins share the inline footer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8250,6 +8303,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
 }
 
 test "core.app_render_runtime settings help and resume menus share the inline footer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8311,6 +8365,7 @@ test "core.app_render_runtime settings help and resume menus share the inline fo
 }
 
 test "core.app_render_runtime roomy resume footer paints twenty VT session rows" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8381,6 +8436,7 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
 }
 
 test "core.app_render_runtime compaction row shows its count and its own clock in the VT, then the turn row goes on" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const activity_status = @import("../output/activity_status.zig");
     const turn_clock = @import("../output/turn_clock.zig");
     const alloc = std.testing.allocator;
@@ -8443,6 +8499,7 @@ test "core.app_render_runtime compaction row shows its count and its own clock i
 }
 
 test "core.app_render_runtime inline menus survive the VT size and resize matrix" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8591,6 +8648,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
 }
 
 test "core.app_render_runtime active setup hub stays on the inline transcript surface" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8642,6 +8700,7 @@ test "core.app_render_runtime active setup hub stays on the inline transcript su
 }
 
 test "core.app_render_runtime inline model catalog survives modal preemption and close" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8710,6 +8769,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
 }
 
 test "core.app_render_runtime file approval returns to the preserved inline skills menu" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8803,6 +8863,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
 }
 
 test "core.app_render_runtime file approvals commit the alternate screen for each request" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8939,6 +9000,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
 }
 
 test "core.app_render_runtime restores file review before rendering a generic approval inline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9029,6 +9091,7 @@ test "core.app_render_runtime restores file review before rendering a generic ap
 }
 
 test "core.app_render_runtime generic approval exits the full transcript screen before rendering inline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9091,6 +9154,7 @@ test "core.app_render_runtime generic approval exits the full transcript screen 
 }
 
 test "core.app_render_runtime question prompt exits the full transcript screen before rendering inline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9159,6 +9223,7 @@ test "core.app_render_runtime question prompt exits the full transcript screen b
 }
 
 test "core.app_render_runtime file approval takes over the full transcript alternate screen" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9244,6 +9309,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
 }
 
 test "core.app_render_runtime lifecycle rewrite recovers normal buffer after file rejection" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const approval_input_runtime = @import("input_approval_runtime.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -9360,6 +9426,7 @@ test "core.app_render_runtime lifecycle rewrite recovers normal buffer after fil
 }
 
 test "core.app_render_runtime full transcript defers repaint until its page is ready" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9426,6 +9493,7 @@ test "core.app_render_runtime full transcript defers repaint until its page is r
 }
 
 test "core.app_render_runtime full transcript resize defers history reset until primary restoration" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9523,6 +9591,7 @@ test "core.app_render_runtime full transcript resize defers history reset until 
 }
 
 test "core.app_render_runtime exits terminal-only full transcript state before normal render" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9584,6 +9653,7 @@ test "core.app_render_runtime exits terminal-only full transcript state before n
 }
 
 test "core.app_render_runtime approval screen failure denies after leaving alternate mode" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9698,6 +9768,7 @@ fn initLargeApprovalTestApp(app: *CoordinatorTestApp, alloc: std.mem.Allocator, 
 }
 
 test "an approval screen over 16 KiB opens on an idle terminal and the request stays open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9723,6 +9794,7 @@ test "an approval screen over 16 KiB opens on an idle terminal and the request s
 }
 
 test "a busy terminal that takes only part of an approval screen never decides the request, and the screen paints once it reads" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9758,6 +9830,7 @@ test "a busy terminal that takes only part of an approval screen never decides t
 }
 
 test "an approval screen larger than any one write a busy terminal takes still reaches it whole, a part each time it reads" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9948,6 +10021,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
 }
 
 test "a live frame larger than one write of a busy terminal still reaches it, a part each time it reads" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // 30 rows fill most of the view without leaving it: no history append,
     // about 12 KiB of painted rows for a terminal that takes 3000 bytes a
     // frame.
@@ -9956,12 +10030,14 @@ test "a live frame larger than one write of a busy terminal still reaches it, a 
 }
 
 test "a live reply larger than the view on a busy terminal goes to scrollback, a part each time the terminal reads" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // 200 rows: the frames append most of them to scrollback.
     const done = try busyTerminalRows(std.testing.allocator, 3, 200, .cjk, 3000);
     try std.testing.expect(done.bytes < 2 * 200 * 300);
 }
 
 test "a busy terminal gets a reply whose every row has emoji joined by ZWJ, a part each time it reads" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // Terminals disagree on how wide such emoji are, so every row is
     // written whole; a cut still never sends fx back to the first row.
     const done = try busyTerminalRows(std.testing.allocator, 3, 200, .emoji_zwj, 3000);
@@ -9977,6 +10053,7 @@ fn readApprovalTestWire(alloc: std.mem.Allocator, file: std.Io.File) ![]u8 {
 }
 
 test "owed bytes go out once the terminal reads, with no frame to draw" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10054,6 +10131,7 @@ fn coordinatorRowHasText(grid: vt_emulator.Grid, row: u16) !bool {
 }
 
 test "core.app_render_runtime coordinator physically scrolls preserved shell rows for wrapped transcript growth" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

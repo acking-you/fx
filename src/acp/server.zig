@@ -7122,6 +7122,7 @@ test "another credential first keeps the running Keychain read aside, and the lo
 }
 
 test "a Keychain read kept aside and still running at shutdown is freed when it ends" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
@@ -7135,6 +7136,7 @@ test "a Keychain read kept aside and still running at shutdown is freed when it 
 }
 
 test "an fx login the Keychain holds but does not hand over fails the first prompt with the error initialize gave before" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture: HeldKeychainFixture = undefined;
@@ -7172,6 +7174,7 @@ test "an fx login the Keychain holds but does not hand over fails the first prom
 }
 
 test "ACP initialize with no saved credential answers that it is missing without a Keychain read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
@@ -7186,6 +7189,7 @@ test "ACP initialize with no saved credential answers that it is missing without
 }
 
 test "EOF while a request waits for the Keychain read ends the request, and shutdown waits for the read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
@@ -7202,6 +7206,7 @@ test "EOF while a request waits for the Keychain read ends the request, and shut
 }
 
 test "a cancel of the request that waits for the Keychain read ends it, and the next request takes that read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();

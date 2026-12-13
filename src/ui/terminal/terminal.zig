@@ -475,6 +475,7 @@ test "requireTerminals reads /dev/zero beside a live terminal at once, as not a 
 }
 
 test "requireTerminals beside a closed descriptor and a live terminal is not a terminal, not a hang-up" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("../../core/shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
@@ -490,6 +491,7 @@ test "requireTerminals beside a closed descriptor and a live terminal is not a t
 }
 
 test "terminalHungUp is true only for a pty whose master closed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("../../core/shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
@@ -604,6 +606,7 @@ test "isNullDevice matches /dev/null by device number, so no pty counts as /dev/
 }
 
 test "terminalGone returns true when a foreign foreground group owns the terminal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("../../core/shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;

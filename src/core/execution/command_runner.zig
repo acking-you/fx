@@ -5536,6 +5536,7 @@ test "line buffered streaming preserves stderr stream and tail" {
 }
 
 test "multi-reader stream failure marks output incomplete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const failed_pipe = try std.Io.Threaded.pipe2(.{});

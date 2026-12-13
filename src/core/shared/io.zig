@@ -273,6 +273,7 @@ test "process I/O connects TCP through net_connect, checks network errors, and k
 }
 
 test "process I/O keeps the errno behind a network read that std reports as Unexpected" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
     const io = processIo(std.testing.io);
     os_errors.reset(io);
@@ -958,6 +959,7 @@ test "append open creates a missing regular file and appends to an existing one"
 }
 
 test "append open refuses a FIFO with no reader without blocking" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -977,6 +979,7 @@ test "append open refuses a FIFO with no reader without blocking" {
 }
 
 test "append open refuses a FIFO that has a reader, after the open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -1000,6 +1003,7 @@ test "append open refuses a FIFO that has a reader, after the open" {
 }
 
 test "append open refuses a symlink to a FIFO under either policy, and refuses a directory" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -2372,6 +2376,7 @@ fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
 }
 
 test "setting the terminal mode drops the input not read yet, as TCSAFLUSH did" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const pty = try test_pty.TestPty.open();
@@ -2390,6 +2395,7 @@ test "setting the terminal mode drops the input not read yet, as TCSAFLUSH did" 
 }
 
 test "setting the terminal mode never waits for output the terminal has not read, and keeps it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const pty = try test_pty.TestPty.open();
@@ -2430,6 +2436,7 @@ test "setting the terminal mode never waits for output the terminal has not read
 }
 
 test "terminal attributes of a regular file report not a terminal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "plain", .{});
@@ -2462,6 +2469,7 @@ test "terminal attributes of a closed descriptor are an error, not a panic" {
 }
 
 test "terminal attributes with an invalid action are an error, not a panic" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // macOS libc refuses the action with EINVAL before any ioctl. On Linux
     // the action selects the ioctl itself, so there is no safe invalid one.
     if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
@@ -3011,6 +3019,7 @@ test "readRegularFile reports a missing path as missing and a directory as unrea
 }
 
 test "readRegularFile refuses a FIFO at once instead of waiting for a writer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");

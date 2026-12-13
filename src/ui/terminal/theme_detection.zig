@@ -505,6 +505,7 @@ test "a background probe whose buffer fills before its fence leaves the terminal
 }
 
 test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
 
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });

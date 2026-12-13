@@ -844,7 +844,7 @@ const CatalogBodyFixture = struct {
             try writer.interface.writeAll(self.body);
         }
         try writer.interface.flush();
-        if (self.reset_on_close) {
+        if (builtin.target.os.tag != .windows and self.reset_on_close) {
             try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&std.posix.linger{ .onoff = 1, .linger = 0 }));
         }
     }

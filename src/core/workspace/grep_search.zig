@@ -1160,6 +1160,7 @@ test "grep search directory traversal skips external symlink targets with trace"
 }
 
 test "grep search skips a symlink to a FIFO instead of waiting for a writer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var workspace_tmp = std.testing.tmpDir(.{});
     defer workspace_tmp.cleanup();

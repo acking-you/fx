@@ -136,6 +136,7 @@ test "bounded reads stream a regular file whose stat reports no size" {
 }
 
 test "user reads follow a final symlink to a regular file and still refuse the rest" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

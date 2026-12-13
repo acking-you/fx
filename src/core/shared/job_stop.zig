@@ -57,6 +57,7 @@ test "a stop is forecast discarded only when SIGTSTP is ignored or fx's group le
 }
 
 test "a stop is forecast discarded for a process that leads its session, and the kernel does discard it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !forked_stop_tests_run) return error.SkipZigTest;
     const pid = std.c.fork();
     if (pid < 0) return error.Unexpected;

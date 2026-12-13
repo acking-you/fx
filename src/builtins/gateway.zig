@@ -3482,6 +3482,7 @@ test "Gateway catalog provider rejects subscription credentials before HTTP" {
 }
 
 test "Gateway catalog ID wrappers reject subscription credentials before HTTP" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription }) |source| {
         var fixture = try gateway_client.TestModelCatalogFixture.init();
@@ -3509,6 +3510,7 @@ test "Gateway catalog ID wrappers reject subscription credentials before HTTP" {
 }
 
 test "Gateway catalog permits public-only and host-managed access without authentication headers" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_]credentials.CatalogAccess{
         .{ .public_only = .no_credential },
@@ -3532,6 +3534,7 @@ test "Gateway catalog permits public-only and host-managed access without authen
 }
 
 test "model catalog GET includes selected team header" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try gateway_client.TestModelCatalogFixture.init();
     defer fixture.deinit();
     try fixture.start();
@@ -3549,6 +3552,7 @@ test "model catalog GET includes selected team header" {
 }
 
 test "cancellable model catalog GET includes selected team header" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try gateway_client.TestModelCatalogFixture.init();
     defer fixture.deinit();
     try fixture.start();
@@ -3589,11 +3593,13 @@ fn expectModelCatalogTeamHeaderOmitted(gateway_team: ?[]const u8) !void {
 }
 
 test "model catalog GET omits team header for null and empty team" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectModelCatalogTeamHeaderOmitted(null);
     try expectModelCatalogTeamHeaderOmitted("");
 }
 
 test "model catalog GET sends fx user agent without attribution headers" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try gateway_client.TestModelCatalogFixture.init();
     defer fixture.deinit();
     try fixture.start();

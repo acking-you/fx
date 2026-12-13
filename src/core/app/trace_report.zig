@@ -4652,6 +4652,7 @@ test "trace last crash record names the time of the crash it includes" {
 }
 
 test "trace last crash read refuses a FIFO and reads a regular file" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
@@ -5049,6 +5050,7 @@ test "crash report cap holds the limit and valid JSONL at every limit" {
 }
 
 test "trace log read refuses a FIFO at its path and writes no trace log" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
@@ -9103,6 +9105,7 @@ test "crash-mode git record is skipped and runs no git" {
 }
 
 test "trace log path for a report never falls back to a refused FX_TRACE_LOG" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     io_mod.resetEnvironForTest();
     defer io_mod.resetEnvironForTest();

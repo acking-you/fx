@@ -10477,6 +10477,7 @@ test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and prese
 }
 
 test "FXC-2271: promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();

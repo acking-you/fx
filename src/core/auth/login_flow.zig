@@ -5120,6 +5120,7 @@ test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports n
 }
 
 test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("../shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
@@ -5367,6 +5368,7 @@ test "a hang-up on a gone terminal with no input ends the wait with TerminalHung
 }
 
 test "a hang-up on a live terminal with no input waits out its slice instead of spinning" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
     FakeEnterInput.revents = std.posix.POLL.HUP;
@@ -5376,6 +5378,7 @@ test "a hang-up on a live terminal with no input waits out its slice instead of 
 }
 
 test "a typed line is Enter" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
     FakeEnterInput.revents = std.posix.POLL.IN;
@@ -5394,6 +5397,7 @@ test "a wait that times out reads nothing and sleeps nothing more" {
 }
 
 test "end of input on a gone terminal ends the wait with TerminalHungUp" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
     FakeEnterInput.revents = std.posix.POLL.IN;
@@ -5402,6 +5406,7 @@ test "end of input on a gone terminal ends the wait with TerminalHungUp" {
 }
 
 test "end of input on a live terminal still counts as Enter, as before" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     FakeEnterInput.ready = 1;
     FakeEnterInput.revents = std.posix.POLL.IN;

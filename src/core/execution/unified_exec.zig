@@ -2288,6 +2288,7 @@ test "unified exec clamps empty polls and retains head tail bounds" {
 }
 
 test "unified exec manager cleanup terminates a still-running process group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!Manager.supported()) return error.SkipZigTest;
     var manager = Manager.init(std.testing.allocator);
     var manager_live = true;

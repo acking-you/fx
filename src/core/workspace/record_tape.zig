@@ -1093,6 +1093,7 @@ test "an unusable recording path stops a debug recording, and a plain one runs o
 }
 
 test "explicit recording refuses a FIFO with no reader instead of blocking" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     io_mod.resetEnvironForTest();
     defer io_mod.resetEnvironForTest();
@@ -1119,6 +1120,7 @@ test "explicit recording refuses a FIFO with no reader instead of blocking" {
 }
 
 test "a FIFO named by FX_RECORD fails a strict start as RecordingPathUnsafe" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     io_mod.resetEnvironForTest();
     defer io_mod.resetEnvironForTest();

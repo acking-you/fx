@@ -7790,6 +7790,7 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
 }
 
 test "headless ask SIGINT sets process-lifetime cancellation storage" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
     const original_action = handleSigintForTest();
     defer std.posix.sigaction(std.posix.SIG.INT, &original_action, null);
@@ -7803,6 +7804,7 @@ test "headless ask SIGINT sets process-lifetime cancellation storage" {
 }
 
 test "headless ask leaves each signal that starts ignored, and its restore keeps it ignored" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
     const ignored: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.IGN },
@@ -7998,6 +8000,7 @@ fn sendRequestedSigints(state: *CrossThreadSigintState) void {
 }
 
 test "headless ask rejects concurrent and nested interrupt scopes without overwrite" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
     const original_action = handleSigintForTest();
     defer std.posix.sigaction(std.posix.SIG.INT, &original_action, null);
@@ -8033,6 +8036,7 @@ test "headless ask rejects concurrent and nested interrupt scopes without overwr
 }
 
 test "headless ask restores the exact previous SIGINT handler" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
 
     const previous_action: std.posix.Sigaction = .{
@@ -8056,6 +8060,7 @@ test "headless ask restores the exact previous SIGINT handler" {
 }
 
 test "headless ask redelivers consumed SIGINT after restoring the previous handler" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
 
     const previous_action: std.posix.Sigaction = .{
@@ -8131,6 +8136,7 @@ test "a SIGINT after fx took a close signal does not cancel the turn the close l
 }
 
 test "headless ask returns nonzero when the restored SIGINT handler returns" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
 
     const previous_action: std.posix.Sigaction = .{
@@ -8168,6 +8174,7 @@ test "headless ask returns nonzero when the restored SIGINT handler returns" {
 }
 
 test "headless ask startup cancellation prevents later hooks" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
 
     const previous_action: std.posix.Sigaction = .{
@@ -8239,6 +8246,7 @@ test "headless ask resets signal-visible cancellation state for each scope" {
 }
 
 test "headless ask preserves signal ordering during install and teardown" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
 
     const previous_action: std.posix.Sigaction = .{
@@ -8267,6 +8275,7 @@ test "headless ask preserves signal ordering during install and teardown" {
 }
 
 test "headless ask cross-thread SIGINT teardown and reuse target only the active scope" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
 
     const previous_action: std.posix.Sigaction = .{
@@ -8307,6 +8316,7 @@ test "headless ask cross-thread SIGINT teardown and reuse target only the active
 }
 
 test "disabled headless ask scope leaves the interactive SIGINT handler untouched" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
 
     const previous_action: std.posix.Sigaction = .{
@@ -12506,6 +12516,7 @@ fn testProcessQueuedPromptOutputReaderGone(
 }
 
 test "stream-events error exits emit result line on stdout with stderr diagnostics, while interrupts drop result" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);

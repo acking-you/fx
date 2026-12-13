@@ -10523,16 +10523,19 @@ const LoopbackGatewayFixture = struct {
 
         switch (self.mode) {
             .reset_on_accept => {
-                const reset_on_close: std.posix.linger = .{
-                    .onoff = 1,
-                    .linger = 0,
-                };
-                try std.posix.setsockopt(
-                    stream.socket.handle,
-                    std.posix.SOL.SOCKET,
-                    std.posix.SO.LINGER,
-                    std.mem.asBytes(&reset_on_close),
-                );
+                // Windows: the close below ends the connection without a reset.
+                if (comptime builtin.target.os.tag != .windows) {
+                    const reset_on_close: std.posix.linger = .{
+                        .onoff = 1,
+                        .linger = 0,
+                    };
+                    try std.posix.setsockopt(
+                        stream.socket.handle,
+                        std.posix.SOL.SOCKET,
+                        std.posix.SO.LINGER,
+                        std.mem.asBytes(&reset_on_close),
+                    );
+                }
                 self.markStage();
             },
             .tls_handshake_stall => {
@@ -14201,6 +14204,8 @@ const UnpooledOpenFixture = struct {
     /// or one fx already closed. Fails when fx left one open. Waits up to
     /// `appear_ms` for a connection to arrive.
     fn lateConnection(self: *UnpooledOpenFixture, appear_ms: i32) !Late {
+        // Windows: the listener is an AFD handle poll(2) cannot wait on.
+        if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
         const zio = io_mod.getIo();
         var listener = [_]std.posix.pollfd{.{ .fd = self.server.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&listener, appear_ms) == 0) return .none;
@@ -14266,6 +14271,7 @@ fn escFromStuckUnpooledOpen(fixture: *UnpooledOpenFixture, stuck: *StuckLookupOp
 }
 
 test "Esc walks away from an unpooled open stuck in its lookup, and its job stops the open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try UnpooledOpenFixture.init();
     defer fixture.deinit();
     var stuck: StuckLookupOpen = .{};

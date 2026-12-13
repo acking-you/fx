@@ -459,6 +459,7 @@ fn appendSlebForTest(out: *std.ArrayList(u8), alloc: std.mem.Allocator, value: i
 }
 
 test "__pgso_patch_ptrs resolves PC-relative base pointers, zeroes tail, and runs before mprotect and ready store" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const page_size = std.heap.pageSize();
     const data_len: usize = 48;

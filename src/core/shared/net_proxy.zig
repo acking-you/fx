@@ -538,6 +538,10 @@ const ByteWait = struct {
     const Error = error{ ReplyTimedOut, ReadFailed } || std.Io.Cancelable;
 
     fn wait(w: ByteWait) Error!void {
+        // Windows has no tunnels (`net_connect.tunnels_supported`), so no
+        // CONNECT reply is waited for there, and its sockets are AFD handles
+        // poll(2) cannot wait on.
+        if (comptime builtin.target.os.tag == .windows) return error.ReadFailed;
         const timeout_ms = w.timeout.toMilliseconds();
         while (true) {
             try w.io.checkCancel();

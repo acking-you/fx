@@ -23216,6 +23216,7 @@ fn legacyFence(a: Allocator, id: []const u8) ![]const u8 {
 }
 
 test "a FIFO in a v1 session never blocks the listing or its conversion, which refuses it and keeps v1 (D68)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = io_mod.getIo();
     const C = struct {

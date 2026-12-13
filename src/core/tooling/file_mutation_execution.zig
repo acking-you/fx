@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const perm_mode = @import("../shared/file_mode.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -791,7 +792,6 @@ fn prepareNoopFixture(
 }
 
 test "2090_U2: prepared no-op target replaced with FIFO returns stale without hanging" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const io_mod = @import("../shared/io.zig");
     const fifo_c = struct {
@@ -882,7 +882,6 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
 }
 
 test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with No changes" {
-    const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const io_mod = @import("../shared/io.zig");
 
