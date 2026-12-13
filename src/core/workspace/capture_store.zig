@@ -1022,7 +1022,7 @@ fn ensurePrivateDir(io: std.Io, path: []const u8) !void {
     // which fchmod rejects with EBADF (as `settings_store` opens its home).
     var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    try dir.setPermissions(io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirPermissions(dir, io_mod.permissionsFromMode(0o700));
 }
 
 fn withFailure(base: Outcome, status: Status, reason: policy.Reason) Outcome {

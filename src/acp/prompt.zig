@@ -7207,6 +7207,11 @@ test "ACP command output from a worker thread keeps its own lock beside the turn
         const call_id = try std.mem.print(&buffer, "call_main_{d}", .{index});
         try onCommandOutputChunk(&ctx, .{ .turn_id = 1, .call_id = call_id }, .stdout, "\xe2\x82");
         try ctx.sendToolCallCompletedWithCommandResult(call_id, "done", null);
+        // Fork (byok) change: the worker's output looks its call up in this
+        // map (`execCardId`), so the map changes under its lock, as
+        // production code changes it.
+        ctx.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
+        defer ctx.published_tool_calls_mutex.unlock(io_mod.getIo());
         try ctx.published_tool_calls.ensureUnusedCapacity(alloc, 1);
         ctx.published_tool_calls.putAssumeCapacity(try alloc.dupe(u8, call_id), .{ .card = .finished, .state = .published });
     }

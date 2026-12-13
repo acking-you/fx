@@ -118,7 +118,7 @@ pub fn save(alloc: Allocator, path: []const u8, trees: []const Tree) !void {
     defer dir.close(io);
     var verified: io_mod.VerifiedDir = .{ .dir = dir };
     try io_mod.durableReplaceVerified(alloc, &verified, std.Io.Dir.path.basename(path), out.written());
-    try dir.setPermissions(io, io_mod.permissionsFromMode(0o700));
+    try io_mod.setDirPermissions(dir, io_mod.permissionsFromMode(0o700));
 }
 
 fn writeInt(writer: *std.Io.Writer, comptime T: type, value: T) !void {

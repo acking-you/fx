@@ -1784,6 +1784,14 @@ fn verifyPrivateRegularFile(file: std.Io.File) !void {
     if (!permissionsModeIs(stat.permissions, 0o600)) return error.PrivateStatePermissionsUnsupported;
 }
 
+/// Fork (byok) change: sets a folder's permissions where they mean
+/// something. On Windows a folder's access is its profile ACL, and Zig's
+/// `Dir.setPermissions` panics there (TODO in std), so it does nothing.
+pub fn setDirPermissions(dir: std.Io.Dir, permissions: std.Io.File.Permissions) std.Io.Dir.SetPermissionsError!void {
+    if (comptime builtin.target.os.tag == .windows) return;
+    return dir.setPermissions(getIo(), permissions);
+}
+
 fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
     const stat = try dir.stat(getIo());
     if (stat.kind != .directory) return error.DurablePathUnsafe;
@@ -1795,7 +1803,9 @@ fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
 pub const SyncDirError = error{ OperationUnsupported, NoSpaceLeft, DiskQuota, ReadOnlyFileSystem, DirectorySyncFailed };
 
 pub fn syncVerifiedDir(dir: std.Io.Dir) SyncDirError!void {
-    if (comptime builtin.target.os.tag == .windows) return error.OperationUnsupported;
+    // Fork (byok) change: Windows cannot flush a folder opened for reading,
+    // and NTFS journals the names in a folder, so there is nothing to sync.
+    if (comptime builtin.target.os.tag == .windows) return;
     while (true) {
         const rc = std.c.fsync(dir.handle);
         if (rc == 0) return;
@@ -1836,7 +1846,7 @@ fn openOrCreateVerifiedPrivateChild(parent: std.Io.Dir, name: []const u8) !Verif
     };
     errdefer dir.close(zio);
 
-    dir.setPermissions(zio, private_dir_permissions) catch return error.PrivateStatePermissionsUnsupported;
+    setDirPermissions(dir, private_dir_permissions) catch return error.PrivateStatePermissionsUnsupported;
     try verifyPrivateDirectory(dir);
     if (created) try syncVerifiedDir(parent);
     return .{ .dir = dir };

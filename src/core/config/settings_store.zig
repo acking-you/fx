@@ -469,7 +469,7 @@ pub const Store = struct {
         errdefer durable_home.close(zio);
 
         if (mode == .writable) {
-            durable_home.setPermissions(zio, io_mod.permissionsFromMode(0o700)) catch {
+            io_mod.setDirPermissions(durable_home, io_mod.permissionsFromMode(0o700)) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
         }
@@ -481,7 +481,7 @@ pub const Store = struct {
         }
         var tightened_home = false;
         if (mode == .read_only and tighten and io_mod.othersCanWrite(io_mod.permissionsFromMode(durable_mode))) {
-            durable_home.setPermissions(zio, io_mod.withoutOthersWrite(io_mod.permissionsFromMode(durable_mode))) catch {
+            io_mod.setDirPermissions(durable_home, io_mod.withoutOthersWrite(io_mod.permissionsFromMode(durable_mode))) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
             durable_mode = io_mod.permissionsMode((try durable_home.stat(zio)).permissions) & 0o777;
