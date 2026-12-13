@@ -199,6 +199,18 @@
   archives; it needs a new fx release (tag + archives) before the prebuilt path uses the rebuild.
   The Windows source-build CI job will fail until stage 3b.
 
+- Stage 4b done (2026-12-13, 0297a3b2a, fast-forwarded from rb/windows / wip/windows-port): Windows is back.
+  `zig build libfx -Doptimize=ReleaseFast -Dtarget=x86_64-windows-msvc`, `zig build -Doptimize=ReleaseSafe
+  -Dtarget=x86_64-windows` and the Windows test binaries all compile (nothing could be run on Windows here).
+  What runs how on Windows, every stub and every skipped test: `docs/fork-port/windows.md`. Linux, macOS,
+  wasm and napi builds unchanged and green. Shell commands on Windows need Git Bash (upstream's shell layer
+  writes POSIX scripts, so byok's cmd/PowerShell drivers were not carried over). No proxy CONNECT on Windows.
+  Found while verifying, and present before the Windows work (at 9e763041e), so for stage 6: the full Linux
+  ReleaseSafe run has 7 tests where a shell call's row reads "shell" instead of the command (acp.history_pages,
+  2x acp.prompt, 2x tool_presentation, agent_adapter, tool_group_projection), one null panic in
+  app_session_runtime ("a resumed cancelled command row..."), and the two acp.server "Token Pass wait ends as
+  soon as..." tests hang (a thread spins). These are likely from the Unified Exec port (stage 2).
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
@@ -209,8 +221,7 @@
 3. Port turn control + Codex compaction: `docs/fork-port/turn-compaction-removal.md` parts A and B
    (fx/turn/steer and fx/turn/status as adapters on upstream steering, steer admission flag;
    Codex remote compaction via `compact_with_provider`; codex headers/prompt_cache_key/FX_CODEX_BASE_URL).
-3b. Windows: upstream does not build for x86_64-windows; port byok's Windows support
-   (process spawning, console, shell discovery, pollfd/herdr, permissions) or decide to drop it.
+3b. (done) Windows: see docs/fork-port/windows.md.
 4. Bring CI in: upstream's `.github/workflows` minus MCP/hooks/TLA-for-removed-code jobs and
    upstream-only release/CDN/signing jobs that need secrets; push and make sure the runs are green.
 5. Verify: build matrix (below), `zig build test` vs upstream baseline (in a root container upstream
