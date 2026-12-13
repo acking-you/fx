@@ -200,7 +200,8 @@ const status_line_child_descriptions = [_][]const u8{
 const experimental_children = [_][]const u8{ "monitor", "sandbox_execution", "workspace_capture" };
 const experimental_child_descriptions = [_][]const u8{
     "Offer the monitor tool: the agent starts a command and its output arrives as messages",
-    "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
+    // fork(byok): Unified Exec has no sandbox placement.
+    "Sandbox shell runs per ~/.fx/sandbox/config.json; Unified Exec (exec_command) never runs in the sandbox, so fx refuses it while this is on",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
 const retired_description = "No longer used; fx ignores it";
