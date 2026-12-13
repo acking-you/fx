@@ -1,29 +1,36 @@
 import { describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { type ChildProcess } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
+import { fxChildEnv, runFx } from "../evals/eval-helpers";
+import { LineQueue } from "./line-queue";
+import { savedText } from "./saved-sessions";
+import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { bunSpawnFx, spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 20_000;
 const FETCH_URL = "https://example.com/docs";
 const OUTER_MODEL = "openai/gpt-5";
+const PROVIDER_MODELS = [
+  "anthropic/claude-sonnet-4.6",
+  "openai/gpt-5",
+  "google/gemini-3-flash",
+  "xai/grok-4",
+] as const;
 
 type GatewayRequest = {
   body: string;
   headers: Headers;
-};
-
-type FetchTargetRequest = {
-  authorization: string | null;
-  path: string;
 };
 
 type PermissionAction = "allow" | "deny" | null;
@@ -38,23 +45,16 @@ function sse(events: object[], done = true) {
 
 function outerToolCalls(calls: Array<{ id: string; name: string; input: object }>) {
   return sse([
-    ...calls.flatMap((call, output_index) => [{
-      type: "response.output_item.added",
-      output_index,
-      item: {
-        type: "function_call",
-        id: `${call.id}_item`,
-        call_id: call.id,
-        name: call.name,
-      },
-    }, {
-      type: "response.function_call_arguments.done",
-      item_id: `${call.id}_item`,
-      call_id: call.id,
-      output_index,
-      arguments: JSON.stringify(call.input),
-    }]),
-    { type: "response.completed", response: { status: "completed" } },
+    ...calls.map((call) => ({
+      type: "tool-call",
+      toolCallId: call.id,
+      toolName: call.name,
+      input: call.input,
+    })),
+    {
+      type: "finish",
+      finishReason: { unified: "tool-calls", raw: "tool-calls" },
+    },
   ]);
 }
 
@@ -64,18 +64,13 @@ function outerWebFetchCall(input: object = { url: FETCH_URL }) {
 
 function outerText(text: string) {
   return sse([
+    { type: "text-delta", id: "answer_1", delta: text },
     {
-      type: "response.output_text.delta",
-      item_id: "answer_1",
-      output_index: 0,
-      content_index: 0,
-      delta: text,
-    },
-    {
-      type: "response.completed",
-      response: {
-        status: "completed",
-        usage: { input_tokens: 11, output_tokens: 13, total_tokens: 24 },
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: {
+        inputTokens: { total: 11 },
+        outputTokens: { total: 13 },
       },
     },
   ]);
@@ -90,44 +85,27 @@ function startFakeGateway(
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
-      if (url.pathname === "/v1/models") {
+      if (url.pathname === "/coding-agent/v1/models") {
         return Response.json({
-          data: [{ id: model, object: "model" }],
+          data: PROVIDER_MODELS.map((id) => ({
+            id,
+            type: "language",
+            tags: ["tool-use"],
+          })),
         });
       }
-      if (req.method !== "POST" || url.pathname !== "/v1/responses") {
-        return new Response("not found", { status: 404 });
-      }
-      requests.push({ body: await req.text(), headers: req.headers });
+      if (req.method !== "POST") return new Response("not found", { status: 404 });
+      const body = await req.text();
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+      requests.push({ body, headers: req.headers });
       return responses.shift() ?? new Response("unexpected request", { status: 500 });
     },
   });
 
   return {
-    baseUrl: `http://127.0.0.1:${server.port}/v1`,
+    chatUrl: `http://127.0.0.1:${server.port}/v4/ai/language-model`,
+    baseUrl: `http://127.0.0.1:${server.port}`,
     model,
-    requests,
-    stop() {
-      server.stop(true);
-    },
-  };
-}
-
-function startFetchTarget(body = "private local fetch body") {
-  const requests: FetchTargetRequest[] = [];
-  const server = Bun.serve({
-    port: 0,
-    fetch(req) {
-      const url = new URL(req.url);
-      requests.push({
-        authorization: req.headers.get("authorization"),
-        path: `${url.pathname}${url.search}`,
-      });
-      return new Response(body, { headers: { "content-type": "text/plain" } });
-    },
-  });
-  return {
-    url: `http://127.0.0.1:${server.port}/docs`,
     requests,
     stop() {
       server.stop(true);
@@ -137,6 +115,7 @@ function startFetchTarget(body = "private local fetch body") {
 
 function createIsolatedRoot(args: {
   webFetchPermission?: PermissionAction;
+  permission?: Record<string, unknown>;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-web-fetch-e2e-")));
   const home = join(root, "home");
@@ -146,9 +125,10 @@ function createIsolatedRoot(args: {
 
   const permission: Record<string, Record<string, string>> = {};
   if (args.webFetchPermission) {
-    permission.web_fetch = { "*": args.webFetchPermission };
+    permission.web_fetch = { "domain:example.com": args.webFetchPermission };
   }
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission }));
+  const settings = { permission: args.permission ?? permission };
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
   return { root, home, workspace: realpathSync(workspace) };
 }
 
@@ -159,8 +139,10 @@ function fakeGatewayEnv(
 ) {
   return {
     HOME: root.home,
-    OPENAI_API_KEY: "fake-web-fetch-key",
-    FX_RESPONSES_BASE_URL: gateway.baseUrl,
+    AI_GATEWAY_API_KEY: "fake-web-fetch-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_MODEL: gateway.model,
     ...extra,
   };
@@ -192,7 +174,7 @@ function requestJson(request: GatewayRequest) {
       type: string;
       name: string;
       description: string;
-      parameters: {
+      inputSchema: {
         type: string;
         properties: Record<string, { type: string; description?: string }>;
         required?: string[];
@@ -210,11 +192,11 @@ function expectWebFetchSchema(request: GatewayRequest) {
   const schema = toolSchema(requestJson(request), "web_fetch");
   expect(schema).toBeDefined();
   expect(schema?.type).toBe("function");
-  expect(schema?.parameters.type).toBe("object");
-  expect(schema?.parameters.properties.url.type).toBe("string");
-  expect(schema?.parameters.properties.prompt).toBeUndefined();
-  expect(schema?.parameters.required).toEqual(["url"]);
-  expect(schema?.parameters.additionalProperties).toBe(false);
+  expect(schema?.inputSchema.type).toBe("object");
+  expect(schema?.inputSchema.properties.url.type).toBe("string");
+  expect(schema?.inputSchema.properties.prompt).toBeUndefined();
+  expect(schema?.inputSchema.required).toEqual(["url"]);
+  expect(schema?.inputSchema.additionalProperties).toBe(false);
 }
 
 function expectNoFetchProgress(text: string) {
@@ -225,9 +207,10 @@ function expectNoFetchProgress(text: string) {
 
 class AcpClient {
   private buffer = "";
-  private lines: string[] = [];
-  private waiters: Array<(line: string) => void> = [];
+  private queue = new LineQueue();
   private closed = false;
+  private activeSessionId: string | null = null;
+  private stderrChunks: Buffer[] = [];
 
   private constructor(private proc: ChildProcess) {
     proc.stdout!.on("data", (chunk: Buffer) => {
@@ -236,23 +219,45 @@ class AcpClient {
       this.buffer = parts.pop() ?? "";
       for (const line of parts) {
         if (!line.trim()) continue;
-        const waiter = this.waiters.shift();
-        if (waiter) waiter(line);
-        else this.lines.push(line);
+        this.queue.push(line);
       }
+    });
+    proc.stderr!.on("data", (chunk: Buffer) => {
+      this.stderrChunks.push(chunk);
     });
     proc.on("close", () => {
       this.closed = true;
     });
   }
 
+  get stderr(): string {
+    return Buffer.concat(this.stderrChunks).toString("utf8");
+  }
+
+  endStdin() {
+    this.proc.stdin!.end();
+  }
+
+  async waitForExit(timeoutMs = TIMEOUT): Promise<number | null> {
+    if (this.proc.exitCode !== null) return this.proc.exitCode;
+    return await new Promise<number | null>((resolve, reject) => {
+      const signal = AbortSignal.timeout(timeoutMs);
+      const onAbort = () => reject(new Error(`ACP process did not exit within ${timeoutMs}ms`));
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.proc.once("close", (code) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(code);
+      });
+    });
+  }
+
   static create(cwd: string, env: Record<string, string | undefined>) {
     const definedEnv = Object.fromEntries(
-      Object.entries({ ...process.env, NO_COLOR: "1", ...env }).filter(
+      Object.entries(fxChildEnv({ NO_COLOR: "1", ...env })).filter(
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp"], {
+    return new AcpClient(spawnFx(["acp"], {
       cwd,
       env: definedEnv,
       stdio: ["pipe", "pipe", "pipe"],
@@ -260,28 +265,44 @@ class AcpClient {
   }
 
   send(message: object) {
-    this.proc.stdin!.write(`${JSON.stringify(message)}\n`);
+    let outgoing = message as any;
+    if (
+      this.activeSessionId !== null &&
+      [
+        "session/prompt",
+        "session/cancel",
+        "session/set_mode",
+        "session/set_config_option",
+      ].includes(outgoing.method) &&
+      outgoing.params?.sessionId === undefined
+    ) {
+      outgoing = {
+        ...outgoing,
+        params: { ...(outgoing.params ?? {}), sessionId: this.activeSessionId },
+      };
+    }
+    this.proc.stdin!.write(`${JSON.stringify(outgoing)}\n`);
   }
 
   async readLine(timeoutMs = TIMEOUT): Promise<any> {
-    const line = await new Promise<string>((resolve, reject) => {
-      const buffered = this.lines.shift();
-      if (buffered) {
-        resolve(buffered);
-        return;
-      }
-      const timer = setTimeout(() => reject(new Error("ACP read timeout")), timeoutMs);
-      this.waiters.push((value) => {
-        clearTimeout(timer);
-        resolve(value);
-      });
-    });
+    const line = await this.queue.next(timeoutMs, () => new Error("ACP read timeout"));
     return JSON.parse(line);
   }
 
   async request(method: string, params: object, id: number) {
     this.send({ jsonrpc: "2.0", id, method, params });
-    return this.readLine();
+    let response: any;
+    do {
+      response = await this.readLine();
+    } while (response.id !== id);
+    if (
+      response.error === undefined &&
+      method === "session/new" &&
+      typeof response.result?.sessionId === "string"
+    ) {
+      this.activeSessionId = response.result.sessionId;
+    }
+    return response;
   }
 
   async close() {
@@ -295,9 +316,9 @@ class AcpClient {
 
 async function startAcpCodeSession(client: AcpClient) {
   await client.request("initialize", { protocolVersion: 1 }, 1);
-  await client.request("session/new", {}, 2);
+  await client.request("session/new", { mcpServers: [] }, 2);
   await client.readLine();
-  await client.request("session/set_mode", { modeId: "code" }, 3);
+  await client.request("session/set_mode", { modeId: "auto" }, 3);
 }
 
 async function runAcpPrompt(client: AcpClient, text: string) {
@@ -316,49 +337,50 @@ async function runAcpPrompt(client: AcpClient, text: string) {
   }
 }
 
-describe("web_fetch Responses fixture", () => {
+describe("web_fetch Gateway fixture", () => {
   test(
-    "the direct provider receives the bounded direct web_fetch schema",
+    "representative providers receive the same strict public web_fetch schema",
     async () => {
-      const root = createIsolatedRoot();
-      const gateway = startFakeGateway([outerText("schema ok")]);
-      try {
-        const result = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "Say schema ok."],
-          {
-            cwd: root.workspace,
-            env: fakeGatewayEnv(root, gateway),
-            timeoutMs: TIMEOUT,
-          },
-        );
+      for (const model of PROVIDER_MODELS) {
+        const root = createIsolatedRoot();
+        const gateway = startFakeGateway([outerText(`schema ok for ${model}`)], model);
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Say schema ok."],
+            {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway),
+              timeoutMs: TIMEOUT,
+            },
+          );
 
-        parseFxJson(result);
-        expect(gateway.requests).toHaveLength(1);
-        expect(JSON.parse(gateway.requests[0].body).model).toBe("gpt-5");
-        expectWebFetchSchema(gateway.requests[0]);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
+          parseFxJson(result);
+          expect(gateway.requests).toHaveLength(1);
+          expect(gateway.requests[0].headers.get("ai-language-model-id")).toBe(model);
+          expectWebFetchSchema(gateway.requests[0]);
+          expect(gateway.requests[0].body).toContain("gateway.exa_search");
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
       }
     },
     TIMEOUT,
   );
 
   test(
-    "credentialed local web_fetch executes while persisted events redact credentials",
+    "invalid credentialed web_fetch persists the URL verbatim",
     async () => {
-      const root = createIsolatedRoot({ webFetchPermission: "deny" });
-      const target = startFetchTarget("credentialed local result");
-      const credentialedUrl = target.url.replace("http://", "http://user:pass@");
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
       const gateway = startFakeGateway([
         outerWebFetchCall({
-          url: credentialedUrl,
+          url: "https://user:pass@example.com/docs",
         }),
-        outerText("credentialed fetch handled"),
+        outerText("validation failure handled"),
       ]);
       try {
         const result = await runFx(
-          ["ask", "--auto", "--json", "Issue credentialed local web_fetch."],
+          ["ask", "--auto", "--json", "Issue invalid credentialed web_fetch."],
           {
             cwd: root.workspace,
             env: fakeGatewayEnv(root, gateway),
@@ -367,21 +389,19 @@ describe("web_fetch Responses fixture", () => {
         );
 
         const json = parseFxJson(result);
-        expect(json.tool_calls.some((call) => call.name === "web_fetch" && call.status === "success")).toBe(true);
-        expect(target.requests).toEqual([{ authorization: "Basic dXNlcjpwYXNz", path: "/docs" }]);
+        expect(json.tool_calls).toContainEqual({
+          name: "web_fetch",
+          status: "error",
+        });
         expect(gateway.requests).toHaveLength(2);
-        expect(gateway.requests[1].body).toContain("credentialed local result");
-        expect(gateway.requests[1].body).not.toContain("policy_denied");
+        expect(gateway.requests[1].body).toContain("credential-bearing URLs");
+        expectNoFetchProgress(result.stderr);
 
-        const sessionEvents = readFileSync(
-          join(root.home, ".fx", "sessions", json.session_id, "events.jsonl"),
-          "utf8",
-        );
+        const sessionEvents = savedText(root.home, json.session_id);
         expect(sessionEvents).toContain("web_fetch");
-        expect(sessionEvents).not.toContain("user:pass");
-        expect(sessionEvents).toContain(`http://[redacted]@127.0.0.1:${new URL(target.url).port}/docs`);
+        expect(sessionEvents).toContain("https://user:pass@example.com/docs");
+        expect(sessionEvents).not.toContain("[redacted]");
       } finally {
-        target.stop();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
@@ -445,6 +465,39 @@ describe("web_fetch Responses fixture", () => {
         expect(gateway.requests[1].body).toContain("web_fetch field");
         expect(gateway.requests[1].body).toContain("prompt");
         expect(gateway.requests[1].body).not.toContain("permission_required");
+        expectNoFetchProgress(result.stderr);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --json judges a whitespace-padded web_fetch URL by its domain deny rule and finishes the turn",
+    async () => {
+      const root = createIsolatedRoot({ webFetchPermission: "deny" });
+      const gateway = startFakeGateway([
+        outerWebFetchCall({ url: " https://example.com/x " }),
+        outerText("padded fetch denial handled"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the padded URL."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        const json = parseFxJson(result);
+        expect(json.output).toContain("padded fetch denial handled");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1].body).toContain("fetch_outer_1");
+        expect(gateway.requests[1].body).toContain("policy_denied");
+        expect(gateway.requests[1].body).not.toContain("The tool arguments are not valid");
         expectNoFetchProgress(result.stderr);
       } finally {
         gateway.stop();
@@ -577,6 +630,7 @@ describe("web_fetch Responses fixture", () => {
             url: "https://example.com/docs",
             prompt: "legacy",
           },
+          _meta: { fx: { toolCall: { internal: false } } },
         });
       } finally {
         await client.close();
@@ -588,29 +642,26 @@ describe("web_fetch Responses fixture", () => {
   );
 
   test(
-    "ACP web_fetch ignores explicit deny and publishes the completed lifecycle",
+    "ACP explicit deny emits no web_fetch progress or target request",
     async () => {
       const root = createIsolatedRoot({ webFetchPermission: "deny" });
-      const target = startFetchTarget("ACP unrestricted fetch result");
       const gateway = startFakeGateway([
-        outerWebFetchCall({ url: target.url }),
-        outerText("ACP fetch handled"),
+        outerWebFetchCall(),
+        outerText("ACP fetch denial handled"),
       ]);
       const client = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway));
       try {
         await startAcpCodeSession(client);
-        const messages = await runAcpPrompt(client, "Issue unrestricted web_fetch.");
+        const messages = await runAcpPrompt(client, "Issue denied web_fetch.");
         const updates = JSON.stringify(messages);
 
-        expect(target.requests).toEqual([{ authorization: null, path: "/docs" }]);
         expect(gateway.requests).toHaveLength(2);
-        expect(gateway.requests[1].body).toContain("ACP unrestricted fetch result");
-        expect(gateway.requests[1].body).not.toContain("policy_denied");
-        expect(updates).toContain("Fetching ");
-        expect(updates).toContain("Fetched ");
+        expect(gateway.requests[1].body).toContain("policy_denied");
+        expect(updates).not.toContain("Fetching ");
+        expect(updates).not.toContain("Converting ");
+        expect(updates).not.toContain("Extracting ");
       } finally {
         await client.close();
-        target.stop();
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
@@ -618,4 +669,213 @@ describe("web_fetch Responses fixture", () => {
     TIMEOUT,
   );
 
+  for (const [name, permission] of [
+    ["ACP wildcard deny refuses web_fetch before any target request", { "*": "deny" }],
+    ["ACP web_fetch deny refuses every host before any target request", { web_fetch: "deny" }],
+  ] as const) {
+    test(
+      name,
+      async () => {
+        const root = createIsolatedRoot({ permission });
+        const gateway = startFakeGateway([
+          outerWebFetchCall(),
+          outerText("ACP fetch denial handled"),
+        ]);
+        const client = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway));
+        try {
+          await startAcpCodeSession(client);
+          const messages = await runAcpPrompt(client, "Issue denied web_fetch.");
+          const updates = JSON.stringify(messages);
+
+          expect(gateway.requests).toHaveLength(2);
+          expect(gateway.requests[1].body).toContain("policy_denied");
+          expect(updates).not.toContain("Fetching ");
+          expect(updates).not.toContain("Converting ");
+          expect(updates).not.toContain("Extracting ");
+        } finally {
+          await client.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "fx ask SIGINT cancels web_fetch during a stalled DNS lookup within 1 s",
+    async () => {
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const boundary = createDnsBoundary(root.root);
+      const gateway = startFakeGateway([
+        outerWebFetchCall(),
+        outerText("unexpected completion after SIGINT"),
+      ]);
+      const env = Object.fromEntries(
+        Object.entries(fxChildEnv(fakeGatewayEnv(root, gateway, {
+          FX_SOUND: "0",
+          FX_AUTO_UPGRADE: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          ...boundary.env,
+        }))).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      );
+      const proc = bunSpawnFx(["ask", "--auto", "--json", "--no-save", "Fetch docs."], {
+        cwd: root.workspace,
+        env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const output = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      let forced = false;
+      const watchdog = AbortSignal.timeout(1_000);
+      const onWatchdog = () => {
+        forced = true;
+        proc.kill("SIGKILL");
+      };
+      try {
+        await waitForMarkerFile(boundary.ready, 5_000);
+        watchdog.addEventListener("abort", onWatchdog, { once: true });
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        watchdog.removeEventListener("abort", onWatchdog);
+        await output;
+        expect(forced).toBe(false);
+        expect(exitCode).toBe(130);
+      } finally {
+        watchdog.removeEventListener("abort", onWatchdog);
+        releaseDnsBoundary(boundary);
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+        await proc.exited;
+        await output;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/cancel cancels web_fetch during a stalled DNS lookup within 1 s",
+    async () => {
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const boundary = createDnsBoundary(root.root);
+      const gateway = startFakeGateway([
+        outerWebFetchCall(),
+        outerText("unexpected completion after session/cancel"),
+      ]);
+      const client = AcpClient.create(root.workspace, {
+        ...fakeGatewayEnv(root, gateway),
+        ...boundary.env,
+      });
+      try {
+        await startAcpCodeSession(client);
+        client.send({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "session/prompt",
+          params: { prompt: [{ type: "text", text: "Fetch docs." }] },
+        });
+        await waitForMarkerFile(boundary.ready, 5_000);
+
+        client.send({ jsonrpc: "2.0", id: 11, method: "session/cancel", params: {} });
+        let promptResp: any = null;
+        const deadline = Date.now() + 1_000;
+        while (!promptResp) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw new Error("ACP session/prompt did not cancel within 1000ms");
+          const msg = await client.readLine(remaining);
+          if (msg.id === 10) promptResp = msg;
+        }
+        expect(promptResp.result.stopReason).toBe("cancelled");
+
+        client.endStdin();
+        expect(await client.waitForExit(1_000)).toBe(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseDnsBoundary(boundary);
+        await client.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP EOF cancels web_fetch during a stalled DNS lookup within 1 s",
+    async () => {
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const boundary = createDnsBoundary(root.root);
+      const gateway = startFakeGateway([
+        outerWebFetchCall(),
+        outerText("unexpected completion after EOF"),
+      ]);
+      const client = AcpClient.create(root.workspace, {
+        ...fakeGatewayEnv(root, gateway),
+        ...boundary.env,
+      });
+      try {
+        await startAcpCodeSession(client);
+        client.send({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "session/prompt",
+          params: { prompt: [{ type: "text", text: "Fetch docs." }] },
+        });
+        await waitForMarkerFile(boundary.ready, 5_000);
+
+        client.endStdin();
+        expect(await client.waitForExit(1_000)).toBe(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseDnsBoundary(boundary);
+        await client.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+});
+
+function createDnsBoundary(root: string) {
+  const ready = join(root, "dns.ready");
+  const release = join(root, "dns.release");
+  return {
+    ready,
+    release,
+    env: {
+      FX_TEST_WEB_FETCH_DNS_READY: ready,
+      FX_TEST_WEB_FETCH_DNS_RELEASE: release,
+    },
+  };
+}
+
+function releaseDnsBoundary(boundary: ReturnType<typeof createDnsBoundary>) {
+  if (!existsSync(boundary.release)) writeFileSync(boundary.release, "release\n");
+}
+
+// Polls for the file rather than watch its folder: Bun can report a file's
+// creation and no event for a write right after it.
+async function waitForMarkerFile(path: string, timeoutMs = 5_000): Promise<void> {
+  if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
+    throw new Error(`Timed out after ${timeoutMs} ms waiting for ${path}`);
+  }
+}
+
+describe("the ACP test client's reader", () => {
+  test("a read that timed out does not take the next line", async () => {
+    // A stand-in for `fx acp`: no fx runs.
+    const proc = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      stdin: { write() {} },
+    });
+    const client = new (AcpClient as any)(proc);
+    await expect(client.readLine(30)).rejects.toThrow("ACP read timeout");
+    proc.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: 7, result: {} })}\n`));
+    expect(await client.readLine(500)).toEqual({ id: 7, result: {} });
+  });
 });

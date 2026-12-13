@@ -1,10 +1,13 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -20,8 +23,9 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch {
-        return .{ .failure = try ctx.allocator.dupe(u8, "install_skill arguments must be valid JSON") };
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try ctx.allocator.dupe(u8, "install_skill arguments must be valid JSON") },
     };
     defer parsed.deinit();
 
@@ -69,13 +73,32 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     const input = erased.as(Input);
     const output = executeFromSource(ctx.allocator, ctx.skills_dir, input.source, input.skill) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try ctx.allocator.print("install_skill failed: {s}", .{@errorName(err)}) },
+        else => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "install_skill failed: {s}", .{@errorName(err)}) },
+    };
+    return .{ .success = output };
+}
+
+pub fn matchesRunCommand(command: []const u8) bool {
+    return builtin_skills.looksLikeInstallCommand(command);
+}
+
+pub fn executeRunCommand(
+    ctx: tool_dispatch.DispatchContext,
+    command: []const u8,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const output = executeFromSource(ctx.allocator, ctx.skills_dir, command, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try tool_result_errors.formatToolExecutionErrorJson(
+            ctx.allocator,
+            "shell",
+            err,
+        ) },
     };
     return .{ .success = output };
 }
 
 pub fn execute(arena: Allocator, skills_dir: []const u8, args_json: []const u8) ![]u8 {
-    if (skills_dir.len == 0) return arena.print("Skill installation is unavailable in this runtime.", .{});
+    if (skills_dir.len == 0) return fmt_rt.allocPrint(arena, "Skill installation is unavailable in this runtime.", .{});
 
     const args = try tool_args.parseToolArgsObject(arena, args_json);
     const source = try tool_args.requiredStringArg(args, "source");
@@ -84,7 +107,7 @@ pub fn execute(arena: Allocator, skills_dir: []const u8, args_json: []const u8) 
 }
 
 pub fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) ![]u8 {
-    if (skills_dir.len == 0) return alloc.print("Skill installation is unavailable in this runtime.", .{});
+    if (skills_dir.len == 0) return fmt_rt.allocPrint(alloc, "Skill installation is unavailable in this runtime.", .{});
 
     var result = try builtin_skills.installFromSource(alloc, skills_dir, source, filter);
     defer result.deinit(alloc);
@@ -94,7 +117,7 @@ pub fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []con
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    try out.writer.print("Installed {d} skill(s) into fx.\n", .{result.installed.items.len});
+    try fmt_rt.print(&out.writer, "Installed {d} skill(s) into fx.\n", .{result.installed.items.len});
     for (result.installed.items) |name| {
         try out.writer.writeAll("- ");
         try model_context_encoding.writeScalar(&out.writer, name);
@@ -237,7 +260,7 @@ test "install_skill owner encodes installed names without returning bodies" {
 }
 
 test "install_skill owner reports no matching skills" {
-    const alloc = testing_allocator.no_resize;
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -263,6 +286,43 @@ test "install_skill owner reports no matching skills" {
         checkNoMatchAllocationFailures,
         .{repo_root},
     );
+}
+
+test "run command compatibility reports managed filesystem failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo/workflow");
+    try writeTempFile(
+        &tmp,
+        "repo/workflow/SKILL.md",
+        "---\nname: workflow\ndescription: workflow helper\n---\n\nbody\n",
+    );
+    try writeTempFile(&tmp, "skills-blocker", "not a directory\n");
+
+    const repo_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "repo");
+    defer alloc.free(repo_root);
+    const blocked_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills-blocker");
+    defer alloc.free(blocked_root);
+    const command = try alloc.print(
+        "npx skills add {s} --skill workflow -g -y",
+        .{repo_root},
+    );
+    defer alloc.free(command);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try executeRunCommand(.{
+        .allocator = arena_state.allocator(),
+        .skills_dir = blocked_root,
+    }, command);
+
+    switch (result) {
+        .rich => return error.TestUnexpectedRichResult,
+        .success => try std.testing.expect(false),
+        .failure => |body| try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(body)),
+    }
 }
 
 test "install_skill owner keeps an unmatched source inside the status line" {
@@ -304,4 +364,73 @@ test "install_skill owner reports status when an unsafe root cannot be installed
     const output = try executeFromSource(alloc, skills_dir, source_dir, null);
     defer alloc.free(output);
     try expectContains(output, "No matching skills were installed into fx from");
+}
+
+test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const FailOnce = struct {
+        backing: Allocator,
+        armed: bool = true,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.armed) {
+                self.armed = false;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(mem, alignment, ret_addr);
+        }
+    };
+    var fail_once = FailOnce{ .backing = alloc };
+    const decoded = decode(.{ .allocator = alloc, .scratch_allocator = fail_once.allocator() }, "{\"source\":\"repo\"}");
+    if (decoded) |res| {
+        switch (res) {
+            .failure => |body| alloc.free(body),
+            .input => |input| input.deinit(alloc),
+        }
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    const bad = try decode(.{ .allocator = alloc }, "{not json");
+    switch (bad) {
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expectEqualStrings("install_skill arguments must be valid JSON", body);
+        },
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "install_skill decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const lines = text_utils.repeat("a line\\n", 4096);
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, "{\"source\":\"" ++ lines ++ "\"}")) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, input.source, "a line\n"));
+    // The turn keeps the input's copy. The parse, another copy, went back
+    // when decode returned.
+    try std.testing.expect(turn.requested_bytes < input.source.len + 4096);
 }

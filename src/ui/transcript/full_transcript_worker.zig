@@ -1,10 +1,10 @@
-const io_mod = @import("../../core/shared/io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const full_transcript_page = @import("../../core/output/full_transcript_page.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const types = @import("../../core/shared/types.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -155,9 +155,13 @@ pub const Source = struct {
 pub const InstalledSource = struct {
     request: full_transcript_page.Request,
     range: full_transcript_page.SourceRange,
+    // Stored projection segments borrow the snapshot's result and handle bytes.
+    details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
     capability: ?session_child_store.SessionChildCapability = null,
 
-    pub fn deinit(self: *InstalledSource) void {
+    pub fn deinit(self: *InstalledSource, alloc: Allocator) void {
+        for (self.details.items) |*detail| detail.deinit(alloc);
+        self.details.deinit(alloc);
         if (self.capability) |*capability| capability.deinit();
         self.* = undefined;
     }
@@ -175,7 +179,7 @@ pub const PreparedWindow = struct {
 };
 
 pub const Task = struct {
-    thread: ?std.Thread = null,
+    future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     source: Source,
@@ -185,7 +189,7 @@ pub const Task = struct {
 
     pub fn deinit(self: *Task) void {
         self.cancel_requested.store(true, .release);
-        if (self.thread) |thread| thread.join();
+        if (self.future) |*future| future.await(io_mod.getIo());
         if (self.projection) |*projection| {
             projection.deinit(std.heap.c_allocator);
         }
@@ -203,11 +207,14 @@ pub const Task = struct {
     }
 
     pub fn takeInstalledSource(self: *Task) InstalledSource {
+        const details = self.source.details;
+        self.source.details = .empty;
         const capability = self.source.capability;
         self.source.capability = null;
         return .{
             .request = self.source.request,
             .range = self.source.range,
+            .details = details,
             .capability = capability,
         };
     }
@@ -259,12 +266,13 @@ pub const Task = struct {
             self,
             Task.cancelled,
         );
-        const measurement = full_transcript_screen.measureProjectionInterruptible(
+        const measurement = full_transcript_screen.measureProjectionForPageCacheInterruptible(
             alloc,
             &projection,
             if (self.source.capability) |*capability| capability else null,
             self.source.request.cols,
             &checkpoint,
+            self.source.presentation.bookmark_command_line,
         ) catch |err| {
             self.failure = err;
             self.done.store(true, .release);
@@ -330,6 +338,7 @@ pub fn cloneCommandBlockForPageSnapshot(
         .total_lines = source.total_lines,
         .retained_text_bytes = source.retained_text_bytes,
         .retention_overflow = source.retention_overflow,
+        .tail_trimmed = source.tail_trimmed,
         .overflow_line_index = source.overflow_line_index,
     };
     errdefer clone.deinit(alloc);
@@ -348,6 +357,102 @@ pub fn cloneCommandBlockForPageSnapshot(
     return clone;
 }
 
+test "installed projection retains saved output and fallback after source disposal" {
+    const alloc = std.testing.allocator;
+    const result_store = @import("../../core/session/result_store.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(path);
+
+    var task = Task{ .source = .{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = 1 },
+        .styles = .{},
+        .capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+            alloc,
+            path,
+            .tool_results,
+            .writable,
+        ),
+    } };
+    var source_owned = true;
+    defer if (source_owned) task.source.deinit(alloc);
+    try task.source.details.ensureTotalCapacity(alloc, 1);
+    task.source.details.appendAssumeCapacity(.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "read_file"),
+    });
+    const detail = &task.source.details.items[0];
+    detail.result = try alloc.dupe(u8, "retained preview");
+    detail.result_handle = try result_store.storeLargeResultManaged(
+        alloc,
+        &task.source.capability.?,
+        "installed-result",
+        "read_file",
+        "SAVED_HEAD\nSAVED_TAIL\n",
+    );
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .bytes = @constCast("Read fixture.txt\n"),
+        .class = .tool_status,
+    } }};
+    var projection = try full_transcript_screen.buildProjection(
+        alloc,
+        &entries,
+        task.source.details.items,
+        &.{},
+        .{},
+        80,
+        null,
+    );
+    var installed = task.takeInstalledSource();
+    defer installed.deinit(alloc);
+    defer projection.deinit(alloc);
+    task.source.deinit(alloc);
+    source_owned = false;
+
+    const rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        alloc,
+        &projection,
+        &installed.capability.?,
+        80,
+        20,
+        0,
+        null,
+    );
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "SAVED_HEAD") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "SAVED_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "Full saved result unavailable.") == null);
+
+    // A newly built view must still have a readable preview if the file disappears.
+    try result_store.deleteManaged(&installed.capability.?, installed.details.items[0].result_handle.?);
+    var missing = try full_transcript_screen.buildProjection(
+        alloc,
+        &entries,
+        installed.details.items,
+        &.{},
+        .{},
+        80,
+        null,
+    );
+    defer missing.deinit(alloc);
+    const fallback = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        alloc,
+        &missing,
+        &installed.capability.?,
+        80,
+        20,
+        0,
+        null,
+    );
+    defer alloc.free(fallback);
+    try std.testing.expect(std.mem.find(u8, fallback, "retained preview") != null);
+    try std.testing.expect(std.mem.find(u8, fallback, "Full saved result unavailable.") != null);
+}
+
 pub const Load = struct {
     task: ?*Task = null,
 
@@ -358,7 +463,7 @@ pub const Load = struct {
 
     pub fn schedule(self: *Load, source: Source) !void {
         if (self.task != null) return error.FullTranscriptPageWorkerBusy;
-        try self.start(source);
+        try self.start(source, false);
     }
 
     pub fn busy(self: *const Load) bool {
@@ -394,15 +499,19 @@ pub const Load = struct {
             full_transcript_page.sameSurface(task.source.request, request);
     }
 
-    fn start(self: *Load, source: Source) !void {
+    /// Starts a build. A test asks for its stop at once with `stopped`, so the
+    /// build ends at its first checkpoint however fast the machine is (R7.3).
+    fn start(self: *Load, source: Source, stopped: bool) !void {
         const task = try std.heap.c_allocator.create(Task);
-        task.* = .{ .source = source };
+        task.* = .{ .source = source, .cancel_requested = .init(stopped) };
         if (comptime builtin.single_threaded) {
             task.run();
             self.task = task;
             return;
         }
-        task.thread = io_mod.spawn(.{}, Task.run, .{task}) catch |err| {
+        // An Io task reuses a worker of the process Io instead of starting a
+        // thread for each page build (R3.9).
+        task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
             task.source.deinit(std.heap.c_allocator);
             std.heap.c_allocator.destroy(task);
             return err;
@@ -419,7 +528,7 @@ pub const WindowRequest = struct {
 };
 
 pub const WindowTask = struct {
-    thread: ?std.Thread = null,
+    future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     request: WindowRequest,
@@ -461,7 +570,7 @@ pub const WindowTask = struct {
 
     pub fn deinit(self: *WindowTask) void {
         self.cancel_requested.store(true, .release);
-        if (self.thread) |thread| thread.join();
+        if (self.future) |*future| future.await(io_mod.getIo());
         if (self.prepared_window) |*window| {
             window.deinit(std.heap.c_allocator);
         }
@@ -518,18 +627,30 @@ pub const WindowLoad = struct {
         capability: ?*session_child_store.SessionChildCapability,
     ) !void {
         if (self.task != null) return error.FullTranscriptWindowWorkerBusy;
+        try self.start(request, projection, capability, false);
+    }
+
+    /// Starts a window build; `stopped` as `Load.start` says.
+    fn start(
+        self: *WindowLoad,
+        request: WindowRequest,
+        projection: *full_transcript_screen.Projection,
+        capability: ?*session_child_store.SessionChildCapability,
+        stopped: bool,
+    ) !void {
         const task = try std.heap.c_allocator.create(WindowTask);
         task.* = .{
             .request = request,
             .projection = projection,
             .capability = capability,
+            .cancel_requested = .init(stopped),
         };
         if (comptime builtin.single_threaded) {
             task.run();
             self.task = task;
             return;
         }
-        task.thread = io_mod.spawn(.{}, WindowTask.run, .{task}) catch |err| {
+        task.future = io_mod.getIo().concurrent(WindowTask.run, .{task}) catch |err| {
             std.heap.c_allocator.destroy(task);
             return err;
         };
@@ -554,3 +675,64 @@ pub const WindowLoad = struct {
         return task;
     }
 };
+
+/// A source whose page takes many checkpoint quotas to measure: `count`
+/// entries of eight rows each.
+fn longSourceForTest(count: u32) !Source {
+    const alloc = std.heap.c_allocator;
+    var source = Source{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = count },
+        .styles = .{},
+    };
+    errdefer source.deinit(alloc);
+    try source.entries.ensureTotalCapacity(alloc, count);
+    for (0..count) |index| {
+        const bytes = try alloc.print("entry {d}\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7\nrow 8\n", .{index});
+        source.entries.appendAssumeCapacity(.{ .raw_bytes = .{ .id = @intCast(index + 1), .bytes = bytes } });
+    }
+    return source;
+}
+
+/// Waits for the build of a load's running task to end, then takes it.
+fn awaitCompletedForTest(load: anytype) @TypeOf(load.takeCompleted().?) {
+    const running = load.task.?;
+    running.future.?.await(io_mod.getIo());
+    return load.takeCompleted().?;
+}
+
+test "a page build asked to stop ends at its next checkpoint with no page" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var load: Load = .{};
+    defer load.deinit();
+    try load.start(try longSourceForTest(4_000), true);
+
+    const task = awaitCompletedForTest(&load);
+    defer task.deinit();
+    try std.testing.expectEqual(@as(?anyerror, error.InputPending), task.failure);
+    try std.testing.expect(task.takeProjection() == null);
+    try std.testing.expect(task.takePreparedWindow() == null);
+}
+
+test "a window build asked to stop ends at its next checkpoint with no window" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var source = try longSourceForTest(4_000);
+    defer source.deinit(alloc);
+    var projection = try full_transcript_screen.buildProjection(alloc, source.entries.items, &.{}, &.{}, .{}, 80, null);
+    defer projection.deinit(alloc);
+
+    var load: WindowLoad = .{};
+    defer load.deinit();
+    try load.start(.{
+        .page_request = source.request,
+        .target_offset = 0,
+        .start_row = 0,
+        .row_count = 30_000,
+    }, &projection, null, true);
+
+    const task = awaitCompletedForTest(&load);
+    defer task.deinit();
+    try std.testing.expectEqual(@as(?anyerror, error.InputPending), task.failure);
+    try std.testing.expect(task.takePreparedWindow() == null);
+}

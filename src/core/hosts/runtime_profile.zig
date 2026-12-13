@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_target = @import("target.zig");
 
 pub const Profile = struct {
     cooperative_agent: bool,
@@ -6,13 +7,15 @@ pub const Profile = struct {
     profile_usage: bool,
     native_auth: bool,
     file_index: bool,
+    mods: bool,
     subagents: bool,
+    auto_upgrade: bool,
     skills: bool,
     clipboard: bool,
     url_opening: bool,
     web_search: bool,
-    generation_usage: bool,
     tools: bool,
+    js_host_clipboard: bool,
     js_host_config: bool,
     js_host_prompt_history: bool,
     js_host_sessions: bool,
@@ -34,13 +37,15 @@ pub const native = Profile{
     .profile_usage = true,
     .native_auth = true,
     .file_index = true,
+    .mods = true,
     .subagents = true,
+    .auto_upgrade = true,
     .skills = true,
     .clipboard = true,
     .url_opening = true,
     .web_search = true,
-    .generation_usage = true,
     .tools = true,
+    .js_host_clipboard = false,
     .js_host_config = false,
     .js_host_prompt_history = false,
     .js_host_sessions = false,
@@ -52,16 +57,19 @@ pub const native = Profile{
 pub const wasm = Profile{
     .cooperative_agent = true,
     .durable_sessions = false,
-    .profile_usage = false,
+    // `/usage` reads through the JS host's fetch.
+    .profile_usage = true,
     .native_auth = false,
     .file_index = false,
+    .mods = false,
     .subagents = false,
+    .auto_upgrade = false,
     .skills = false,
     .clipboard = false,
     .url_opening = false,
     .web_search = false,
-    .generation_usage = false,
     .tools = false,
+    .js_host_clipboard = true,
     .js_host_config = true,
     .js_host_prompt_history = true,
     .js_host_sessions = true,
@@ -69,6 +77,8 @@ pub const wasm = Profile{
     .js_host_url_open = true,
     .js_host_workspace = true,
 };
+
+pub const host: Profile = if (host_target.is_wasm) wasm else native;
 
 test "apps without a host profile retain native capabilities" {
     const App = struct {};
@@ -83,6 +93,7 @@ test "host profile capabilities are selected by field" {
     try std.testing.expect(!allows(App, .durable_sessions));
     try std.testing.expect(allows(App, .js_host_config));
     try std.testing.expect(allows(App, .js_host_sessions));
+    try std.testing.expect(allows(App, .js_host_clipboard));
 }
 
 test "native and wasm profiles select distinct auth host effects" {

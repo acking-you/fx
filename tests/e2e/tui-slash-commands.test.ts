@@ -1,20 +1,39 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { HAS_API_KEY } from "../evals/eval-helpers";
+import { closeStatusPanel, lastTranscriptRow, panelSession, readPermissionsPanel, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewayToolCall,
+  heldFakeGatewayFinalText,
+  startDynamicFakeGateway,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+} from "./tmux-helpers";
+import { execFxSync } from "./fx-spawn";
 
 const TMUX_SKIP = !tmuxAvailable();
 const SKIP = TMUX_SKIP || !HAS_API_KEY;
 const TIMEOUT = 30_000;
 
 let session: TmuxSession | null = null;
+let gateway: ReturnType<typeof startFakeGateway> | null = null;
 const tempDirs: string[] = [];
 
 afterEach(async () => {
   if (session) { await session.kill(); session = null; }
+  if (gateway) { gateway.stop(); gateway = null; }
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -35,9 +54,10 @@ async function launchAndWait(): Promise<TmuxSession> {
   return s;
 }
 
-async function launchNoKeyAndWait(): Promise<{
+async function launchNoKeyAndWait(record = false): Promise<{
   terminal: TmuxSession;
   stderrPath: string;
+  root: string;
 }> {
   const root = mkdtempSync(join(tmpdir(), "fx-slash-commands-no-key-"));
   const home = join(root, "home");
@@ -49,19 +69,57 @@ async function launchNoKeyAndWait(): Promise<{
   const terminal = await TmuxSession.create({
     cwd: workspace,
     stderrPath,
+    isolated: true,
     env: {
       HOME: home,
-      OPENAI_API_KEY: undefined,
+      FX_SOUND: "0",
+      ...(record ? { FX_RECORD: join(root, "terminal.fxtape"), FX_DEBUG_RECORD_SILENT_BANNER: "1" } : {}),
+      AI_GATEWAY_API_KEY: undefined,
+      FX_AUTO_UPGRADE: "0",
       FX_DISABLE_KEYCHAIN: "1",
       FX_PERMISSION_MODE: undefined,
-      FX_SKIP_ONBOARDING: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      VERCEL_OIDC_TOKEN: undefined,
     },
   });
-  await terminal.waitForComposer(10_000);
-  return { terminal, stderrPath };
+  await terminal.waitForText("Run /help for commands", 10_000);
+  await terminal.waitForStableComposer(10_000);
+  return { terminal, stderrPath, root };
 }
 
 describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
+  test(
+    "/compact with no eligible context leaves no transcript notice",
+    async () => {
+      const launched = await launchNoKeyAndWait(true);
+      session = launched.terminal;
+      try {
+        await session.sendText("/compact");
+        await session.waitForText("No context to compact.", 5_000);
+        await session.waitForPane((pane) => !pane.includes("No context to compact."), 5_000);
+        await session.waitForComposer(5_000);
+        const scrollback = await session.captureFullScrollbackEscapes();
+        expect(scrollback).toContain("Run /help for commands");
+        expect(scrollback).not.toMatch(/No context to compact|Context:|Compacting/);
+        await session.sendKeys("C-o");
+        const transcript = await session.waitForText("esc close · pgup/pgdn scroll", 5_000);
+        expect(transcript).not.toMatch(/No context to compact|Context:|Compacting/);
+        await session.sendKeys("C-o");
+        await session.waitForComposer(5_000);
+        await session.sendLiteral("composer-after-noop");
+        await session.waitForText("composer-after-noop", 5_000);
+        expect(session.paneStatus()).toEqual({ dead: false, status: null });
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } catch (error) {
+        tempDirs.splice(tempDirs.indexOf(launched.root), 1);
+        writeFileSync(join(launched.root, "failure.scrollback.ansi"), await session.captureFullScrollbackEscapes());
+        console.error(`no-op evidence retained: ${launched.root}`);
+        throw error;
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "/undo reports the exact empty state",
     async () => {
@@ -74,43 +132,16 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
   );
 
   test(
-    "/ps reports the empty unified exec catalog without a model",
+    "/permissions shows the mode and how to change it in a panel and leaves a live composer",
     async () => {
       const launched = await launchNoKeyAndWait();
       session = launched.terminal;
 
-      await session.sendText("/ps");
-      const pane = await session.waitForText(
-        "No background commands are running.",
-        5_000,
-      );
-      expect(pane).toContain(
-        "No background commands are running.",
-      );
-      expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
-
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(10_000)).toBe(true);
-      session = null;
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "/permissions shows state before switching usage and leaves a live composer",
-    async () => {
-      const launched = await launchNoKeyAndWait();
-      session = launched.terminal;
-
-      await session.sendText("/permissions");
-      await session.waitForText("usage: /permissions [ask|auto|yolo|reset]", 5_000);
-      const scrollback = await session.captureFullScrollback();
-      const statusIndex = scrollback.search(/● Permissions: mode=(?:ask|auto)/);
-      const usageIndex = scrollback.indexOf(
-        "usage: /permissions [ask|auto|yolo|reset]",
-      );
-      expect(statusIndex).toBeGreaterThanOrEqual(0);
-      expect(usageIndex).toBeGreaterThan(statusIndex);
+      const panel = await readPermissionsPanel(session, 5_000);
+      expect(["ask", "auto"]).toContain(panel.fields.Mode);
+      expect(panel.labels.indexOf("Change mode")).toBeGreaterThan(panel.labels.indexOf("Mode"));
+      expect(panel.fields["Change mode"]).toBe("/permissions ask, auto, full-access, or reset");
+      expect(await session.captureFullScrollback()).not.toContain("* permissions:");
 
       await session.sendLiteral("composer-still-usable");
       const pane = await session.waitForText("composer-still-usable", 5_000);
@@ -121,114 +152,159 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
     TIMEOUT,
   );
 
-  test(
-    "/bash-first toggles the session-local shell search mode",
-    async () => {
-      const launched = await launchNoKeyAndWait();
-      session = launched.terminal;
-
-      await session.sendText("/bash-first on");
-      const enabled = await session.waitForText(
-        "Bash-first mode enabled. Workspace search uses exec_command with rg.",
-        5_000,
-      );
-      expect(enabled).toContain("Bash-first mode enabled");
-
-      await session.sendText("/bash-first off");
-      const disabled = await session.waitForText(
-        "Bash-first mode disabled. Specialized workspace search tools are available.",
-        5_000,
-      );
-      expect(disabled).toContain("Specialized workspace search tools are available");
-      expect(session.paneStatus()).toEqual({ dead: false, status: null });
-      expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "/exec-mode toggles the session-local yielded-command policy",
-    async () => {
-      const launched = await launchNoKeyAndWait();
-      session = launched.terminal;
-
-      await session.sendText("/exec-mode");
-      await session.waitForText("Exec mode: codex", 5_000);
-
-      await session.sendText("/exec-mode claude");
-      const enabled = await session.waitForText(
-        "A yielded command ends the current turn",
-        5_000,
-      );
-      expect(enabled).toContain("Exec mode set to claude");
-
-      await session.sendText("/exec-mode codex");
-      const disabled = await session.waitForText(
-        "polls yielded commands with write_stdin",
-        5_000,
-      );
-      expect(disabled).toContain("Exec mode set to codex");
-      expect(session.paneStatus()).toEqual({ dead: false, status: null });
-      expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
-    },
-    TIMEOUT,
-  );
+  /// A 60x12 shell over `gateway`, recording to a tape, for the tests of the
+  /// `/status` panel in a terminal too short for all of it.
+  async function launchShortTerminal(name: string): Promise<{ stderrPath: string; tapePath: string }> {
+    const root = mkdtempSync(join(tmpdir(), `fx-status-${name}-`));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const tapePath = join(root, "session.fxtape");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    tempDirs.push(root);
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      isolated: true,
+      width: 60,
+      height: 12,
+      minimumHistoryLines: 2000,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "status-compact-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway!.baseUrl}/coding-agent/v1/models`,
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_PERMISSION_MODE: "auto",
+        FX_RECORD: tapePath,
+        FX_RECORD_INPUT: "1",
+        VERCEL_OIDC_TOKEN: undefined,
+        NO_COLOR: "1",
+      },
+    });
+    await session.waitForComposer(10_000);
+    return { stderrPath, tapePath };
+  }
 
   test(
-    "compact status notice preserves native scrollback",
+    "a /status value with runs of spaces starts each wrapped line at the value column",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-status-compact-"));
+      const root = mkdtempSync(join(tmpdir(), "fx-status-space-runs-"));
+      tempDirs.push(root);
       const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      const stderrPath = join(root, "stderr.log");
-      const tapePath = join(root, "session.fxtape");
+      // The folder name starts with a word longer than any line, so its first
+      // line breaks after the last `/` and the name starts a line whatever the
+      // temporary folder's path is. Its runs of 2 and 3 spaces then cross a
+      // line's end at some widths.
+      const workspace = join(root, `${"z".repeat(40)}  aaaa  bbbb   cccc  dddd   eeee  ffff`);
       mkdirSync(home);
       mkdirSync(workspace);
-      tempDirs.push(root);
+      const shell = await TmuxSession.create({ cwd: workspace, env: { HOME: home }, width: 64, height: 60 });
+      session = shell;
+      await shell.waitForComposer(10_000);
+      await shell.sendText("/status");
+      await waitForStatusPanel(shell, 5_000, (shown) => shown.labels.includes("Workspace"));
 
-      session = await TmuxSession.create({
-        cwd: workspace,
-        stderrPath,
-        width: 60,
-        height: 12,
-        minimumHistoryLines: 2000,
-        env: {
-          HOME: home,
-          OPENAI_API_KEY: "status-compact-key",
-          FX_DISABLE_KEYCHAIN: "1",
-          FX_PERMISSION_MODE: "auto",
-          FX_RECORD: tapePath,
-          FX_RECORD_INPUT: "1",
-          NO_COLOR: "1",
-        },
-      });
-      await session.waitForComposer(10_000);
-      expect((await session.captureFullScrollback()).split("Run /help for commands")).toHaveLength(2);
-
-      await session.sendText("/status");
-      await session.waitForText("agent_step_limit=", 5_000);
-      await session.waitForComposer(5_000);
-      const scrollback = await session.captureFullScrollback();
-
-      for (const field of [
-        "Run /help for commands",
-        "auth_refreshable=",
-        "permission_mode=auto",
-      ]) {
-        expect(scrollback.split(field)).toHaveLength(2);
+      const wrong: string[] = [];
+      let wrapped = 0;
+      for (let width = 28; width <= 64; width += 1) {
+        await shell.resizeWindow(width, 60, 300);
+        // The screen itself, not the panel reader, which stops at a line it
+        // cannot read: the Workspace value's lines are those before Turns.
+        const grid: string[] = (await shell.capturePane()).split("\n");
+        const first = grid.findIndex((row) => /^ {2}Workspace {2,}\S/.test(row));
+        const next = grid.findIndex((row, index) => index > first && /^ {2}Turns {2,}\S/.test(row));
+        expect({ width, first: first >= 0, next: next > first }).toEqual({ width, first: true, next: true });
+        const valueColumn = grid[first]!.match(/^ {2}Workspace {2,}/)![0].length;
+        for (const row of grid.slice(first + 1, next)) {
+          wrapped += 1;
+          if (row.trim() === "" || row.slice(0, valueColumn).trim() !== "" || row[valueColumn] === " ") {
+            wrong.push(`${width} columns: ${JSON.stringify(row)}`);
+          }
+        }
       }
-      expect(session.paneStatus()).toEqual({ dead: false, status: null });
+      expect(wrapped).toBeGreaterThan(0);
+      expect(wrong).toEqual([]);
+    },
+    60_000,
+  );
+
+  /// Rows of `scrollback` that hold a labeled line of the `/status` panel.
+  function panelLinesIn(scrollback: string): string[] {
+    return scrollback.split("\n").filter((row) =>
+      ["Session", "Permissions", "Session grants"].some((label) => new RegExp(`^ {2}${label} {2,}\\S`).test(row)));
+  }
+
+  test(
+    "compact status panel leaves native scrollback whole",
+    async () => {
+      gateway = startFakeGateway([]);
+      const { stderrPath, tapePath } = await launchShortTerminal("compact");
+      expect((await session!.captureFullScrollback()).split("Run /help for commands")).toHaveLength(2);
+
+      // Twelve rows leave the panel room for one line at a time. It scrolls
+      // instead of covering the transcript, so the transcript's last row
+      // stays in view.
+      const kept = lastTranscriptRow((await session!.capturePane()).split("\n"));
+      await session!.sendText("/status");
+      const panel = await waitForStatusPanel(session!, 5_000);
+      expect(panel.labels[0]).toBe("Session");
+      expect(panel.labels.at(-1)).toBe("Build");
+      expect(panel.fields.Permissions).toBe("auto");
+      expect((await session!.capturePane()).split("\n").map((row) => row.trimEnd())).toContain(kept);
+      await closeStatusPanel(session!, 5_000);
+      await session!.waitForComposer(5_000);
+      const scrollback = await session!.captureFullScrollback();
+      expect(scrollback.split("Run /help for commands")).toHaveLength(2);
+      expect(panelLinesIn(scrollback)).toEqual([]);
+      expect(session!.paneStatus()).toEqual({ dead: false, status: null });
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(5_000)).toBe(true);
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(5_000)).toBe(true);
       session = null;
 
-      const replay = JSON.parse(execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+      const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], {
         encoding: "utf8",
       }));
       expect(replay.frame_count).toBeGreaterThan(0);
       expect(replay.stdout_bytes).toBeGreaterThan(0);
+    },
+    // Reading every line takes a ↓ and two captures a line.
+    60_000,
+  );
+
+  test(
+    "compact status panel keeps every transcript row when a turn answers while it is open",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      gateway = startDynamicFakeGateway((body) =>
+        body.includes("slow question") ? held.response : fakeGatewayFinalText("unexpected request"));
+      const { stderrPath } = await launchShortTerminal("answer");
+
+      await session!.sendText("slow question");
+      await session!.waitForText("Working", 10_000);
+      await session!.sendText("/status");
+      await waitForStatusPanel(session!, 5_000, (shown) => shown.labels[0] === "Session");
+      held.release("FIRST_ANSWER_LINE\n\nSECOND_ANSWER_LINE\n\nTHIRD_ANSWER_LINE");
+      // The answer shows above the panel, which stays open.
+      await session!.waitForText("THIRD_ANSWER_LINE", 10_000);
+      expect(showsStatusPanel((await session!.capturePane()).split("\n"))).toBe(true);
+      await closeStatusPanel(session!, 5_000);
+      await session!.waitForComposer(5_000);
+
+      const scrollback = await session!.captureFullScrollback();
+      for (const row of ["Run /help for commands", "┃ slow question", "FIRST_ANSWER_LINE", "SECOND_ANSWER_LINE", "THIRD_ANSWER_LINE"]) {
+        expect({ row, count: scrollback.split(row).length - 1 }).toEqual({ row, count: 1 });
+      }
+      expect(panelLinesIn(scrollback)).toEqual([]);
+      expect(session!.paneStatus()).toEqual({ dead: false, status: null });
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
   );
@@ -236,12 +312,14 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
 
 describe.skipIf(SKIP)("tui: slash commands", () => {
   test(
-    "/status shows session info",
+    "/status shows the session, model, and permissions in a panel and Esc closes it",
     async () => {
       session = await launchAndWait();
-      await session.sendText("/status");
-      const pane = await session.waitForText(/model|permission/i, 5_000);
-      expect(pane.toLowerCase()).toMatch(/model|permission/);
+      const panel = await readStatusPanel(session, 5_000);
+      expect(panelSession(panel).id).toMatch(/^[A-Za-z0-9_-]{12}$/);
+      expect(panel.fields.Model).toBeTruthy();
+      expect(panel.fields.Permissions).toBeTruthy();
+      await session.waitForComposer(5_000);
     },
     TIMEOUT,
   );
@@ -251,32 +329,21 @@ describe.skipIf(SKIP)("tui: slash commands", () => {
     async () => {
       session = await launchAndWait();
       await session.sendText("/settings");
-      const pane = await session.waitForText("←→ Change", 5_000);
+      const pane = await session.waitForText("←→ change", 5_000);
       expect(pane).toContain("Settings");
-      expect(pane).toContain("↑↓ Navigate");
+      expect(pane).toContain("↑↓ navigate");
       expect(pane).not.toContain("[All]");
     },
     TIMEOUT,
   );
 
   test(
-    "/models lists available models",
+    "/model Enter lists available models inline",
     async () => {
       session = await launchAndWait();
-      await session.sendText("/models");
+      await session.sendText("/model");
       const pane = await session.waitForText(/anthropic|model/i, 10_000);
       expect(pane.length).toBeGreaterThan(0);
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "/compact shows compaction message",
-    async () => {
-      session = await launchAndWait();
-      await session.sendText("/compact");
-      const pane = await session.waitForText(/compact/i, 5_000);
-      expect(pane.toLowerCase()).toContain("compact");
     },
     TIMEOUT,
   );
@@ -293,6 +360,7 @@ describe.skipIf(SKIP)("tui: slash commands", () => {
         "/issue",
         "/history",
         "/rules",
+        "/models",
       ].entries()) {
         await session.sendText(command);
         const expectedCount = index + 1;

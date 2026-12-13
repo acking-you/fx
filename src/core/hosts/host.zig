@@ -1,10 +1,22 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const wasm = @import("wasm.zig");
 
+pub const TerminalSupport = enum {
+    unsupported,
+    supported,
+
+    pub fn isSupported(self: TerminalSupport) bool {
+        return self == .supported;
+    }
+};
+
 pub const Capabilities = struct {
+    process_control: bool,
     url_open: bool,
     native_url_open: bool,
+    terminal: TerminalSupport,
 };
 
 pub const UrlOpenError = std.mem.Allocator.Error;
@@ -74,6 +86,7 @@ pub const SecretStoreLoadError = std.mem.Allocator.Error || error{
 
 pub const SecretStoreWriteError = std.mem.Allocator.Error || error{
     StoredKeyWriteFailed,
+    StoredKeyUnsupportedForKeychain,
 };
 
 pub const SecretStorePresence = enum {
@@ -85,7 +98,7 @@ pub const SecretStorePresence = enum {
 pub const SecretStore = struct {
     context: ?*anyopaque = null,
     backend_label: []const u8,
-    is_disabled_fn: *const fn (?*anyopaque) bool,
+    backend_label_fn: ?*const fn (?*anyopaque) []const u8 = null,
     presence_fn: *const fn (?*anyopaque) SecretStorePresence = unavailableSecretStorePresence,
     load_fn: *const fn (
         ?*anyopaque,
@@ -100,8 +113,10 @@ pub const SecretStore = struct {
         ?*anyopaque,
     ) SecretStoreWriteError!bool,
 
-    pub fn isDisabled(self: SecretStore) bool {
-        return self.is_disabled_fn(self.context);
+    /// Names the backend currently answering for this store.
+    pub fn backendLabel(self: SecretStore) []const u8 {
+        if (self.backend_label_fn) |label_fn| return label_fn(self.context);
+        return self.backend_label;
     }
 
     /// Reports only whether a secret exists. No secret bytes are returned or
@@ -139,16 +154,11 @@ pub const SecretStore = struct {
 
 pub const unavailable_secret_store: SecretStore = .{
     .backend_label = "configured credential store",
-    .is_disabled_fn = unavailableSecretStoreIsDisabled,
     .presence_fn = missingSecretStorePresence,
     .load_fn = unavailableSecretStoreLoad,
     .store_fn = unavailableSecretStoreWrite,
     .store_interactive_fn = unavailableSecretStoreInteractiveWrite,
 };
-
-fn unavailableSecretStoreIsDisabled(_: ?*anyopaque) bool {
-    return false;
-}
 
 fn unavailableSecretStorePresence(_: ?*anyopaque) SecretStorePresence {
     return .unavailable;
@@ -179,7 +189,15 @@ fn unavailableSecretStoreInteractiveWrite(
     return false;
 }
 
-pub const ClipboardError = error{CopyFailed};
+/// A failed read is an error, never an empty clipboard: `readText` returns null
+/// only when the host has no reader or the read gave no text.
+pub const ClipboardError = error{
+    CopyFailed,
+    ReadFailed,
+    ReadTimedOut,
+    ReadTooLarge,
+    OutOfMemory,
+};
 
 pub const unavailable_clipboard = Clipboard{
     .copy_fn = copyUnavailable,
@@ -193,6 +211,10 @@ fn copy_file_unavailable(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) Cl
     return false;
 }
 
+fn read_text_unavailable(_: ?*anyopaque, _: std.mem.Allocator) ClipboardError!?[]u8 {
+    return null;
+}
+
 pub const Clipboard = struct {
     context: ?*anyopaque = null,
     copy_fn: *const fn (
@@ -204,6 +226,10 @@ pub const Clipboard = struct {
         std.mem.Allocator,
         []const u8,
     ) ClipboardError!bool = copy_file_unavailable,
+    read_text_fn: *const fn (
+        ?*anyopaque,
+        std.mem.Allocator,
+    ) ClipboardError!?[]u8 = read_text_unavailable,
 
     /// Borrows `text` for this call. The caller retains ownership. Returns
     /// `false` when the host has no clipboard implementation.
@@ -223,6 +249,17 @@ pub const Clipboard = struct {
     ) ClipboardError!bool {
         return self.copy_file_fn(self.context, alloc, path);
     }
+
+    /// Returns the clipboard text, owned by the caller. Returns null when the host
+    /// has no clipboard reader, or when the read worked and found no text (the
+    /// native host maps xclip's "target STRING not available" to this). A failed
+    /// read returns an error instead, so it is never taken for an empty clipboard.
+    pub fn readText(
+        self: Clipboard,
+        alloc: std.mem.Allocator,
+    ) ClipboardError!?[]u8 {
+        return self.read_text_fn(self.context, alloc);
+    }
 };
 
 pub fn current() Capabilities {
@@ -235,17 +272,28 @@ fn capabilitiesForTarget(
 ) Capabilities {
     if (wasm.isTarget(arch)) {
         return .{
+            .process_control = wasm.process_control,
             .url_open = false,
             .native_url_open = false,
+            .terminal = terminalSupportForOs(os_tag),
         };
     }
     return nativeForOs(os_tag);
 }
 
+pub fn terminalSupportForOs(os_tag: std.Target.Os.Tag) TerminalSupport {
+    return if (os_tag == .macos or os_tag == .linux)
+        .supported
+    else
+        .unsupported;
+}
+
 pub fn nativeForOs(os_tag: std.Target.Os.Tag) Capabilities {
     return .{
+        .process_control = os_tag != .windows and os_tag != .wasi,
         .url_open = os_tag == .macos or os_tag == .linux,
         .native_url_open = os_tag == .macos,
+        .terminal = terminalSupportForOs(os_tag),
     };
 }
 
@@ -263,7 +311,7 @@ pub fn operatingSystemText(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u
     const sysname = std.mem.sliceTo(&uts.sysname, 0);
     const release = std.mem.sliceTo(&uts.release, 0);
     if (release.len == 0) return alloc.dupe(u8, sysname);
-    return alloc.print("{s} {s}", .{ sysname, release });
+    return fmt_rt.allocPrint(alloc, "{s} {s}", .{ sysname, release });
 }
 
 test "terminal title forwards borrowed label bytes and clear" {
@@ -307,32 +355,49 @@ test "unavailable terminal title accepts set and clear" {
     unavailable_terminal_title.clear();
 }
 
-test "native host capabilities expose URL support" {
+test "native host capabilities expose process and URL support" {
     const macos = nativeForOs(.macos);
+    try std.testing.expect(macos.process_control);
     try std.testing.expect(macos.url_open);
     try std.testing.expect(macos.native_url_open);
+    try std.testing.expectEqual(TerminalSupport.supported, macos.terminal);
 
     const linux = nativeForOs(.linux);
+    try std.testing.expect(linux.process_control);
     try std.testing.expect(linux.url_open);
     try std.testing.expect(!linux.native_url_open);
+    try std.testing.expectEqual(TerminalSupport.supported, linux.terminal);
 
     const windows = nativeForOs(.windows);
+    try std.testing.expect(!windows.process_control);
     try std.testing.expect(!windows.url_open);
     try std.testing.expect(!windows.native_url_open);
+    try std.testing.expectEqual(TerminalSupport.unsupported, windows.terminal);
 
     const wasi = nativeForOs(.wasi);
+    try std.testing.expect(!wasi.process_control);
     try std.testing.expect(!wasi.url_open);
     try std.testing.expect(!wasi.native_url_open);
+    try std.testing.expectEqual(TerminalSupport.unsupported, wasi.terminal);
+
+    try std.testing.expectEqual(
+        TerminalSupport.unsupported,
+        terminalSupportForOs(.freebsd),
+    );
 }
 
 test "host boundary routes WebAssembly targets to WASM capabilities" {
     const emscripten = capabilitiesForTarget(.wasm32, .emscripten);
+    try std.testing.expect(!emscripten.process_control);
     try std.testing.expect(!emscripten.url_open);
     try std.testing.expect(!emscripten.native_url_open);
+    try std.testing.expectEqual(TerminalSupport.unsupported, emscripten.terminal);
 
     const wasi = capabilitiesForTarget(.wasm64, .wasi);
+    try std.testing.expect(!wasi.process_control);
     try std.testing.expect(!wasi.url_open);
     try std.testing.expect(!wasi.native_url_open);
+    try std.testing.expectEqual(TerminalSupport.unsupported, wasi.terminal);
 }
 
 test "unavailable URL opener keeps the manual fallback available" {
@@ -343,7 +408,7 @@ test "unavailable URL opener keeps the manual fallback available" {
 }
 
 test "unavailable secret store reports absence and refuses writes" {
-    try std.testing.expect(!unavailable_secret_store.isDisabled());
+    try std.testing.expectEqualStrings("configured credential store", unavailable_secret_store.backendLabel());
     try std.testing.expect((try unavailable_secret_store.load(std.testing.allocator)) == null);
     try std.testing.expectError(
         error.StoredKeyWriteFailed,

@@ -1,3 +1,5 @@
+//! fork(byok): imports a Codex CLI or Grok Build sign-in into fx's own
+//! session files (`fx/provider/setup/*`), saving only where fx has none.
 const std = @import("std");
 const builtin = @import("builtin");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
@@ -104,7 +106,7 @@ pub fn run(alloc: Allocator) !Report {
 
 fn importCodex(alloc: Allocator) !ProviderResult {
     const result = ProviderResult{ .source = .codex_cli, .disposition = .already_configured };
-    const already_configured = chatgpt_oauth.sourceExists(alloc) catch |err| switch (err) {
+    const already_configured = codexSourceExists(alloc) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{ .source = .codex_cli, .disposition = .unavailable },
     };
@@ -162,6 +164,12 @@ fn importGrok(alloc: Allocator) !ProviderResult {
     } };
 }
 
+fn codexSourceExists(alloc: Allocator) !bool {
+    var session = (try chatgpt_session.load(alloc)) orelse return false;
+    session.deinit(alloc);
+    return true;
+}
+
 fn grokSourceExists(alloc: Allocator) !bool {
     var session = (try grok_session.load(alloc)) orelse return false;
     session.deinit(alloc);
@@ -188,7 +196,7 @@ fn readSourceAuth(
         if (!std.Io.Dir.path.isAbsolute(configured)) return error.InvalidSourceCredentialPath;
         break :configured try io_mod.openDirAbsoluteNoFollow(configured, .{});
     } else fallback: {
-        const home = io_mod.getenv("HOME") orelse return error.HomeNotSet;
+        const home = io_mod.homeDir() orelse return error.HomeNotSet;
         var home_dir = try io_mod.openDirAbsoluteNoFollow(home, .{});
         defer home_dir.close(io_mod.getIo());
         break :fallback home_dir.openDir(io_mod.getIo(), fallback_dir_name, .{
@@ -211,7 +219,7 @@ fn readSourceAuth(
     };
     defer file.close(io_mod.getIo());
     const stat = try file.stat(io_mod.getIo());
-    if (stat.kind != .file or !io_mod.permissionsPrivateFile(stat.permissions)) {
+    if (stat.kind != .file or io_mod.permissionsMode(stat.permissions) & 0o077 != 0) {
         return error.InsecureSourceCredential;
     }
     return try io_mod.readFileToEnd(alloc, &file, max_source_auth_bytes);
@@ -245,7 +253,7 @@ pub fn parseCodexCliSession(alloc: Allocator, bytes: []const u8) !chatgpt_sessio
     return .{
         .access_token = access_token,
         .refresh_token = refresh_token,
-        .expires_at_ms = try chatgpt_oauth.accessTokenExpiresAtMs(alloc, access_token),
+        .expires_at_ms = try jwtExpiryMs(alloc, access_token),
         .account_id = account_id,
     };
 }
@@ -263,20 +271,11 @@ pub fn parseGrokBuildSession(alloc: Allocator, bytes: []const u8) !grok_session.
     const account_id = try dupeRequiredString(alloc, entry, "user_id");
     errdefer alloc.free(account_id);
     if (!grok_session.validAccountId(account_id)) return error.InvalidProviderCredential;
-    const principal_type = try dupeOptionalString(alloc, entry, "principal_type");
-    errdefer if (principal_type) |value| alloc.free(value);
-    const principal_id = try dupeOptionalString(alloc, entry, "principal_id");
-    errdefer if (principal_id) |value| alloc.free(value);
-    if ((principal_type == null) != (principal_id == null)) return error.InvalidProviderCredential;
-    if (principal_type) |value| if (!validHeaderValue(value)) return error.InvalidProviderCredential;
-    if (principal_id) |value| if (!validHeaderValue(value)) return error.InvalidProviderCredential;
     return .{
         .access_token = access_token,
         .refresh_token = refresh_token,
         .expires_at_ms = try jwtExpiryMs(alloc, access_token),
         .account_id = account_id,
-        .principal_type = principal_type,
-        .principal_id = principal_id,
     };
 }
 
@@ -329,13 +328,6 @@ fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const
     const value = object.get(key) orelse return error.InvalidProviderCredential;
     if (value != .string or value.string.len == 0) return error.InvalidProviderCredential;
     return alloc.dupe(u8, value.string);
-}
-
-fn dupeOptionalString(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) !?[]u8 {
-    const value = object.get(key) orelse return null;
-    if (value == .null) return null;
-    if (value != .string or value.string.len == 0) return error.InvalidProviderCredential;
-    return try alloc.dupe(u8, value.string);
 }
 
 fn validHeaderValue(value: []const u8) bool {
@@ -491,7 +483,7 @@ test "Codex CLI parser validates the account bound to the access token" {
     try std.testing.expectEqual(@as(i64, 4_102_444_800_000), session.expires_at_ms);
 }
 
-test "Grok Build parser preserves team refresh identity" {
+test "Grok Build parser keeps the team account id" {
     const alloc = std.testing.allocator;
     const token = try testJwt(alloc, "{\"exp\":4102444800,\"sub\":\"user_setup\",\"principal_type\":\"Team\",\"principal_id\":\"team_setup\"}");
     defer alloc.free(token);
@@ -503,8 +495,6 @@ test "Grok Build parser preserves team refresh identity" {
     var session = try parseGrokBuildSession(alloc, text);
     defer session.deinit(alloc);
     try std.testing.expectEqualStrings("team_setup", session.account_id);
-    try std.testing.expectEqualStrings("Team", session.principal_type.?);
-    try std.testing.expectEqualStrings("team_setup", session.principal_id.?);
 }
 
 test "Grok Build parser rejects API keys and other OAuth clients" {

@@ -1,290 +1,282 @@
 const std = @import("std");
-const credentials = @import("../core/auth/credentials.zig");
-const secret = @import("../core/auth/secret.zig");
-const gateway_provider = @import("../core/gateway/gateway_provider.zig");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const text_utils = @import("../core/shared/text_utils.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
-const provider_route = @import("../core/gateway/provider_route.zig");
-const io_mod = @import("../core/shared/io.zig");
-const host_stream_provider = @import("host_stream_provider.zig");
-const openai_models = @import("openai_models.zig");
-
+const host_stream = @import("host_stream_provider.zig");
+const builtin_gateway = @import("../builtins/gateway.zig");
+const secret = @import("../core/auth/secret.zig");
 const Allocator = std.mem.Allocator;
-const max_response_bytes: usize = 4 * 1024 * 1024;
 
-pub const ProviderContext = struct {
-    transport: host_stream_provider.Transport,
-    endpoint_overrides: ?provider_route.EndpointOverrides = null,
+const max_catalog_bytes = 4 * 1024 * 1024;
+
+/// Borrows the host transport for the lifetime of the provider.
+pub fn provider(transport: *host_stream.Transport) model_catalog.Provider {
+    return .{ .context = transport, .fetch_fn = fetch };
+}
+
+fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+    const transport: *host_stream.Transport = @ptrCast(@alignCast(raw.?));
+    const team_path = try builtin_gateway.modelCatalogTeamPath(alloc, input.endpoint, input.access);
+    defer if (team_path) |owned| alloc.free(owned);
+    const url = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ builtin_gateway.default_model_catalog_base_url, team_path orelse input.endpoint });
+    defer alloc.free(url);
+    const auth = if (input.access.authorizationCredential()) |credential| try secret.allocPrint(alloc, "Bearer {s}", .{credential}) else null;
+    defer if (auth) |value| secret.zeroAndFree(alloc, value);
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    defer headers.deinit(alloc);
+    if (auth) |value| try headers.append(alloc, .{ .name = "authorization", .value = value });
+    if (builtin_gateway.modelCatalogHeaderTeam(input.access)) |team| try headers.append(alloc, .{ .name = "x-vercel-ai-gateway-team", .value = team });
+    const body = switch (try get(alloc, transport.*, url, headers.items, input.cancel_flag, max_catalog_bytes)) {
+        .body => |body| body,
+        .failure => |failure| return .{ .failure = failure },
+    };
+    defer alloc.free(body);
+    const catalog = builtin_gateway.parseModelCatalogForView(alloc, body, input.view) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .failure = .{ .category = .malformed_response } };
+    };
+    return .{ .catalog = catalog };
+}
+
+test "a catalog fetch through the host gives back wiped every block that held its Bearer header" {
+    const credentials = @import("../core/auth/credentials.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const RecordingTransport = struct {
+        headers: [512]u8 = undefined,
+        headers_len: usize = 0,
+
+        fn open(raw: ?*anyopaque, _: []const u8, _: []const u8, headers_json: []const u8, _: []const u8) anyerror!i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (headers_json.len > self.headers.len) return error.TestRequestTooLarge;
+            @memcpy(self.headers[0..headers_json.len], headers_json);
+            self.headers_len = headers_json.len;
+            return 3;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 401;
+            return 1;
+        }
+        fn next(_: ?*anyopaque, _: i32, _: []u8) i32 {
+            return 0;
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+    };
+    var recorder: RecordingTransport = .{};
+    var transport: host_stream.Transport = .{
+        .context = &recorder,
+        .open_fn = RecordingTransport.open,
+        .status_fn = RecordingTransport.status,
+        .next_fn = RecordingTransport.next,
+        .close_fn = RecordingTransport.close,
+    };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const result = try provider(&transport).fetch(scan.allocator(), .{
+        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "SECRET_MARK", null),
+        .endpoint = builtin_gateway.models_path,
+    });
+    try std.testing.expect(result == .failure);
+    try std.testing.expect(std.mem.find(u8, recorder.headers[0..recorder.headers_len], "Bearer SECRET_MARK") != null);
+    try scan.expectWiped();
+}
+
+pub const GetResult = union(enum) {
+    /// Owned by the caller.
+    body: []u8,
+    failure: model_catalog.Failure,
 };
 
-pub fn initContext(transport: host_stream_provider.Transport) ProviderContext {
-    return .{ .transport = transport };
-}
-
-pub fn provider(context: *ProviderContext) model_catalog.Provider {
-    return .{ .context = context, .fetch_fn = fetch };
-}
-
-pub fn cliProvider(context: *ProviderContext) gateway_provider.CliModelCatalogProvider {
-    return .{ .context = context, .fetch_fn = fetchCli };
-}
-
-fn fetchCli(
-    raw: ?*anyopaque,
+/// Sends one GET through the host and reads a 200 response body of at most
+/// `max_bytes`. Other statuses map to catalog failures.
+pub fn get(
     alloc: Allocator,
-    input: gateway_provider.CliModelCatalogInput,
-) gateway_provider.CliModelCatalogResult {
-    const context: *ProviderContext = @ptrCast(@alignCast(raw.?));
-    const result = model_catalog.fetchCatalog(provider(context), alloc, .{
-        .access = input.access,
-        .endpoint = input.endpoint,
-        .cancel_flag = input.cancel_flag,
-        .view = .full,
-    });
-    return switch (result) {
-        .loaded => |loaded| project: {
-            var catalog = loaded.catalog;
-            defer model_catalog.freeModelCatalog(alloc, &catalog);
-            const ids = model_catalog.projectModelIds(alloc, catalog.items) catch return .{ .failure = .{
-                .access = loaded.provenance.access,
-                .failure = .{ .category = .resource_exhausted },
-            } };
-            break :project .{ .loaded = .{
-                .ids = ids,
-                .provenance = loaded.provenance,
-            } };
-        },
-        .failed => |failed| .{ .failure = failed },
-    };
-}
-
-fn fetch(
-    raw: ?*anyopaque,
-    alloc: Allocator,
-    input: model_catalog.FetchInput,
-) Allocator.Error!model_catalog.ProviderResult {
-    const context: *ProviderContext = @ptrCast(@alignCast(raw.?));
-    if (cancelled(input.cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
-
-    var plan = prepareRequest(
-        alloc,
-        input.access,
-        input.endpoint,
-        context.endpoint_overrides orelse provider_route.EndpointOverrides.fromEnvironment(),
-    ) catch |err| return if (err == error.OutOfMemory)
-        error.OutOfMemory
-    else
-        .{ .failure = .{ .category = .runtime } };
-    defer plan.deinit(alloc);
-
-    const Header = struct { name: []const u8, value: []const u8 };
-    var headers: std.ArrayList(Header) = .empty;
-    defer headers.deinit(alloc);
-    const authorization = if (input.access.authorizationCredential()) |credential|
-        try alloc.print("Bearer {s}", .{credential})
-    else
-        null;
-    defer if (authorization) |value| secret.zeroAndFree(alloc, value);
-    if (authorization) |value| try headers.append(alloc, .{ .name = "authorization", .value = value });
-    switch (plan.route) {
-        .openai_responses_byok => {
-            try headers.append(alloc, .{ .name = "accept", .value = "application/json" });
-            if (io_mod.getenv("OPENAI_ORG_ID")) |organization| {
-                if (organization.len > 0) try headers.append(alloc, .{ .name = "OpenAI-Organization", .value = organization });
-            }
-            if (io_mod.getenv("OPENAI_PROJECT_ID")) |project| {
-                if (project.len > 0) try headers.append(alloc, .{ .name = "OpenAI-Project", .value = project });
-            }
-        },
-        .codex_responses_oauth => unreachable,
-    }
-
-    var headers_json: std.Io.Writer.Allocating = .init(alloc);
-    defer headers_json.deinit();
-    std.json.Stringify.value(headers.items, .{}, &headers_json.writer) catch return error.OutOfMemory;
-
-    const handle = context.transport.open("GET", plan.url, headers_json.writer.buffered(), "") catch |err| {
-        return if (err == error.OutOfMemory)
-            error.OutOfMemory
-        else if (err == error.Cancelled)
-            .{ .failure = .{ .category = .cancellation } }
-        else
-            .{ .failure = .{ .category = .transport, .retryable = true } };
-    };
-    if (handle < 0) return .{ .failure = .{ .category = .transport, .retryable = true } };
-    defer context.transport.close(handle);
-
-    var status_code: u16 = 0;
+    transport: host_stream.Transport,
+    url: []const u8,
+    headers: []const std.http.Header,
+    cancel_flag: ?*std.atomic.Value(bool),
+    max_bytes: usize,
+) Allocator.Error!GetResult {
+    // The headers can hold the Bearer header, so every block the writer gives back is wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var encoded: std.Io.Writer.Allocating = .init(wiping.allocator());
+    defer encoded.deinit();
+    text_utils.writeJsonCompact(headers, &encoded.writer) catch return error.OutOfMemory;
+    if (cancelled(cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
+    const handle = transport.open_fn(transport.context, "GET", url, encoded.written(), "") catch return .{ .failure = .{ .category = .transport } };
+    if (handle < 0) return .{ .failure = .{ .category = .transport } };
+    defer transport.close_fn(transport.context, handle);
+    var status: u16 = 0;
     while (true) {
-        if (cancelled(input.cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
-        const status_result = context.transport.status(handle, &status_code);
-        if (status_result == 1) break;
-        if (status_result == -2) return .{ .failure = .{ .category = .cancellation } };
-        if (status_result < 0) return .{ .failure = .{ .category = .transport, .retryable = true } };
+        if (cancelled(cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
+        const state = transport.status_fn(transport.context, handle, &status);
+        if (state == 1) break;
+        if (state < 0) return .{ .failure = .{ .category = if (state == -2) .cancellation else .transport } };
     }
-
-    const status: std.http.Status = @fromBackingInt(@intCast(status_code));
-    if (status != .ok) return .{ .failure = model_catalog.failureForHttpStatus(status) };
-
+    const http_status = host_stream.httpStatus(status) orelse return .{ .failure = .{ .category = .transport } };
+    if (http_status != .ok) return .{ .failure = model_catalog.failureForHttpStatus(http_status) };
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(alloc);
     var chunk: [16 * 1024]u8 = undefined;
     while (true) {
-        if (cancelled(input.cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
-        const count = context.transport.next(handle, &chunk);
+        if (cancelled(cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
+        const count = transport.next_fn(transport.context, handle, &chunk);
         if (count == -3) continue;
-        if (count == -2) return .{ .failure = .{ .category = .cancellation } };
-        if (count < 0) return .{ .failure = .{ .category = .transport, .retryable = true } };
+        if (count < 0) return .{ .failure = .{ .category = if (count == -2) .cancellation else .transport } };
         if (count == 0) break;
-        const len: usize = @intCast(count);
-        if (len > max_response_bytes - body.items.len) {
-            return .{ .failure = .{ .category = .resource_exhausted } };
-        }
-        try body.appendSlice(alloc, chunk[0..len]);
+        const size: usize = @intCast(count);
+        if (size > chunk.len or size > max_bytes -| body.items.len) return .{ .failure = .{ .category = .resource_exhausted } };
+        try body.appendSlice(alloc, chunk[0..size]);
     }
-
-    const catalog = (switch (plan.route) {
-        .openai_responses_byok => openai_models.parse(alloc, body.items, input.view),
-        .codex_responses_oauth => unreachable,
-    }) catch |err| return .{ .failure = .{
-        .category = if (err == error.OutOfMemory) .resource_exhausted else .malformed_response,
-        .http_status = .ok,
-    } };
-    return .{ .catalog = catalog };
+    return .{ .body = try body.toOwnedSlice(alloc) };
 }
 
 fn cancelled(cancel_flag: ?*std.atomic.Value(bool)) bool {
-    const flag = cancel_flag orelse return false;
-    return flag.load(.seq_cst);
+    return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
 }
 
-const RequestPlan = struct {
-    route: provider_route.ProviderRoute,
-    url: []u8,
+test "catalog GET fails cleanly on a status outside the HTTP range" {
+    const FakeTransport = struct {
+        status_code: u16,
+        close_calls: usize = 0,
 
-    fn deinit(self: *RequestPlan, alloc: Allocator) void {
-        alloc.free(self.url);
-        self.* = undefined;
-    }
-};
-
-fn prepareRequest(
-    alloc: Allocator,
-    access: credentials.CatalogAccess,
-    _: []const u8,
-    endpoint_overrides: provider_route.EndpointOverrides,
-) !RequestPlan {
-    const route = if (access.credentialSource()) |source|
-        provider_route.fromCredentialSource(source) orelse return error.UnsupportedCredentialSource
-    else
-        provider_route.ProviderRoute.openai_responses_byok;
-    const url = switch (route) {
-        .openai_responses_byok => direct: {
-            const base_url = try provider_route.resolveBaseUrlAlloc(alloc, route, endpoint_overrides);
-            defer alloc.free(base_url);
-            break :direct try provider_route.appendModelsEndpointAlloc(alloc, base_url);
-        },
-        .codex_responses_oauth => return error.CodexCredentialUnavailable,
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
+            return 3;
+        }
+        fn status(raw: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            status_out.* = self.status_code;
+            return 1;
+        }
+        fn next(_: ?*anyopaque, _: i32, _: []u8) i32 {
+            return 0;
+        }
+        fn close(raw: ?*anyopaque, _: i32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.close_calls += 1;
+        }
     };
-    return .{ .route = route, .url = url };
-}
 
-const CatalogFixture = struct {
-    open_calls: usize = 0,
-    status_code: u16 = 200,
-    body: []const u8 = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-5.4\",\"object\":\"model\",\"created\":7}]}",
-    offset: usize = 0,
-    url_buf: [1024]u8 = undefined,
-    url_len: usize = 0,
-    headers_buf: [4096]u8 = undefined,
-    headers_len: usize = 0,
-
-    fn transport(self: *@This()) host_stream_provider.Transport {
-        return .{
-            .context = self,
-            .open_fn = open,
-            .status_fn = status,
-            .next_fn = next,
-            .close_fn = close,
+    for ([_]u16{ 0, 99, 404, 600, 1024, 65535 }) |code| {
+        var fake: FakeTransport = .{ .status_code = code };
+        const transport: host_stream.Transport = .{
+            .context = &fake,
+            .open_fn = FakeTransport.open,
+            .status_fn = FakeTransport.status,
+            .next_fn = FakeTransport.next,
+            .close_fn = FakeTransport.close,
         };
+        const result = try get(std.testing.allocator, transport, "https://example.invalid/v1/models", &.{}, null, 1024);
+        try std.testing.expect(result == .failure);
+        if (code == 404) {
+            try std.testing.expectEqual(@as(?std.http.Status, .not_found), result.failure.http_status);
+        } else {
+            try std.testing.expectEqual(model_catalog.FailureCategory.transport, result.failure.category);
+            try std.testing.expectEqual(@as(?std.http.Status, null), result.failure.http_status);
+        }
+        try std.testing.expectEqual(@as(usize, 1), fake.close_calls);
     }
-
-    fn open(raw: ?*anyopaque, method: []const u8, request_url: []const u8, request_headers: []const u8, body: []const u8) anyerror!i32 {
-        const self: *@This() = @ptrCast(@alignCast(raw.?));
-        self.open_calls += 1;
-        if (!std.mem.eql(u8, method, "GET") or body.len != 0) return error.InvalidCatalogRequest;
-        if (request_url.len > self.url_buf.len or request_headers.len > self.headers_buf.len) return error.TestCaptureTooSmall;
-        @memcpy(self.url_buf[0..request_url.len], request_url);
-        self.url_len = request_url.len;
-        @memcpy(self.headers_buf[0..request_headers.len], request_headers);
-        self.headers_len = request_headers.len;
-        return 1;
-    }
-
-    fn status(raw: ?*anyopaque, _: i32, status_out: *u16) i32 {
-        const self: *@This() = @ptrCast(@alignCast(raw.?));
-        status_out.* = self.status_code;
-        return 1;
-    }
-
-    fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
-        const self: *@This() = @ptrCast(@alignCast(raw.?));
-        const len = @min(out.len, self.body.len - self.offset);
-        if (len == 0) return 0;
-        @memcpy(out[0..len], self.body[self.offset..][0..len]);
-        self.offset += len;
-        return @intCast(len);
-    }
-
-    fn close(_: ?*anyopaque, _: i32) void {}
-
-    fn url(self: *const @This()) []const u8 {
-        return self.url_buf[0..self.url_len];
-    }
-
-    fn headers(self: *const @This()) []const u8 {
-        return self.headers_buf[0..self.headers_len];
-    }
-};
-
-test "host catalog scopes OpenAI credentials to its models endpoint and parser" {
-    var fixture: CatalogFixture = .{};
-    var context = ProviderContext{
-        .transport = fixture.transport(),
-        .endpoint_overrides = .{ .responses_base_url = "http://127.0.0.1:43123/v1/responses" },
-    };
-    const access = credentials.catalogAccessForCredential(.openai_api_key, "openai-secret");
-    const result = try provider(&context).fetch(std.testing.allocator, .{
-        .access = access,
-        .endpoint = "/v1/models",
-    });
-    var catalog = switch (result) {
-        .catalog => |value| value,
-        .failure => return error.TestExpectedCatalog,
-    };
-    defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
-
-    try std.testing.expectEqual(@as(usize, 1), fixture.open_calls);
-    try std.testing.expectEqualStrings("http://127.0.0.1:43123/v1/models", fixture.url());
-    try std.testing.expect(std.mem.find(u8, fixture.headers(), "Bearer openai-secret") != null);
-    try std.testing.expect(std.mem.find(u8, fixture.headers(), "must-not-cross-provider") == null);
-    try std.testing.expectEqual(@as(usize, 1), catalog.items.len);
-    try std.testing.expectEqualStrings("gpt-5.4", catalog.items[0].id);
 }
 
-test "host catalog rejects Codex OAuth before opening its transport" {
-    var fixture: CatalogFixture = .{};
-    var context = initContext(fixture.transport());
-    const result = try provider(&context).fetch(std.testing.allocator, .{
-        .access = credentials.catalogAccessForCredential(.chatgpt_subscription, "codex-secret-must-not-leave"),
-        .endpoint = "/v1/models",
-    });
-    switch (result) {
-        .failure => |failure| try std.testing.expectEqual(model_catalog.FailureCategory.runtime, failure.category),
-        .catalog => |catalog| {
-            var owned = catalog;
-            model_catalog.freeModelCatalog(std.testing.allocator, &owned);
-            return error.TestExpectedFailure;
-        },
+test "a catalog GET cancelled before it opens never reaches the host" {
+    // No caller has a pulse to give this door (FXC-3625): each fetch runs
+    // outside a turn, so the flag it checks here is the whole check.
+    const FakeTransport = struct {
+        opens: usize = 0,
+
+        fn open(raw: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.opens += 1;
+            return 3;
+        }
+        fn status(_: ?*anyopaque, _: i32, _: *u16) i32 {
+            return -1;
+        }
+        fn next(_: ?*anyopaque, _: i32, _: []u8) i32 {
+            return -1;
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+    };
+    var fake: FakeTransport = .{};
+    const transport: host_stream.Transport = .{
+        .context = &fake,
+        .open_fn = FakeTransport.open,
+        .status_fn = FakeTransport.status,
+        .next_fn = FakeTransport.next,
+        .close_fn = FakeTransport.close,
+    };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    const result = try get(std.testing.allocator, transport, "https://example.invalid/v1/models", &.{}, &cancel_flag, 1024);
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(model_catalog.FailureCategory.cancellation, result.failure.category);
+    try std.testing.expectEqual(@as(usize, 0), fake.opens);
+}
+
+test "catalog sends an fx login team as teamId and other teams in the team header" {
+    const credentials = @import("../core/auth/credentials.zig");
+    const RecordingTransport = struct {
+        url: [256]u8 = undefined,
+        url_len: usize = 0,
+        headers: [512]u8 = undefined,
+        headers_len: usize = 0,
+
+        fn open(raw: ?*anyopaque, _: []const u8, url: []const u8, headers_json: []const u8, _: []const u8) anyerror!i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (url.len > self.url.len or headers_json.len > self.headers.len) return error.TestRequestTooLarge;
+            @memcpy(self.url[0..url.len], url);
+            self.url_len = url.len;
+            @memcpy(self.headers[0..headers_json.len], headers_json);
+            self.headers_len = headers_json.len;
+            return 3;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 401;
+            return 1;
+        }
+        fn next(_: ?*anyopaque, _: i32, _: []u8) i32 {
+            return 0;
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+    };
+    const catalog_url = builtin_gateway.default_model_catalog_base_url ++ builtin_gateway.models_path;
+    const cases = [_]struct {
+        access: credentials.CatalogAccess,
+        url: []const u8,
+        team_header: ?[]const u8,
+    }{
+        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123"), .url = catalog_url ++ "?teamId=team_123", .team_header = null },
+        .{ .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "api-key", "team_123"), .url = catalog_url, .team_header = "team_123" },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.url});
+        var recorder: RecordingTransport = .{};
+        var transport: host_stream.Transport = .{
+            .context = &recorder,
+            .open_fn = RecordingTransport.open,
+            .status_fn = RecordingTransport.status,
+            .next_fn = RecordingTransport.next,
+            .close_fn = RecordingTransport.close,
+        };
+        const result = try provider(&transport).fetch(std.testing.allocator, .{
+            .access = case.access,
+            .endpoint = builtin_gateway.models_path,
+        });
+        try std.testing.expect(result == .failure);
+        try std.testing.expectEqualStrings(case.url, recorder.url[0..recorder.url_len]);
+
+        const Header = struct { name: []const u8, value: []const u8 };
+        const parsed = try std.json.parseFromSlice([]const Header, std.testing.allocator, recorder.headers[0..recorder.headers_len], .{});
+        defer parsed.deinit();
+        var authorized = false;
+        var team_header: ?[]const u8 = null;
+        for (parsed.value) |header| {
+            if (std.mem.eql(u8, header.name, "authorization")) authorized = true;
+            if (std.mem.eql(u8, header.name, "x-vercel-ai-gateway-team")) team_header = header.value;
+        }
+        try std.testing.expect(authorized);
+        if (case.team_header) |want| {
+            try std.testing.expectEqualStrings(want, team_header orelse return error.TestExpectedTeamHeader);
+        } else {
+            try std.testing.expect(team_header == null);
+        }
     }
-    try std.testing.expectEqual(@as(usize, 0), fixture.open_calls);
 }

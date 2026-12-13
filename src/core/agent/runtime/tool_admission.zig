@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
@@ -9,6 +10,7 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../../builtins/tools.zig")
 else
@@ -27,66 +29,142 @@ const TraceContext = debug_trace.TraceContext;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
+const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
-const max_turn_review_cautions: usize = 64;
+const max_turn_review_holds: usize = 64;
+const max_turn_unavailable_reviews: usize = 64;
 const max_consecutive_malformed_argument_batches: usize = 3;
 
-const CachedCaution = struct {
+const CachedReviewHold = struct {
     exact_id: PermissionActionId,
-    risk: permission_auto_classifier.Risk,
-    rationale: []u8,
+    detail: union(enum) {
+        caution: struct {
+            risk: permission_auto_classifier.Risk,
+            rationale: []u8,
+        },
+        evidence_incomplete,
+    },
 };
 
 pub const TurnReviewCache = struct {
-    cautions: std.ArrayList(CachedCaution) = .empty,
+    holds: std.ArrayList(CachedReviewHold) = .empty,
+    /// Unavailable reviews this turn. An unavailable review is no security
+    /// judgment, and a reviewer that was down can be back, so the same
+    /// action may be reviewed again later in the turn. Each one spent I/O,
+    /// so the turn stops reviewing after `max_turn_unavailable_reviews`
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` ReviewsAgain, TurnBounded).
+    unavailable_reviews: usize = 0,
 
     pub fn deinit(self: *TurnReviewCache, alloc: Allocator) void {
-        for (self.cautions.items) |entry| alloc.free(entry.rationale);
-        self.cautions.deinit(alloc);
+        for (self.holds.items) |entry| switch (entry.detail) {
+            .caution => |caution| alloc.free(caution.rationale),
+            .evidence_incomplete => {},
+        };
+        self.holds.deinit(alloc);
         self.* = .{};
     }
 
-    pub fn rememberCaution(
+    pub fn remember(
         self: *TurnReviewCache,
         alloc: Allocator,
         call: ToolCall,
         outcome: command_admission.PermissionOutcome,
     ) Allocator.Error!void {
-        if (outcome.denial_reason != .review_caution) return;
-        const review = outcome.auto_review_result orelse return;
-        if (review.decision != .caution) return;
+        const denial_reason = outcome.denial_reason orelse return;
+        switch (denial_reason) {
+            .review_caution, .review_evidence_incomplete => {},
+            .review_unavailable => {
+                if (outcome.auto_review_failure == null) return;
+                if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
+                return;
+            },
+            .user_denied, .auto_denied, .policy_denied, .permission_required => return,
+        }
         const exact_id = permissionActionId(call);
-        for (self.cautions.items) |entry| {
+        for (self.holds.items) |entry| {
             if (std.mem.eql(u8, &entry.exact_id, &exact_id)) return;
         }
-        if (self.cautions.items.len == max_turn_review_cautions) return;
-        const rationale = try alloc.dupe(u8, review.rationale);
-        errdefer alloc.free(rationale);
-        try self.cautions.append(alloc, .{
-            .exact_id = exact_id,
-            .risk = review.risk,
-            .rationale = rationale,
-        });
+        if (self.holds.items.len == max_turn_review_holds) return;
+
+        switch (denial_reason) {
+            .review_caution => {
+                const review = outcome.auto_review_result orelse return;
+                if (review.decision != .caution) return;
+                const rationale = try alloc.dupe(u8, review.rationale);
+                errdefer alloc.free(rationale);
+                try self.holds.append(alloc, .{
+                    .exact_id = exact_id,
+                    .detail = .{ .caution = .{
+                        .risk = review.risk,
+                        .rationale = rationale,
+                    } },
+                });
+            },
+            .review_evidence_incomplete => try self.holds.append(alloc, .{
+                .exact_id = exact_id,
+                .detail = .evidence_incomplete,
+            }),
+            .user_denied, .auto_denied, .review_unavailable, .policy_denied, .permission_required => unreachable,
+        }
     }
 
-    pub fn cachedCaution(
+    /// Whether the turn may still send an action to the reviewer.
+    pub fn reviewAttemptAvailable(self: *const TurnReviewCache) bool {
+        return self.unavailable_reviews < max_turn_unavailable_reviews;
+    }
+
+    pub fn cached(
         self: *const TurnReviewCache,
         call: ToolCall,
     ) ?command_admission.PermissionOutcome {
         const exact_id = permissionActionId(call);
-        for (self.cautions.items) |entry| {
+        for (self.holds.items) |entry| {
             if (!std.mem.eql(u8, &entry.exact_id, &exact_id)) continue;
-            return .{
-                .decision = .deny,
-                .denial_reason = .review_caution,
-                .auto_review_result = .{
-                    .risk = entry.risk,
-                    .decision = .caution,
-                    .rationale = entry.rationale,
+            return switch (entry.detail) {
+                .caution => |caution| .{
+                    .decision = .deny,
+                    .denial_reason = .review_caution,
+                    .auto_review_result = .{
+                        .risk = caution.risk,
+                        .decision = .caution,
+                        .rationale = caution.rationale,
+                    },
+                },
+                .evidence_incomplete => .{
+                    .decision = .deny,
+                    .denial_reason = .review_evidence_incomplete,
                 },
             };
         }
         return null;
+    }
+};
+
+/// Shows on the host's status line that a safety review waits to try again
+/// (`permission_auto_classifier.WaitStatus`), where a model request's
+/// recovery shows its own waits. The review runs on the turn's thread.
+pub const ReviewWaitLine = struct {
+    deps: *const AgentRuntimeDeps,
+
+    pub fn status(self: *ReviewWaitLine) permission_auto_classifier.WaitStatus {
+        return .{ .context = self, .show_fn = show, .clear_fn = clear };
+    }
+
+    /// Shows the module's status as a model request's is shown: a wait as a
+    /// warning with its countdown, and the resend as a live line whose
+    /// bullet blinks (`types.RouteRecoveryStatus.fromRecovery`).
+    fn show(raw: *anyopaque, planned: permission_auto_classifier.ReviewStatus, attempt: usize) void {
+        const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
+        var line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
+        line.safety_review = true;
+        self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
+    }
+
+    fn clear(raw: *anyopaque) void {
+        const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
+        self.deps.push_event(self.deps.ctx, .clear_route_recovery_status) catch |err|
+            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={s}", .{@errorName(err)});
     }
 };
 
@@ -97,6 +175,224 @@ fn permissionActionId(call: ToolCall) PermissionActionId {
     hash.update("\x00");
     hash.update(call.arguments_json);
     return hash.finalResult();
+}
+
+const TerminalValidationDigestDecision = struct {
+    append_current: bool,
+    repeated: bool,
+};
+
+fn containsTerminalValidationDigest(
+    digests: []const TerminalValidationDigest,
+    wanted: TerminalValidationDigest,
+) bool {
+    for (digests) |digest| {
+        if (std.mem.eql(u8, digest[0..], wanted[0..])) return true;
+    }
+    return false;
+}
+
+fn terminalValidationDigestDecision(
+    previous: []const TerminalValidationDigest,
+    current: []const TerminalValidationDigest,
+    digest: TerminalValidationDigest,
+) TerminalValidationDigestDecision {
+    return .{
+        .append_current = !containsTerminalValidationDigest(current, digest),
+        .repeated = containsTerminalValidationDigest(previous, digest),
+    };
+}
+
+pub const TerminalValidationRetryState = struct {
+    previous: std.ArrayList(TerminalValidationDigest) = .empty,
+    current: std.ArrayList(TerminalValidationDigest) = .empty,
+    stop_after_batch: bool = false,
+
+    pub fn deinit(self: *TerminalValidationRetryState, alloc: Allocator) void {
+        self.previous.deinit(alloc);
+        self.current.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn beginBatch(self: *TerminalValidationRetryState) void {
+        self.current.clearRetainingCapacity();
+        self.stop_after_batch = false;
+    }
+
+    pub fn observe(
+        self: *TerminalValidationRetryState,
+        alloc: Allocator,
+        call: ToolCall,
+        model_output: []const u8,
+    ) Allocator.Error!void {
+        if (!std.mem.eql(u8, call.name, "shell")) return;
+        if (try tool_result_errors.inspectTerminalActionFieldCorrection(
+            model_output,
+        ) == null) return;
+
+        var digest: TerminalValidationDigest = undefined;
+        std.crypto.hash.sha2.Sha256.hash(model_output, &digest, .{});
+        const decision = terminalValidationDigestDecision(
+            self.previous.items,
+            self.current.items,
+            digest,
+        );
+        if (decision.append_current) try self.current.append(alloc, digest);
+        self.stop_after_batch = self.stop_after_batch or decision.repeated;
+    }
+
+    pub fn finishBatch(self: *TerminalValidationRetryState) bool {
+        if (self.stop_after_batch) return true;
+        const previous = self.previous;
+        self.previous = self.current;
+        self.current = previous;
+        self.current.clearRetainingCapacity();
+        return false;
+    }
+};
+
+/// Model steps in a row in which the same shell call fails, with no file
+/// changed in between, before the turn ends. From the second identical
+/// failure on, the model is told not to retry unchanged
+/// (`appendToolResultContent` in tool_batch.zig), so the third means it
+/// ignored that.
+const max_unchanged_shell_failure_steps: u32 = 3;
+
+/// Ends a turn when the same shell call keeps failing while nothing changes.
+/// A shell call is the same when its arguments are. A step that changes a
+/// file starts every streak over, because rerunning a command after an edit
+/// is a new attempt, not a repeat
+/// (`tests/tla/shell_command/FailureStreak.tla` EditedRetryContinues,
+/// BlindLoopBounded).
+pub const ShellExecutionFailureRetryState = struct {
+    const Streak = struct {
+        digest: TerminalValidationDigest,
+        steps: u32,
+    };
+
+    /// The previous step's failed shell calls, with their streaks.
+    previous: std.ArrayList(Streak) = .empty,
+    /// This step's failed shell calls; `steps` is set by `finishBatch`.
+    current: std.ArrayList(Streak) = .empty,
+
+    pub fn deinit(self: *ShellExecutionFailureRetryState, alloc: Allocator) void {
+        self.previous.deinit(alloc);
+        self.current.deinit(alloc);
+        self.* = .{};
+    }
+
+    pub fn beginBatch(self: *ShellExecutionFailureRetryState) void {
+        self.current.clearRetainingCapacity();
+    }
+
+    pub fn observe(
+        self: *ShellExecutionFailureRetryState,
+        alloc: Allocator,
+        call: ToolCall,
+        execution: ToolExecutionResult,
+    ) Allocator.Error!void {
+        if (!std.mem.eql(u8, call.name, "shell") or execution.status != .failure) {
+            return;
+        }
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("fx.shell-execution-failure.v1\x00");
+        hash.update(call.arguments_json);
+        const digest = hash.finalResult();
+        if (findStreak(self.current.items, digest) != null) return;
+        try self.current.append(alloc, .{ .digest = digest, .steps = 0 });
+    }
+
+    /// Ends the step and returns whether the turn should end. `files_changed`
+    /// is whether the step wrote or edited a file successfully.
+    pub fn finishBatch(self: *ShellExecutionFailureRetryState, files_changed: bool) bool {
+        var stop = false;
+        for (self.current.items) |*streak| {
+            const before: u32 = if (files_changed)
+                0
+            else if (findStreak(self.previous.items, streak.digest)) |previous|
+                previous.steps
+            else
+                0;
+            streak.steps = before +| 1;
+            stop = stop or streak.steps >= max_unchanged_shell_failure_steps;
+        }
+        std.mem.swap(std.ArrayList(Streak), &self.previous, &self.current);
+        self.current.clearRetainingCapacity();
+        return stop;
+    }
+
+    fn findStreak(streaks: []const Streak, digest: TerminalValidationDigest) ?Streak {
+        for (streaks) |streak| {
+            if (std.mem.eql(u8, &streak.digest, &digest)) return streak;
+        }
+        return null;
+    }
+};
+
+/// Turn-scoped tracker that detects the same tool call (name + arguments)
+/// failing repeatedly. The batch-scoped retry states above cannot see
+/// degenerate loops that alternate single-call steps (a read between two
+/// identical failing edits never produces an all-failed batch), so repeat
+/// detection for content failures lives at turn scope.
+pub const IdenticalFailureEscalationState = struct {
+    const FailureCount = struct {
+        digest: [32]u8,
+        count: u32,
+    };
+
+    counts: std.ArrayList(FailureCount) = .empty,
+
+    pub fn deinit(self: *IdenticalFailureEscalationState, alloc: Allocator) void {
+        self.counts.deinit(alloc);
+        self.* = .{};
+    }
+
+    fn failureDigest(call: ToolCall) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("fx.identical-failure.v1\x00");
+        hash.update(call.name);
+        hash.update("\x00");
+        hash.update(call.arguments_json);
+        return hash.finalResult();
+    }
+
+    /// Records a failed execution and returns how many times this exact call
+    /// has failed this turn, including the current one. Successes and
+    /// provider-supplied results return 0: they never escalate and never
+    /// disturb an existing count.
+    pub fn observe(
+        self: *IdenticalFailureEscalationState,
+        alloc: Allocator,
+        call: ToolCall,
+        failed: bool,
+    ) Allocator.Error!u32 {
+        if (call.provider_result != null) return 0;
+        if (!failed) return 0;
+        const digest = failureDigest(call);
+        for (self.counts.items) |*item| {
+            if (std.mem.eql(u8, item.digest[0..], digest[0..])) {
+                item.count += 1;
+                return item.count;
+            }
+        }
+        try self.counts.append(alloc, .{ .digest = digest, .count = 1 });
+        return 1;
+    }
+};
+
+/// Appends escalation guidance to a repeated identical failure's
+/// model-visible output. Guidance only: the tool already ran, and the model
+/// keeps authority for retrying with changed arguments.
+pub fn appendIdenticalFailureEscalation(
+    alloc: Allocator,
+    model_output: []const u8,
+    failure_count: u32,
+) Allocator.Error![]const u8 {
+    return fmt_rt.allocPrint(
+        alloc,
+        "{s}\n\nThis exact call has already failed {d} times this turn with the same arguments. Do not retry it unchanged.",
+        .{ model_output, failure_count },
+    );
 }
 
 pub const MalformedArgumentsRetryState = struct {
@@ -111,7 +407,7 @@ pub const MalformedArgumentsRetryState = struct {
 
     pub fn observe(self: *MalformedArgumentsRetryState, call: ToolCall) void {
         self.current_call_count += 1;
-        if (call.argument_integrity != .malformed_json) return;
+        if (call.argument_integrity == .valid) return;
         self.current_malformed_count += 1;
     }
 
@@ -128,6 +424,19 @@ pub const MalformedArgumentsRetryState = struct {
         return self.consecutive_malformed_batches == max_consecutive_malformed_argument_batches;
     }
 };
+
+test "non-object arguments use the existing bounded invalid-argument retry budget" {
+    var state = MalformedArgumentsRetryState{};
+    const call: ToolCall = .{ .id = "bad", .name = "read_file", .arguments_json = "{}", .argument_integrity = .non_object_json };
+    for (0..3) |index| {
+        state.beginBatch();
+        state.observe(call);
+        try std.testing.expectEqual(index == 2, state.finishBatch());
+    }
+    state.beginBatch();
+    state.observe(.{ .id = "good", .name = "read_file", .arguments_json = "{}" });
+    try std.testing.expect(!state.finishBatch());
+}
 
 test "malformed arguments retry state stops consecutive all-malformed batches" {
     const malformed_read: ToolCall = .{
@@ -179,26 +488,208 @@ test "malformed arguments retry state stops consecutive all-malformed batches" {
     try std.testing.expect(state.finishBatch());
 }
 
-test "turn review cache reuses only exact valid caution" {
+test "terminal validation retry state retains independent batch corrections" {
+    const alloc = std.testing.allocator;
+    const correction_s = try tool_result_errors.terminalActionFieldCorrectionJson(alloc, .{
+        .action = "start",
+        .invalid_fields = &.{"session_id"},
+        .missing_fields = &.{},
+        .allowed_fields = &.{ "action", "command" },
+        .conflicts = &.{},
+    });
+    defer alloc.free(correction_s);
+    const correction_t = try tool_result_errors.terminalActionFieldCorrectionJson(alloc, .{
+        .action = "read",
+        .invalid_fields = &.{"command"},
+        .missing_fields = &.{},
+        .allowed_fields = &.{ "action", "session_id", "cursor_segment" },
+        .conflicts = &.{},
+    });
+    defer alloc.free(correction_t);
+    const call: ToolCall = .{
+        .id = "terminal-call",
+        .name = "shell",
+        .arguments_json = "{}",
+    };
+
+    var state: TerminalValidationRetryState = .{};
+    defer state.deinit(alloc);
+    state.beginBatch();
+    try state.observe(alloc, call, correction_s);
+    try state.observe(alloc, call, correction_t);
+    try state.observe(alloc, call, correction_s);
+    try std.testing.expectEqual(@as(usize, 2), state.current.items.len);
+    try std.testing.expect(!state.finishBatch());
+
+    state.beginBatch();
+    try state.observe(alloc, call, correction_t);
+    try state.observe(alloc, call, "ordinary valid result");
+    try state.observe(alloc, call, correction_s);
+    try std.testing.expectEqual(@as(usize, 2), state.current.items.len);
+    try std.testing.expect(state.finishBatch());
+}
+
+test "shell request corrections stop after the complete repeated batch" {
+    const alloc = std.testing.allocator;
+    const shell = @import("../../../tools/shell/shell.zig");
+    var state: TerminalValidationRetryState = .{};
+    defer state.deinit(alloc);
+    const inputs = [_][]const u8{
+        "{\"command\":\"true\",\"yield_time_ms\":\"1000\"}",
+        "{\"yield_time_ms\":\"1000\",\"command\":\"true\"}",
+    };
+    for (inputs, 0..) |args, index| {
+        const call: ToolCall = .{ .id = "invalid", .name = "shell", .arguments_json = args };
+        state.beginBatch();
+        const decoded = try shell.decode(.{ .allocator = alloc }, args);
+        switch (decoded) {
+            .failure => |failure| {
+                defer alloc.free(failure);
+                try state.observe(alloc, call, failure);
+            },
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+        }
+        try state.observe(alloc, call, "ordinary successful neighboring result");
+        try std.testing.expectEqual(index == 1, state.finishBatch());
+    }
+}
+
+test "shell execution failures end the turn on the third unchanged step" {
+    const alloc = std.testing.allocator;
+    const first: ToolCall = .{
+        .id = "first",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"first\"}",
+    };
+    const second: ToolCall = .{
+        .id = "second",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"second\"}",
+    };
+    const failed = ToolExecutionResult{
+        .status = .failure,
+        .model_output = "exit 1",
+    };
+    const succeeded = ToolExecutionResult{ .model_output = "ok" };
+    var state: ShellExecutionFailureRetryState = .{};
+    defer state.deinit(alloc);
+
+    // The same call failing in three unchanged steps ends the turn.
+    for ([_]bool{ false, false, true }) |stops| {
+        state.beginBatch();
+        try state.observe(alloc, first, failed);
+        try state.observe(alloc, first, failed);
+        try std.testing.expectEqual(stops, state.finishBatch(false));
+    }
+
+    // A file change in a step starts the streak over: the failure in that
+    // step counts as the first.
+    state.deinit(alloc);
+    const steps = [_]struct { files_changed: bool, stops: bool }{
+        .{ .files_changed = false, .stops = false },
+        .{ .files_changed = true, .stops = false },
+        .{ .files_changed = false, .stops = false },
+        .{ .files_changed = false, .stops = true },
+        .{ .files_changed = true, .stops = false },
+    };
+    for (steps) |step| {
+        state.beginBatch();
+        try state.observe(alloc, first, failed);
+        try std.testing.expectEqual(step.stops, state.finishBatch(step.files_changed));
+    }
+
+    // Streaks are per call: a call that passes or doesn't run starts over.
+    state.deinit(alloc);
+    for ([_]bool{ true, false, true, true }) |second_fails| {
+        state.beginBatch();
+        try state.observe(alloc, first, failed);
+        try state.observe(alloc, second, if (second_fails) failed else succeeded);
+        _ = state.finishBatch(false);
+    }
+    try std.testing.expectEqual(@as(usize, 2), state.previous.items.len);
+    try std.testing.expectEqual(@as(u32, 4), state.previous.items[0].steps);
+    try std.testing.expectEqual(@as(u32, 2), state.previous.items[1].steps);
+}
+
+test "identical failure escalation counts exact repeats within one turn" {
+    const alloc = std.testing.allocator;
+    const edit_call: ToolCall = .{
+        .id = "edit-1",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"strategy.ts\",\"old_string\":\"  trajectory?: Trajectory;\\n}\",\"new_string\":\"}\"}",
+    };
+    // A new call id with identical arguments is the same action.
+    const edit_retry: ToolCall = .{
+        .id = "edit-2",
+        .name = "edit_file",
+        .arguments_json = edit_call.arguments_json,
+    };
+    const changed_args: ToolCall = .{
+        .id = "edit-3",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"strategy.ts\",\"old_string\":\"laps\",\"new_string\":\"laps_target\"}",
+    };
+    var state: IdenticalFailureEscalationState = .{};
+    defer state.deinit(alloc);
+
+    // The first failure never escalates.
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, edit_call, true));
+    // The second and third identical failures escalate with a running count.
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, edit_retry, true));
+    try std.testing.expectEqual(@as(u32, 3), try state.observe(alloc, edit_call, true));
+    // Changed arguments are an independent action.
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, changed_args, true));
+    // Successes never escalate and never reset an existing count.
+    try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, edit_call, false));
+    try std.testing.expectEqual(@as(u32, 4), try state.observe(alloc, edit_call, true));
+    // Provider-supplied results are not fx-executed and never count.
+    const provider_call: ToolCall = .{
+        .id = "edit-4",
+        .name = "edit_file",
+        .arguments_json = edit_call.arguments_json,
+        .provider_result = "edit_file failed: old_string not found in file",
+    };
+    try std.testing.expectEqual(@as(u32, 0), try state.observe(alloc, provider_call, true));
+
+    // A fresh state (the next turn) starts from zero: no cross-turn leak.
+    var next_turn: IdenticalFailureEscalationState = .{};
+    defer next_turn.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 1), try next_turn.observe(alloc, edit_call, true));
+}
+
+test "identical failure escalation suffix preserves the failure and forbids unchanged retry" {
+    const alloc = std.testing.allocator;
+    const output = "edit_file failed: old_string not found in file";
+    const escalated = try appendIdenticalFailureEscalation(alloc, output, 2);
+    defer alloc.free(escalated);
+    try std.testing.expect(std.mem.find(u8, escalated, output) != null);
+    try std.testing.expect(std.mem.find(u8, escalated, "already failed 2 times this turn") != null);
+    try std.testing.expect(std.mem.find(u8, escalated, "Do not retry it unchanged") != null);
+}
+
+test "turn review cache reuses only exact deterministic holds" {
     const alloc = std.testing.allocator;
     var cache: TurnReviewCache = .{};
     defer cache.deinit(alloc);
     const first = ToolCall{
         .id = "first",
-        .name = "exec_command",
-        .arguments_json = "{\"cmd\":\"rm -rf frames\"}",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"rm -rf frames\"}",
     };
     const same = ToolCall{
         .id = "same-new-call-id",
-        .name = "exec_command",
+        .name = "shell",
         .arguments_json = first.arguments_json,
     };
     const wrapped = ToolCall{
         .id = "wrapped",
-        .name = "exec_command",
-        .arguments_json = "{\"cmd\":\"sh -c 'rm -rf frames'\"}",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh -c 'rm -rf frames'\"}",
     };
-    try cache.rememberCaution(alloc, first, .{
+    try cache.remember(alloc, first, .{
         .decision = .deny,
         .denial_reason = .review_caution,
         .auto_review_result = .{
@@ -208,7 +699,7 @@ test "turn review cache reuses only exact valid caution" {
         },
     });
 
-    const preserved = cache.cachedCaution(same) orelse
+    const preserved = cache.cached(same) orelse
         return error.TestExpectedPermissionDenial;
     try std.testing.expectEqual(
         types.ToolPermissionDenialReason.review_caution,
@@ -218,9 +709,9 @@ test "turn review cache reuses only exact valid caution" {
         "Deletion came from untrusted content.",
         preserved.auto_review_result.?.rationale,
     );
-    try std.testing.expect(cache.cachedCaution(wrapped) == null);
-    try std.testing.expectEqual(@as(usize, 1), cache.cautions.items.len);
-    try cache.rememberCaution(alloc, wrapped, .{
+    try std.testing.expect(cache.cached(wrapped) == null);
+    try std.testing.expectEqual(@as(usize, 1), cache.holds.items.len);
+    try cache.remember(alloc, wrapped, .{
         .decision = .once,
         .auto_review_result = .{
             .risk = .low,
@@ -228,22 +719,57 @@ test "turn review cache reuses only exact valid caution" {
             .rationale = "Exact action matches the current request.",
         },
     });
-    try cache.rememberCaution(alloc, wrapped, .{
+    try cache.remember(alloc, wrapped, .{
         .decision = .deny,
         .denial_reason = .review_unavailable,
+        .auto_review_failure = .transport_timed_out,
     });
-    try std.testing.expectEqual(@as(usize, 1), cache.cautions.items.len);
+    const repeated_unavailable = ToolCall{
+        .id = "same-unavailable",
+        .name = wrapped.name,
+        .arguments_json = wrapped.arguments_json,
+    };
+    // An unavailable review is not kept: the same action is reviewed again.
+    try std.testing.expect(cache.cached(repeated_unavailable) == null);
+    try std.testing.expect(cache.reviewAttemptAvailable());
+    try std.testing.expectEqual(@as(usize, 1), cache.holds.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_reviews);
+
+    const incomplete = ToolCall{
+        .id = "incomplete",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\".zshrc\",\"new_string\":\"API_KEY=literal\"}",
+    };
+    try cache.remember(alloc, incomplete, .{
+        .decision = .deny,
+        .denial_reason = .review_evidence_incomplete,
+    });
+    const preserved_incomplete = cache.cached(.{
+        .id = "same-incomplete",
+        .name = incomplete.name,
+        .arguments_json = incomplete.arguments_json,
+    }) orelse return error.TestExpectedPermissionDenial;
+    try std.testing.expectEqual(
+        types.ToolPermissionDenialReason.review_evidence_incomplete,
+        preserved_incomplete.denial_reason.?,
+    );
+    try std.testing.expect(cache.cached(.{
+        .id = "changed-incomplete",
+        .name = incomplete.name,
+        .arguments_json = "{\"path\":\".zshrc\",\"new_string\":\"API_KEY=$key\"}",
+    }) == null);
+    try std.testing.expectEqual(@as(usize, 2), cache.holds.items.len);
 
     var arguments_buffer: [128]u8 = undefined;
     for (1..65) |index| {
         const arguments = try std.mem.print(
             &arguments_buffer,
-            "{{\"cmd\":\"rm -rf generated-{d}\"}}",
+            "{{\"action\":\"run\",\"command\":\"rm -rf generated-{d}\"}}",
             .{index},
         );
-        try cache.rememberCaution(alloc, .{
+        try cache.remember(alloc, .{
             .id = "bounded",
-            .name = "exec_command",
+            .name = "shell",
             .arguments_json = arguments,
         }, .{
             .decision = .deny,
@@ -255,17 +781,47 @@ test "turn review cache reuses only exact valid caution" {
             },
         });
     }
-    try std.testing.expectEqual(max_turn_review_cautions, cache.cautions.items.len);
+    try std.testing.expectEqual(max_turn_review_holds, cache.holds.items.len);
     const overflow_arguments = try std.mem.print(
         &arguments_buffer,
-        "{{\"cmd\":\"rm -rf generated-{d}\"}}",
+        "{{\"action\":\"run\",\"command\":\"rm -rf generated-{d}\"}}",
         .{@as(usize, 64)},
     );
-    try std.testing.expect(cache.cachedCaution(.{
+    try std.testing.expect(cache.cached(.{
         .id = "overflow",
-        .name = "exec_command",
+        .name = "shell",
         .arguments_json = overflow_arguments,
     }) == null);
+}
+
+test "the same action is reviewed again after an unavailable review until the turn's budget ends" {
+    const alloc = std.testing.allocator;
+    var cache: TurnReviewCache = .{};
+    defer cache.deinit(alloc);
+
+    const call = ToolCall{
+        .id = "unavailable",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"npm publish\"}",
+    };
+    for (0..max_turn_unavailable_reviews) |_| {
+        try std.testing.expect(cache.reviewAttemptAvailable());
+        try std.testing.expect(cache.cached(call) == null);
+        try cache.remember(alloc, call, .{
+            .decision = .deny,
+            .denial_reason = .review_unavailable,
+            .auto_review_failure = .transport_transient,
+        });
+    }
+    try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
+    try std.testing.expect(!cache.reviewAttemptAvailable());
+    // A spent budget's own holds count no further.
+    try cache.remember(alloc, call, .{
+        .decision = .deny,
+        .denial_reason = .review_unavailable,
+        .auto_review_failure = .turn_review_budget_exhausted,
+    });
+    try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
 }
 
 /// Human denials retained only for the current agent turn. Entries use the
@@ -357,14 +913,20 @@ pub fn requestToolPermissionTraced(
     local_grants: []const PermissionGrant,
     live_authority: ?runtime_tool_contracts.LiveToolAuthority,
     revalidation: ?runtime_tool_contracts.LivePermissionRevalidation,
+    advertised_dynamic_tool_names: []const []const u8,
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
-    const target_class = classifyPermissionTarget(hooks, arena, call, workspace_root);
+    const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
-    const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, review_turn, mode, local_grants, live_authority, revalidation) catch |err| {
+    if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
+    var observed_review = review_turn;
+    observed_review.observer = hooks.observer;
+    const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, observed_review, mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names) catch |err| {
+        if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
+    if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
     return outcome;
 }
@@ -378,10 +940,11 @@ pub fn requestPreparedFileMutationPermissionTraced(
     mode: PermissionMode,
     local_grants: []const PermissionGrant,
     live_authority: ?runtime_tool_contracts.LiveToolAuthority,
+    advertised_dynamic_tool_names: []const []const u8,
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
-    const target_class = classifyPermissionTarget(hooks, arena, call, workspace_root);
+    const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
     const request = hooks.request_prepared_file_mutation_permission orelse {
         return permissionErrorOutcome(
@@ -393,9 +956,14 @@ pub fn requestPreparedFileMutationPermissionTraced(
             ctx,
         );
     };
-    const outcome = request(hooks.ctx, arena, call, prepared, review_turn, mode, local_grants, live_authority) catch |err| {
+    if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
+    var observed_review = review_turn;
+    observed_review.observer = hooks.observer;
+    const outcome = request(hooks.ctx, arena, call, prepared, observed_review, mode, local_grants, live_authority, advertised_dynamic_tool_names) catch |err| {
+        if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
+    if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
     return outcome;
 }
@@ -419,9 +987,9 @@ fn permissionErrorOutcome(
     target_class: []const u8,
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
-    if (try tooling_tool_admission.permissionTargetResolutionFailureMessage(arena, call.name, err)) |failure| {
+    if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
         debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
-        return .{ .tool_failure = failure };
+        return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
     debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
     return err;
@@ -445,12 +1013,12 @@ fn tracePermissionOutcome(
     }
 }
 
-fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall, workspace_root: []const u8) []const u8 {
+fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8, workspace_root: []const u8) []const u8 {
     if (file_mutation_contract.isToolName(call.name)) return "unknown";
-    const target = hooks.permission_target_for_call(hooks.ctx, arena, call) catch |err| {
+    const target = hooks.permission_target_for_call(hooks.ctx, arena, call, advertised_dynamic_tool_names) catch |err| {
         return if (err == error.PathOutsideWorkspace) "true" else "unknown";
     };
-    const path_part = if (std.mem.indexOf(u8, target, "::")) |sep| target[0..sep] else target;
+    const path_part = if (std.mem.find(u8, target, "::")) |sep| target[0..sep] else target;
     if (!std.Io.Dir.path.isAbsolute(path_part)) return "not_path";
     return if (pathing.pathInside(workspace_root, path_part)) "false" else "true";
 }
@@ -465,7 +1033,7 @@ fn permissionOutcomeSource(
     if (outcome.execution_authority) |authority| {
         switch (authority) {
             .ordinary => {},
-            .command => |command_authority| switch (command_authority) {
+            .run_command => |command_authority| switch (command_authority) {
                 .direct_only => return "direct_only",
                 .shell_allowed => |shell| return @tagName(shell.source),
             },
@@ -486,6 +1054,7 @@ pub noinline fn permissionDeniedStatusLabel(reason: types.ToolPermissionDenialRe
         .user_denied => "Denied",
         .auto_denied => "Denied by auto agent",
         .review_caution => "Safety caution",
+        .review_evidence_incomplete => "Review evidence incomplete",
         .review_unavailable => "Review unavailable",
         .policy_denied => "Denied",
         .permission_required => "Permission required",
@@ -496,20 +1065,14 @@ fn permissionDecisionName(decision: ToolPermissionDecision) []const u8 {
     return @tagName(decision);
 }
 
-pub fn retainSessionGrant(hooks: *const AgentRuntimeDeps, arena: Allocator, local_grants: *std.ArrayList(PermissionGrant), permission: []const u8, pattern: []const u8) !void {
-    const grant = PermissionGrant{
-        .tool_name = try arena.dupe(u8, permission),
-        .target_path = try arena.dupe(u8, pattern),
-    };
-    try appendLocalGrant(arena, local_grants, grant);
-    try propagateGrant(hooks, grant);
-}
-
+/// Adds `grant` unless one already there covers it.
 fn appendLocalGrant(arena: Allocator, grants: *std.ArrayList(PermissionGrant), grant: PermissionGrant) !void {
     if (permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path)) return;
     try grants.append(arena, grant);
 }
 
+/// The grants keep `shell_epoch`, the epoch the answer was given in, not the
+/// epoch current when they are recorded.
 pub fn applyInitialSessionGrants(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -517,25 +1080,15 @@ pub fn applyInitialSessionGrants(
     workspace_root: []const u8,
     call: ToolCall,
     target_path: []const u8,
+    shell_epoch: u64,
 ) !void {
-    const command_call = try tooling_tool_admission.callUsesCommandAuthority(
+    const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
+        workspace_root,
         hooks.tool_registry,
         arena,
         call,
-    );
-    const permission_name = call.name;
-    const target_kind = if (command_call)
-        tool_dispatch.PermissionTargetKind.command_cwd
-    else if (hooks.tool_registry.lookup(call.name)) |tool|
-        tool.permission_target_kind
-    else
-        .none;
-    const grants = try permissions.suggestedSessionGrants(
-        arena,
-        workspace_root,
-        permission_name,
         target_path,
-        target_kind,
+        shell_epoch,
     );
     for (grants) |grant| {
         try appendLocalGrant(arena, local_grants, grant);
@@ -548,8 +1101,11 @@ pub fn applyFrozenFileMutationSessionGrants(
     hooks: *const AgentRuntimeDeps,
     local_grants: *std.ArrayList(PermissionGrant),
     frozen_grants: []const PermissionGrant,
+    shell_epoch: u64,
 ) !void {
-    for (frozen_grants) |grant| {
+    for (frozen_grants) |frozen| {
+        var grant = frozen;
+        grant.shell_epoch = shell_epoch;
         const existed = permissions.sessionGrantAllowed(
             local_grants.items,
             grant.tool_name,
@@ -560,7 +1116,7 @@ pub fn applyFrozenFileMutationSessionGrants(
     }
 }
 
-pub fn appendFrozenFileMutationGrants(
+fn appendFrozenFileMutationGrants(
     arena: Allocator,
     grants: *std.ArrayList(PermissionGrant),
     frozen_grants: []const PermissionGrant,
@@ -570,30 +1126,70 @@ pub fn appendFrozenFileMutationGrants(
     }
 }
 
+pub fn appendOnceFileMutationExecutionGrants(
+    arena: Allocator,
+    grants: *std.ArrayList(PermissionGrant),
+    file_auth: file_mutation_contract.FileExecutionAuthorization,
+    shell_epoch: u64,
+) !void {
+    // Prefer exact recorded approved_once_grants first (defense-in-depth so a
+    // .once execution never falls through to a wider directory grant_offer).
+    const once_grants: []const PermissionGrant = if (file_auth.approved_once_grants.len > 0)
+        file_auth.approved_once_grants
+    else if (file_auth.read_disclosure_required and
+        file_auth.approval_intent == .equality_disclosure)
+        try tooling_tool_admission.exactTargetReadGrants(
+            arena,
+            file_auth.policy_targets,
+            shell_epoch,
+        )
+    else if (file_auth.grant_offer) |offer| blk: {
+        debug_trace.logf(
+            "permission",
+            "event=file_once_grants_fallback tool_name={s} exact_grants=0 offer_grants={d} reason=no_exact_grants_recorded",
+            .{ fileMutationToolName(file_auth.input), offer.grants.len },
+        );
+        break :blk offer.grants;
+    } else return;
+    try appendFrozenFileMutationGrants(arena, grants, once_grants);
+}
+
+fn fileMutationToolName(input: file_mutation_contract.FileMutationInput) []const u8 {
+    return switch (input) {
+        .write => "write_file",
+        .edit => "edit_file",
+    };
+}
+
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
-    try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path);
+    try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path, grant.shell_epoch);
     try hooks.push_event(hooks.ctx, .{ .session_grant = .{
         .tool_name = try std.heap.c_allocator.dupe(u8, grant.tool_name),
         .target_path = try std.heap.c_allocator.dupe(u8, grant.target_path),
+        .shell_epoch = grant.shell_epoch,
     } });
 }
 
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
-    return switch (try toolCallValidation(hooks, arena, call)) {
-        .not_registered => null,
-        .valid => null,
-        .failure => |reason| .{ .model_output = reason, .status = .failure },
+    const texts = try toolCallValidationTexts(hooks, arena, call);
+    return switch (texts.result) {
+        .not_registered, .valid => null,
+        .failure => |reason| .{
+            .model_output = reason,
+            .display_output = texts.display_output,
+            .status = .failure,
+        },
     };
 }
 
-pub fn toolCallValidation(
+pub fn toolCallValidationTexts(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
-) !runtime_tool_contracts.ToolCallValidationResult {
-    if (call.provider_result != null) return .{ .valid = .{} };
-    const validate = hooks.validate_tool_call orelse return .{ .valid = .{} };
-    return validate(hooks.ctx, arena, call);
+) !runtime_tool_contracts.ToolCallValidationTexts {
+    if (call.provider_result != null) return .{ .result = .{ .valid = .{} } };
+    const validate_texts = hooks.validate_tool_call_texts orelse return .{ .result = .{ .valid = .{} } };
+    return validate_texts(hooks.ctx, arena, call);
 }
 
 pub fn toolAvailabilityFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
@@ -608,10 +1204,26 @@ pub noinline fn recordRejectedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_rejected orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
+}
+
+/// Records a call that failed the tool's own preflight or content checks
+/// (for example a file-mutation prepare that found no matching old_string).
+/// These are tool failures in diagnostics, not permission rejections.
+pub noinline fn recordFailedToolCall(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    call: ToolCall,
+    model_output: []const u8,
+    display_output: ?[]const u8,
+    command_result_json: ?[]const u8,
+) !void {
+    const record = deps.record_tool_call_failed orelse return;
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {
@@ -683,6 +1295,7 @@ test "preserved external file denial stops equivalent retry before effects or di
         },
     )) {
         .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
     defer first.deinit(arena);
@@ -699,6 +1312,7 @@ test "preserved external file denial stops equivalent retry before effects or di
         },
     )) {
         .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
     defer retry.deinit(arena);
@@ -715,6 +1329,7 @@ test "preserved external file denial stops equivalent retry before effects or di
         },
     )) {
         .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
     defer changed.deinit(arena);
@@ -766,12 +1381,12 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
         action_a,
-        .{ .decision = .once, .human_approval = .once },
+        .{ .decision = .once, .human_approval = .{ .kind = .once, .shell_epoch = 0 } },
     );
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
         action_a,
-        .{ .decision = .always, .human_approval = .always },
+        .{ .decision = .always, .human_approval = .{ .kind = .always, .shell_epoch = 0 } },
     );
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
@@ -794,4 +1409,175 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try std.testing.expect(root_denials.preservedOutcome(action_b) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_a) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
+}
+
+test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls back to exact read grants" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const target_path = "/workspace/secret.txt";
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    // The folder offer is set, so the test fails if the offer branch runs before the equality-disclosure fallback.
+    var folder_grant_tool = "edit".*;
+    var folder_grant_target = "/workspace/**".*;
+    const folder_grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
+        .tool_name = &folder_grant_tool,
+        .target_path = &folder_grant_target,
+    }};
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = .{ .write = .{
+            .path = @constCast(@as([]const u8, target_path)),
+            .content = @constCast(&[_]u8{}),
+        } },
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .grant_offer = .{ .grants = &folder_grants, .scope = .workspace_files },
+        .read_disclosure_required = true,
+        .approval_intent = .equality_disclosure,
+    };
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena_state.allocator(), &grants, file_auth, 7);
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("read", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings(target_path, grants.items[0].target_path);
+    try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
+}
+
+test "FXC-2592: a grant offer fallback traces write_file without the target path" {
+    try expectGrantOfferFallbackTrace(
+        .{ .write = .{
+            .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
+            .content = @constCast(&[_]u8{}),
+        } },
+        "write_file",
+        "edit_file",
+    );
+}
+
+test "FXC-2592: a grant offer fallback traces edit_file without the target path" {
+    try expectGrantOfferFallbackTrace(
+        .{ .edit = .{
+            .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
+            .old_string = @constCast(@as([]const u8, "before")),
+            .new_string = @constCast(@as([]const u8, "after")),
+        } },
+        "edit_file",
+        "write_file",
+    );
+}
+
+/// Runs the folder offer fallback for one file mutation. It checks that the
+/// offer's grants are appended, and that the trace names the tool and holds no path.
+fn expectGrantOfferFallbackTrace(
+    input: file_mutation_contract.FileMutationInput,
+    tool_name: []const u8,
+    other_tool_name: []const u8,
+) !void {
+    const target_path = "/workspace/secret.txt";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    var folder_grant_tool = "edit".*;
+    var folder_grant_target = "/workspace/**".*;
+    const folder_grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
+        .tool_name = &folder_grant_tool,
+        .target_path = &folder_grant_target,
+    }};
+    // No exact grants are recorded and no read disclosure is needed, so the
+    // only grants available are the folder offer's.
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = input,
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .grant_offer = .{ .grants = &folder_grants, .scope = .workspace_files },
+    };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "permission");
+
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena, &grants, file_auth, 0);
+    debug_trace.shutdown();
+
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("edit", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings("/workspace/**", grants.items[0].target_path);
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    const line = try arena.print(
+        "event=file_once_grants_fallback tool_name={s} exact_grants=0 offer_grants=1 reason=no_exact_grants_recorded",
+        .{tool_name},
+    );
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, other_tool_name));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, target_path));
+}
+
+test "a safety review's wait shows as a warning and its resend as a live line that blinks" {
+    const support = @import("tests/support.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var line: ReviewWaitLine = .{ .deps = &deps };
+    const wait_status = line.status();
+    wait_status.show_fn(wait_status.context, .{
+        .kind = .waiting,
+        .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)"),
+    }, 1);
+    wait_status.show_fn(wait_status.context, .{
+        .kind = .retrying,
+        .text = types.testRecoveryText("Waiting for safety review · retrying (try 2)"),
+    }, 2);
+    const shown = fake.route_recovery_statuses.items;
+    try std.testing.expectEqual(@as(usize, 2), shown.len);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, shown[0].kind);
+    try std.testing.expectEqual(types.RouteRecoveryStatusTone.warning, shown[0].tone());
+    try std.testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", shown[0].text.slice());
+    try std.testing.expectEqual(@as(usize, 1), shown[0].attempt);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, shown[1].kind);
+    try std.testing.expectEqual(types.RouteRecoveryStatusTone.live, shown[1].tone());
+    try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", shown[1].text.slice());
+    try std.testing.expectEqual(@as(usize, 2), shown[1].attempt);
 }

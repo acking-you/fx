@@ -1,10 +1,15 @@
 const std = @import("std");
+const observation = @import("observation.zig");
+const skill_contract = @import("../../skills/skill_contract.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const types = @import("../../shared/types.zig");
 const diff = @import("../../output/diff.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const session_permission_state = @import("../../permissions/session_permission_state.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
+const result_commit = @import("../../tooling/result_commit.zig");
+const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 pub const vision = @import("vision_contracts.zig");
 
@@ -23,6 +28,7 @@ pub const LiveToolAuthority = struct {
     generation: u64,
     root_id: []const u8,
     tools: []const []const u8,
+    integrations: []const []const u8,
     rules: types.PermissionRuleSet,
     grants: []const PermissionGrant,
     permission_state: ?*const session_permission_state.State = null,
@@ -69,11 +75,31 @@ pub const SecondaryPublicationReport = struct {
     }
 };
 
+/// Machine-readable provenance for a failed tool execution, so downstream
+/// diagnostics can distinguish a denial (never authorized to run) from a
+/// failure of an already-authorized execution.
+pub const ToolFailureKind = enum(u8) {
+    /// Producer did not declare a kind.
+    none,
+    /// The action was not authorized to execute (invalid or missing
+    /// authority, approval required, approved binding invalidated, cancelled).
+    denied,
+    /// Authorized execution failed before any effect (semantic mismatch,
+    /// invalid input, size limits).
+    preflight,
+    /// Authorized execution failed at the effect boundary (stale preview,
+    /// I/O failure before commit).
+    apply,
+};
+
 pub const ToolExecutionResult = struct {
+    model_content_kind: tool_dispatch.ModelContentKind = .ordinary,
     model_output: []const u8,
+    display_output: ?[]const u8 = null,
     status: ToolExecutionStatus = .success,
     cancelled: bool = false,
     status_detail: ?[]const u8 = null,
+    failure_kind: ToolFailureKind = .none,
     diff_entry: ?DiffEntryPayload = null,
     finish_turn: bool = false,
     system_notice: ?[]const u8 = null,
@@ -82,12 +108,14 @@ pub const ToolExecutionResult = struct {
     command_result_json: ?[]const u8 = null,
     web_search_completion: ?types.WebSearchCompletion = null,
     web_fetch_completion: ?types.WebFetchCompletion = null,
+    subagent_completion: ?types.SubagentStatus = null,
     inner_usage: ?types.ToolUsage = null,
     tool_result_memory: ?types.ToolResultMemory = null,
     tool_result_memory_prepared: bool = false,
     committed_file_handoff: ?file_mutation.CommittedFileHandoff = null,
     deferred_tool_completion: ?DeferredToolCompletion = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
+    result_commit: ?result_commit.Token = null,
 };
 
 test "tool result retains one memory payload across preparation" {
@@ -120,10 +148,13 @@ pub fn unavailableHostToolResult(alloc: Allocator) Allocator.Error!ToolExecution
 }
 
 pub const ToolExecutionRequest = struct {
+    observer: ?*observation.Observer = null,
+    skill_locations: ?*const skill_contract.Locations = null,
     call_allocator: Allocator,
     result_allocator: Allocator,
     call: ToolCall,
     authority: command_admission.ToolExecutionAuthority,
+    credential: types.CredentialLease = .{ .direct = .{} },
     /// Action-scoped root mode sampled before permission admission. Direct
     /// callers without a sampled mode retain their execution context value.
     permission_mode: ?types.PermissionMode = null,
@@ -140,7 +171,15 @@ pub const ToolExecutionRequest = struct {
     current_turn_messages: []const ChatMessage = &.{},
     session_grants: []const PermissionGrant,
     live_authority: ?LiveToolAuthority = null,
-    max_tool_result_bytes: usize,
+    advertised_dynamic_tool_names: []const []const u8,
+    /// The turn's settings, borrowed from its job (`QueuedPrompt.agent_settings`).
+    /// The executor gives them to the tool context for this call, so a tool
+    /// reads the result limit, a subagent's starting settings, the reviewer's
+    /// model and the routing from the job, never from a copy of its own.
+    agent_settings: AgentTurnSettings,
+    /// The built-in tools this agent offers through toolbox, which
+    /// `toolbox {search}` finds by name and description.
+    toolbox_behind: []const []const u8 = &.{},
     /// The owning agent loop already ran its policy-neutral idempotency and
     /// availability classifiers for this exact effective call.
     classification_complete: bool = false,
@@ -152,6 +191,8 @@ pub const ToolExecutionRequest = struct {
     /// Present for interactive tool calls so streamed command output can stay
     /// attached to the status row that owns this exact call.
     lifecycle_id: ?types.ToolLifecycleId = null,
+    /// The row group of that status row, for rows the call adds beside it.
+    presentation_group_id: ?types.ToolPresentationGroupId = null,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;
@@ -162,4 +203,9 @@ pub const ToolCallValidationResult = union(enum) {
     not_registered,
     valid: ToolCallValidationWitness,
     failure: []const u8,
+};
+
+pub const ToolCallValidationTexts = struct {
+    result: ToolCallValidationResult,
+    display_output: ?[]const u8 = null,
 };

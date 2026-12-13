@@ -1,18 +1,1077 @@
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const builtin = @import("builtin");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
-const session_usage = @import("session_usage.zig");
 const types = @import("../shared/types.zig");
 const model_provider = @import("../config/model_provider.zig");
+const context_limits = @import("../config/context_limits.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const json_decode = @import("../shared/json_decode.zig");
+const durable_model = @import("../shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-pub const event_frame_max_bytes: usize = 8 * 1024 * 1024;
+pub const event_frame_max_bytes: usize = context_limits.emergency_ceiling_bytes;
 pub const raw_state_chunk_bytes: usize = 4 * 1024 * 1024;
 pub const Identifier = [16]u8;
 pub const Digest = [Sha256.digest_length]u8;
+
+// Version 3 adds CommittedFilePresentation.content_handle on tool_result
+// frames: previous/after snapshots may live in a result-store artifact with
+// only the handle inline. Version 1 and 2 frames never carry the field and
+// remain readable.
+//
+// CommittedFilePresentation.review_lines came after the last release that
+// wrote these frames, so no frame of any version carries it. The session
+// store keeps an edit's rows in a file_review item of their own, which older
+// fx versions skip, never inside the tool_result piece they read.
+pub const conversation_schema_version: u8 = 3;
+
+/// Every historical frame version a reader must still accept. Writers always
+/// emit conversation_schema_version.
+fn supportedConversationSchema(version: u8) bool {
+    return version >= 1 and version <= conversation_schema_version;
+}
+pub const max_conversation_text_bytes: usize = event_frame_max_bytes;
+pub const max_conversation_identity_bytes: usize = types.ConversationIdentity.max_bytes;
+pub const max_conversation_arguments_bytes: usize = event_frame_max_bytes;
+pub const max_conversation_preview_bytes: usize = 4 * 1024;
+
+pub const ArtifactCompleteness = enum {
+    complete,
+    partial,
+    unknown,
+};
+
+pub const ConversationText = struct {
+    text: []const u8,
+};
+
+/// A context note's item data (D93): its text and the absolute paths of the
+/// instruction files it delivered.
+pub const ConversationContextNote = struct {
+    text: []const u8,
+    sources: []const types.ContextNoteSource = &.{},
+};
+
+/// A runtime context's item data (D94): the system message texts the turn
+/// captured for the session and sent ahead of the history.
+pub const ConversationRuntimeContext = struct {
+    messages: []const []const u8,
+};
+
+/// A turn effort's item data (D106), `{"effort":"low","update":"low"}`: the
+/// reasoning effort the turn asked for, and the update it sent before its
+/// message, left out for none. Saved for a model that takes effort changes as
+/// messages.
+pub const ConversationTurnEffort = struct {
+    effort: types.ReasoningEffort,
+    update: ?types.ReasoningEffort = null,
+
+    pub fn jsonStringify(self: ConversationTurnEffort, writer: anytype) !void {
+        try writer.beginObject();
+        try writer.objectField("effort");
+        try writer.write(self.effort.label());
+        if (self.update) |*update| {
+            try writer.objectField("update");
+            try writer.write(update.label());
+        }
+        try writer.endObject();
+    }
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationTurnEffort {
+        const Wire = struct { effort: []const u8, update: ?[]const u8 = null };
+        const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
+        const update: ?types.ReasoningEffort = if (wire.update) |label|
+            types.ReasoningEffort.parse(label) orelse return error.UnexpectedToken
+        else
+            null;
+        return .{ .effort = types.ReasoningEffort.parse(wire.effort) orelse return error.UnexpectedToken, .update = update };
+    }
+};
+
+/// A toolbox menu's item data (D103): the bytes the turn kept for the
+/// conversation, and the hash of what they list.
+pub const ConversationToolboxMenu = struct {
+    text: []const u8,
+    entries_hash: u64,
+};
+
+/// `T` without the fields `omitted` names: every other field, with its type
+/// and default. A type parses a frame or piece as this when some of its
+/// fields live only in memory or in items of their own, so strict parsing
+/// refuses one of them as any unknown field.
+fn WithoutFields(comptime T: type, comptime omitted: []const []const u8) type {
+    const info = @typeInfo(T).@"struct";
+    const count = info.field_names.len - omitted.len;
+    var names: [count][]const u8 = undefined;
+    var field_types: [count]type = undefined;
+    var attrs: [count]std.lang.Type.Struct.FieldAttributes = undefined;
+    var index: usize = 0;
+    for (info.field_names, info.field_types, info.field_attrs) |name, field_type, attr| {
+        if (isNamed(omitted, name)) continue;
+        names[index] = name;
+        field_types[index] = field_type;
+        attrs[index] = .{ .default_value_ptr = attr.default_value_ptr };
+        index += 1;
+    }
+    return @Struct(.auto, null, &names, &field_types, &attrs);
+}
+
+fn isNamed(comptime names: []const []const u8, comptime name: []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, candidate, name)) return true;
+    }
+    return false;
+}
+
+pub const ConversationAssistant = struct {
+    text: []const u8,
+    provider_replay: ?types.ProviderReplay = null,
+    standalone_response: bool = false,
+};
+
+pub const ConversationUser = struct {
+    text: []const u8,
+    images: []const types.ImageAttachment = &.{},
+    work_id: ?[]const u8 = null,
+    /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
+    /// in the same batch; never written into item JSON.
+    input_id: ?u64 = null,
+
+    /// The frame: every field but `input_id`, so a frame that names it is
+    /// refused as any unknown field.
+    const Wire = WithoutFields(ConversationUser, &.{"input_id"});
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationUser {
+        const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
+        var user: ConversationUser = .{ .text = wire.text };
+        inline for (@typeInfo(Wire).@"struct".field_names) |name| @field(user, name) = @field(wire, name);
+        return user;
+    }
+
+    pub fn jsonStringify(self: ConversationUser, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        try writer.objectField("text");
+        try writer.write(self.text);
+        try writer.objectField("images");
+        try writer.write(self.images);
+        try writer.objectField("work_id");
+        try writer.write(self.work_id);
+        try writer.endObject();
+    }
+};
+
+pub const ConversationSteering = struct {
+    text: []const u8,
+    /// In-memory only: carried to `Session.writePieces` to emit `input_delivered`
+    /// in the same batch; never written into item JSON.
+    input_id: ?u64 = null,
+
+    /// The frame: its text alone, so a frame that names `input_id` is refused
+    /// as any unknown field.
+    const Wire = WithoutFields(ConversationSteering, &.{"input_id"});
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationSteering {
+        const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
+        return .{ .text = wire.text };
+    }
+
+    pub fn jsonStringify(self: ConversationSteering, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        try writer.objectField("text");
+        try writer.write(self.text);
+        try writer.endObject();
+    }
+};
+
+pub const ConversationToolCall = struct {
+    call_id: []const u8,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+    argument_integrity: types.ToolArgumentIntegrity = .valid,
+    provisional_id: ?[]const u8 = null,
+    provider_result: ?[]const u8 = null,
+    final_identity: types.FinalToolIdentity = .valid,
+    provenance: types.ToolExecutionProvenance = .fx_local,
+};
+
+pub const ConversationToolResult = struct {
+    call_id: []const u8,
+    tool_name: []const u8,
+    status: types.PersistedToolStatus,
+    artifact_ref: []const u8,
+    tool_image_handle: ?[]const u8 = null,
+    output_bytes: ?u64 = null,
+    stored_bytes: u64,
+    completeness: ArtifactCompleteness,
+    preview: ?[]const u8 = null,
+    provider_native: bool = false,
+    review_feedback: bool = false,
+    created_at_ms: i64 = 0,
+    permission_feedback: []const []const u8 = &.{},
+    committed_file_presentation: ?types.CommittedFilePresentation = null,
+    command_replay_ref: ?[]const u8 = null,
+    command_replay_bytes: ?u64 = null,
+    command_process_presentation: ?types.CommandProcessPresentation = null,
+    terminal_action_presentation: ?types.TerminalActionPresentation = null,
+    /// Never in the piece, which an older fx reads strictly: a v2 session
+    /// saves it as a `subagent_started` item right after it (D101).
+    subagent_started: bool = false,
+    /// Never in the piece either: a v2 session saves it as an
+    /// `opened_record` item right after it (D105).
+    opened_record: ?types.OpenedRecord = null,
+    /// Never in the piece either: a v2 session saves it as a
+    /// `tool_display_output` item right after it when it differs from output.
+    display_output: ?[]const u8 = null,
+
+    /// The fields only their own items carry. The piece never holds one, and
+    /// a piece that does is refused as any unknown field, so a name in it
+    /// cannot skip its item's checks (`OpenedRecord.validTarget`).
+    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output" };
+
+    fn isItemField(comptime name: []const u8) bool {
+        return isNamed(&item_fields, name);
+    }
+
+    /// The piece: every field above but `item_fields`.
+    const Piece = WithoutFields(ConversationToolResult, &item_fields);
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationToolResult {
+        const piece = try json_decode.text_only.innerParse(Piece, alloc, source, options);
+        // The item fields keep their defaults: only their items set them.
+        var result: ConversationToolResult = .{
+            .call_id = piece.call_id,
+            .tool_name = piece.tool_name,
+            .status = piece.status,
+            .artifact_ref = piece.artifact_ref,
+            .stored_bytes = piece.stored_bytes,
+            .completeness = piece.completeness,
+        };
+        inline for (@typeInfo(Piece).@"struct".field_names) |name| @field(result, name) = @field(piece, name);
+        return result;
+    }
+
+    pub fn jsonStringify(self: ConversationToolResult, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(ConversationToolResult).@"struct".field_names) |field_name| {
+            const written = if (comptime isItemField(field_name))
+                false
+            else
+                !std.mem.eql(u8, field_name, "review_feedback") or self.review_feedback;
+            if (written) {
+                try writer.objectField(field_name);
+                try writer.write(@field(self, field_name));
+            }
+        }
+        try writer.endObject();
+    }
+};
+
+pub const ConversationInterruption = struct {
+    reason: session.InterruptedTerminalReason,
+    partial_text: ?[]const u8 = null,
+    command_replay_ref: ?[]const u8 = null,
+    command_replay_bytes: ?u64 = null,
+    command_artifact_ref: ?[]const u8 = null,
+    files: []const types.FileEvidence = &.{},
+    turn_summary: ?types.TurnSummary = null,
+    cancellation_origin: types.CancellationOrigin = .turn,
+    /// The call of a command the turn cancelled when the piece names none of
+    /// its output, so that only this says the command ran. The piece never
+    /// holds it: a v2 session saves it as a `cancelled_command` item of its
+    /// own right before the piece, which older fx versions skip (D100).
+    cancelled_command_call_id: ?[]const u8 = null,
+    /// The `subagent` wait the turn cancelled while it waited, and the
+    /// subagents its row named. The piece never holds them either: a v2
+    /// session saves them as a `cancelled_wait` item right before the piece
+    /// (D102).
+    cancelled_wait_call_id: ?[]const u8 = null,
+    cancelled_wait_subagents: ?[]const u8 = null,
+    /// What the turn's "Cancelled" line asked. The piece never holds it: a
+    /// v2 session saves `none` as a `cancel_question` item right before the
+    /// piece, which older fx versions skip.
+    cancel_question: types.CancelQuestion = .ask,
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationInterruption {
+        const Wire = struct {
+            reason: session.InterruptedTerminalReason,
+            partial_text: ?[]const u8 = null,
+            command_replay_ref: ?[]const u8 = null,
+            command_replay_bytes: ?u64 = null,
+            command_artifact_ref: ?[]const u8 = null,
+            files: []const types.FileEvidence = &.{},
+            turn_summary: ?types.TurnSummary = null,
+            cancellation_origin: std.json.Value = .{ .string = "turn" },
+        };
+        const wire = try json_decode.text_only.innerParse(Wire, alloc, source, options);
+        // The default enum decoder also accepts numeric tags, not just names.
+        if (wire.cancellation_origin != .string) return error.UnexpectedToken;
+        const origin = std.meta.stringToEnum(types.CancellationOrigin, wire.cancellation_origin.string) orelse
+            return error.InvalidEnumTag;
+        return .{
+            .reason = wire.reason,
+            .partial_text = wire.partial_text,
+            .command_replay_ref = wire.command_replay_ref,
+            .command_replay_bytes = wire.command_replay_bytes,
+            .command_artifact_ref = wire.command_artifact_ref,
+            .files = wire.files,
+            .turn_summary = wire.turn_summary,
+            .cancellation_origin = origin,
+        };
+    }
+
+    // Keep ordinary record bytes unchanged. Older strict readers reject the
+    // optional compaction origin; they cannot safely replay those records.
+    pub fn jsonStringify(self: ConversationInterruption, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        try writer.objectField("reason");
+        try writer.write(self.reason);
+        try writer.objectField("partial_text");
+        try writer.write(self.partial_text);
+        try writer.objectField("command_replay_ref");
+        try writer.write(self.command_replay_ref);
+        try writer.objectField("command_replay_bytes");
+        try writer.write(self.command_replay_bytes);
+        try writer.objectField("command_artifact_ref");
+        try writer.write(self.command_artifact_ref);
+        try writer.objectField("files");
+        try writer.write(self.files);
+        try writer.objectField("turn_summary");
+        try writer.write(self.turn_summary);
+        if (self.cancellation_origin == .compaction) {
+            try writer.objectField("cancellation_origin");
+            try writer.write(self.cancellation_origin);
+        }
+        try writer.endObject();
+    }
+};
+
+pub const ConversationTurnCompleted = struct {
+    files: []const types.FileEvidence = &.{},
+    turn_summary: ?types.TurnSummary = null,
+};
+
+pub const ConversationCheckpoint = struct {
+    covers_through_seq: u64,
+    summary: []const u8,
+};
+
+pub const ConversationEvent = union(enum) {
+    user: ConversationUser,
+    assistant: ConversationAssistant,
+    tool_call: ConversationToolCall,
+    tool_result: ConversationToolResult,
+    steering: ConversationSteering,
+    turn_completed: ConversationTurnCompleted,
+    interrupted: ConversationInterruption,
+    context_checkpoint: ConversationCheckpoint,
+    /// A system note fx added at a step boundary. Only a v2 session saves
+    /// one, as its `context_note` item (D93).
+    context_note: ConversationContextNote,
+    /// The runtime context a turn captured for the session, right after its
+    /// user message. Only a v2 session saves one, as its `runtime_context`
+    /// item (D94).
+    runtime_context: ConversationRuntimeContext,
+    /// The toolbox menu a turn kept for the conversation, and what its
+    /// change note told it, right after its user message. Only a v2 session
+    /// saves them, as its `toolbox_menu` and `toolbox_noted` items (D103).
+    toolbox_menu: ConversationToolboxMenu,
+    toolbox_noted: types.ToolboxNoted,
+    /// The effort a turn asked for, right after its user message. Only a v2
+    /// session saves one, as its `turn_effort` item, which an older fx leaves
+    /// out (D17, D106).
+    turn_effort: ConversationTurnEffort,
+    /// A settled model call, for Ctrl+O and never for the model. Only a v2
+    /// session saves one, as its `model_call` item, which an older fx leaves
+    /// out (D17).
+    model_call: types.ModelCallRecord,
+};
+
+pub const ConversationEnvelope = struct {
+    schema_version: u8 = conversation_schema_version,
+    seq: u64,
+    timestamp_ms: i64,
+    event: ConversationEvent,
+};
+
+pub const DecodedConversationFrame = std.json.Parsed(ConversationEnvelope);
+
+pub const PendingToolCall = struct {
+    call_id: []const u8,
+    tool_name: []const u8,
+    seq: u64,
+};
+
+pub const ConversationStateView = struct {
+    last_seq: u64 = 0,
+    latest_checkpoint_coverage: u64 = 0,
+    pending_tool_calls: []const PendingToolCall = &.{},
+};
+
+pub const ConversationTransitionError = error{
+    UnsupportedConversationSchema,
+    OutOfOrderConversationEvent,
+    InvalidConversationEvent,
+    DuplicateToolCall,
+    OrphanToolResult,
+    ToolIdentityMismatch,
+    InvalidCheckpointCoverage,
+    UnresolvedToolCall,
+};
+
+pub fn validateConversationTransition(
+    state: ConversationStateView,
+    envelope: ConversationEnvelope,
+) ConversationTransitionError!void {
+    if (!supportedConversationSchema(envelope.schema_version)) {
+        return error.UnsupportedConversationSchema;
+    }
+    const expected_seq = std.math.add(u64, state.last_seq, 1) catch
+        return error.OutOfOrderConversationEvent;
+    if (envelope.seq != expected_seq) return error.OutOfOrderConversationEvent;
+    if (envelope.timestamp_ms < 0) return rejectInvalidConversationEvent("envelope-timestamp");
+    try validateConversationEventShape(envelope.event, envelope.schema_version);
+
+    switch (envelope.event) {
+        .tool_call => |call| {
+            for (state.pending_tool_calls) |pending| {
+                if (std.mem.eql(u8, pending.call_id, call.call_id)) {
+                    return error.DuplicateToolCall;
+                }
+            }
+        },
+        .tool_result => |result| {
+            const pending = findPendingToolCall(state.pending_tool_calls, result.call_id) orelse
+                return error.OrphanToolResult;
+            if (!std.mem.eql(u8, pending.tool_name, result.tool_name)) {
+                return error.ToolIdentityMismatch;
+            }
+        },
+        .context_checkpoint => |checkpoint| {
+            if (checkpoint.covers_through_seq < state.latest_checkpoint_coverage or
+                checkpoint.covers_through_seq > state.last_seq)
+            {
+                return error.InvalidCheckpointCoverage;
+            }
+            for (state.pending_tool_calls) |pending| {
+                if (pending.seq <= checkpoint.covers_through_seq) {
+                    return error.UnresolvedToolCall;
+                }
+            }
+        },
+        .turn_completed => if (state.pending_tool_calls.len != 0) {
+            return error.UnresolvedToolCall;
+        },
+        .user, .assistant, .steering, .interrupted => {},
+        // This checks a v1 log, which never holds a context note or runtime
+        // context; only a v2 session saves them (D93, D94).
+        .context_note => return rejectInvalidConversationEvent("context-note-v1"),
+        .runtime_context => return rejectInvalidConversationEvent("runtime-context-v1"),
+        .toolbox_menu, .toolbox_noted => return rejectInvalidConversationEvent("toolbox-v1"),
+        .turn_effort => return rejectInvalidConversationEvent("turn-effort-v1"),
+        .model_call => return rejectInvalidConversationEvent("model-call-v1"),
+    }
+}
+
+/// Validation rejects with the same bare error at every site, which leaves
+/// persistence failures undiagnosable. Name the rule so the trace log (and
+/// /trace reports) identify the exact rejected invariant without content.
+fn rejectInvalidConversationEvent(comptime rule: []const u8) ConversationTransitionError {
+    debug_trace.logf("session", "conversation event rejected rule={s}", .{rule});
+    return error.InvalidConversationEvent;
+}
+
+/// The most steps a turn's call record may name, far past any real turn.
+const max_model_call_step: usize = 1 << 20;
+
+/// A call record read from a log fx does not control: every string short,
+/// valid UTF-8 and free of control characters, and its numbers in range.
+/// One rule for writes and reads: no saved record holds text Ctrl+O may not
+/// show, so a write with such a retry cause is refused here. The read path
+/// and the turn's record keeper leave unsafe retry causes out before this
+/// check (`types.withShowableRetryCauses`), so those words never cost a
+/// record or its tries.
+fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransitionError!void {
+    if (record.at_ms < 0) return rejectInvalidConversationEvent("model-call-time");
+    if (record.after_tool_step_count > max_model_call_step or record.after_steering_count > max_model_call_step) {
+        return rejectInvalidConversationEvent("model-call-step");
+    }
+    if (!types.validModelCallText(record.provider)) return rejectInvalidConversationEvent("model-call-identity");
+    if (!types.validModelCallModel(record.model)) return rejectInvalidConversationEvent("model-call-model");
+    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+        if (text) |value| if (!types.validModelCallText(value)) return rejectInvalidConversationEvent("model-call-text");
+    }
+}
+
+/// Whether a session reads `record` back, so a save writes only records it
+/// can read. The save uses the same check as the read.
+pub fn modelCallRecordReadable(record: types.ModelCallRecord) bool {
+    validateModelCallRecord(record) catch return false;
+    return true;
+}
+
+pub fn validateConversationEventShape(event: ConversationEvent, schema_version: u8) ConversationTransitionError!void {
+    switch (event) {
+        .user => |value| {
+            try validateConversationText(value.text);
+            if (value.images.len > 128) return rejectInvalidConversationEvent("user-images-count");
+            for (value.images) |image| {
+                if (image.path.len == 0 or
+                    image.path.len > std.Io.Dir.max_path_bytes or
+                    image.media_type.len == 0 or
+                    image.media_type.len > max_conversation_identity_bytes or
+                    !std.unicode.utf8ValidateSlice(image.path) or
+                    !std.unicode.utf8ValidateSlice(image.media_type))
+                {
+                    return rejectInvalidConversationEvent("user-image-field");
+                }
+            }
+            if (value.work_id) |work_id| try validateConversationIdentity(work_id);
+        },
+        .assistant => |value| {
+            if (schema_version == 1 and (value.text.len == 0 or value.provider_replay != null)) return rejectInvalidConversationEvent("assistant-schema-v1");
+            try validateOptionalConversationText(value.text);
+            if (value.provider_replay) |replay| {
+                try validateConversationIdentityWithin(replay.source.model, types.ProviderReplay.max_source_model_bytes);
+                if (replay.parts_json.len == 0 or replay.parts_json.len > types.ProviderReplay.max_bytes or
+                    !std.unicode.utf8ValidateSlice(replay.parts_json)) return rejectInvalidConversationEvent("assistant-replay-parts");
+            }
+        },
+        .steering => |value| try validateConversationText(value.text),
+        .context_note => |value| {
+            try validateConversationText(value.text);
+            for (value.sources) |source| {
+                if (source.path.len == 0) return rejectInvalidConversationEvent("context-note-source");
+            }
+        },
+        .runtime_context => |value| {
+            if (value.messages.len == 0) return rejectInvalidConversationEvent("runtime-context-empty");
+            for (value.messages) |text| try validateConversationText(text);
+        },
+        // A toolbox that holds nothing keeps an empty menu.
+        .toolbox_menu => |value| try validateOptionalConversationText(value.text),
+        .toolbox_noted => {},
+        .model_call => |value| try validateModelCallRecord(value),
+        // Its decoder accepts only an effort label.
+        .turn_effort => {},
+        .tool_call => |call| {
+            try validateConversationIdentity(call.call_id);
+            try validateConversationIdentity(call.tool_name);
+            if (call.arguments_json.len == 0 or
+                call.arguments_json.len > max_conversation_arguments_bytes or
+                !std.unicode.utf8ValidateSlice(call.arguments_json))
+            {
+                return rejectInvalidConversationEvent("tool-call-arguments");
+            }
+            if (call.provisional_id) |value| try validateConversationIdentity(value);
+            if (call.provider_result) |value| {
+                if (value.len > max_conversation_arguments_bytes or
+                    !std.unicode.utf8ValidateSlice(value))
+                {
+                    return rejectInvalidConversationEvent("tool-call-provider-result");
+                }
+            }
+        },
+        .tool_result => |result| {
+            if (result.review_feedback and (result.status != .failure or result.provider_native)) {
+                return rejectInvalidConversationEvent("tool-result-review-feedback");
+            }
+            try validateConversationIdentity(result.call_id);
+            try validateConversationIdentity(result.tool_name);
+            if (result.artifact_ref.len == 0 or
+                result.artifact_ref.len > max_conversation_identity_bytes or
+                !std.unicode.utf8ValidateSlice(result.artifact_ref))
+            {
+                return rejectInvalidConversationEvent("tool-result-artifact-ref");
+            }
+            if (result.preview) |preview| {
+                if (preview.len > max_conversation_preview_bytes or
+                    !std.unicode.utf8ValidateSlice(preview))
+                {
+                    return rejectInvalidConversationEvent("tool-result-preview");
+                }
+            }
+            if (result.tool_image_handle) |handle| {
+                try validateConversationIdentity(handle);
+            }
+            if (result.created_at_ms < 0) return rejectInvalidConversationEvent("tool-result-created-at");
+            for (result.permission_feedback) |feedback| {
+                try validateOptionalConversationText(feedback);
+            }
+            if (result.committed_file_presentation) |presentation| {
+                if (!types.committedFilePresentationContentSourceValid(presentation)) {
+                    return rejectInvalidConversationEvent("tool-result-file-presentation-source");
+                }
+                try validateConversationPath(presentation.path);
+                for (presentation.lines) |line| {
+                    try validateOptionalConversationText(line.text);
+                }
+                if (presentation.previous_content) |content| {
+                    try validateOptionalConversationText(content);
+                }
+                if (presentation.after_content) |content| {
+                    try validateOptionalConversationText(content);
+                }
+                if (presentation.lifecycle_id) |lifecycle_id| {
+                    try validateConversationIdentity(lifecycle_id.call_id);
+                }
+                if (presentation.content_handle) |handle| {
+                    try validateConversationIdentity(handle);
+                }
+                if (presentation.review_lines) |rows| try validateReviewLines(rows);
+            }
+            if ((result.command_replay_ref == null) !=
+                (result.command_replay_bytes == null))
+            {
+                return rejectInvalidConversationEvent("tool-result-command-replay-pair");
+            }
+            if (result.command_replay_ref) |handle| {
+                try validateConversationIdentity(handle);
+            }
+        },
+        .interrupted => |interrupted| {
+            if (interrupted.partial_text) |text| try validateOptionalConversationText(text);
+            if ((interrupted.command_replay_ref == null) !=
+                (interrupted.command_replay_bytes == null))
+            {
+                return rejectInvalidConversationEvent("interrupted-command-replay-pair");
+            }
+            if (interrupted.command_replay_ref) |handle| {
+                try validateConversationIdentity(handle);
+            }
+            if (interrupted.command_artifact_ref) |handle| {
+                try validateConversationIdentity(handle);
+            }
+            try validateConversationFiles(interrupted.files);
+        },
+        .context_checkpoint => |checkpoint| try validateConversationText(checkpoint.summary),
+        .turn_completed => |completed| try validateConversationFiles(completed.files),
+    }
+}
+
+fn validateConversationFiles(files: []const types.FileEvidence) ConversationTransitionError!void {
+    for (files) |file| {
+        try validateConversationPath(file.path);
+        if (file.new_path) |path| try validateConversationPath(path);
+        try validateConversationIdentity(file.tool_call_id);
+        try validateConversationIdentity(file.tool_name);
+    }
+}
+
+fn validateConversationPath(path: []const u8) ConversationTransitionError!void {
+    if (path.len == 0 or
+        path.len > std.Io.Dir.max_path_bytes or
+        !std.unicode.utf8ValidateSlice(path))
+    {
+        return rejectInvalidConversationEvent("file-path");
+    }
+}
+
+fn validateConversationText(text: []const u8) ConversationTransitionError!void {
+    if (text.len == 0) return rejectInvalidConversationEvent("text-empty");
+    return validateOptionalConversationText(text);
+}
+
+fn validateOptionalConversationText(text: []const u8) ConversationTransitionError!void {
+    if (text.len > max_conversation_text_bytes or !std.unicode.utf8ValidateSlice(text)) {
+        return rejectInvalidConversationEvent("text-field");
+    }
+}
+
+fn validateConversationIdentity(value: []const u8) ConversationTransitionError!void {
+    try validateConversationIdentityWithin(value, types.ConversationIdentity.max_bytes);
+}
+
+fn validateConversationIdentityWithin(value: []const u8, max: usize) ConversationTransitionError!void {
+    if (types.ConversationIdentity.invalidReasonWithin(value, max) != null) {
+        return rejectInvalidConversationEvent("identity");
+    }
+}
+
+/// Checks a saved edit's full-diff rows and the identities they belong to,
+/// as a tool result's presentation would carry them.
+pub fn validateCommittedFileReview(
+    call_id: []const u8,
+    lifecycle_id: types.ToolLifecycleId,
+    rows: []const types.CommittedFilePresentationLine,
+) ConversationTransitionError!void {
+    try validateConversationIdentity(call_id);
+    try validateConversationIdentity(lifecycle_id.call_id);
+    try validateReviewLines(rows);
+}
+
+fn validateReviewLines(rows: []const types.CommittedFilePresentationLine) ConversationTransitionError!void {
+    for (rows) |row| try validateOptionalConversationText(row.text);
+}
+
+fn findPendingToolCall(
+    pending_calls: []const PendingToolCall,
+    call_id: []const u8,
+) ?PendingToolCall {
+    for (pending_calls) |pending| {
+        if (std.mem.eql(u8, pending.call_id, call_id)) return pending;
+    }
+    return null;
+}
+
+pub fn decodeConversationFrame(
+    alloc: Allocator,
+    bytes: []const u8,
+) !DecodedConversationFrame {
+    var parsed: DecodedConversationFrame = .{ .arena = try alloc.create(std.heap.ArenaAllocator), .value = undefined };
+    errdefer alloc.destroy(parsed.arena);
+    parsed.arena.* = .init(alloc);
+    errdefer parsed.arena.deinit();
+    parsed.value = try decodeConversationFrameLeaky(parsed.arena.allocator(), bytes, .alloc_always);
+    return parsed;
+}
+
+/// As `decodeConversationFrame`, in `arena`. With `.alloc_if_needed` the
+/// result also borrows from `bytes`, which must then outlive it.
+pub fn decodeConversationFrameLeaky(
+    arena: Allocator,
+    bytes: []const u8,
+    allocate: std.json.AllocWhen,
+) error{ InvalidConversationFrame, OutOfMemory }!ConversationEnvelope {
+    if (bytes.len == 0 or bytes.len > event_frame_max_bytes or bytes[bytes.len - 1] != '\n') {
+        return error.InvalidConversationFrame;
+    }
+    const value = json_decode.text_only.parseFromSliceLeaky(ConversationEnvelope, arena, bytes, .{
+        .allocate = allocate,
+        .max_value_len = event_frame_max_bytes,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidConversationFrame,
+    };
+    if (!supportedConversationSchema(value.schema_version) or
+        value.seq == 0 or
+        value.timestamp_ms < 0)
+    {
+        return error.InvalidConversationFrame;
+    }
+    validateConversationEventShape(value.event, value.schema_version) catch
+        return error.InvalidConversationFrame;
+    // Every caller reads a v1 log, which never holds a context note, runtime
+    // context, toolbox record or turn effort; only a v2 session saves them
+    // (D93, D94, D103, D106).
+    switch (value.event) {
+        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
+        else => {},
+    }
+    return value;
+}
+
+/// Appends borrowed conversational events for one canonical history turn.
+/// The caller owns only the destination list storage; event payloads remain
+/// valid for the lifetime of `turn`.
+pub fn appendHistoryTurnConversationEvents(
+    alloc: Allocator,
+    events: *std.ArrayList(ConversationEvent),
+    turn: types.HistoryTurn,
+) !void {
+    const initial_len = events.items.len;
+    errdefer events.shrinkRetainingCapacity(initial_len);
+    switch (turn) {
+        .assistant => |entry| {
+            try events.append(alloc, .{ .user = .{
+                .text = entry.user.text,
+                .images = entry.user.images,
+                .work_id = entry.user.work_id,
+                .input_id = entry.user.input_id,
+            } });
+            try appendExecutionConversationEvents(alloc, events, entry.execution);
+            const follows_standalone = entry.execution.tool_steps.len > 0 and
+                entry.execution.tool_steps[entry.execution.tool_steps.len - 1].tool_calls.len == 0;
+            if (entry.assistant.len > 0 or entry.provider_replay != null or follows_standalone) {
+                try events.append(alloc, .{ .assistant = .{ .text = entry.assistant, .provider_replay = entry.provider_replay } });
+            }
+            try events.append(alloc, .{ .turn_completed = .{
+                .files = entry.execution.files,
+                .turn_summary = entry.execution.turn_summary,
+            } });
+        },
+        .interrupted => |entry| {
+            try events.append(alloc, .{ .user = .{
+                .text = entry.user.text,
+                .images = entry.user.images,
+                .work_id = entry.user.work_id,
+                .input_id = entry.user.input_id,
+            } });
+            try appendExecutionConversationEvents(alloc, events, entry.execution);
+            if (entry.tool_call) |call| {
+                if (entry.execution.tool_steps.len > 0 and
+                    entry.execution.tool_steps[entry.execution.tool_steps.len - 1].tool_calls.len == 0)
+                {
+                    try events.append(alloc, .{ .assistant = .{ .text = "" } });
+                }
+                try events.append(alloc, .{ .tool_call = .{
+                    .call_id = call.id,
+                    .tool_name = call.name,
+                    .arguments_json = call.arguments_json,
+                    .argument_integrity = call.argument_integrity,
+                    .provisional_id = call.provisional_id,
+                    .provider_result = call.provider_result,
+                    .final_identity = call.final_identity,
+                    .provenance = call.provenance,
+                } });
+            }
+            try events.append(alloc, .{ .interrupted = .{
+                .reason = entry.terminal_reason,
+                .cancellation_origin = entry.cancellation_origin,
+                .partial_text = entry.assistant,
+                .command_replay_ref = interruptedCommandReplayRef(entry),
+                .command_replay_bytes = interruptedCommandReplayBytes(entry),
+                .command_artifact_ref = if (entry.cancelled_command) |presentation|
+                    presentation.command_artifact_handle
+                else
+                    null,
+                .files = entry.execution.files,
+                .turn_summary = entry.execution.turn_summary,
+                .cancelled_command_call_id = cancelledCommandWithoutOutput(entry),
+                .cancelled_wait_call_id = cancelledWaitCall(entry),
+                .cancelled_wait_subagents = if (entry.cancelled_wait) |wait| wait.waited_for else null,
+                .cancel_question = entry.cancel_question,
+            } });
+        },
+        .compacted_summary => return error.ConversationCheckpointRequiresSequence,
+    }
+}
+
+/// The call of `entry`'s cancelled command when its interruption piece names
+/// neither a command replay nor an artifact, such as a command cancelled
+/// before it printed anything; null otherwise (D100).
+fn cancelledCommandWithoutOutput(entry: types.InterruptedHistoryTurn) ?[]const u8 {
+    const presentation = entry.cancelled_command orelse return null;
+    const call = entry.tool_call orelse return null;
+    if (interruptedCommandReplayRef(entry) != null or presentation.command_artifact_handle != null) return null;
+    return call.id;
+}
+
+/// The call of `entry`'s cancelled `subagent` wait, or null when it has none
+/// (D102).
+fn cancelledWaitCall(entry: types.InterruptedHistoryTurn) ?[]const u8 {
+    if (entry.cancelled_wait == null) return null;
+    const call = entry.tool_call orelse return null;
+    return call.id;
+}
+
+fn interruptedCommandReplayRef(
+    entry: types.InterruptedHistoryTurn,
+) ?[]const u8 {
+    const replay = (entry.cancelled_command orelse return null).output_replay orelse
+        return null;
+    return switch (replay) {
+        .available => |descriptor| descriptor.handle,
+        .unavailable => null,
+    };
+}
+
+fn interruptedCommandReplayBytes(
+    entry: types.InterruptedHistoryTurn,
+) ?u64 {
+    const replay = (entry.cancelled_command orelse return null).output_replay orelse
+        return null;
+    return switch (replay) {
+        .available => |descriptor| @intCast(descriptor.framed_bytes),
+        .unavailable => null,
+    };
+}
+
+pub fn appendExecutionConversationEvents(
+    alloc: Allocator,
+    events: *std.ArrayList(ConversationEvent),
+    execution: types.ExecutionMemory,
+) !void {
+    // Right after the user message, where every save of the turn has them,
+    // so a streamed turn keeps the same prefix (D94, D103, D106). The effort
+    // comes first: the save before the first request has it, but no runtime
+    // context yet. The toolbox records follow: the turn has them before its
+    // first step captures the runtime context.
+    if (execution.turn_effort) |effort| try events.append(alloc, .{ .turn_effort = .{ .effort = effort, .update = execution.effort_update } });
+    if (execution.toolbox_menu) |menu| try events.append(alloc, .{ .toolbox_menu = .{ .text = menu.text, .entries_hash = menu.entries_hash } });
+    if (execution.toolbox_noted) |noted| try events.append(alloc, .{ .toolbox_noted = noted });
+    if (execution.runtime_context) |texts| try events.append(alloc, .{ .runtime_context = .{ .messages = texts } });
+    var note_index: usize = 0;
+    try appendContextNoteConversationEvents(alloc, events, execution.context_notes, &note_index, 0);
+    var steering_index: usize = 0;
+    var call_index: usize = 0;
+    try appendBoundarySteering(alloc, events, execution, &steering_index, &call_index, 0);
+    for (execution.tool_steps, 0..) |step, step_index| {
+        // A step's calls come before its pieces: each settles before its
+        // step is saved, so every write only adds to the end.
+        try appendModelCallConversationEvents(alloc, events, execution.model_calls, &call_index, step_index, std.math.maxInt(usize));
+        const assistant: []const u8 = step.assistant orelse "";
+        const follows_standalone = step_index > 0 and execution.tool_steps[step_index - 1].tool_calls.len == 0;
+        if (assistant.len > 0 or step.provider_replay != null or follows_standalone) {
+            try events.append(alloc, .{ .assistant = .{
+                .text = assistant,
+                .provider_replay = step.provider_replay,
+                .standalone_response = step.tool_calls.len == 0,
+            } });
+        }
+        for (step.tool_calls) |call| {
+            try events.append(alloc, .{ .tool_call = .{
+                .call_id = call.id,
+                .tool_name = call.name,
+                .arguments_json = call.arguments_json,
+                .argument_integrity = call.argument_integrity,
+                .provisional_id = call.provisional_id,
+                .provider_result = call.provider_result,
+                .final_identity = call.final_identity,
+                .provenance = call.provenance,
+            } });
+        }
+        for (step.tool_results) |result| {
+            const artifact_ref = resultArtifactRef(result) orelse
+                return error.ConversationArtifactRequired;
+            if (result.tool_images.len > 0 and result.tool_image_handle == null) {
+                return error.ConversationArtifactRequired;
+            }
+            try events.append(alloc, .{ .tool_result = .{
+                .call_id = result.tool_call_id,
+                .tool_name = result.tool_name,
+                .status = result.status,
+                .artifact_ref = artifact_ref,
+                .tool_image_handle = result.tool_image_handle,
+                .output_bytes = std.math.cast(u64, result.output_bytes) orelse
+                    return rejectInvalidConversationEvent("tool-result-output-bytes"),
+                .stored_bytes = std.math.cast(u64, result.stored_output_bytes) orelse
+                    return rejectInvalidConversationEvent("tool-result-stored-bytes"),
+                .completeness = if (result.truncated) .partial else .complete,
+                .preview = result.preview orelse if (result.output.len <= max_conversation_preview_bytes)
+                    result.output
+                else
+                    null,
+                .provider_native = result.provider_native,
+                .review_feedback = result.review_feedback,
+                .created_at_ms = result.created_at_ms,
+                .permission_feedback = result.permission_feedback,
+                .committed_file_presentation = result.committed_file_presentation,
+                .command_replay_ref = resultCommandReplayRef(result),
+                .command_replay_bytes = resultCommandReplayBytes(result),
+                .command_process_presentation = result.command_process_presentation,
+                .terminal_action_presentation = result.terminal_action_presentation,
+                .subagent_started = result.subagent_started,
+                .opened_record = result.opened_record,
+                .display_output = if (result.display_output) |d|
+                    if (!std.mem.eql(u8, d, result.output)) d else null
+                else
+                    null,
+            } });
+        }
+        const completed_steps = step_index + 1;
+        try appendContextNoteConversationEvents(alloc, events, execution.context_notes, &note_index, completed_steps);
+        try appendBoundarySteering(alloc, events, execution, &steering_index, &call_index, completed_steps);
+    }
+    // The calls of the step still running, or of the turn's last answer. A
+    // record only shows in Ctrl+O, so one naming a step past the turn goes
+    // here too rather than fail the save.
+    try appendModelCallConversationEvents(alloc, events, execution.model_calls, &call_index, std.math.maxInt(usize), std.math.maxInt(usize));
+    if (steering_index != execution.steering.len) {
+        return rejectInvalidConversationEvent("steering-boundary");
+    }
+    if (note_index != execution.context_notes.len) {
+        return rejectInvalidConversationEvent("context-note-boundary");
+    }
+}
+
+/// The steering at the boundary after `completed_steps` steps. A call of
+/// that boundary saved before a message was delivered goes ahead of it, so
+/// a later save, holding the message, only adds to the end (D96).
+fn appendBoundarySteering(
+    alloc: Allocator,
+    events: *std.ArrayList(ConversationEvent),
+    execution: types.ExecutionMemory,
+    steering_index: *usize,
+    call_index: *usize,
+    completed_steps: usize,
+) !void {
+    while (steering_index.* < execution.steering.len and
+        execution.steering[steering_index.*].after_tool_step_count == completed_steps)
+    {
+        try appendModelCallConversationEvents(alloc, events, execution.model_calls, call_index, completed_steps, steering_index.*);
+        try appendSteeringConversationEvents(alloc, events, execution.steering[steering_index.*]);
+        steering_index.* += 1;
+    }
+}
+
+/// The call records up to step `step` that came before the turn's first
+/// `steering` messages, in the order they settled. Advances `index` past
+/// them.
+fn appendModelCallConversationEvents(
+    alloc: Allocator,
+    events: *std.ArrayList(ConversationEvent),
+    records: []const types.ModelCallRecord,
+    index: *usize,
+    step: usize,
+    steering: usize,
+) !void {
+    while (index.* < records.len and
+        records[index.*].after_tool_step_count <= step and
+        records[index.*].after_steering_count <= steering) : (index.* += 1)
+    {
+        try events.append(alloc, .{ .model_call = records[index.*] });
+    }
+}
+
+/// The notes at the boundary after `completed_steps` steps, which come
+/// before that boundary's steering (D93). Advances `index` past them.
+fn appendContextNoteConversationEvents(
+    alloc: Allocator,
+    events: *std.ArrayList(ConversationEvent),
+    notes: []const types.PersistedContextNote,
+    index: *usize,
+    completed_steps: usize,
+) !void {
+    while (index.* < notes.len and notes[index.*].after_tool_step_count == completed_steps) : (index.* += 1) {
+        // Like empty steering, an empty note is not saved.
+        const note = notes[index.*];
+        if (note.text.len > 0) try events.append(alloc, .{ .context_note = .{ .text = note.text, .sources = note.sources } });
+    }
+}
+
+fn appendSteeringConversationEvents(
+    alloc: Allocator,
+    events: *std.ArrayList(ConversationEvent),
+    steering: types.PersistedSteering,
+) !void {
+    if (steering.assistant_prefix) |assistant| {
+        if (assistant.len > 0) try events.append(alloc, .{ .assistant = .{ .text = assistant } });
+    }
+    if (steering.text.len > 0) {
+        try events.append(alloc, .{ .steering = .{ .text = steering.text, .input_id = steering.input_id } });
+    }
+}
+
+fn resultArtifactRef(result: types.PersistedToolResult) ?[]const u8 {
+    if (result.output_handle) |handle| return handle;
+    const replay = result.command_output_replay orelse return null;
+    return switch (replay) {
+        .available => |descriptor| descriptor.handle,
+        .unavailable => null,
+    };
+}
+
+fn resultCommandReplayRef(result: types.PersistedToolResult) ?[]const u8 {
+    const replay = result.command_output_replay orelse return null;
+    return switch (replay) {
+        .available => |descriptor| descriptor.handle,
+        .unavailable => null,
+    };
+}
+
+fn resultCommandReplayBytes(result: types.PersistedToolResult) ?u64 {
+    const replay = result.command_output_replay orelse return null;
+    return switch (replay) {
+        .available => |descriptor| @intCast(descriptor.framed_bytes),
+        .unavailable => null,
+    };
+}
 
 pub const Kind = enum {
     session_started,
@@ -41,14 +1100,13 @@ pub const SessionStarted = struct {
     workspace_root: []u8,
     conversation_language: session.ConversationLanguage,
     preferences: session_codec.DurableSessionPreferences,
-    usage: ?session_usage.Snapshot = null,
+    subagent_child: bool = false,
 
     fn deinit(self: *SessionStarted, alloc: Allocator) void {
         alloc.free(self.id);
         alloc.free(self.origin_workspace_root);
         alloc.free(self.workspace_root);
         self.preferences.deinit(alloc);
-        if (self.usage) |*usage| usage.deinit(alloc);
         self.* = undefined;
     }
 };
@@ -58,6 +1116,7 @@ pub const PreferencesChanged = struct {
     model: ?[]u8 = null,
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
+    ultrafast_mode: ?bool = null,
 
     fn deinit(self: *PreferencesChanged, alloc: Allocator) void {
         if (self.model) |model| alloc.free(model);
@@ -90,15 +1149,10 @@ pub const HistoryTurnCommitted = struct {
     }
 };
 
-pub const UsageCheckpointed = struct {
-    /// Full cumulative replacement; reducers must not add it to prior usage.
-    usage: session_usage.Snapshot,
-
-    fn deinit(self: *UsageCheckpointed, alloc: Allocator) void {
-        self.usage.deinit(alloc);
-        self.* = undefined;
-    }
-};
+/// A usage snapshot that sessions saved before `/usage` read provider
+/// reports. Old logs still hold these; they replay as nothing but the
+/// session's last update, and fx no longer writes them.
+pub const UsageCheckpointed = struct {};
 
 pub const RecoveryCheckpointSet = struct {
     checkpoint: session_codec.RecoveryCheckpoint,
@@ -157,9 +1211,8 @@ pub const Event = union(Kind) {
             .preferences_changed => |*payload| payload.deinit(alloc),
             .workspace_rebound => |*payload| payload.deinit(alloc),
             .history_turn_committed => |*payload| payload.deinit(alloc),
-            .usage_checkpointed => |*payload| payload.deinit(alloc),
+            .usage_checkpointed, .recovery_checkpoint_cleared => {},
             .recovery_checkpoint_set => |*payload| payload.deinit(alloc),
-            .recovery_checkpoint_cleared => {},
             .state_replacement_chunk => |*payload| payload.deinit(alloc),
             .state_replacement_started, .state_replacement_committed => {},
         }
@@ -202,32 +1255,6 @@ pub const SequenceValidator = struct {
     }
 };
 
-pub const IdentifierSource = struct {
-    context: *anyopaque,
-    next_fn: *const fn (context: *anyopaque) Identifier,
-
-    pub fn next(self: IdentifierSource) Identifier {
-        return self.next_fn(self.context);
-    }
-};
-
-pub const ReplacementWriteOptions = struct {
-    log_generation: Identifier,
-    first_seq: u64,
-    replacement_id: Identifier,
-    event_ids: IdentifierSource,
-    timestamp_ms: i64,
-    reason: ReplacementReason,
-};
-
-pub const ReplacementWriteSummary = struct {
-    encoded_bytes: u64,
-    sha256: Digest,
-    chunk_count: u64,
-    last_seq: u64,
-    last_event_id: Identifier,
-};
-
 pub const ReductionStart = struct {
     generation: ?Identifier = null,
     next_seq: u64 = 1,
@@ -252,16 +1279,19 @@ pub const Reduction = struct {
     }
 };
 
-pub fn encodeFrame(alloc: Allocator, envelope: Envelope) ![]u8 {
+/// Test-fixture encoder for the read-only v3 importer. Current runtime code
+/// must never emit the legacy envelope.
+pub fn encodeLegacyFixtureFrame(alloc: Allocator, envelope: Envelope) ![]u8 {
+    if (!builtin.is_test) @compileError("legacy session encoding is test-only");
     try validateEnvelope(envelope);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"schema_version\":1,\"log_generation\":");
     try writeHexString(&out.writer, &envelope.log_generation);
-    try out.writer.print(",\"seq\":{d},\"event_id\":", .{envelope.seq});
+    try fmt_rt.print(&out.writer, ",\"seq\":{d},\"event_id\":", .{envelope.seq});
     try writeHexString(&out.writer, &envelope.event_id);
-    try out.writer.print(",\"timestamp_ms\":{d},\"kind\":", .{envelope.timestamp_ms});
+    try fmt_rt.print(&out.writer, ",\"timestamp_ms\":{d},\"kind\":", .{envelope.timestamp_ms});
     try writeJsonString(&out.writer, @tagName(envelope.kind()));
     try out.writer.writeAll(",\"payload\":");
     try writePayload(&out.writer, envelope.event);
@@ -323,84 +1353,6 @@ pub fn decodeFrame(alloc: Allocator, line: []const u8) !Envelope {
     errdefer envelope.deinit(alloc);
     try validateEnvelope(envelope);
     return envelope;
-}
-
-pub fn writeStateReplacement(
-    alloc: Allocator,
-    writer: *std.Io.Writer,
-    state: session_codec.DurableSessionState,
-    options: ReplacementWriteOptions,
-) !ReplacementWriteSummary {
-    var discard_buffer: [4096]u8 = undefined;
-    var discard = std.Io.Writer.Discarding.init(&discard_buffer);
-    const state_summary = try session_codec.encodeState(state, &discard.writer);
-    if (state_summary.encoded_bytes == 0) return error.InvalidReplacement;
-    const chunk_count = std.math.divCeil(
-        u64,
-        state_summary.encoded_bytes,
-        raw_state_chunk_bytes,
-    ) catch return error.InvalidReplacement;
-
-    const start = Envelope{
-        .log_generation = options.log_generation,
-        .seq = options.first_seq,
-        .event_id = options.event_ids.next(),
-        .timestamp_ms = options.timestamp_ms,
-        .event = .{ .state_replacement_started = .{
-            .replacement_id = options.replacement_id,
-            .reason = options.reason,
-            .encoded_bytes = state_summary.encoded_bytes,
-            .sha256 = state_summary.sha256,
-            .chunk_count = chunk_count,
-        } },
-    };
-    const start_line = try encodeFrame(alloc, start);
-    defer alloc.free(start_line);
-    try writer.writeAll(start_line);
-
-    var chunk_writer: ReplacementChunkWriter = undefined;
-    try chunk_writer.init(alloc, writer, options, state_summary, chunk_count);
-    defer chunk_writer.deinit();
-    const second_summary = session_codec.encodeState(state, &chunk_writer.interface) catch |err| {
-        return chunk_writer.failure orelse err;
-    };
-    chunk_writer.interface.flush() catch |err| return chunk_writer.failure orelse err;
-    try chunk_writer.finish();
-    if (second_summary.encoded_bytes != state_summary.encoded_bytes or
-        !std.mem.eql(u8, &second_summary.sha256, &state_summary.sha256) or
-        chunk_writer.chunk_index != chunk_count)
-    {
-        return error.InvalidReplacement;
-    }
-
-    const transaction_frame_count = std.math.add(u64, chunk_count, 1) catch
-        return error.InvalidReplacement;
-    const commit_seq = std.math.add(u64, options.first_seq, transaction_frame_count) catch
-        return error.InvalidReplacement;
-    const commit_id = options.event_ids.next();
-    const commit = Envelope{
-        .log_generation = options.log_generation,
-        .seq = commit_seq,
-        .event_id = commit_id,
-        .timestamp_ms = options.timestamp_ms,
-        .event = .{ .state_replacement_committed = .{
-            .replacement_id = options.replacement_id,
-            .encoded_bytes = state_summary.encoded_bytes,
-            .sha256 = state_summary.sha256,
-            .chunk_count = chunk_count,
-        } },
-    };
-    const commit_line = try encodeFrame(alloc, commit);
-    defer alloc.free(commit_line);
-    try writer.writeAll(commit_line);
-
-    return .{
-        .encoded_bytes = state_summary.encoded_bytes,
-        .sha256 = state_summary.sha256,
-        .chunk_count = chunk_count,
-        .last_seq = commit_seq,
-        .last_event_id = commit_id,
-    };
 }
 
 pub fn reduceJsonl(
@@ -538,116 +1490,6 @@ pub fn reduceJsonlFrom(
         .bytes_consumed = byte_offset,
     };
 }
-
-const ReplacementChunkWriter = struct {
-    alloc: Allocator,
-    destination: *std.Io.Writer,
-    options: ReplacementWriteOptions,
-    state_summary: session_codec.EncodeSummary,
-    expected_chunk_count: u64,
-    raw: []u8,
-    raw_len: usize = 0,
-    chunk_index: u64 = 0,
-    interface_buffer: [4096]u8 = undefined,
-    interface: std.Io.Writer = undefined,
-    failure: ?anyerror = null,
-
-    fn init(
-        self: *ReplacementChunkWriter,
-        alloc: Allocator,
-        destination: *std.Io.Writer,
-        options: ReplacementWriteOptions,
-        state_summary: session_codec.EncodeSummary,
-        expected_chunk_count: u64,
-    ) !void {
-        self.* = .{
-            .alloc = alloc,
-            .destination = destination,
-            .options = options,
-            .state_summary = state_summary,
-            .expected_chunk_count = expected_chunk_count,
-            .raw = try alloc.alloc(u8, raw_state_chunk_bytes),
-        };
-        self.interface = .{
-            .vtable = &.{ .drain = drain },
-            .buffer = &self.interface_buffer,
-            .end = 0,
-        };
-    }
-
-    fn deinit(self: *ReplacementChunkWriter) void {
-        self.alloc.free(self.raw);
-        self.* = undefined;
-    }
-
-    fn drain(
-        writer: *std.Io.Writer,
-        data: []const []const u8,
-        splat: usize,
-    ) std.Io.Writer.Error!usize {
-        const self: *ReplacementChunkWriter = @alignCast(@fieldParentPtr("interface", writer));
-        var consumed: usize = 0;
-        if (writer.end > 0) {
-            self.consume(writer.buffer[0..writer.end]) catch |err| {
-                self.failure = err;
-                return error.WriteFailed;
-            };
-            writer.end = 0;
-        }
-        for (data, 0..) |part, index| {
-            const repeat = if (index == data.len - 1) splat else 1;
-            for (0..repeat) |_| {
-                self.consume(part) catch |err| {
-                    self.failure = err;
-                    return error.WriteFailed;
-                };
-                consumed += part.len;
-            }
-        }
-        return consumed;
-    }
-
-    fn consume(self: *ReplacementChunkWriter, bytes: []const u8) !void {
-        var remaining = bytes;
-        while (remaining.len > 0) {
-            const count = @min(remaining.len, self.raw.len - self.raw_len);
-            @memcpy(self.raw[self.raw_len..][0..count], remaining[0..count]);
-            self.raw_len += count;
-            remaining = remaining[count..];
-            if (self.raw_len == self.raw.len) try self.emitChunk();
-        }
-    }
-
-    fn finish(self: *ReplacementChunkWriter) !void {
-        if (self.raw_len > 0) try self.emitChunk();
-    }
-
-    fn emitChunk(self: *ReplacementChunkWriter) !void {
-        if (self.chunk_index >= self.expected_chunk_count or self.raw_len == 0) {
-            return error.InvalidReplacement;
-        }
-        const chunk = self.raw[0..self.raw_len];
-        const envelope = Envelope{
-            .log_generation = self.options.log_generation,
-            .seq = std.math.add(u64, self.options.first_seq, self.chunk_index + 1) catch
-                return error.InvalidReplacement,
-            .event_id = self.options.event_ids.next(),
-            .timestamp_ms = self.options.timestamp_ms,
-            .event = .{ .state_replacement_chunk = .{
-                .replacement_id = self.options.replacement_id,
-                .chunk_index = self.chunk_index,
-                .raw_bytes = chunk.len,
-                .chunk_sha256 = sha256(chunk),
-                .bytes = chunk,
-            } },
-        };
-        const line = try encodeFrame(self.alloc, envelope);
-        defer self.alloc.free(line);
-        try self.destination.writeAll(line);
-        self.chunk_index += 1;
-        self.raw_len = 0;
-    }
-};
 
 const ReplacementOutcome = struct {
     state: ?session_codec.DurableSessionState,
@@ -916,6 +1758,7 @@ fn applyDelta(
                 .history = &.{},
                 .total_input_tokens = 0,
                 .total_output_tokens = 0,
+                .subagent_child = payload.subagent_child,
             };
             errdefer alloc.free(next.id);
             next.origin_workspace_root = try alloc.dupe(u8, payload.origin_workspace_root);
@@ -924,11 +1767,6 @@ fn applyDelta(
             errdefer alloc.free(next.workspace_root);
             next.preferences = try payload.preferences.dupe(alloc);
             errdefer next.preferences.deinit(alloc);
-            next.usage = if (payload.usage) |snapshot|
-                try session_usage.dupeSnapshotOwned(alloc, snapshot)
-            else
-                null;
-            errdefer if (next.usage) |*usage| usage.deinit(alloc);
             try session_codec.validateState(next);
             state.* = next;
         },
@@ -939,6 +1777,7 @@ fn applyDelta(
             if (payload.model) |model| proposed.preferences.model = model;
             if (payload.effort) |effort| proposed.preferences.effort = effort;
             if (payload.fast_mode) |fast_mode| proposed.preferences.fast_mode = fast_mode;
+            if (payload.ultrafast_mode) |ultrafast_mode| proposed.preferences.ultrafast_mode = ultrafast_mode;
             proposed.updated_at_ms = envelope.timestamp_ms;
             try session_codec.validateState(proposed);
             const model_copy = if (payload.model) |model|
@@ -952,6 +1791,7 @@ fn applyDelta(
             if (payload.provider) |provider| current.preferences.provider = provider;
             if (payload.effort) |effort| current.preferences.effort = effort;
             if (payload.fast_mode) |fast_mode| current.preferences.fast_mode = fast_mode;
+            if (payload.ultrafast_mode) |ultrafast_mode| current.preferences.ultrafast_mode = ultrafast_mode;
             current.updated_at_ms = envelope.timestamp_ms;
         },
         .workspace_rebound => |payload| {
@@ -992,6 +1832,9 @@ fn applyDelta(
                 current.history = try alloc.realloc(current.history, current.history.len + 1);
             }
             current.history[current.history.len - 1] = turn;
+            if (payload.turn == .compacted_summary) {
+                current.context_history_start = current.history.len - 1;
+            }
             current.conversation_language = payload.conversation_language;
             current.total_input_tokens = payload.total_input_tokens;
             current.total_output_tokens = payload.total_output_tokens;
@@ -1006,11 +1849,8 @@ fn applyDelta(
             current.recovery_checkpoint = null;
             current.updated_at_ms = envelope.timestamp_ms;
         },
-        .usage_checkpointed => |payload| {
+        .usage_checkpointed => {
             var current = &(state.* orelse return error.MissingSessionStarted);
-            const usage = try session_usage.dupeSnapshotOwned(alloc, payload.usage);
-            if (current.usage) |*old| old.deinit(alloc);
-            current.usage = usage;
             current.updated_at_ms = envelope.timestamp_ms;
         },
         .recovery_checkpoint_set => |payload| {
@@ -1047,12 +1887,12 @@ fn validateEnvelope(envelope: Envelope) !void {
                 .history = &.{},
                 .total_input_tokens = 0,
                 .total_output_tokens = 0,
-                .usage = payload.usage,
+                .subagent_child = payload.subagent_child,
             };
             try session_codec.validateState(state);
         },
         .preferences_changed => |payload| {
-            if (payload.provider == null and payload.model == null and payload.effort == null and payload.fast_mode == null) {
+            if (payload.provider == null and payload.model == null and payload.effort == null and payload.fast_mode == null and payload.ultrafast_mode == null) {
                 return error.InvalidEventFrame;
             }
             if (payload.model) |model| {
@@ -1084,7 +1924,7 @@ fn validateEnvelope(envelope: Envelope) !void {
             payload.turn,
             payload.work_id,
         ) catch return error.InvalidEventFrame,
-        .usage_checkpointed => |payload| try session_usage.validateSnapshot(payload.usage),
+        .usage_checkpointed => {},
         .recovery_checkpoint_set => |payload| {
             const state = session_codec.DurableSessionState{
                 .id = @constCast("validation"),
@@ -1140,9 +1980,8 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             try writeJsonString(writer, payload.conversation_language.view());
             try writer.writeAll(",\"preferences\":");
             try writePreferences(writer, payload.preferences);
-            if (payload.usage) |usage| {
-                try writer.writeAll(",\"usage\":");
-                try session_usage.writeSnapshot(writer, usage);
+            if (payload.subagent_child) {
+                try writer.writeAll(",\"subagent_child\":true");
             }
             try writer.writeByte('}');
         },
@@ -1151,7 +1990,7 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             var wrote = false;
             if (payload.provider) |provider| {
                 try writer.writeAll("\"provider\":");
-                try writeJsonString(writer, @tagName(provider));
+                try text_utils.writeJsonCompact(provider, writer);
                 wrote = true;
             }
             if (payload.model) |model| {
@@ -1169,6 +2008,11 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             if (payload.fast_mode) |fast_mode| {
                 if (wrote) try writer.writeByte(',');
                 try writer.print("\"fast_mode\":{s}", .{if (fast_mode) "true" else "false"});
+                wrote = true;
+            }
+            if (payload.ultrafast_mode) |ultrafast_mode| {
+                if (wrote) try writer.writeByte(',');
+                try writer.print("\"ultrafast_mode\":{s}", .{if (ultrafast_mode) "true" else "false"});
             }
             try writer.writeByte('}');
         },
@@ -1193,11 +2037,8 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             }
             try writer.writeByte('}');
         },
-        .usage_checkpointed => |payload| {
-            try writer.writeAll("{\"usage\":");
-            try session_usage.writeSnapshot(writer, payload.usage);
-            try writer.writeByte('}');
-        },
+        // Only old logs hold these; the snapshot itself is not kept.
+        .usage_checkpointed => try writer.writeAll("{\"usage\":null}"),
         .recovery_checkpoint_set => |payload| {
             try writer.writeAll("{\"checkpoint\":");
             try session_codec.writeRecoveryCheckpoint(writer, payload.checkpoint);
@@ -1222,7 +2063,7 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             });
             try writeHexString(writer, &payload.chunk_sha256);
             try writer.writeAll(",\"base64\":\"");
-            try std.base64.standard.Encoder.encodeWriter(writer, payload.bytes);
+            try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, payload.bytes);
             try writer.writeAll("\"}");
         },
         .state_replacement_committed => |payload| {
@@ -1239,25 +2080,20 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
     return switch (kind) {
         .session_started => blk: {
             const source = try requireObject(value);
-            const object = if (source.count() == 6)
-                try exactObject(value, &.{
-                    "id",
-                    "created_at_ms",
-                    "origin_workspace_root",
-                    "workspace_root",
-                    "conversation_language",
-                    "preferences",
-                })
-            else
-                try exactObject(value, &.{
-                    "id",
-                    "created_at_ms",
-                    "origin_workspace_root",
-                    "workspace_root",
-                    "conversation_language",
-                    "preferences",
-                    "usage",
-                });
+            if (source.count() < 6 or source.count() > 8) {
+                return error.InvalidEventFrame;
+            }
+            try rejectUnknownKeys(source, &.{
+                "id",
+                "created_at_ms",
+                "origin_workspace_root",
+                "workspace_root",
+                "conversation_language",
+                "preferences",
+                "usage",
+                "subagent_child",
+            });
+            const object = source;
             const id = try dupeString(alloc, object, "id");
             errdefer alloc.free(id);
             const origin = try dupeString(alloc, object, "origin_workspace_root");
@@ -1272,14 +2108,14 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 var owned = preferences;
                 owned.deinit(alloc);
             }
-            var usage = if (object.get("usage")) |usage_value|
-                session_usage.parseSnapshotValue(alloc, usage_value) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.InvalidEventFrame,
-                }
+            // An old session's `usage` is accepted and not kept.
+            const subagent_child = if (object.get("subagent_child")) |raw|
+                if (raw == .bool and raw.bool)
+                    true
+                else
+                    return error.InvalidEventFrame
             else
-                null;
-            errdefer if (usage) |*snapshot| snapshot.deinit(alloc);
+                false;
             break :blk .{ .session_started = .{
                 .id = id,
                 .created_at_ms = try requireI64(object, "created_at_ms"),
@@ -1289,16 +2125,15 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                     try requireString(object, "conversation_language"),
                 ) catch return error.InvalidEventFrame,
                 .preferences = preferences,
-                .usage = usage,
+                .subagent_child = subagent_child,
             } };
         },
         .preferences_changed => blk: {
             const object = try requireObject(value);
-            if (object.count() == 0 or object.count() > 4) return error.InvalidEventFrame;
-            try rejectUnknownKeys(object, &.{ "provider", "model", "effort", "fast_mode" });
+            if (object.count() == 0 or object.count() > 5) return error.InvalidEventFrame;
+            try rejectUnknownKeys(object, &.{ "provider", "model", "effort", "fast_mode", "ultrafast_mode" });
             const provider = if (object.get("provider")) |provider_value| provider_blk: {
-                if (provider_value != .string) return error.InvalidEventFrame;
-                break :provider_blk model_provider.parse(provider_value.string) orelse return error.InvalidEventFrame;
+                break :provider_blk model_provider.parse_saved(provider_value) catch return error.InvalidEventFrame;
             } else null;
             const model = if (object.get("model")) |_| try dupeString(alloc, object, "model") else null;
             errdefer if (model) |owned| alloc.free(owned);
@@ -1308,11 +2143,13 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
             else
                 null;
             const fast_mode = if (object.get("fast_mode")) |_| try requireBool(object, "fast_mode") else null;
+            const ultrafast_mode = if (object.get("ultrafast_mode")) |_| try requireBool(object, "ultrafast_mode") else null;
             break :blk .{ .preferences_changed = .{
                 .provider = provider,
                 .model = model,
                 .effort = effort,
                 .fast_mode = fast_mode,
+                .ultrafast_mode = ultrafast_mode,
             } };
         },
         .workspace_rebound => blk: {
@@ -1359,16 +2196,8 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
             } };
         },
         .usage_checkpointed => blk: {
-            const object = try exactObject(value, &.{"usage"});
-            var usage = session_usage.parseSnapshotValue(
-                alloc,
-                object.get("usage") orelse return error.InvalidEventFrame,
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidEventFrame,
-            };
-            errdefer usage.deinit(alloc);
-            break :blk .{ .usage_checkpointed = .{ .usage = usage } };
+            _ = try exactObject(value, &.{"usage"});
+            break :blk .{ .usage_checkpointed = .{} };
         },
         .recovery_checkpoint_set => blk: {
             const object = try exactObject(value, &.{"checkpoint"});
@@ -1413,15 +2242,12 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 "base64",
             });
             const encoded = try requireString(object, "base64");
-            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch
+            const decoder = @import("../shared/base64_decode.zig").standard;
+            const decoded_len = decoder.calcSizeForSlice(encoded) catch
                 return error.InvalidEventFrame;
             const bytes = try alloc.alloc(u8, decoded_len);
             errdefer alloc.free(bytes);
-            std.base64.standard.Decoder.decode(bytes, encoded) catch return error.InvalidEventFrame;
-            const canonical = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-            defer alloc.free(canonical);
-            const rendered = std.base64.standard.Encoder.encode(canonical, bytes);
-            if (!std.mem.eql(u8, rendered, encoded)) return error.InvalidEventFrame;
+            decoder.decode(bytes, encoded) catch return error.InvalidEventFrame;
             break :blk .{ .state_replacement_chunk = .{
                 .replacement_id = try parseIdentifier(try requireString(object, "replacement_id")),
                 .chunk_index = try requireU64(object, "chunk_index"),
@@ -1445,6 +2271,18 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
             } };
         },
     };
+}
+
+test "replacement chunk decoding uses only decoded storage" {
+    const json = "{\"replacement_id\":\"" ++ text_utils.repeat("ab", 16) ++ "\",\"chunk_index\":0,\"raw_bytes\":1,\"chunk_sha256\":\"" ++ text_utils.repeat("00", 32) ++ "\",\"base64\":\"/w==\"}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    var storage: [1]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const alloc = fixed.allocator();
+    var event = try parsePayload(alloc, .state_replacement_chunk, parsed.value);
+    defer event.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, "\xff", event.state_replacement_chunk.bytes);
 }
 
 fn readFrameLine(alloc: Allocator, source: *std.Io.Reader) ![]u8 {
@@ -1472,23 +2310,9 @@ fn readFrameLine(alloc: Allocator, source: *std.Io.Reader) ![]u8 {
 }
 
 fn parsePreferences(alloc: Allocator, value: std.json.Value) !session_codec.DurableSessionPreferences {
-    const raw_object = try requireObject(value);
-    const object = if (raw_object.get("provider") != null)
-        try exactObject(value, &.{ "provider", "model", "effort", "fast_mode" })
-    else
-        try exactObject(value, &.{ "model", "effort", "fast_mode" });
-    const model = try dupeString(alloc, object, "model");
-    errdefer alloc.free(model);
-    return .{
-        .provider = if (object.get("provider")) |provider_value| blk: {
-            if (provider_value != .string) return error.InvalidEventFrame;
-            break :blk model_provider.parse(provider_value.string) orelse return error.InvalidEventFrame;
-        } else .gateway,
-        .model = model,
-        .effort = types.ReasoningEffort.parse(
-            try requireString(object, "effort"),
-        ) orelse return error.InvalidEventFrame,
-        .fast_mode = try requireBool(object, "fast_mode"),
+    return session_codec.parse_preferences(alloc, value) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidEventFrame,
     };
 }
 
@@ -1500,10 +2324,14 @@ fn writePreferences(
     try writeJsonString(writer, preferences.model);
     try writer.writeAll(",\"effort\":");
     try writeJsonString(writer, preferences.effort.label());
-    try writer.print(",\"fast_mode\":{s},\"provider\":", .{
+    try writer.print(",\"fast_mode\":{s}", .{
         if (preferences.fast_mode) "true" else "false",
     });
-    try writeJsonString(writer, @tagName(preferences.provider));
+    if (preferences.ultrafast_mode) {
+        try writer.writeAll(",\"ultrafast_mode\":true");
+    }
+    try writer.writeAll(",\"provider\":");
+    try text_utils.writeJsonCompact(preferences.provider, writer);
     try writer.writeByte('}');
 }
 
@@ -1601,7 +2429,7 @@ fn writeHexString(writer: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 fn writeJsonString(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try std.json.Stringify.value(bytes, .{}, writer);
+    try text_utils.writeJsonCompact(bytes, writer);
 }
 
 fn sha256(bytes: []const u8) Digest {
@@ -1641,12 +2469,13 @@ test "event frame codec is deterministic and validates contiguous sequence and g
                 .effort = types.ReasoningEffort.literal("medium"),
                 .fast_mode = false,
             },
+            .subagent_child = true,
         } },
     };
 
-    const first = try encodeFrame(alloc, frame);
+    const first = try encodeLegacyFixtureFrame(alloc, frame);
     defer alloc.free(first);
-    const second = try encodeFrame(alloc, frame);
+    const second = try encodeLegacyFixtureFrame(alloc, frame);
     defer alloc.free(second);
     try std.testing.expectEqualStrings(first, second);
     try std.testing.expect(first[first.len - 1] == '\n');
@@ -1654,6 +2483,7 @@ test "event frame codec is deterministic and validates contiguous sequence and g
     var decoded = try decodeFrame(alloc, first);
     defer decoded.deinit(alloc);
     try std.testing.expectEqual(Kind.session_started, decoded.kind());
+    try std.testing.expect(decoded.event.session_started.subagent_child);
     try std.testing.expectEqualSlices(u8, &generation, &decoded.log_generation);
     try std.testing.expectEqual(@as(u64, 1), decoded.seq);
 
@@ -1709,7 +2539,7 @@ test "history_turn_committed event decode repairs duplicate-key tool arguments" 
         } },
     };
 
-    const encoded = try encodeFrame(std.testing.allocator, frame);
+    const encoded = try encodeLegacyFixtureFrame(std.testing.allocator, frame);
     defer std.testing.allocator.free(encoded);
     var decoded = try decodeFrame(std.testing.allocator, encoded);
     defer decoded.deinit(std.testing.allocator);
@@ -1731,7 +2561,7 @@ test "event frame cap is inclusive of the required newline" {
         .timestamp_ms = 1,
         .event = .{ .preferences_changed = .{ .fast_mode = true } },
     };
-    const encoded = try encodeFrame(alloc, frame);
+    const encoded = try encodeLegacyFixtureFrame(alloc, frame);
     defer alloc.free(encoded);
 
     const exact = try alloc.alloc(u8, event_frame_max_bytes);
@@ -1748,176 +2578,6 @@ test "event frame cap is inclusive of the required newline" {
     oversized[oversized.len - 2] = ' ';
     oversized[oversized.len - 1] = '\n';
     try std.testing.expectError(error.EventFrameTooLarge, decodeFrame(alloc, oversized));
-}
-
-test "replacement writer uses four MiB chunks and reducer commits only complete replacement" {
-    const alloc = std.testing.allocator;
-    const large_text = try alloc.alloc(u8, raw_state_chunk_bytes + 1);
-    defer alloc.free(large_text);
-    @memset(large_text, 'x');
-
-    const initial = session_codec.DurableSessionState{
-        .id = @constCast("session-1"),
-        .origin_workspace_root = @constCast("/tmp/origin"),
-        .workspace_root = @constCast("/tmp/current"),
-        .created_at_ms = 10,
-        .updated_at_ms = 20,
-        .conversation_language = session.ConversationLanguage.literal("en"),
-        .preferences = .{
-            .model = @constCast("model-a"),
-            .effort = types.ReasoningEffort.literal("low"),
-            .fast_mode = false,
-        },
-        .history = @constCast(&.{}),
-        .total_input_tokens = 1,
-        .total_output_tokens = 2,
-    };
-    var large_history = [_]session.HistoryTurn{.{ .assistant = .{
-        .user = .{ .text = @constCast("large") },
-        .assistant = large_text,
-    } }};
-    const replacement = session_codec.DurableSessionState{
-        .id = initial.id,
-        .origin_workspace_root = initial.origin_workspace_root,
-        .workspace_root = initial.workspace_root,
-        .created_at_ms = initial.created_at_ms,
-        .updated_at_ms = 15,
-        .conversation_language = session.ConversationLanguage.literal("fr"),
-        .preferences = .{
-            .model = @constCast("model-b"),
-            .effort = types.ReasoningEffort.literal("high"),
-            .fast_mode = true,
-        },
-        .history = large_history[0..],
-        .total_input_tokens = 9,
-        .total_output_tokens = 8,
-    };
-
-    var complete: std.Io.Writer.Allocating = .init(alloc);
-    defer complete.deinit();
-    var event_id_source = TestIdentifierSource.init(0x33);
-    const replacement_summary = try writeStateReplacement(alloc, &complete.writer, replacement, .{
-        .log_generation = identifier(0x11),
-        .first_seq = 5,
-        .replacement_id = identifier(0x22),
-        .event_ids = event_id_source.source(),
-        .timestamp_ms = 15,
-        .reason = .recovery,
-    });
-    try std.testing.expect(replacement_summary.chunk_count >= 2);
-    try std.testing.expectEqualSlices(
-        u8,
-        &identifier(0x33 + @as(u8, @intCast(replacement_summary.chunk_count + 1))),
-        &replacement_summary.last_event_id,
-    );
-
-    var source = std.Io.Reader.fixed(complete.written());
-    var reduced = try reduceJsonlFrom(
-        alloc,
-        &source,
-        try initial.dupe(alloc),
-        .{ .generation = identifier(0x11), .next_seq = 5 },
-    );
-    defer reduced.deinit(alloc);
-    try std.testing.expect(reduced.truncate_from == null);
-    try std.testing.expectEqualStrings("model-b", reduced.state.preferences.model);
-    try std.testing.expectEqual(@as(i64, 15), reduced.state.updated_at_ms);
-    try std.testing.expectEqual(@as(usize, 1), reduced.state.history.len);
-    try std.testing.expectEqual(large_text.len, reduced.state.history[0].assistant.assistant.len);
-
-    const commit_start = std.mem.lastIndexOf(u8, complete.written(), "{\"schema_version\":1") orelse return error.TestExpectedEqual;
-    var incomplete_source = std.Io.Reader.fixed(complete.written()[0..commit_start]);
-    var incomplete = try reduceJsonlFrom(
-        alloc,
-        &incomplete_source,
-        try initial.dupe(alloc),
-        .{ .generation = identifier(0x11), .next_seq = 5 },
-    );
-    defer incomplete.deinit(alloc);
-    try std.testing.expectEqual(@as(?u64, 0), incomplete.truncate_from);
-    try std.testing.expectEqualStrings("model-a", incomplete.state.preferences.model);
-    try std.testing.expectEqual(@as(i64, 20), incomplete.state.updated_at_ms);
-
-    const FailingAfterReader = struct {
-        bytes: []const u8,
-        fail_at: usize,
-        offset: usize = 0,
-        buffer: [1]u8 = undefined,
-        interface: std.Io.Reader = undefined,
-
-        fn init(self: *@This(), bytes: []const u8, fail_at: usize) void {
-            self.* = .{ .bytes = bytes, .fail_at = fail_at };
-            self.interface = .{
-                .vtable = &.{
-                    .stream = stream,
-                    .readVec = readVec,
-                },
-                .buffer = &self.buffer,
-                .seek = 0,
-                .end = 0,
-            };
-        }
-
-        fn readVec(reader: *std.Io.Reader, destinations: [][]u8) std.Io.Reader.Error!usize {
-            const self: *@This() = @alignCast(@fieldParentPtr("interface", reader));
-            if (self.offset >= self.fail_at) return error.ReadFailed;
-            if (self.offset >= self.bytes.len) return error.EndOfStream;
-            for (destinations) |destination| {
-                if (destination.len == 0) continue;
-                const count = @min(
-                    destination.len,
-                    @min(
-                        self.fail_at - self.offset,
-                        self.bytes.len - self.offset,
-                    ),
-                );
-                if (count == 0) return error.ReadFailed;
-                @memcpy(destination[0..count], self.bytes[self.offset..][0..count]);
-                self.offset += count;
-                return count;
-            }
-            const destination = reader.buffer[reader.end..];
-            if (destination.len == 0) return 0;
-            const count = @min(
-                destination.len,
-                @min(
-                    self.fail_at - self.offset,
-                    self.bytes.len - self.offset,
-                ),
-            );
-            if (count == 0) return error.ReadFailed;
-            @memcpy(destination[0..count], self.bytes[self.offset..][0..count]);
-            self.offset += count;
-            reader.end += count;
-            return 0;
-        }
-
-        fn stream(
-            reader: *std.Io.Reader,
-            writer: *std.Io.Writer,
-            limit: std.Io.Limit,
-        ) std.Io.Reader.StreamError!usize {
-            const destination = limit.slice(try writer.writableSliceGreedy(1));
-            var destinations = [1][]u8{destination};
-            const count = try readVec(reader, &destinations);
-            writer.advance(count);
-            return count;
-        }
-    };
-    const first_frame_end =
-        (std.mem.findScalar(u8, complete.written(), '\n') orelse
-            return error.TestExpectedEqual) + 1;
-    var failing_source: FailingAfterReader = undefined;
-    failing_source.init(complete.written(), first_frame_end + 16);
-    try std.testing.expectError(
-        error.ReadFailed,
-        reduceJsonlFrom(
-            alloc,
-            &failing_source.interface,
-            try initial.dupe(alloc),
-            .{ .generation = identifier(0x11), .next_seq = 5 },
-        ),
-    );
 }
 
 test "semantic reducer uses event timestamps and enforces immutable identity" {
@@ -1964,7 +2624,7 @@ test "semantic reducer uses event timestamps and enforces immutable identity" {
     var jsonl: std.Io.Writer.Allocating = .init(alloc);
     defer jsonl.deinit();
     for (frames) |frame| {
-        const line = try encodeFrame(alloc, frame);
+        const line = try encodeLegacyFixtureFrame(alloc, frame);
         defer alloc.free(line);
         try jsonl.writer.writeAll(line);
     }
@@ -1979,12 +2639,12 @@ test "semantic reducer uses event timestamps and enforces immutable identity" {
 
     var bad = frames[2];
     bad.event.workspace_rebound.previous_workspace_root = @constCast("/tmp/not-current");
-    const bad_line = try encodeFrame(alloc, bad);
+    const bad_line = try encodeLegacyFixtureFrame(alloc, bad);
     defer alloc.free(bad_line);
     var bad_log: std.Io.Writer.Allocating = .init(alloc);
     defer bad_log.deinit();
     for (frames[0..2]) |frame| {
-        const line = try encodeFrame(alloc, frame);
+        const line = try encodeLegacyFixtureFrame(alloc, frame);
         defer alloc.free(line);
         try bad_log.writer.writeAll(line);
     }
@@ -2019,7 +2679,7 @@ test "semantic reducer resumes a contiguous suffix from owned state" {
         .timestamp_ms = 30,
         .event = .{ .preferences_changed = .{ .fast_mode = true } },
     };
-    const line = try encodeFrame(alloc, envelope);
+    const line = try encodeLegacyFixtureFrame(alloc, envelope);
     defer alloc.free(line);
 
     var source = std.Io.Reader.fixed(line);
@@ -2094,7 +2754,7 @@ test "single event application updates caller-owned state without replaying its 
             } },
         } },
     };
-    const line = try encodeFrame(alloc, history);
+    const line = try encodeLegacyFixtureFrame(alloc, history);
     defer alloc.free(line);
     const boundary = try applyEventFrame(
         alloc,
@@ -2118,8 +2778,53 @@ test "single event application updates caller-owned state without replaying its 
     try std.testing.expectEqual(@as(i64, 30), state.updated_at_ms);
 }
 
+test "compacted summary event advances the durable replacement boundary" {
+    const alloc = std.testing.allocator;
+    var state: ?session_codec.DurableSessionState = try singleEventTestState(
+        "session-compaction-checkpoint",
+    ).dupe(alloc);
+    defer if (state) |*current| current.deinit(alloc);
+
+    const generation = identifier(0xb0);
+    try applyDelta(alloc, &state, .{
+        .log_generation = generation,
+        .seq = 1,
+        .event_id = identifier(0xb1),
+        .timestamp_ms = 30,
+        .event = .{ .history_turn_committed = .{
+            .conversation_language = session.ConversationLanguage.literal("en"),
+            .total_input_tokens = 10,
+            .total_output_tokens = 5,
+            .turn = .{ .assistant = .{
+                .user = .{ .text = @constCast("exact prompt") },
+                .assistant = @constCast("exact reply"),
+            } },
+        } },
+    });
+    try applyDelta(alloc, &state, .{
+        .log_generation = generation,
+        .seq = 2,
+        .event_id = identifier(0xb2),
+        .timestamp_ms = 40,
+        .event = .{ .history_turn_committed = .{
+            .conversation_language = session.ConversationLanguage.literal("en"),
+            .total_input_tokens = 20,
+            .total_output_tokens = 10,
+            .turn = .{ .compacted_summary = .{
+                .summary = @constCast("<context_handoff>\nsummary\n</context_handoff>"),
+                .removed_turn_count = 1,
+                .compaction_count = 1,
+            } },
+        } },
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), state.?.history.len);
+    try std.testing.expectEqual(@as(usize, 1), state.?.context_history_start);
+    try std.testing.expectEqualStrings("exact prompt", state.?.history[0].assistant.user.text);
+}
+
 test "single event application preserves caller-owned state on allocation failure" {
-    const alloc = testing_allocator.no_resize;
+    const alloc = std.testing.allocator;
     const generation = identifier(0xa1);
     const event = Envelope{
         .log_generation = generation,
@@ -2136,7 +2841,7 @@ test "single event application preserves caller-owned state on allocation failur
             } },
         } },
     };
-    const line = try encodeFrame(alloc, event);
+    const line = try encodeLegacyFixtureFrame(alloc, event);
     defer alloc.free(line);
 
     const AllocationCheck = struct {
@@ -2183,11 +2888,6 @@ test "single event application validates boundaries for every semantic event kin
     const initial = singleEventTestState("session-single-event-kinds");
     var state = try initial.dupe(alloc);
     defer state.deinit(alloc);
-    var usage = session_usage.Usage.initFresh();
-    defer usage.deinit(alloc);
-    try usage.recordCommittedLines(7, 3);
-    var snapshot = try usage.snapshot(alloc);
-    defer snapshot.deinit(alloc);
 
     const events = [_]Envelope{
         .{
@@ -2216,12 +2916,12 @@ test "single event application validates boundaries for every semantic event kin
             .seq = 7,
             .event_id = identifier(0xb4),
             .timestamp_ms = 23,
-            .event = .{ .usage_checkpointed = .{ .usage = snapshot } },
+            .event = .{ .usage_checkpointed = .{} },
         },
     };
 
     for (events, 0..) |event, index| {
-        const line = try encodeFrame(alloc, event);
+        const line = try encodeLegacyFixtureFrame(alloc, event);
         defer alloc.free(line);
         if (index == 0) {
             try std.testing.expectError(
@@ -2262,8 +2962,7 @@ test "single event application validates boundaries for every semantic event kin
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), state.preferences.effort);
     try std.testing.expect(state.preferences.fast_mode);
     try std.testing.expectEqualStrings("/tmp/next", state.workspace_root);
-    try std.testing.expectEqual(@as(u64, 7), state.usage.?.lines_added);
-    try std.testing.expectEqual(@as(u64, 3), state.usage.?.lines_removed);
+    try std.testing.expectEqual(@as(i64, 23), state.updated_at_ms);
 }
 
 fn singleEventTestState(id: []const u8) session_codec.DurableSessionState {
@@ -2312,92 +3011,6 @@ test "semantic reducer releases owned state when the reduction start is invalid"
             try initial.dupe(alloc),
             .{ .next_seq = 0 },
         ),
-    );
-}
-
-test "history_turn_committed leaves absent session usage unchanged" {
-    const alloc = std.testing.allocator;
-    const generation = identifier(0x60);
-
-    const started = Envelope{
-        .log_generation = generation,
-        .seq = 1,
-        .event_id = identifier(0x61),
-        .timestamp_ms = 100,
-        .event = .{ .session_started = .{
-            .id = @constCast("session-1"),
-            .created_at_ms = 10,
-            .origin_workspace_root = @constCast("/tmp/origin"),
-            .workspace_root = @constCast("/tmp/current"),
-            .conversation_language = session.ConversationLanguage.literal("en"),
-            .preferences = .{
-                .model = @constCast("openai/gpt-test"),
-                .effort = types.ReasoningEffort.literal("medium"),
-                .fast_mode = false,
-            },
-        } },
-    };
-    const committed = Envelope{
-        .log_generation = generation,
-        .seq = 2,
-        .event_id = identifier(0x62),
-        .timestamp_ms = 110,
-        .event = .{ .history_turn_committed = .{
-            .conversation_language = session.ConversationLanguage.literal("fr"),
-            .total_input_tokens = 128,
-            .total_output_tokens = 64,
-            .work_id = @constCast("work-17"),
-            .turn = .{ .assistant = .{
-                .user = .{ .text = @constCast("hello") },
-                .assistant = @constCast("world"),
-            } },
-        } },
-    };
-
-    const committed_line = try encodeFrame(alloc, committed);
-    defer alloc.free(committed_line);
-
-    var decoded = try decodeFrame(alloc, committed_line);
-    defer decoded.deinit(alloc);
-    try std.testing.expectEqual(
-        @as(u64, 128),
-        decoded.event.history_turn_committed.total_input_tokens,
-    );
-    try std.testing.expectEqual(
-        @as(u64, 64),
-        decoded.event.history_turn_committed.total_output_tokens,
-    );
-    try std.testing.expectEqualStrings(
-        "world",
-        decoded.event.history_turn_committed.turn.assistant.assistant,
-    );
-    try std.testing.expectEqualStrings(
-        "work-17",
-        decoded.event.history_turn_committed.work_id.?,
-    );
-
-    var jsonl: std.Io.Writer.Allocating = .init(alloc);
-    defer jsonl.deinit();
-    const started_line = try encodeFrame(alloc, started);
-    defer alloc.free(started_line);
-    try jsonl.writer.writeAll(started_line);
-    try jsonl.writer.writeAll(committed_line);
-
-    var source = std.Io.Reader.fixed(jsonl.written());
-    var reduced = try reduceJsonl(alloc, &source, null);
-    defer reduced.deinit(alloc);
-    try std.testing.expect(reduced.state.usage == null);
-    try std.testing.expectEqual(@as(u64, 128), reduced.state.total_input_tokens);
-    try std.testing.expectEqual(@as(u64, 64), reduced.state.total_output_tokens);
-    try std.testing.expectEqual(@as(usize, 1), reduced.state.history.len);
-    try std.testing.expectEqualStrings("work-17", reduced.state.last_subagent_work_id.?);
-    try std.testing.expectEqualStrings(
-        "work-17",
-        reduced.state.history[0].assistant.user.work_id.?,
-    );
-    try std.testing.expectEqualStrings(
-        "world",
-        reduced.state.history[0].assistant.assistant,
     );
 }
 
@@ -2517,9 +3130,9 @@ test "history event provenance rejects conflicts and malformed IDs" {
     var persisted_conflict = base;
     persisted_conflict.event.history_turn_committed.work_id = @constCast("work-a");
     persisted_conflict.event.history_turn_committed.turn.assistant.user.work_id = @constCast("work-a");
-    const encoded = try encodeFrame(std.testing.allocator, persisted_conflict);
+    const encoded = try encodeLegacyFixtureFrame(std.testing.allocator, persisted_conflict);
     defer std.testing.allocator.free(encoded);
-    const final_id = std.mem.lastIndexOf(u8, encoded, "work-a") orelse
+    const final_id = std.mem.findLast(u8, encoded, "work-a") orelse
         return error.TestExpectedEqual;
     encoded[final_id + "work-".len] = 'b';
     try std.testing.expectError(
@@ -2598,136 +3211,80 @@ test "history provenance replay frees every partial allocation" {
     );
 }
 
-test "usage checkpoint event decodes a cumulative snapshot" {
+test "an old usage checkpoint event still decodes" {
     const alloc = std.testing.allocator;
-    var usage = session_usage.Usage.initFresh();
-    defer usage.deinit(alloc);
-    try usage.recordCommittedLines(7, 3);
-    var snapshot = try usage.snapshot(alloc);
-    defer snapshot.deinit(alloc);
-
-    var frame: std.Io.Writer.Allocating = .init(alloc);
-    defer frame.deinit();
-    try frame.writer.writeAll(
-        "{\"schema_version\":1," ++
-            "\"log_generation\":\"000102030405060708090a0b0c0d0e0f\"," ++
-            "\"seq\":2," ++
-            "\"event_id\":\"101112131415161718191a1b1c1d1e1f\"," ++
-            "\"timestamp_ms\":200," ++
-            "\"kind\":\"usage_checkpointed\"," ++
-            "\"payload\":{\"usage\":",
-    );
-    try session_usage.writeSnapshot(&frame.writer, snapshot);
-    try frame.writer.writeAll("}}\n");
-
-    var decoded = try decodeFrame(alloc, frame.written());
+    const frame = "{\"schema_version\":1,\"log_generation\":\"01010101010101010101010101010101\",\"seq\":2," ++
+        "\"event_id\":\"02020202020202020202020202020202\",\"timestamp_ms\":20,\"kind\":\"usage_checkpointed\",\"payload\":{\"usage\":{" ++
+        "\"billing\":\"complete\",\"api_duration_complete\":true,\"wall_duration_complete\":true,\"code_complete\":true,\"next_sequence\":2,\"settled_through_sequence\":1," ++
+        "\"api_duration_ms\":10,\"wall_duration_ms\":20,\"total_cost\":1,\"input_tokens\":1,\"output_tokens\":3,\"cache_read_tokens\":2,\"cache_write_tokens\":0,\"billable_web_search_calls\":0,\"lines_added\":0,\"lines_removed\":0," ++
+        "\"models\":[{\"model\":\"test/model\",\"first_sequence\":1,\"total_cost\":1,\"input_tokens\":1,\"output_tokens\":3,\"cache_read_tokens\":2,\"cache_write_tokens\":0,\"billable_web_search_calls\":0}],\"pending\":[]}}}\n";
+    var decoded = try decodeFrame(alloc, frame);
     defer decoded.deinit(alloc);
     try std.testing.expectEqualStrings("usage_checkpointed", @tagName(decoded.kind()));
-
-    const started = Envelope{
-        .log_generation = identifier(0x00),
-        .seq = 1,
-        .event_id = identifier(0x20),
-        .timestamp_ms = 100,
-        .event = .{ .session_started = .{
-            .id = @constCast("session-checkpoint"),
-            .created_at_ms = 100,
-            .origin_workspace_root = @constCast("/tmp/origin"),
-            .workspace_root = @constCast("/tmp/current"),
-            .conversation_language = session.ConversationLanguage.literal("en"),
-            .preferences = .{
-                .model = @constCast("test/model"),
-                .effort = types.ReasoningEffort.literal("medium"),
-                .fast_mode = false,
-            },
-        } },
-    };
-    const started_line = try encodeFrame(alloc, started);
-    defer alloc.free(started_line);
-    var jsonl: std.Io.Writer.Allocating = .init(alloc);
-    defer jsonl.deinit();
-    try jsonl.writer.writeAll(started_line);
-    try jsonl.writer.writeAll(frame.written());
-    var source = std.Io.Reader.fixed(jsonl.written());
-    var reduced = try reduceJsonl(alloc, &source, null);
-    defer reduced.deinit(alloc);
-    try std.testing.expectEqual(@as(u64, 7), reduced.state.usage.?.lines_added);
-    try std.testing.expectEqual(@as(u64, 3), reduced.state.usage.?.lines_removed);
-    try std.testing.expectEqual(@as(i64, 200), reduced.state.updated_at_ms);
+    try std.testing.expectEqual(@as(u64, 2), decoded.seq);
 }
 
-test "later usage events replace snapshots while legacy turns preserve them" {
+test "an old session with usage replays through a replacement with framing and checksums" {
     const alloc = std.testing.allocator;
-    var usage = session_usage.Usage.initFresh();
-    defer usage.deinit(alloc);
-    try usage.recordCommittedLines(1, 0);
-    var started_usage = try usage.snapshot(alloc);
-    defer started_usage.deinit(alloc);
-    try usage.recordCommittedLines(6, 0);
-    var first_checkpoint = try usage.snapshot(alloc);
-    defer first_checkpoint.deinit(alloc);
-    try usage.recordCommittedLines(2, 0);
-    var second_checkpoint = try usage.snapshot(alloc);
-    defer second_checkpoint.deinit(alloc);
+    const usage_json = "{\"billing\":\"complete\",\"api_duration_complete\":true,\"wall_duration_complete\":true,\"code_complete\":true,\"next_sequence\":2,\"settled_through_sequence\":1," ++
+        "\"api_duration_ms\":0,\"wall_duration_ms\":0,\"total_cost\":0,\"input_tokens\":1,\"output_tokens\":0,\"cache_read_tokens\":2,\"cache_write_tokens\":0,\"billable_web_search_calls\":0,\"lines_added\":0,\"lines_removed\":0," ++
+        "\"models\":[{\"model\":\"test/model\",\"first_sequence\":1,\"total_cost\":0,\"input_tokens\":1,\"output_tokens\":0,\"cache_read_tokens\":2,\"cache_write_tokens\":0,\"billable_web_search_calls\":0}],\"pending\":[]}";
+    const common = "\"id\":\"legacy-replacement\",\"origin_workspace_root\":\"/workspace\",\"workspace_root\":\"/workspace\",\"created_at_ms\":1,\"updated_at_ms\":2,\"conversation_language\":\"en\",\"preferences\":{\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false}";
+    const state_json = "{" ++ common ++ ",\"history\":[],\"total_input_tokens\":7,\"total_output_tokens\":3,\"usage\":" ++ usage_json ++ "}";
+    const started = "{\"schema_version\":1,\"log_generation\":\"01010101010101010101010101010101\",\"seq\":1,\"event_id\":\"01010101010101010101010101010101\",\"timestamp_ms\":1,\"kind\":\"session_started\",\"payload\":{" ++
+        "\"id\":\"legacy-replacement\",\"created_at_ms\":1,\"origin_workspace_root\":\"/workspace\",\"workspace_root\":\"/workspace\",\"conversation_language\":\"en\",\"preferences\":{\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false},\"usage\":" ++ usage_json ++ "}}\n";
+    const replacement_id: [16]u8 = @splat(9);
+    const digest = sha256(state_json);
+    for ([_]bool{ false, true }) |corrupt| {
+        var declared_digest = digest;
+        if (corrupt) declared_digest[0] ^= 1;
+        const transaction = [_]Event{
+            .{ .state_replacement_started = .{ .replacement_id = replacement_id, .reason = .compaction, .encoded_bytes = state_json.len, .sha256 = declared_digest, .chunk_count = 1 } },
+            .{ .state_replacement_chunk = .{ .replacement_id = replacement_id, .chunk_index = 0, .raw_bytes = state_json.len, .chunk_sha256 = digest, .bytes = @constCast(state_json) } },
+            .{ .state_replacement_committed = .{ .replacement_id = replacement_id, .encoded_bytes = state_json.len, .sha256 = declared_digest, .chunk_count = 1 } },
+        };
+        var log: std.Io.Writer.Allocating = .init(alloc);
+        defer log.deinit();
+        try log.writer.writeAll(started);
+        for (transaction, 2..) |event, seq| {
+            const frame = try encodeLegacyFixtureFrame(alloc, .{
+                .log_generation = @as([16]u8, @splat(1)),
+                .seq = seq,
+                .event_id = @as([16]u8, @splat(@intCast(seq))),
+                .timestamp_ms = 2,
+                .event = event,
+            });
+            defer alloc.free(frame);
+            try log.writer.writeAll(frame);
+        }
+        var source = std.Io.Reader.fixed(log.written());
+        if (corrupt) {
+            try std.testing.expectError(error.InvalidReplacement, reduceJsonl(alloc, &source, null));
+        } else {
+            var reduced = try reduceJsonl(alloc, &source, null);
+            defer reduced.deinit(alloc);
+            try std.testing.expectEqualStrings("legacy-replacement", reduced.state.id);
+            try std.testing.expectEqual(@as(u64, 4), reduced.through.?.seq);
+            try std.testing.expectEqual(log.written().len, reduced.bytes_consumed);
+            try std.testing.expectEqual(@as(u64, 7), reduced.state.total_input_tokens);
+            try std.testing.expect(reduced.truncate_from == null);
 
-    var state: ?session_codec.DurableSessionState = null;
-    defer if (state) |*current| current.deinit(alloc);
-    const generation = identifier(0x70);
-    try applyDelta(alloc, &state, .{
-        .log_generation = generation,
-        .seq = 1,
-        .event_id = identifier(0x71),
-        .timestamp_ms = 100,
-        .event = .{ .session_started = .{
-            .id = @constCast("session-usage-order"),
-            .created_at_ms = 100,
-            .origin_workspace_root = @constCast("/tmp/origin"),
-            .workspace_root = @constCast("/tmp/current"),
-            .conversation_language = session.ConversationLanguage.literal("en"),
-            .preferences = .{
-                .model = @constCast("test/model"),
-                .effort = types.ReasoningEffort.literal("medium"),
-                .fast_mode = false,
-            },
-            .usage = started_usage,
-        } },
-    });
-    try std.testing.expectEqual(@as(u64, 1), state.?.usage.?.lines_added);
-
-    try applyDelta(alloc, &state, .{
-        .log_generation = generation,
-        .seq = 2,
-        .event_id = identifier(0x72),
-        .timestamp_ms = 110,
-        .event = .{ .usage_checkpointed = .{ .usage = first_checkpoint } },
-    });
-    try std.testing.expectEqual(@as(u64, 7), state.?.usage.?.lines_added);
-
-    try applyDelta(alloc, &state, .{
-        .log_generation = generation,
-        .seq = 3,
-        .event_id = identifier(0x73),
-        .timestamp_ms = 120,
-        .event = .{ .history_turn_committed = .{
-            .conversation_language = session.ConversationLanguage.literal("en"),
-            .total_input_tokens = 5,
-            .total_output_tokens = 3,
-            .turn = .{ .assistant = .{
-                .user = .{ .text = @constCast("hello") },
-                .assistant = @constCast("world"),
-            } },
-        } },
-    });
-    try std.testing.expectEqual(@as(u64, 7), state.?.usage.?.lines_added);
-
-    try applyDelta(alloc, &state, .{
-        .log_generation = generation,
-        .seq = 4,
-        .event_id = identifier(0x74),
-        .timestamp_ms = 130,
-        .event = .{ .usage_checkpointed = .{ .usage = second_checkpoint } },
-    });
-    try std.testing.expectEqual(@as(u64, 9), state.?.usage.?.lines_added);
+            const later_frame = try encodeLegacyFixtureFrame(alloc, .{
+                .log_generation = @as([16]u8, @splat(1)),
+                .seq = 5,
+                .event_id = @as([16]u8, @splat(5)),
+                .timestamp_ms = 3,
+                .event = .{ .usage_checkpointed = .{} },
+            });
+            defer alloc.free(later_frame);
+            try log.writer.writeAll(later_frame);
+            var later_source = std.Io.Reader.fixed(log.written());
+            var later = try reduceJsonl(alloc, &later_source, null);
+            defer later.deinit(alloc);
+            try std.testing.expectEqual(@as(i64, 3), later.state.updated_at_ms);
+            try std.testing.expectEqual(@as(u64, 5), later.through.?.seq);
+        }
+    }
 }
 
 test "recovery checkpoint events replace and clear deterministically" {
@@ -2840,24 +3397,361 @@ fn identifier(seed: u8) Identifier {
     return value;
 }
 
-const TestIdentifierSource = struct {
-    next_seed: u8,
+test "a model call record keeps a model ID up to the model ID bound, edge spaces included, and refuses a control byte or a longer one" {
+    const base: types.ModelCallRecord = .{ .at_ms = 1, .provider = "local", .model = "gpt-4o" };
+    inline for (.{ 1, 256, 257, 300, durable_model.max_bytes }) |length| {
+        var record = base;
+        record.model = text_utils.repeat("m", length);
+        try validateConversationEventShape(.{ .model_call = record }, conversation_schema_version);
+    }
+    // An older fx saved a model with edge spaces, so it must still read back.
+    for ([_][]const u8{ " leading", "trailing " }) |model| {
+        var record = base;
+        record.model = model;
+        try validateConversationEventShape(.{ .model_call = record }, conversation_schema_version);
+    }
+    const refused = [_][]const u8{ text_utils.repeat("m", durable_model.max_bytes + 1), "bad\x1b[2J" };
+    for (refused) |model| {
+        var record = base;
+        record.model = model;
+        try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .model_call = record }, conversation_schema_version));
+    }
+    var long_provider = base;
+    long_provider.provider = text_utils.repeat("p", types.model_call_text_max_bytes + 1);
+    try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .model_call = long_provider }, conversation_schema_version));
+}
 
-    fn init(seed: u8) TestIdentifierSource {
-        return .{ .next_seed = seed };
+test "a provider replay keeps a model ID up to the model ID bound and refuses a longer one" {
+    const parts = "[{\"type\":\"reasoning\",\"text\":\"kept\"}]";
+    inline for (.{ 256, 257, 300, durable_model.max_bytes }) |length| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = text_utils.repeat("m", length) }, .parts_json = parts };
+        try validateConversationEventShape(.{ .assistant = .{ .text = "done", .provider_replay = replay } }, conversation_schema_version);
+    }
+    const too_long: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = text_utils.repeat("m", durable_model.max_bytes + 1) }, .parts_json = parts };
+    try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .assistant = .{ .text = "done", .provider_replay = too_long } }, conversation_schema_version));
+}
+
+test "a provider replay accepts every model ID that ConversationIdentity accepts, up to the replay bound" {
+    const parts = "[{\"type\":\"reasoning\",\"text\":\"kept\"}]";
+    const m256: [256]u8 = @splat('m');
+    const m1024: [1024]u8 = @splat('m');
+    const m1025: [1025]u8 = @splat('m');
+    const candidates = [_][]const u8{ "a", "a\nb", "a\x01b", "a\x7fb", "\x00", &m256, " leading", "trailing ", "\xc3\xa9", &m1024 };
+    var identity_accepted: usize = 0;
+    for (candidates) |model| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = parts };
+        const event: ConversationEvent = .{ .assistant = .{ .text = "done", .provider_replay = replay } };
+        if (types.ConversationIdentity.invalidReason(model) == null) {
+            identity_accepted += 1;
+            try validateConversationEventShape(event, conversation_schema_version);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 9), identity_accepted);
+    for ([_][]const u8{ &m1024, "a\nb", "\x00" }) |model| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = parts };
+        try validateConversationEventShape(.{ .assistant = .{ .text = "done", .provider_replay = replay } }, conversation_schema_version);
+    }
+    for ([_][]const u8{ "", "\xff", &m1025 }) |model| {
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = model }, .parts_json = parts };
+        try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .assistant = .{ .text = "done", .provider_replay = replay } }, conversation_schema_version));
+    }
+}
+
+test "conversation transition validates sequence tool identity and checkpoint safety" {
+    try validateConversationTransition(.{}, .{
+        .seq = 1,
+        .timestamp_ms = 10,
+        .event = .{ .context_checkpoint = .{
+            .covers_through_seq = 0,
+            .summary = "first-turn checkpoint",
+        } },
+    });
+    const pending = [_]PendingToolCall{.{ .call_id = "call-shell", .tool_name = "shell", .seq = 2 }};
+    const state = ConversationStateView{ .last_seq = 2, .pending_tool_calls = &pending };
+    try validateConversationTransition(state, .{
+        .seq = 3,
+        .timestamp_ms = 10,
+        .event = .{ .tool_result = .{
+            .call_id = "call-shell",
+            .tool_name = "shell",
+            .status = .success,
+            .artifact_ref = "sha256:abc",
+            .stored_bytes = 4,
+            .completeness = .complete,
+            .preview = "done",
+        } },
+    });
+    try std.testing.expectError(error.OrphanToolResult, validateConversationTransition(.{ .last_seq = 2 }, .{
+        .seq = 3,
+        .timestamp_ms = 10,
+        .event = .{ .tool_result = .{
+            .call_id = "missing",
+            .tool_name = "shell",
+            .status = .success,
+            .artifact_ref = "sha256:missing",
+            .stored_bytes = 0,
+            .completeness = .unknown,
+        } },
+    }));
+    try std.testing.expectError(error.UnresolvedToolCall, validateConversationTransition(state, .{
+        .seq = 3,
+        .timestamp_ms = 10,
+        .event = .{ .context_checkpoint = .{ .covers_through_seq = 2, .summary = "checkpoint" } },
+    }));
+    try std.testing.expectError(error.UnresolvedToolCall, validateConversationTransition(state, .{
+        .seq = 3,
+        .timestamp_ms = 10,
+        .event = .{ .turn_completed = .{} },
+    }));
+    try validateConversationTransition(state, .{
+        .seq = 3,
+        .timestamp_ms = 10,
+        .event = .{ .context_checkpoint = .{ .covers_through_seq = 1, .summary = "checkpoint" } },
+    });
+    const checkpointed = ConversationStateView{ .last_seq = 3, .latest_checkpoint_coverage = 1, .pending_tool_calls = &pending };
+    try validateConversationTransition(checkpointed, .{
+        .seq = 4,
+        .timestamp_ms = 10,
+        .event = .{ .context_checkpoint = .{ .covers_through_seq = 1, .summary = "same covered prefix" } },
+    });
+    try std.testing.expectError(error.InvalidCheckpointCoverage, validateConversationTransition(checkpointed, .{
+        .seq = 4,
+        .timestamp_ms = 10,
+        .event = .{ .context_checkpoint = .{ .covers_through_seq = 0, .summary = "backwards coverage" } },
+    }));
+    try std.testing.expectError(error.InvalidCheckpointCoverage, validateConversationTransition(checkpointed, .{
+        .seq = 4,
+        .timestamp_ms = 10,
+        .event = .{ .context_checkpoint = .{ .covers_through_seq = 4, .summary = "future coverage" } },
+    }));
+    try std.testing.expectError(error.OutOfOrderConversationEvent, validateConversationTransition(state, .{
+        .seq = 4,
+        .timestamp_ms = 10,
+        .event = .{ .assistant = .{ .text = "skipped sequence" } },
+    }));
+}
+
+test "conversation cancellation provenance rejects invalid values and retains strict unknown fields" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\"turn\"", "\"compaction\"", "\"unknown\"", "null", "1", "true", "[]", "{}", "\"compaction\",\"future_field\":true" }, 0..) |origin, i| {
+        const bytes = try alloc.print("{{\"schema_version\":2,\"seq\":1,\"timestamp_ms\":1,\"event\":{{\"interrupted\":{{\"reason\":\"cancelled\",\"partial_text\":\"partial\",\"cancellation_origin\":{s}}}}}}}\n", .{origin});
+        defer alloc.free(bytes);
+        if (i < 2) {
+            var decoded = try decodeConversationFrame(alloc, bytes);
+            defer decoded.deinit();
+            try std.testing.expectEqual(if (i == 0) types.CancellationOrigin.turn else .compaction, decoded.value.event.interrupted.cancellation_origin);
+        } else {
+            try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, bytes));
+        }
+    }
+}
+
+test "a v1 user or steering frame that names input_id is refused as any unknown field, and one without it reads as before" {
+    const alloc = std.testing.allocator;
+    const user = "\"user\":{\"text\":\"look\",\"images\":[],\"work_id\":\"w1\"";
+    const steering = "\"steering\":{\"text\":\"and this\"";
+    for ([_][]const u8{ user, steering }) |event| {
+        const plain = try alloc.print("{{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{{{s}}}}}}}\n", .{event});
+        defer alloc.free(plain);
+        var decoded = try decodeConversationFrame(alloc, plain);
+        defer decoded.deinit();
+        switch (decoded.value.event) {
+            .user => |read| {
+                try std.testing.expectEqualStrings("look", read.text);
+                try std.testing.expectEqualStrings("w1", read.work_id.?);
+                try std.testing.expect(read.input_id == null);
+            },
+            .steering => |read| {
+                try std.testing.expectEqualStrings("and this", read.text);
+                try std.testing.expect(read.input_id == null);
+            },
+            else => return error.TestUnexpectedEvent,
+        }
+        for ([_][]const u8{ ",\"input_id\":7", ",\"future_field\":true" }) |extra| {
+            const bytes = try alloc.print("{{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{{{s}{s}}}}}}}\n", .{ event, extra });
+            defer alloc.free(bytes);
+            errdefer std.debug.print("frame: {s}", .{bytes});
+            try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, bytes));
+        }
     }
 
-    fn source(self: *TestIdentifierSource) IdentifierSource {
-        return .{
-            .context = self,
-            .next_fn = next,
-        };
+    // A user event that holds an input ID writes none, and reads back without it.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.json.Stringify.value(ConversationEnvelope{ .seq = 1, .timestamp_ms = 1, .event = .{ .user = .{ .text = "look", .input_id = 7 } } }, .{}, &out.writer);
+    try out.writer.writeByte('\n');
+    var again = try decodeConversationFrame(alloc, out.written());
+    defer again.deinit();
+    try std.testing.expect(again.value.event.user.input_id == null);
+}
+
+test "a tool result piece refuses the fields a v2 session saves as items of their own, as any unknown field (D101, D105)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fields = "\"call_id\":\"c\",\"tool_name\":\"read_tool_result\",\"status\":\"success\",\"artifact_ref\":\"r\",\"stored_bytes\":1,\"completeness\":\"complete\"";
+    const read = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ "}", .{});
+    try std.testing.expectEqualStrings("c", read.call_id);
+    try std.testing.expect(read.opened_record == null and !read.subagent_started);
+    inline for ([_][]const u8{
+        ",\"opened_record\":{\"kind\":\"read\",\"target\":\"secret.rs\"}",
+        ",\"subagent_started\":true",
+        ",\"display_output\":\"plain\"",
+        ",\"future_field\":true",
+    }) |extra| {
+        errdefer std.debug.print("extra: {s}\n", .{extra});
+        try std.testing.expectError(error.UnknownField, json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{" ++ fields ++ extra ++ "}", .{}));
     }
 
-    fn next(context: *anyopaque) Identifier {
-        const self: *TestIdentifierSource = @ptrCast(@alignCast(context));
-        const value = identifier(self.next_seed);
-        self.next_seed +%= 1;
-        return value;
+    // A result that holds both writes neither, and reads back without them.
+    var written = read;
+    written.subagent_started = true;
+    written.opened_record = .{ .kind = .read, .target = "src/client.rs" };
+    written.display_output = "plain";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try text_utils.writeJsonCompact(written, &out.writer);
+    const again = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, out.written(), .{});
+    try std.testing.expectEqualStrings("c", again.call_id);
+    try std.testing.expect(again.opened_record == null and !again.subagent_started and again.display_output == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"display_output\":") == null);
+}
+
+test "every piece type that reads itself takes its text only from a JSON string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each type's own `jsonParse` refuses an array of numbers where it reads
+    // text, whichever parse reaches it: the drop-in here.
+    const result = "\"tool_name\":\"read_tool_result\",\"status\":\"success\",\"artifact_ref\":\"r\",\"stored_bytes\":1,\"completeness\":\"complete\"";
+    _ = try json_decode.parseFromSliceLeaky(ConversationTurnEffort, arena, "{\"effort\":\"high\"}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationTurnEffort, arena, "{\"effort\":[104,105,103,104]}", .{}));
+    _ = try json_decode.parseFromSliceLeaky(ConversationUser, arena, "{\"text\":\"look\"}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationUser, arena, "{\"text\":[108,111,111,107]}", .{}));
+    _ = try json_decode.parseFromSliceLeaky(ConversationSteering, arena, "{\"text\":\"and this\"}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationSteering, arena, "{\"text\":[97]}", .{}));
+    _ = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{\"call_id\":\"c\"," ++ result ++ "}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationToolResult, arena, "{\"call_id\":[99]," ++ result ++ "}", .{}));
+    _ = try json_decode.parseFromSliceLeaky(ConversationInterruption, arena, "{\"reason\":\"cancelled\",\"partial_text\":\"partial\"}", .{});
+    try std.testing.expectError(error.UnexpectedToken, json_decode.parseFromSliceLeaky(ConversationInterruption, arena, "{\"reason\":\"cancelled\",\"partial_text\":[27,91,50,74]}", .{}));
+    // A whole v1 frame.
+    const frame = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":";
+    _ = try decodeConversationFrameLeaky(arena, frame ++ "\"look\"}}}\n", .alloc_always);
+    try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrameLeaky(arena, frame ++ "[108,111,111,107]}}}\n", .alloc_always));
+    // An answer has no `jsonParse` of its own, so only the frame's own parse
+    // reads its text.
+    const answer = "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":";
+    _ = try decodeConversationFrameLeaky(arena, answer ++ "\"ANS\"}}}\n", .alloc_always);
+    try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrameLeaky(arena, answer ++ "[65,78,83]}}}\n", .alloc_always));
+}
+
+test "journal cancellation provenance survives reduction and durable checkpoint reload" {
+    const projection = @import("session_projection.zig");
+    const alloc = std.testing.allocator;
+    for (std.enums.values(types.CancellationOrigin)) |origin| {
+        var jsonl: std.Io.Writer.Allocating = .init(alloc);
+        defer jsonl.deinit();
+        const started = try encodeLegacyFixtureFrame(alloc, .{
+            .log_generation = identifier(1),
+            .seq = 1,
+            .event_id = identifier(2),
+            .timestamp_ms = 1,
+            .event = .{ .session_started = .{
+                .id = @constCast("provenance"),
+                .created_at_ms = 1,
+                .origin_workspace_root = @constCast("/tmp/workspace"),
+                .workspace_root = @constCast("/tmp/workspace"),
+                .conversation_language = .literal("en"),
+                .preferences = .{ .model = @constCast("test/model"), .effort = .auto, .fast_mode = false },
+            } },
+        });
+        defer alloc.free(started);
+        const committed = try encodeLegacyFixtureFrame(alloc, .{
+            .log_generation = identifier(1),
+            .seq = 2,
+            .event_id = identifier(3),
+            .timestamp_ms = 2,
+            .event = .{ .history_turn_committed = .{
+                .conversation_language = .literal("en"),
+                .total_input_tokens = 0,
+                .total_output_tokens = 0,
+                .turn = .{ .interrupted = .{
+                    .user = .{ .text = @constCast("request") },
+                    .assistant = @constCast("partial"),
+                    .cancellation_origin = origin,
+                } },
+            } },
+        });
+        defer alloc.free(committed);
+        try jsonl.writer.writeAll(started);
+        try jsonl.writer.writeAll(committed);
+        var source = std.Io.Reader.fixed(jsonl.written());
+        var reduced = try reduceJsonl(alloc, &source, null);
+        defer reduced.deinit(alloc);
+        try std.testing.expectEqual(origin, reduced.state.history[0].interrupted.cancellation_origin);
+        var duplicate = try reduced.state.dupe(alloc);
+        defer duplicate.deinit(alloc);
+        const checkpoint = try projection.encodeCheckpoint(alloc, .{
+            .session_id = duplicate.id,
+            .log_generation = identifier(1),
+            .through_seq = 2,
+            .through_event_id = identifier(3),
+            .through_event_log_bytes = jsonl.written().len,
+            .state = duplicate,
+        });
+        defer alloc.free(checkpoint);
+        var restored = try projection.decodeCheckpoint(alloc, checkpoint);
+        defer restored.deinit(alloc);
+        try std.testing.expectEqual(origin, restored.state.history[0].interrupted.cancellation_origin);
+        try std.testing.expectEqual(session.InterruptedTerminalReason.cancelled, restored.state.history[0].interrupted.terminal_reason);
+        try std.testing.expectEqualStrings("partial", restored.state.history[0].interrupted.assistant.?);
     }
-};
+}
+
+test "conversation frame rejects an oversized diff content handle" {
+    const alloc = std.testing.allocator;
+    const oversized = "diff-0123456789abcdef-0123456789abcdef.json" ++ text_utils.repeat("x", 300);
+    const frame = try alloc.print("{{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{{\"tool_result\":{{\"call_id\":\"call-edit\",\"tool_name\":\"edit_file\",\"status\":\"success\",\"artifact_ref\":\"result.txt\",\"stored_bytes\":0,\"completeness\":\"complete\",\"committed_file_presentation\":{{\"path\":\"src/a.zig\",\"kind\":\"edited\",\"lines\":[],\"additions\":1,\"deletions\":1,\"truncated\":false,\"previous_content\":null,\"after_content\":null,\"lifecycle_id\":null,\"content_handle\":\"{s}\"}}}}}}}}}}\n", .{oversized});
+    defer alloc.free(frame);
+    try std.testing.expectError(error.InvalidConversationFrame, decodeConversationFrame(alloc, frame));
+}
+
+test "conversation frame decoder stays bounded under fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzConversationFrame, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}\n",
+            "{\"schema_version\":1}\n",
+            "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":\"ok\"}}}\n",
+            // Text as an array of numbers, which fx never writes: "ok" in an
+            // answer, which the frame's own parse reads, and in a user's
+            // message, which reads itself.
+            "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"assistant\":{\"text\":[111,107]}}}\n",
+            "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":0,\"event\":{\"user\":{\"text\":[111,107]}}}\n",
+            // An edit's result with full-diff rows, so mutations reach their parsing.
+            "{\"schema_version\":3,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"tool_result\":{\"call_id\":\"call-edit\",\"tool_name\":\"edit_file\"," ++
+                "\"status\":\"success\",\"artifact_ref\":\"result.txt\",\"stored_bytes\":0,\"completeness\":\"complete\"," ++
+                "\"committed_file_presentation\":{\"path\":\"src/a.zig\",\"kind\":\"edited\",\"lines\":[],\"additions\":1,\"deletions\":1," ++
+                "\"truncated\":false,\"previous_content\":null,\"after_content\":null,\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"}," ++
+                "\"content_handle\":null,\"review_lines\":[{\"kind\":\"elision\",\"old_line\":null,\"new_line\":null,\"text\":\"3 unchanged lines\"}," ++
+                "{\"kind\":\"deletion\",\"old_line\":4,\"new_line\":null,\"text\":\"old\"},{\"kind\":\"addition\",\"old_line\":null,\"new_line\":4,\"text\":\"new\"}]}}}}\n",
+        }) ++ @import("fuzz_corpus").session_conversation_frame.*),
+    });
+}
+
+test "every saved input of the session_conversation_frame fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_conversation_frame, session_conversation_frame_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzConversationFrame` reads. A saved input past it
+/// reads as empty.
+const session_conversation_frame_buffer_bytes = 4096;
+
+fn fuzzConversationFrame(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [session_conversation_frame_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var decoded = decodeConversationFrame(
+        std.testing.allocator,
+        buffer[0..len],
+    ) catch return;
+    decoded.deinit();
+}

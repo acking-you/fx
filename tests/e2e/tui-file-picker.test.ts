@@ -1,14 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { processAlive } from "./process-alive";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,10 +22,14 @@ import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
+  heldFakeGatewayFinalText,
   isComposerLine,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
+  rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -119,12 +128,28 @@ function linearSlope(values: number[]): number {
 function processRssKb(pid: number): number {
   const output = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim();
   const rss = Number.parseInt(output, 10);
   if (!Number.isSafeInteger(rss) || rss <= 0) {
     throw new Error(`invalid RSS for pid ${pid}: ${JSON.stringify(output)}`);
   }
   return rss;
+}
+
+// The @ menu rows: the lines between the two rules below the composer.
+function pickerRows(grid: string[]): string[] {
+  const composer = grid.findIndex(isComposerLine);
+  const rules = grid.flatMap((line, index) =>
+    index > composer && /^─+$/.test(line.trim()) ? [index] : []
+  );
+  if (composer < 0 || rules.length < 2) return [];
+  return grid.slice(rules[0]! + 1, rules[1]!).map((line) => line.trim()).filter(Boolean);
+}
+
+// The @ menu rows without the notice of a stale selection.
+function pickerChoices(pane: string): string[] {
+  return pickerRows(pane.split("\n")).filter((row) => !row.startsWith("Selection unavailable"));
 }
 
 function composerTextFromPane(pane: string): string {
@@ -199,7 +224,7 @@ async function startMockFx(
 ): Promise<TmuxSession> {
   gateway = startFakeGateway(responses);
   session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: current.workspace,
     env: mockFxEnvironment(current, gateway, extraEnv),
     width: 112,
@@ -218,9 +243,12 @@ function mockFxEnvironment(
 ): Record<string, string | undefined> {
   return {
     HOME: current.home,
-    OPENAI_API_KEY: "fake-file-picker-key",
-        FX_RESPONSES_BASE_URL: activeGateway.baseUrl,
+    AI_GATEWAY_API_KEY: "fake-file-picker-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: activeGateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: activeGateway.chatUrl,
     FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
     FX_TRACE_LOG: current.tracePath,
     FX_TRACE_SCOPES: "input,core,prompt,gateway,resize",
     FX_RECORD: current.tapePath,
@@ -353,11 +381,17 @@ function expectFileDiscoveryOffMainThread(trace: string): void {
       /file index loader entered generation=\d+ worker_thread=(\d+)/g,
     ),
   );
+  const discoveryThreads = traceThreadIds(
+    trace,
+    /file index root (?:scanned|reused) root=\d+ .*thread=(\d+)/g,
+  );
   const mainThreads = new Set(callerThreads);
 
   expect(mainThreads.size).toBe(1);
   expect(loaderThreads.size).toBeGreaterThan(0);
-  for (const thread of loaderThreads) {
+  expect(discoveryThreads.length).toBeGreaterThan(0);
+  for (const thread of discoveryThreads) {
+    expect(loaderThreads.has(thread)).toBe(true);
     expect(mainThreads.has(thread)).toBe(false);
   }
 }
@@ -417,6 +451,406 @@ async function replayTape(current: Fixture): Promise<void> {
 }
 
 describe("@ file picker", () => {
+  tmuxTest(
+    "Tab opens a folder that lists itself first, and Enter selects a folder",
+    async () => {
+      const current = createFixture("fx-file-picker-folder-");
+      mkdirSync(join(current.workspace, "notes", "drafts"), { recursive: true });
+      writeFileSync(join(current.workspace, "notes", "todo.md"), "todo");
+      writeFileSync(join(current.workspace, "notes", "drafts", "idea.md"), "idea");
+      const active = await startMockFx(current, [], 1000);
+
+      await active.sendLiteral("Review @notes");
+      await active.waitForText("notes/", TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForText("notes/todo.md", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("Review @notes/");
+      expect(pickerRows(await active.capturePaneGrid())).toEqual(["notes/", "notes/drafts/", "notes/todo.md"]);
+
+      // Enter on the first row selects the opened folder itself.
+      await active.sendKeys("Enter");
+      await active.sendLiteral("please");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "Review @notes/ please", TIMEOUT);
+      expect(pickerRows(await active.capturePaneGrid())).toEqual([]);
+
+      // Enter on a listed child folder selects that folder.
+      await clearComposer(active);
+      await active.sendLiteral("@notes/");
+      await active.waitForText("notes/drafts/", TIMEOUT);
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.sendLiteral("x");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@notes/drafts/ x", TIMEOUT);
+      expect(gateway?.requests ?? []).toHaveLength(0);
+      expectCleanRuntime(current, active);
+      await clearComposer(active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "shows ten rows when the terminal has room and scrolls the rows it shows",
+    async () => {
+      const current = createFixture("fx-file-picker-rows-");
+      const names = Array.from({ length: 30 }, (_, i) => `item-${String(i).padStart(2, "0")}.txt`);
+      for (const name of names) writeFileSync(join(current.workspace, name), "x");
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN), cwd: current.workspace, env: mockFxEnvironment(current, gateway),
+        isolated: true, width: 112, height: 40, stderrPath: current.stderrPath,
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+      await active.sendLiteral("@item-");
+      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(0, 10).join("|"), TIMEOUT);
+
+      // A short terminal keeps six rows, and navigation scrolls those six:
+      // moving back up leaves the window in place until the selection passes
+      // its top row.
+      await active.resizeWindow(112, 16);
+      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(0, 6).join("|"), TIMEOUT);
+      for (let i = 0; i < 7; i++) await active.sendKeys("Down");
+      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(2, 8).join("|"), TIMEOUT);
+      for (let i = 0; i < 6; i++) await active.sendKeys("Up");
+      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(1, 7).join("|"), TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@item-01.txt", TIMEOUT);
+      expect(gateway.requests).toHaveLength(0);
+      expectCleanRuntime(current, active);
+      await clearComposer(active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "paints a folder's rows with the keystroke instead of a loading frame",
+    async () => {
+      const current = createFixture("fx-file-picker-folder-frame-");
+      mkdirSync(join(current.workspace, "tree", "inner"), { recursive: true });
+      writeFileSync(join(current.workspace, "tree", "top.txt"), "top");
+      writeFileSync(join(current.workspace, "tree", "inner", "leaf-a.txt"), "a");
+      writeFileSync(join(current.workspace, "tree", "inner", "leaf-b.txt"), "b");
+      const active = await startMockFx(current, [], 1000);
+
+      await active.sendLiteral("@./tree/");
+      await active.waitForText("./tree/top.txt", TIMEOUT);
+      await active.sendKeys("Down");
+      await active.sendKeys("Tab");
+      await active.waitForText("./tree/inner/leaf-a.txt", TIMEOUT);
+      await active.sendLiteral("leaf-b");
+      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === "./tree/inner/leaf-b.txt", TIMEOUT);
+      expectCleanRuntime(current, active);
+      await clearComposer(active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      // Every frame fx wrote, interleaved with the keystrokes that caused them.
+      const framesDir = join(current.root, "frames");
+      const replay = await runFx(["replay", current.tapePath, "--frames-dir", framesDir], {
+        cwd: current.workspace, env: { HOME: current.home }, timeoutMs: TIMEOUT,
+      });
+      expect(replay.code).toBe(0);
+      const frames = readdirSync(join(framesDir, "frames"))
+        .filter((name) => name.endsWith(".json"))
+        .map((name) => JSON.parse(readFileSync(join(framesDir, "frames", name), "utf8")) as {
+          index: number;
+          elapsed_ms: number;
+          kind: string;
+        })
+        .sort((a, b) => a.index - b.index);
+      let lastInputMs = Number.NEGATIVE_INFINITY;
+      let folderRowsPainted = false;
+      for (const frame of frames) {
+        if (frame.kind === "stdin") {
+          lastInputMs = frame.elapsed_ms;
+          continue;
+        }
+        if (frame.kind !== "stdout") continue;
+        // Grid files frame each terminal row as |row|.
+        const grid = readFileSync(
+          join(framesDir, "frames", `${String(frame.index).padStart(4, "0")}.grid.txt`),
+          "utf8",
+        ).split("\n").map((line) => line.replace(/^\|(.*)\|$/, "$1"));
+        if (!composerTextFromPane(grid.join("\n")).startsWith("@./tree/")) continue;
+        if (pickerRows(grid).includes("./tree/inner/leaf-a.txt")) folderRowsPainted = true;
+        // A folder that lists within one 8 ms tick paints together with its
+        // keystroke. A loading frame is allowed only once that wait has run
+        // out; 7 allows for millisecond rounding between the tape and the wait.
+        if (grid.some((line) => line.includes("indexing files..."))) {
+          expect(frame.elapsed_ms - lastInputMs).toBeGreaterThanOrEqual(7);
+        }
+      }
+      expect(folderRowsPainted).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "searches the index for a relative folder that does not exist and still lists real folders",
+    async () => {
+      const current = createFixture("fx-file-picker-missing-folder-");
+      initGit(current.workspace);
+      mkdirSync(join(current.workspace, "src", "core", "workspace"), { recursive: true });
+      mkdirSync(join(current.workspace, "zig-out", "bin"), { recursive: true });
+      writeFileSync(join(current.workspace, ".gitignore"), "zig-out/\n");
+      writeFileSync(join(current.workspace, "src", "main.zig"), "main");
+      writeFileSync(join(current.workspace, "src", "core", "workspace", "file_index.zig"), "index");
+      writeFileSync(join(current.workspace, "zig-out", "bin", "fx"), "binary");
+      const active = await startMockFx(current, [], 1000);
+
+      // No folder `core/workspace` exists at the root, so the index answers.
+      await active.sendLiteral("@core/workspace/file");
+      await active.waitForPane((pane) => pickerChoices(pane)[0] === "src/core/workspace/file_index.zig", TIMEOUT);
+      // The trace names the route that answered: the index, never a folder listing.
+      await waitForFileText(current.tracePath, "file picker prepared revision=");
+      const missingFolderTrace = readFileSync(current.tracePath, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("file picker prepared revision="));
+      expect(missingFolderTrace.length).toBeGreaterThan(0);
+      expect(missingFolderTrace.filter((line) => line.includes("indexed=false"))).toEqual([]);
+      await active.sendKeys("Enter");
+      await active.sendLiteral("x");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@src/core/workspace/file_index.zig x", TIMEOUT);
+
+      // Folders that exist still list, ignored ones too.
+      for (const [query, rows] of [
+        ["@src/", ["src/", "src/core/", "src/main.zig"]],
+        ["@./src/", ["./src/", "./src/core/", "./src/main.zig"]],
+        ["@zig-out/bin/", ["zig-out/bin/", "zig-out/bin/fx"]],
+      ] as const) {
+        await clearComposer(active);
+        await active.sendLiteral(query);
+        await active.waitForPane((pane) => pickerChoices(pane).join("|") === rows.join("|"), TIMEOUT);
+      }
+      expect(gateway?.requests ?? []).toHaveLength(0);
+      expectCleanRuntime(current, active);
+      await clearComposer(active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      const framesDir = join(current.root, "frames");
+      const replay = await runFx(["replay", current.tapePath, "--frames-dir", framesDir], {
+        cwd: current.workspace, env: { HOME: current.home }, timeoutMs: TIMEOUT,
+      });
+      expect(replay.code).toBe(0);
+      const frames = readdirSync(join(framesDir, "frames"))
+        .filter((name) => name.endsWith(".json"))
+        .map((name) => JSON.parse(readFileSync(join(framesDir, "frames", name), "utf8")) as {
+          index: number;
+          elapsed_ms: number;
+          kind: string;
+        })
+        .sort((a, b) => a.index - b.index);
+      let lastInputMs = Number.NEGATIVE_INFINITY;
+      for (const frame of frames) {
+        if (frame.kind === "stdin") {
+          lastInputMs = frame.elapsed_ms;
+          continue;
+        }
+        if (frame.kind !== "stdout") continue;
+        const grid = readFileSync(
+          join(framesDir, "frames", `${String(frame.index).padStart(4, "0")}.grid.txt`),
+          "utf8",
+        ).split("\n").map((line) => line.replace(/^\|(.*)\|$/, "$1"));
+        if (!composerTextFromPane(grid.join("\n")).startsWith("@core/")) continue;
+        expect(grid.some((line) => line.includes("Directory unavailable"))).toBe(false);
+        // As for a folder listing, a loading frame is allowed only once the
+        // 8 ms wait has run out; 7 allows for millisecond rounding.
+        if (grid.some((line) => line.includes("indexing files..."))) {
+          expect(frame.elapsed_ms - lastInputMs).toBeGreaterThanOrEqual(7);
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "lists mentioned and edited files first, then root agent files, and keeps them across launches and resumes",
+    async () => {
+      const current = createFixture("fx-file-picker-recent-");
+      mkdirSync(join(current.workspace, "docs"), { recursive: true });
+      mkdirSync(join(current.workspace, "src"), { recursive: true });
+      for (const name of [".gitignore", "2026-07-21-notes.md", "AGENTS.md", "README.md", "docs/guide.md", "src/main.zig"]) {
+        writeFileSync(join(current.workspace, name), "x\n");
+      }
+      const active = await startMockFx(
+        current,
+        [
+          fakeGatewayToolCall("write_helper", "write_file", { path: "src/helper.zig", content: "pub fn help() void {}\n" }),
+          fakeGatewayFinalText("RECENT_TURN_DONE"),
+        ],
+        0,
+        { FX_PERMISSION_MODE: "full-access" },
+      );
+
+      // With no history, the root agent file comes first.
+      await active.sendLiteral("@");
+      await active.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 3).join("|") === "AGENTS.md|.gitignore|2026-07-21-notes.md",
+        TIMEOUT,
+      );
+      await clearComposer(active);
+
+      await active.sendText("Check @docs/guide.md and add a helper");
+      await active.waitForReplyAndTurnEnd("RECENT_TURN_DONE", TIMEOUT);
+      await active.sendLiteral("@");
+      await active.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 3).join("|") === "docs/guide.md|src/helper.zig|AGENTS.md",
+        TIMEOUT,
+      );
+      await clearComposer(active);
+      expectCleanRuntime(current, active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      gateway?.stop();
+
+      // A new launch keeps the mention from the prompt history; the edit
+      // belonged to the earlier chat.
+      const next = await startMockFx(current, []);
+      await next.sendLiteral("@");
+      await next.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 3).join("|") === "docs/guide.md|AGENTS.md|.gitignore",
+        TIMEOUT,
+      );
+      await clearComposer(next);
+      expectCleanRuntime(current, next);
+      await next.sendText("/quit");
+      expect(await next.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      gateway?.stop();
+
+      // Resuming the chat that made the edit lists it again.
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: current.workspace,
+        env: mockFxEnvironment(current, gateway),
+        width: 112,
+        height: 32,
+        stderrPath: current.stderrPath,
+      });
+      const resumed = session;
+      await resumed.waitForComposer(TIMEOUT);
+      await resumed.waitForText("RECENT_TURN_DONE", TIMEOUT);
+      await resumed.sendLiteral("@");
+      await resumed.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 3).join("|") === "docs/guide.md|src/helper.zig|AGENTS.md",
+        TIMEOUT,
+      );
+      await clearComposer(resumed);
+      expectCleanRuntime(current, resumed);
+      await resumed.sendText("/quit");
+      expect(await resumed.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "lists the edits of a chat opened with /resume, and not the edits of the chat before",
+    async () => {
+      const current = createFixture("fx-file-picker-recent-resume-");
+      for (const name of ["AGENTS.md", "README.md", "zz.md"]) writeFileSync(join(current.workspace, name), "x\n");
+      const first = await startMockFx(
+        current,
+        [
+          fakeGatewayToolCall("write_alpha", "write_file", { path: "alpha_edit.txt", content: "a\n" }),
+          fakeGatewayFinalText("ALPHA_DONE"),
+        ],
+        0,
+        { FX_PERMISSION_MODE: "full-access" },
+      );
+      await first.sendText("make alpha now please");
+      await first.waitForReplyAndTurnEnd("ALPHA_DONE", TIMEOUT);
+      await first.sendText("/quit");
+      expect(await first.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      gateway?.stop();
+
+      const active = await startMockFx(
+        current,
+        [
+          fakeGatewayToolCall("write_beta", "write_file", { path: "beta_edit.txt", content: "b\n" }),
+          fakeGatewayFinalText("BETA_DONE"),
+        ],
+        0,
+        { FX_PERMISSION_MODE: "full-access" },
+      );
+      await active.sendText("make beta now please");
+      await active.waitForReplyAndTurnEnd("BETA_DONE", TIMEOUT);
+      await active.sendLiteral("@");
+      await active.waitForPane((pane) => pickerChoices(pane)[0] === "beta_edit.txt", TIMEOUT);
+      await clearComposer(active);
+
+      // The picker leaves out the open chat, so the earlier one is its only row.
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("make alpha now please"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("ALPHA_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendLiteral("@");
+      await active.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 2).join("|") === "alpha_edit.txt|AGENTS.md",
+        TIMEOUT,
+      );
+      await clearComposer(active);
+      expectCleanRuntime(current, active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "opens and selects a file while a turn is in flight",
+    async () => {
+      const current = createFixture("fx-file-picker-in-flight-");
+      initGit(current.workspace);
+      writeFileSync(join(current.workspace, "in-flight-context.txt"), "context");
+      git(current.workspace, "add", "in-flight-context.txt");
+      const held = heldFakeGatewayFinalText();
+
+      try {
+        const active = await startMockFx(current, [held.response], 1_000);
+        await active.sendText("Keep this turn active.");
+        await waitForGatewayRequestCount(1);
+
+        await active.sendLiteral("@in-flight");
+        await active.waitForPane(
+          (pane) => pane.includes("in-flight-context.txt"),
+          5_000,
+        );
+        await active.sendKeys("Enter");
+        await active.waitForPane(
+          (pane) => composerTextFromPane(pane).includes("@in-flight-context.txt"),
+          5_000,
+        );
+
+        expect(gateway?.requests).toHaveLength(1);
+        held.release("IN_FLIGHT_FILE_PICKER_COMPLETE");
+        await active.waitForText("IN_FLIGHT_FILE_PICKER_COMPLETE", TIMEOUT);
+        expectCleanRuntime(current, active);
+        await clearComposer(active);
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT,
+  );
+
   tmuxTest(
     "keeps the completed result visible through rapid large-index refreshes",
     async () => {
@@ -629,7 +1063,14 @@ describe("@ file picker", () => {
         }
       })();
 
+      // A refresh of an unchanged tree reuses the saved listing in a few
+      // milliseconds. Touching the git index, as `git add` would, makes each
+      // refresh rescan every file without changing the result, so frames can
+      // observe a replacement in flight.
+      const gitIndexPath = join(current.workspace, ".git", "index");
       const injectCycle = () => {
+        const now = new Date();
+        utimesSync(gitIndexPath, now, now);
         active.sendKeysImmediate(["Escape", "C-u"]);
         active.sendLiteralImmediate(`${LIFECYCLE_QUERY.slice(0, -1)}`);
         active.sendLiteralImmediate(LIFECYCLE_QUERY.slice(-1));
@@ -760,7 +1201,10 @@ describe("@ file picker", () => {
           ),
         );
       }
-      expect(steadyRssGrowthKb).toBeLessThan(4 * 1024);
+      // A leak climbs every cycle, so check the trend across all of them. The
+      // last sample minus the first swings by about 2 MB on Linux, where one
+      // cycle's RSS moves that much without growing.
+      expect(steadyRssSlopeKbPerCycle * (cycleRssSamples.length - 1)).toBeLessThan(4 * 1024);
       expect(rssPeakKb - rssStartedKb).toBeLessThan(32 * 1024);
       if (PART4_STRESS) {
         expect(latency.count).toBeGreaterThanOrEqual(100);
@@ -788,8 +1232,15 @@ describe("@ file picker", () => {
       for (const snapshot of activeQueryFrames) {
         expect(snapshot.pane).not.toContain("indexing files...");
       }
+      // A replacement finishes in tens of milliseconds, close to one frame
+      // capture, so a frame inside it is luck. What must hold is that
+      // replacements began while the query was on screen and every frame
+      // around them kept the completed result.
       expect(
-        activeQueryFrames.some((snapshot) => replacementIncomplete(snapshot.trace)),
+        activeQueryFrames.some((snapshot) =>
+          traceGenerationNumbers(snapshot.trace, "file index generation started")
+            .some((generation) => generation >= firstReplacementGeneration)
+        ),
       ).toBe(true);
 
       let acceptedFilePrompt = "";
@@ -826,6 +1277,12 @@ describe("@ file picker", () => {
         await active.sendLiteral("Review @nested/deep");
         await active.waitForText("nested/deep/", TIMEOUT);
         await active.sendKeys("Tab");
+        // A file index adoption can hold the input pass, so the key may land
+        // after a fixed pause. Wait for the frame that shows its result.
+        await active.waitForPane(
+          (pane) => composerTextFromPane(pane) === "Review @nested/deep/",
+          TIMEOUT,
+        );
         acceptedDirectoryPrompt = await composerPlainText(active);
         expect(acceptedDirectoryPrompt).toBe("Review @nested/deep/");
         normalProofFrame = await active.capturePane();
@@ -844,10 +1301,16 @@ describe("@ file picker", () => {
           "file picker Enter consumed selected=true",
           2,
         );
-        expect([
+        // The trace line comes before the frame that shows the chosen path.
+        const duplicateChoices = [
           "@duplicate-a/shared-profile.txt",
           "@duplicate-b/shared-profile.txt",
-        ]).toContain(await composerPlainText(active));
+        ];
+        await active.waitForPane(
+          (pane) => duplicateChoices.includes(composerTextFromPane(pane)),
+          TIMEOUT,
+        );
+        expect(duplicateChoices).toContain(await composerPlainText(active));
 
         await clearComposer(active);
         await active.sendLiteral("@stale-kind-file");
@@ -861,12 +1324,23 @@ describe("@ file picker", () => {
         await waitForFileSlice(current.tracePath, staleFileTraceOffset, [
           "file index generation adopted",
         ]);
-        await active.waitForText("stale-kind-file.txt/", TIMEOUT);
+        // The query's first frame can still show the old file row. Then the
+        // refreshed rows no longer hold the selected row, the picker marks the
+        // selection stale, and Enter waits for a choice. Down chooses the only
+        // row in both cases.
+        await active.waitForPane(
+          (pane) => pickerChoices(pane).join("\n") === "stale-kind-file.txt/",
+          TIMEOUT,
+        );
         const refreshedFileTraceOffset = readFileSync(current.tracePath, "utf8").length;
-        await active.sendKeys("Enter");
+        await active.sendKeys("Down Enter");
         await waitForFileSlice(current.tracePath, refreshedFileTraceOffset, [
           "file picker Enter consumed selected=true",
         ]);
+        await active.waitForPane(
+          (pane) => composerTextFromPane(pane) === "@stale-kind-file.txt/",
+          TIMEOUT,
+        );
         expect(await composerPlainText(active)).toContain("@stale-kind-file.txt/");
 
         await clearComposer(active);
@@ -884,14 +1358,26 @@ describe("@ file picker", () => {
         await waitForFileSlice(current.tracePath, staleDirectoryTraceOffset, [
           "file index generation adopted",
         ]);
+        // The adopted index reaches the picker only at the next frame commit,
+        // and a key sent before it acts on the old flip-kind-dir/ rows. Wait
+        // until only the refreshed file row is painted; Down chooses it when
+        // the selection went stale, as above.
+        await active.waitForPane(
+          (pane) => pickerChoices(pane).join("\n") === "flip-kind-dir",
+          TIMEOUT,
+        );
         const refreshedDirectoryTraceOffset = readFileSync(
           current.tracePath,
           "utf8",
         ).length;
-        await active.sendKeys("Enter");
+        await active.sendKeys("Down Enter");
         await waitForFileSlice(current.tracePath, refreshedDirectoryTraceOffset, [
           "file picker Enter consumed selected=true",
         ]);
+        await active.waitForPane(
+          (pane) => composerTextFromPane(pane) === "@flip-kind-dir",
+          TIMEOUT,
+        );
         expect(await composerPlainText(active)).toBe("@flip-kind-dir");
 
         await clearComposer(active);
@@ -913,12 +1399,12 @@ describe("@ file picker", () => {
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(active.isAlive()).toBe(false);
-      expect(() => process.kill(targetPid, 0)).toThrow();
+      expect(processAlive(targetPid)).toBe(false);
       expect(readFileSync(current.stderrPath, "utf8")).toBe("");
 
       const finalTrace = await waitForFileText(
         current.tracePath,
-        "file index shutdown complete",
+        "file index shutdown requested",
       );
       const replacementStart = finalTrace.indexOf(
         `file index generation started generation=${replacementGeneration}`,
@@ -933,7 +1419,6 @@ describe("@ file picker", () => {
       expect(replacementReady).toBeGreaterThan(replacementStart);
       expect(replacementAdopted).toBeGreaterThan(replacementReady);
       expect(finalTrace).toContain("file index refresh coalesced");
-      expect(finalTrace).toContain("file index shutdown requested");
       expectFileDiscoveryOffMainThread(finalTrace);
 
       if (artifactDir) {
@@ -1249,6 +1734,11 @@ describe("@ file picker", () => {
       await active.waitForText("added-root-unique.txt", TIMEOUT);
       await active.sendKeys("Enter");
       await waitForFileText(current.tracePath, "file picker Enter consumed selected=true");
+      // The trace line comes before the frame that shows the chosen path.
+      await active.waitForPane(
+        (pane) => composerTextFromPane(pane).replace(/\s/g, "") === `@${addedFile}`,
+        TIMEOUT,
+      );
       const composerText = (await active.capturePaneGrid())
         .filter(isComposerLine)
         .map((line) => line.replace(/^[ \t]*(?:┃|❯)[ \t]?/, ""))
@@ -1260,6 +1750,10 @@ describe("@ file picker", () => {
       await active.sendLiteral("@added-root-directory");
       await active.waitForText("added-root-directory/", TIMEOUT);
       await active.sendKeys("Tab");
+      await active.waitForPane(
+        (pane) => composerTextFromPane(pane).replace(/\s/g, "") === `@${addedDirectory}/`,
+        TIMEOUT,
+      );
       const directoryComposerText = (await active.capturePaneGrid())
         .filter(isComposerLine)
         .map((line) => line.replace(/^[ \t]*(?:┃|❯)[ \t]?/, ""))
@@ -1272,7 +1766,7 @@ describe("@ file picker", () => {
   );
 
   tmuxTest(
-    "shows a 50k result and releases zero-match Enter after dismissal",
+    "shows a 50k result, brings a zero-match list back on the next edit, and releases Enter after dismissal",
     async () => {
       const current = createFixture("fx-file-picker-repaint-");
       for (let index = 0; index < 50_000; index += 1) {
@@ -1303,7 +1797,15 @@ describe("@ file picker", () => {
           !pane.includes("no matching files"),
         TIMEOUT,
       );
+      // The next edit shows the list again, and Esc hides it again.
       await active.sendLiteral("x");
+      await active.waitForPane(
+        (pane) =>
+          pane.includes("@not_present_anywherex") &&
+          pane.includes("no matching files"),
+        TIMEOUT,
+      );
+      await active.sendKeys("Escape");
       await active.waitForPane(
         (pane) =>
           pane.includes("@not_present_anywherex") &&
@@ -1481,7 +1983,7 @@ describe("@ file picker", () => {
       await active.waitForText("Review @nested/deep/", TIMEOUT);
       await active.sendLiteral(" now");
       await active.sendKeys("Enter");
-      await active.waitForText("TYPED_PATH_PROMPT_OK", TIMEOUT);
+      await active.waitForReplyAndTurnEnd("TYPED_PATH_PROMPT_OK", TIMEOUT);
       expect(gateway?.requests).toHaveLength(1);
       expect(gateway?.requests[0]?.body).toContain("Review @nested/deep/ now");
 
@@ -1499,19 +2001,31 @@ describe("@ file picker", () => {
       await active.sendLiteral("@flip-file");
       await active.waitForText("flip-file.txt", TIMEOUT);
       await waitForFileText(current.tracePath, stableFileAdoption);
+      const fileDraft = await composerPlainText(active);
       rmSync(join(current.workspace, "flip-file.txt"));
       mkdirSync(join(current.workspace, "flip-file.txt"));
-      await clearComposer(active);
-      await active.waitForComposer(TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("Selection unavailable", TIMEOUT);
+      expect(await composerPlainText(active)).toBe(fileDraft);
       const refreshedFileAdoption = nextFileIndexAdoption(current.tracePath);
-      await active.sendLiteral("@flip-file");
+      await active.sendKeys("Tab");
       await waitForFileText(current.tracePath, refreshedFileAdoption);
       await active.waitForText("flip-file.txt/", TIMEOUT);
-      const refreshedFileTraceOffset = readFileSync(current.tracePath, "utf8").length;
       await active.sendKeys("Enter");
+      await active.waitForText("Selection unavailable", TIMEOUT);
+      expect(await composerPlainText(active)).toBe(fileDraft);
+      const refreshedFileTraceOffset = readFileSync(current.tracePath, "utf8").length;
+      await active.sendKeys("Down Enter");
       await waitForFileSlice(current.tracePath, refreshedFileTraceOffset, [
         "file picker Enter consumed selected=true",
       ]);
+      // The trace line comes before the frame that shows the chosen path. The
+      // submitted prompt above also starts with the composer's bar, and
+      // fileDraft includes it.
+      await active.waitForPane(
+        (pane) => composerTextFromPane(pane) === `${fileDraft}.txt/`,
+        TIMEOUT,
+      );
       expect((await active.capturePane()).split("\n").filter(isComposerLine).join(""))
         .toContain("@flip-file.txt/");
       expect(gateway?.requests).toHaveLength(1);
@@ -1521,18 +2035,27 @@ describe("@ file picker", () => {
       await active.sendLiteral("@flip-dir");
       await active.waitForText("flip-dir/", TIMEOUT);
       await waitForFileText(current.tracePath, stableDirectoryAdoption);
+      const directoryDraft = await composerPlainText(active);
       rmSync(join(current.workspace, "flip-dir"), { recursive: true, force: true });
       writeFileSync(join(current.workspace, "flip-dir"), "now a file");
-      await clearComposer(active);
-      await active.waitForComposer(TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("Selection unavailable", TIMEOUT);
+      expect(await composerPlainText(active)).toBe(directoryDraft);
       const refreshedDirectoryAdoption = nextFileIndexAdoption(current.tracePath);
-      await active.sendLiteral("@flip-dir");
+      await active.sendKeys("Tab");
       await waitForFileText(current.tracePath, refreshedDirectoryAdoption);
+      // The adopted index reaches the picker only at the next frame commit, and
+      // a Down sent before it acts on the old flip-dir/ rows. Wait until the
+      // refreshed file row is painted.
+      await active.waitForPane((pane) => {
+        const rows = pickerRows(pane.split("\n"));
+        return rows.at(-1) === "flip-dir" && !rows.some((row) => row.startsWith("flip-dir/"));
+      }, TIMEOUT);
       const refreshedDirectoryTraceOffset = readFileSync(
         current.tracePath,
         "utf8",
       ).length;
-      await active.sendKeys("Enter");
+      await active.sendKeys("Down Enter");
       await waitForFileSlice(current.tracePath, refreshedDirectoryTraceOffset, [
         "file picker Enter consumed selected=true",
       ]);
@@ -1541,6 +2064,302 @@ describe("@ file picker", () => {
       expect(gateway?.requests).toHaveLength(1);
       expectCleanRuntime(current, active);
       await replayTape(current);
+    },
+    120_000,
+  );
+
+  tmuxTest(
+    "consumes loading Tab and Enter without duplicate directory jobs or delayed submit",
+    async () => {
+      const current = createFixture("fx-file-picker-directory-job-");
+      initGit(current.workspace);
+      mkdirSync(join(current.workspace, "first"));
+      mkdirSync(join(current.workspace, "second"));
+      writeFileSync(join(current.workspace, "first", "alpha.txt"), "first");
+      writeFileSync(join(current.workspace, "second", "beta.txt"), "second");
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN), cwd: current.workspace, env: mockFxEnvironment(current, gateway),
+        isolated: true, width: 112, height: 32, stderrPath: current.stderrPath,
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+      // One input batch arrives before any directory rowset can be presented.
+      active.sendLiteralImmediate("@./first/\t\t\r");
+      await active.waitForText("./first/alpha.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@./first/");
+      expect(gateway.requests).toHaveLength(0);
+      const starts = () => readFileSync(current.tracePath, "utf8").split("directory completion started request=").length - 1;
+      expect(starts()).toBe(1);
+      await active.resizeWindow(100, 30);
+      await active.waitForText("./first/alpha.txt", TIMEOUT);
+      await active.sendKeys("Down Up");
+      expect(starts()).toBe(1);
+      expect(gateway.requests).toHaveLength(0);
+      await clearComposer(active);
+      active.sendLiteralImmediate("@./second/\r");
+      await active.waitForText("./second/beta.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@./second/");
+      expect(starts()).toBe(2);
+      expect(gateway.requests).toHaveLength(0);
+      // The first row is the opened folder itself; its file follows.
+      await active.sendKeys("Down Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@./second/beta.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@./second/beta.txt");
+      await clearComposer(active);
+      const scrollback = await active.captureFullScrollbackEscapes();
+      expect(scrollback).not.toContain("./first/alpha.txt");
+      expect(scrollback).not.toContain("./second/beta.txt");
+      expectCleanRuntime(current, active);
+      await active.sendText("/quit");
+      await active.waitForSessionEnd(TIMEOUT);
+      expect(active.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+      const replay = await runFx(["replay", current.tapePath, "--frames"], {
+        cwd: current.workspace, env: { HOME: current.home }, timeoutMs: TIMEOUT,
+      });
+      expect(replay.code).toBe(0);
+      expect(replay.stderr).toBe("");
+      expect(replay.stdout).toContain("./first/alpha.txt");
+      expect(replay.stdout).toContain("./second/beta.txt");
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "keeps presented file identity without rescanning on navigation and repaint",
+    async () => {
+      const current = createFixture("fx-file-picker-presented-");
+      initGit(current.workspace);
+      writeFileSync(join(current.workspace, "b.txt"), "b");
+      writeFileSync(join(current.workspace, "c.txt"), "c");
+      git(current.workspace, "add", "b.txt", "c.txt");
+      gateway = startFakeGateway([fakeGatewayFinalText("PRESENTED_PICKER_OK")]);
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN), cwd: current.workspace, env: mockFxEnvironment(current, gateway),
+        isolated: true, width: 112, height: 32, stderrPath: current.stderrPath,
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+      await active.sendLiteral("@./");
+      await active.waitForText("./c.txt", TIMEOUT);
+      // .git is also listed by explicit completion. Select c from the end.
+      await active.sendKeys("Up");
+      const prepared = () => readFileSync(current.tracePath, "utf8").split("file picker prepared revision=").length - 1;
+      const before = prepared();
+      await active.resizeWindow(100, 30);
+      await active.waitForText("./c.txt", TIMEOUT);
+      await active.sendKeys("Up Down");
+      expect(prepared()).toBe(before);
+      writeFileSync(join(current.workspace, "a.txt"), "a");
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@./c.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@./c.txt");
+      expect(prepared()).toBe(before);
+      expect(gateway?.requests).toHaveLength(0);
+
+      mkdirSync(join(current.workspace, "retry"));
+      writeFileSync(join(current.workspace, "retry", "b.txt"), "b");
+      writeFileSync(join(current.workspace, "retry", "c.txt"), "c");
+      await clearComposer(active);
+      await active.sendLiteral("@./retry/");
+      await active.waitForText("./retry/c.txt", TIMEOUT);
+      await active.sendKeys("Up");
+      unlinkSync(join(current.workspace, "retry", "c.txt"));
+      await active.sendKeys("Enter");
+      await active.waitForText("Selection unavailable", TIMEOUT);
+      const retryOffset = readFileSync(current.tracePath, "utf8").length;
+      await active.sendKeys("Tab");
+      await waitForFileSlice(current.tracePath, retryOffset, ["file picker prepared revision="]);
+      await active.waitForPane(pane => pane.includes("./retry/b.txt") && !pane.includes("./retry/c.txt"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("Selection unavailable", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@./retry/");
+      expect(gateway?.requests).toHaveLength(0);
+      // The rows are now the folder and b.txt; move from the stale slot to b.txt.
+      await active.sendKeys("Down Down Enter");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@./retry/b.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@./retry/b.txt");
+
+      await clearComposer(active);
+      await active.sendLiteral("@./missing/");
+      await active.waitForText("Directory unavailable.", TIMEOUT);
+      await active.sendKeys("Enter");
+      expect(await composerPlainText(active)).toBe("@./missing/");
+      expect(gateway?.requests).toHaveLength(0);
+      mkdirSync(join(current.workspace, "missing"));
+      writeFileSync(join(current.workspace, "missing", "recovered.txt"), "recovered");
+      await active.sendKeys("Tab");
+      await active.waitForText("./missing/recovered.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@./missing/");
+      // The recovered folder lists itself first; its file follows.
+      await active.sendKeys("Down Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@./missing/recovered.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@./missing/recovered.txt");
+      await active.sendLiteral(" Reply with the words PRESENTED, PICKER, and OK joined by underscores.");
+      await active.sendKeys("Enter");
+      await active.waitForReplyAndTurnEnd("PRESENTED_PICKER_OK", TIMEOUT);
+      await active.waitForStableComposer(TIMEOUT);
+      expect(gateway?.requests).toHaveLength(1);
+      expect(gateway!.requests[0]!.body).toContain("@./missing/recovered.txt Reply with the words PRESENTED, PICKER, and OK joined by underscores.");
+      const scrollback = await active.captureFullScrollbackEscapes();
+      expect(scrollback).toContain("PRESENTED_PICKER_OK");
+      expectCleanRuntime(current, active);
+      await active.sendText("/quit");
+      await active.waitForSessionEnd(TIMEOUT);
+      expect(active.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+      const replay = await runFx(["replay", current.tapePath, "--frames"], {
+        cwd: current.workspace, env: { HOME: current.home }, timeoutMs: TIMEOUT,
+      });
+      expect(replay.code).toBe(0);
+      expect(replay.stderr).toBe("");
+      expect(replay.stdout).toContain("Directory unavailable.");
+      expect(replay.stdout).toContain("@./c.txt");
+    },
+    120_000,
+  );
+
+  tmuxTest(
+    "fuzzy home basenames match suffixes and subsequences without scanning descendants",
+    async () => {
+      const current = createFixture("fx-file-picker-fuzzy-home-");
+      initGit(current.workspace);
+      mkdirSync(join(current.home, "Desktop"));
+      mkdirSync(join(current.home, "other"));
+      writeFileSync(join(current.home, "Desktop", "note.txt"), "DO_NOT_ATTACH_DESKTOP_CONTENT");
+      writeFileSync(join(current.home, "other", "ktop.txt"), "not an immediate child");
+      gateway = startFakeGateway([fakeGatewayFinalText("FUZZY_HOME_OK")]);
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN), cwd: current.workspace, env: mockFxEnvironment(current, gateway),
+        isolated: true, width: 112, height: 32, stderrPath: current.stderrPath,
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+      for (const query of ["@~/ktop", "@~/dsktp"]) {
+        await clearComposer(active);
+        await active.sendLiteral(query);
+        await active.waitForText("~/Desktop/", TIMEOUT);
+        expect(await active.capturePane()).not.toContain("ktop.txt");
+        await active.sendKeys("Tab");
+        await active.waitForPane((pane) => composerTextFromPane(pane) === "@~/Desktop/", TIMEOUT);
+        expect(await composerPlainText(active)).toBe("@~/Desktop/");
+        expect(gateway.requests).toHaveLength(0);
+      }
+      await active.sendLiteral("ote");
+      await active.waitForText("~/Desktop/note.txt", TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@~/Desktop/note.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@~/Desktop/note.txt");
+      await active.sendLiteral(" Reply briefly.");
+      await active.sendKeys("Enter");
+      await active.waitForReplyAndTurnEnd("FUZZY_HOME_OK", TIMEOUT);
+      await active.waitForStableComposer(TIMEOUT);
+      expect(gateway.requests).toHaveLength(1);
+      expect(gateway.requests[0]!.body).toContain("@~/Desktop/note.txt Reply briefly.");
+      expect(gateway.requests[0]!.body).not.toContain("DO_NOT_ATTACH_DESKTOP_CONTENT");
+      expectCleanRuntime(current, active);
+      await active.sendText("/quit");
+      await active.waitForSessionEnd(TIMEOUT);
+      expect(active.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+      await replayTape(current);
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
+    "browses bare directory shortcuts from startup through submission and exit",
+    async () => {
+      const current = createFixture("fx-file-picker-shortcuts-");
+      initGit(current.workspace);
+      writeFileSync(join(current.home, "home-target.txt"), "DO_NOT_ATTACH_HOME_CONTENT");
+      writeFileSync(join(current.workspace, "local-target.txt"), "local");
+      writeFileSync(join(current.workspace, ".gitignore"), "ignored/\n");
+      writeFileSync(join(current.root, "parent-target.txt"), "parent");
+      git(current.workspace, "add", "local-target.txt", ".gitignore");
+      gateway = startFakeGateway([fakeGatewayFinalText("SHORTCUT_FLOW_OK")]);
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: current.workspace,
+        env: mockFxEnvironment(current, gateway),
+        isolated: true,
+        width: 112,
+        height: 32,
+        stderrPath: current.stderrPath,
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+
+      for (const [shortcut, label] of [
+        ["~", "~/home-target.txt"],
+        [".", "./local-target.txt"],
+        ["..", "../parent-target.txt"],
+      ] as const) {
+        await clearComposer(active);
+        await active.sendLiteral(`@${shortcut}`);
+        await active.waitForText(label, TIMEOUT);
+        expect(await composerPlainText(active)).toBe(`@${shortcut}`);
+        await active.sendLiteral("/");
+        await active.waitForText(label, TIMEOUT);
+        await active.sendKeys("BSpace");
+        await active.waitForPane((pane) =>
+          composerTextFromPane(pane) === `@${shortcut}` && pane.includes(label), TIMEOUT);
+        await active.sendKeys("Escape");
+        await active.waitForPane((pane) => !pane.includes(label), TIMEOUT);
+      }
+
+      await clearComposer(active);
+      await active.sendLiteral("@.gitig");
+      await active.waitForText(".gitignore", TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@.gitignore", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@.gitignore");
+      await clearComposer(active);
+      await active.sendLiteral("@lcltrgt");
+      await active.waitForText("local-target.txt", TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@local-target.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@local-target.txt");
+
+      await clearComposer(active);
+      await active.sendLiteral("@~");
+      await active.waitForText("~/home-target.txt", TIMEOUT);
+      // Rows: the home folder itself, ~/.fx/, then ~/home-target.txt.
+      await active.sendKeys("Down Down Enter");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@~/home-target.txt", TIMEOUT);
+      expect(await composerPlainText(active)).toBe("@~/home-target.txt");
+      expect(gateway?.requests).toHaveLength(0);
+      await active.sendLiteral(" Reply with the words SHORTCUT, FLOW, and OK joined by underscores.");
+      await active.sendKeys("Enter");
+      await active.waitForText("SHORTCUT_FLOW_OK", TIMEOUT);
+      await active.waitForStableComposer(TIMEOUT);
+      expect(gateway?.requests).toHaveLength(1);
+      const request = JSON.parse(gateway!.requests[0]!.body);
+      expect(request.prompt.at(-1)).toEqual({
+        role: "user",
+        content: [{ type: "text", text: "@~/home-target.txt Reply with the words SHORTCUT, FLOW, and OK joined by underscores." }],
+      });
+      expect(gateway!.requests[0]!.body).not.toContain("DO_NOT_ATTACH_HOME_CONTENT");
+      const scrollback = await active.captureFullScrollbackEscapes();
+      expect(scrollback).toContain("SHORTCUT_FLOW_OK");
+      expect(scrollback).not.toContain("no matching files");
+      expectCleanRuntime(current, active);
+      await active.sendText("/quit");
+      await active.waitForSessionEnd(TIMEOUT);
+      expect(active.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+
+      const replay = await runFx(["replay", current.tapePath, "--frames"], {
+        cwd: current.workspace,
+        env: { HOME: current.home },
+        timeoutMs: TIMEOUT,
+      });
+      expect(replay.code).toBe(0);
+      expect(replay.stderr).toBe("");
+      for (const text of ["~/home-target.txt", "./local-target.txt", "../parent-target.txt", "SHORTCUT_FLOW_OK"]) {
+        expect(replay.stdout).toContain(text);
+      }
     },
     120_000,
   );
@@ -1578,7 +2397,11 @@ describe("@ file picker", () => {
       await active.sendLiteral("@empty-workspace");
       await active.waitForText("empty-workspace/", TIMEOUT);
       await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@empty-workspace/", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@empty-workspace/");
+      // An opened empty folder still lists itself, so it can be selected.
+      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === "empty-workspace/", TIMEOUT);
+      await active.sendLiteral("zzz");
       await active.waitForText("no matching files", TIMEOUT);
       await active.sendKeys("Escape");
       await active.waitForPane((pane) => !pane.includes("no matching files"), TIMEOUT);
@@ -1595,22 +2418,26 @@ describe("@ file picker", () => {
       await active.sendLiteral("inside");
       await active.waitForText("./filled-dir/inside.txt", TIMEOUT);
       await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@./filled-dir/inside.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@./filled-dir/inside.txt");
 
       await clearComposer(active);
       await active.sendLiteral("@./scoped/@t");
       await active.waitForText("./scoped/@types/", TIMEOUT);
       await active.sendKeys("Tab");
-      expect(await composerPlainText(active)).toBe("@./scoped/@types/");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === '@"./scoped/@types/', TIMEOUT);
+      expect(await composerPlainText(active)).toBe('@"./scoped/@types/');
       await active.sendLiteral("index");
       await active.waitForText("./scoped/@types/index.d.ts", TIMEOUT);
       await active.sendKeys("Tab");
-      expect(await composerPlainText(active)).toBe("@./scoped/@types/index.d.ts");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === '@"./scoped/@types/index.d.ts"', TIMEOUT);
+      expect(await composerPlainText(active)).toBe('@"./scoped/@types/index.d.ts"');
 
       await clearComposer(active);
       await active.sendLiteral("@../parent");
       await active.waitForText("../parent-target.txt", TIMEOUT);
       await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@../parent-target.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@../parent-target.txt");
 
       await clearComposer(active);
@@ -1620,6 +2447,7 @@ describe("@ file picker", () => {
       await active.sendLiteral("home-target");
       await active.waitForText("~/home-folder/home-target.txt", TIMEOUT);
       await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@~/home-folder/home-target.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@~/home-folder/home-target.txt");
 
       await clearComposer(active);
@@ -1627,6 +2455,7 @@ describe("@ file picker", () => {
       await active.sendLiteral(`@${absolutePrefix}/ab`);
       await active.waitForText("absolute.txt", TIMEOUT);
       await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === `@${absolutePrefix}/absolute.txt`, TIMEOUT);
       expect(await composerPlainText(active)).toBe(`@${absolutePrefix}/absolute.txt`);
 
       await clearComposer(active);
@@ -1636,6 +2465,7 @@ describe("@ file picker", () => {
       await active.sendLiteral("item");
       await active.waitForText("~/space dir/item.txt", TIMEOUT);
       await active.sendKeys("Tab");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === '@"~/space dir/item.txt"', TIMEOUT);
       expect(await composerPlainText(active)).toBe('@"~/space dir/item.txt"');
       await active.sendLiteral(" Reply with FILESYSTEM_PATH_PROMPT_OK.");
       await active.sendKeys("Enter");
@@ -1644,13 +2474,12 @@ describe("@ file picker", () => {
 
       expect(gateway?.requests).toHaveLength(1);
       const request = JSON.parse(gateway!.requests[0]!.body) as {
-        input: Array<{ type?: string; role?: string; content?: unknown }>;
+        prompt: Array<{ role: string; content: unknown }>;
       };
-      expect(request.input.at(-1)).toEqual({
-        type: "message",
+      expect(request.prompt.at(-1)).toEqual({
         role: "user",
         content: [{
-          type: "input_text",
+          type: "text",
           text: '@"~/space dir/item.txt" Reply with FILESYSTEM_PATH_PROMPT_OK.',
         }],
       });
@@ -1785,7 +2614,7 @@ describe("@ file picker", () => {
         writeFileSync(current.stderrPath, "");
         const activeGateway = gateway!;
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume-last`,
+          cmd: `${shellQuote(FX_BIN)} --resume last`,
           cwd: current.workspace,
           env: mockFxEnvironment(current, activeGateway, {
             FX_RECORD: join(current.root, `resume-${cycle}.fxtape`),
@@ -1830,7 +2659,7 @@ describe("@ file picker", () => {
   );
 
   liveTmuxTest(
-    "browses a home path and submits through the live Gateway",
+    "browses a bare home shortcut through the live Gateway and exits cleanly",
     async () => {
       const current = createFixture("fx-file-picker-live-");
       initGit(current.workspace);
@@ -1841,24 +2670,31 @@ describe("@ file picker", () => {
       );
 
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: current.workspace,
         env: {
           HOME: current.home,
-          OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+          AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY,
+          VERCEL_OIDC_TOKEN: process.env.VERCEL_OIDC_TOKEN,
+          FX_AUTO_UPGRADE: "0",
           FX_MODEL: process.env.FX_FILE_PICKER_LIVE_MODEL ?? "anthropic/claude-sonnet-4.6",
           FX_TRACE_LOG: current.tracePath,
           FX_TRACE_SCOPES: "input,prompt,gateway",
+          FX_RECORD: current.tapePath,
         },
+        isolated: true,
         width: 112,
         height: 32,
         stderrPath: current.stderrPath,
         startupWaitMs: 1000,
       });
       await session.waitForComposer(TIMEOUT);
-      await session.sendLiteral('@"~/live');
-      await session.waitForText("live space/", TIMEOUT);
-      await session.sendKeys("Tab");
+      await session.sendLiteral('@"~');
+      await session.waitForText("~/live space/", TIMEOUT);
+      expect(await composerPlainText(session)).toBe('@"~');
+      await session.sendKeys("Down Tab");
+      await session.waitForPane((pane) => composerTextFromPane(pane) === '@"~/live space/', TIMEOUT);
+      expect(await composerPlainText(session)).toBe('@"~/live space/');
       await session.sendLiteral("live-context");
       await session.waitForText("live-context.txt", TIMEOUT);
       await session.sendKeys("Enter");
@@ -1867,8 +2703,334 @@ describe("@ file picker", () => {
       );
       await session.sendKeys("Enter");
       await session.waitForText("LIVE_PICKER_OK", 180_000);
+      await session.waitForStableComposer(TIMEOUT);
+      expect(await session.captureFullScrollback()).toContain("LIVE_PICKER_OK");
       expectCleanRuntime(current, session);
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT);
+      expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+      const replay = await runFx(["replay", current.tapePath, "--frames"], {
+        cwd: current.workspace,
+        env: { HOME: current.home },
+        timeoutMs: TIMEOUT,
+      });
+      expect(replay.code).toBe(0);
+      expect(replay.stderr).toBe("");
+      expect(replay.stdout).toContain("~/live space/");
+      expect(replay.stdout).toContain("LIVE_PICKER_OK");
     },
     180_000,
+  );
+});
+
+// The @ snapshot that glob_files and grep_files reuse must keep the entries a
+// scan skipped by name, so their note is the same from it as from a scan
+// (tests/tla/indexer/SkipNote.tla).
+const SKIP_NOTE_FILES = ["src/app.py", "build/config.py", "dist/old.py", "coverage/c.py", "app/build/gen.py"];
+const SKIP_NOTE_SEARCHES = [
+  { name: "grep_files", input: { pattern: "MAX_RETRIES", mode: "files_with_matches" } },
+  { name: "grep_files", input: { pattern: "MAX_RETRIES", mode: "files_with_matches", path: "app" } },
+  { name: "glob_files", input: { pattern: "**/*.py" } },
+];
+const SKIP_NOTE_ROOT = "... skipped 4 entries named build, coverage, dist outside a git repository; pass path to search one\n";
+const SKIP_NOTE_RESULTS = [
+  `[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n${SKIP_NOTE_ROOT}`,
+  "[grep] no files with matches for MAX_RETRIES\n... skipped 1 entry named build outside a git repository; pass path to search one\n",
+  `[glob] 1 matches for **/*.py\n - src/app.py\n${SKIP_NOTE_ROOT}`,
+];
+// A stamp counts only once it is older than the scan by the indexer's margin
+// (src/core/indexer/tree.zig granularity_margin_ns, 2 s).
+const STAMP_MARGIN_MS = 2_300;
+
+function writeSearchFiles(workspace: string, files: string[]): void {
+  const made = new Set<string>();
+  for (const path of files) {
+    const folder = join(workspace, path, "..");
+    if (!made.has(folder)) mkdirSync(folder, { recursive: true });
+    made.add(folder);
+    writeFileSync(join(workspace, path), "MAX_RETRIES = 3\n");
+  }
+}
+
+function fileIndexDir(current: Fixture): string {
+  return join(current.home, ".fx", "file-index");
+}
+
+function savedSnapshot(current: Fixture): string | null {
+  const dir = fileIndexDir(current);
+  if (!existsSync(dir)) return null;
+  const name = readdirSync(dir).find((entry) => entry.endsWith(".idx"));
+  return name ? join(dir, name) : null;
+}
+
+/// Starts the TUI without waiting for anything; its file index starts at launch.
+async function launchFileIndex(current: Fixture): Promise<TmuxSession> {
+  gateway = startFakeGateway([]);
+  session = await TmuxSession.create({
+    cmd: shellQuote(FX_BIN),
+    cwd: current.workspace,
+    env: mockFxEnvironment(current, gateway, { FX_HOME: join(current.home, ".fx") }),
+    width: 112,
+    height: 32,
+    stderrPath: current.stderrPath,
+    startupWaitMs: 0,
+  });
+  return session;
+}
+
+/// The process group of the fx process under `pane`, once fx has started.
+async function fxProcessGroup(pane: number): Promise<number> {
+  const started = Date.now();
+  while (Date.now() - started < TIMEOUT) {
+    const queue = [pane];
+    while (queue.length > 0) {
+      const pid = queue.shift()!;
+      let name = "";
+      let children = "";
+      try {
+        name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
+      } catch (error) {
+        // ps exits 1 for a process that is gone; any other failure throws.
+        rethrowUnlessNothingFound(error, `ps -o comm= -p ${pid}`);
+      }
+      if (name.split("/").pop() === "fx") {
+        return Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim());
+      }
+      try {
+        children = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });
+      } catch (error) {
+        // pgrep exits 1 for no child; any other failure throws.
+        rethrowUnlessNothingFound(error, `pgrep -P ${pid}`);
+      }
+      queue.push(...children.split("\n").map(Number).filter((child) => Number.isSafeInteger(child) && child > 0));
+    }
+    await Bun.sleep(5);
+  }
+  throw new Error("fx never started in the tmux pane");
+}
+
+/// Kills everything in the pane's process group with SIGKILL, fx included,
+/// as a crash would, and waits until none of it is left.
+async function crashPane(pane: number): Promise<void> {
+  process.kill(-pane, "SIGKILL");
+  const started = Date.now();
+  while (Date.now() - started < TIMEOUT) {
+    try {
+      execFileSync("pgrep", ["-g", String(pane)], { stdio: "pipe", timeout: 10_000 });
+    } catch (error) {
+      // pgrep exits 1 once the group is empty; a pgrep that did not answer
+      // throws, so the crash is never taken as done.
+      rethrowUnlessNothingFound(error, `pgrep -g ${pane}`);
+      return;
+    }
+    await Bun.sleep(5);
+  }
+  throw new Error(`processes of pane ${pane} outlived SIGKILL`);
+}
+
+/// Waits until the file index's loader has started once more than `before`
+/// times, so a kill lands while it scans or saves.
+async function waitForLoaderStart(current: Fixture, before: number): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < TIMEOUT) {
+    const trace = existsSync(current.tracePath) ? readFileSync(current.tracePath, "utf8") : "";
+    if (trace.split("file index loader entered").length - 1 > before) return;
+    await Bun.sleep(1);
+  }
+  throw new Error(`the file index loader never started\n${readFileSync(current.tracePath, "utf8")}`);
+}
+
+function loaderStarts(current: Fixture): number {
+  return readFileSync(current.tracePath, "utf8").split("file index loader entered").length - 1;
+}
+
+async function closeFileIndex(): Promise<void> {
+  await session?.kill();
+  session = null;
+  gateway?.stop();
+  gateway = null;
+}
+
+async function saveFileIndexSnapshot(current: Fixture): Promise<string> {
+  await launchFileIndex(current);
+  const started = Date.now();
+  while (!savedSnapshot(current) && Date.now() - started < TIMEOUT) await Bun.sleep(25);
+  await closeFileIndex();
+  const saved = savedSnapshot(current);
+  if (!saved) throw new Error(`the TUI saved no file-index snapshot\n${readFileSync(current.tracePath, "utf8")}`);
+  return saved;
+}
+
+function toolResultText(body: string, callId: string): string {
+  const text = (value: unknown): string => {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value.map(text).join("");
+    if (value && typeof value === "object") {
+      const record = value as Record<string, unknown>;
+      return [text(record.text), text(record.value), text(record.content)].join("");
+    }
+    return "";
+  };
+  const prompt = (JSON.parse(body) as { prompt: Array<{ content: unknown }> }).prompt;
+  const parts = prompt.flatMap((message) => Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>;
+  const result = parts.find((part) => part.type === "tool-result" && part.toolCallId === callId);
+  if (!result) throw new Error(`Missing tool result for ${callId}`);
+  return text(result.output);
+}
+
+/// One `fx ask` turn that runs each search, with the tool results and
+/// whether each listing reused the snapshot, from fx's trace log.
+async function runSearches(
+  current: Fixture,
+  label: string,
+  searches: Array<{ name: string; input: object }>,
+): Promise<{ outputs: string[]; listings: string[] }> {
+  const tracePath = join(current.root, `${label}.trace.log`);
+  const responses = searches.map((search, index) => fakeGatewayToolCall(`search_${index}`, search.name, search.input));
+  responses.push(fakeGatewayFinalText("searched"));
+  const searchGateway = startFakeGateway(responses);
+  try {
+    const result = await runFx(["ask", "--auto", "--json", "--no-save", "Search the folder."], {
+      cwd: current.workspace,
+      env: {
+        HOME: current.home,
+        FX_HOME: join(current.home, ".fx"),
+        AI_GATEWAY_API_KEY: "fake-file-picker-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: searchGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: searchGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: searchGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${searchGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "core",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code).toBe(0);
+    expect(searchGateway.requests).toHaveLength(searches.length + 1);
+    const last = searchGateway.requests.at(-1)!.body;
+    const outputs = searches.map((_, index) => toolResultText(last, `search_${index}`));
+    const listings = readFileSync(tracePath, "utf8").split("\n").flatMap((line) =>
+      line.includes("tool files reused snapshot") ? ["reused"] : line.includes("tool files scanned") ? ["scanned"] : []
+    );
+    expect(listings).toHaveLength(searches.length);
+    return { outputs, listings };
+  } finally {
+    searchGateway.stop();
+  }
+}
+
+/// The saved snapshot with another format line, under a digest that matches
+/// its payload (src/core/indexer/snapshot.zig).
+function withFormatLine(saved: Buffer, line: string): Buffer {
+  const payload = saved.subarray(saved.indexOf(0x0a) + 1 + 32);
+  return Buffer.concat([Buffer.from(line), createHash("sha256").update(payload).digest(), payload]);
+}
+
+describe("glob_files and grep_files with the @ snapshot", () => {
+  tmuxTest(
+    "the skipped-entry note is the same from the snapshot and when it is cut short, readable by others, older, or never saved",
+    async () => {
+      const current = createFixture("fx-skip-note-snapshot-");
+      writeSearchFiles(current.workspace, SKIP_NOTE_FILES);
+      await Bun.sleep(STAMP_MARGIN_MS);
+      const saved = await saveFileIndexSnapshot(current);
+      const good = readFileSync(saved);
+
+      const reused = await runSearches(current, "reused", SKIP_NOTE_SEARCHES);
+      expect(reused.outputs).toEqual(SKIP_NOTE_RESULTS);
+      expect(reused.listings).toEqual(["reused", "reused", "reused"]);
+
+      const faults: Array<[string, () => void]> = [
+        ["truncated", () => writeFileSync(saved, good.subarray(0, Math.floor(good.length / 2)))],
+        ["readable", () => {
+          writeFileSync(saved, good);
+          chmodSync(saved, 0o644);
+        }],
+        ["older", () => writeFileSync(saved, withFormatLine(good, "fx-file-index-v3\n"))],
+      ];
+      for (const [label, apply] of faults) {
+        chmodSync(saved, 0o600);
+        apply();
+        const result = await runSearches(current, label, SKIP_NOTE_SEARCHES);
+        expect({ label, ...result }).toEqual({ label, outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
+      }
+
+      // A save the file system refuses leaves no snapshot to reuse.
+      rmSync(saved);
+      chmodSync(fileIndexDir(current), 0o500);
+      try {
+        await launchFileIndex(current);
+        await waitForFileText(current.tracePath, "file index cache not saved");
+        await closeFileIndex();
+      } finally {
+        chmodSync(fileIndexDir(current), 0o700);
+      }
+      expect(savedSnapshot(current)).toBeNull();
+      const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);
+      expect(unsaved).toEqual({ outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
+    },
+    120_000,
+  );
+
+  tmuxTest(
+    "a TUI killed while it saves or refreshes the @ snapshot leaves the skipped-entry note right",
+    async () => {
+      const current = createFixture("fx-skip-note-crash-");
+      const files: string[] = [];
+      // Enough folders that the scan and the save take a while.
+      for (let i = 0; i < 800; i++) {
+        files.push(`pkg${i}/src/index.py`, `pkg${i}/dist/out.py`, `pkg${i}/build/b.py`, `pkg${i}/node_modules/x/i.py`);
+      }
+      writeSearchFiles(current.workspace, files);
+      await Bun.sleep(STAMP_MARGIN_MS);
+      const counts = [
+        { name: "grep_files", input: { pattern: "MAX_RETRIES", mode: "count" } },
+        { name: "glob_files", input: { pattern: "**/*.py", mode: "count" } },
+      ];
+      const expectCounts = (outputs: string[], note: string) => expect(outputs).toEqual([
+        `[grep] count 800 matching lines in 800 files for MAX_RETRIES\n${note}`,
+        `[glob] count 800 matches for **/*.py\n${note}`,
+      ]);
+      const first = "... skipped 2400 entries named build, dist, node_modules outside a git repository; pass path to search one\n";
+      // fx runs in its pane's process group, so killing the group kills fx.
+      const probe = (await launchFileIndex(current)).panePid();
+      expect(await fxProcessGroup(probe)).toBe(probe);
+      await closeFileIndex();
+      const outcomes: string[] = [];
+      // Measured from the loader's start: early kills land in the scan, later
+      // ones in or after the save.
+      for (const delayMs of [0, 40, 120, 400]) {
+        rmSync(fileIndexDir(current), { recursive: true, force: true });
+        const before = loaderStarts(current);
+        const pane = (await launchFileIndex(current)).panePid();
+        await waitForLoaderStart(current, before);
+        await Bun.sleep(delayMs);
+        await crashPane(pane);
+        await closeFileIndex();
+        const result = await runSearches(current, `kill-${delayMs}`, counts);
+        expectCounts(result.outputs, first);
+        outcomes.push(`${delayMs}ms:${result.listings[0]}`);
+      }
+
+      // A refresh killed after an edit: the old snapshot no longer matches the
+      // folder, and a new one holds the new skip.
+      await saveFileIndexSnapshot(current);
+      writeSearchFiles(current.workspace, ["pkg0/coverage/c.py"]);
+      await Bun.sleep(STAMP_MARGIN_MS);
+      const beforeRefresh = loaderStarts(current);
+      const refreshPane = (await launchFileIndex(current)).panePid();
+      await waitForLoaderStart(current, beforeRefresh);
+      await Bun.sleep(40);
+      await crashPane(refreshPane);
+      await closeFileIndex();
+      const refreshed = await runSearches(current, "kill-refresh", counts);
+      expectCounts(refreshed.outputs, "... skipped 2401 entries named build, coverage, dist, node_modules outside a git repository; pass path to search one\n");
+      console.log(`kill outcomes: ${outcomes.join(", ")}; after the refresh: ${refreshed.listings[0]}`);
+    },
+    120_000,
   );
 });

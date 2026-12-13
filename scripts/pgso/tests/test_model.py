@@ -8,7 +8,9 @@ import unittest
 from scripts.pgso.model import (
     BuildIdentity,
     PgsoError,
+    SCENARIO_NAME,
     bytes_to_mib,
+    is_scenario_name,
     profile_evidence,
     require_empty_stderr,
     sha256_file,
@@ -18,6 +20,21 @@ from scripts.pgso.model import (
 
 
 class PgsoModelTests(unittest.TestCase):
+    def test_a_scenario_name_is_one_plain_folder_name(self) -> None:
+        # The deep review of #5175: corpus, distributed and pipeline each
+        # wrote this rule out; model holds it now, and they read it there.
+        for name in ("a", "tui-real", "0", "a-b-1"):
+            with self.subTest(name=name):
+                self.assertTrue(is_scenario_name(name))
+        for name in ("", "-a", "A", "a_b", "a b", ".", "..", "a/b", "/a", "a\0b", "a\n", "é", None, 1, b"a"):
+            with self.subTest(name=name):
+                self.assertFalse(is_scenario_name(name))
+
+    def test_the_scenario_name_rule_is_written_only_in_model(self) -> None:
+        package = pathlib.Path(__file__).resolve().parents[1]
+        written = [path.name for path in sorted(package.glob("*.py")) if path.name != "model.py" and SCENARIO_NAME.pattern in path.read_text(encoding="utf-8")]
+        self.assertEqual([], written)
+
     def identity(self) -> BuildIdentity:
         return BuildIdentity(
             source_sha="a" * 40,
@@ -27,6 +44,7 @@ class PgsoModelTests(unittest.TestCase):
             llvm_version="22.1.8",
             bitcode_sha256="b" * 64,
             corpus_sha256="c" * 64,
+            update_channel="stable",
             generation_flags=("--disable-vp",),
         )
 
@@ -47,6 +65,7 @@ class PgsoModelTests(unittest.TestCase):
             "llvm_version": "21.1.9",
             "bitcode_sha256": "e" * 64,
             "corpus_sha256": "f" * 64,
+            "update_channel": "dev",
             "generation_flags": ("--different",),
         }
 
@@ -85,7 +104,7 @@ class PgsoModelTests(unittest.TestCase):
             self.assertEqual(sha256_file(path), evidence["sha256"])
 
     def test_size_gate_reports_exact_mib_and_preferred_headroom(self) -> None:
-        evidence = size_gate(6_887_888)
+        evidence = size_gate(6_887_888, 7.000)
 
         self.assertEqual(1.0, bytes_to_mib(1_048_576))
         self.assertEqual(6_887_888, evidence.size_bytes)
@@ -96,12 +115,12 @@ class PgsoModelTests(unittest.TestCase):
         self.assertTrue(evidence.preferred_headroom_met)
 
     def test_size_gate_enforces_the_integral_byte_boundary(self) -> None:
-        self.assertEqual(7_340_032, size_gate(7_340_032).size_bytes)
+        self.assertEqual(7_340_032, size_gate(7_340_032, 7.000).size_bytes)
         with self.assertRaisesRegex(PgsoError, "exceeds 7.000 MiB"):
-            size_gate(7_340_033)
+            size_gate(7_340_033, 7.000)
 
     def test_size_gate_records_insufficient_preferred_headroom(self) -> None:
-        evidence = size_gate(7_200_000)
+        evidence = size_gate(7_200_000, 7.000)
 
         self.assertFalse(evidence.preferred_headroom_met)
         self.assertGreater(evidence.headroom_mib, 0)
@@ -110,7 +129,7 @@ class PgsoModelTests(unittest.TestCase):
         for byte_count in (0, -1):
             with self.subTest(byte_count=byte_count):
                 with self.assertRaisesRegex(PgsoError, "artifact is empty"):
-                    size_gate(byte_count)
+                    size_gate(byte_count, 7.000)
 
     def test_require_empty_stderr_rejects_unexpected_output(self) -> None:
         require_empty_stderr("profile use", "")

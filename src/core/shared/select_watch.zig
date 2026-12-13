@@ -4,33 +4,15 @@
 //!
 //! Cancelling a task that is still running makes `std.Io.Threaded` signal the
 //! worker thread running it, and the signal can arrive after that thread has
-//! moved on to another task. A `connect` it interrupts is retried, and macOS
-//! then fails it with `EISCONN`: a panic in Debug builds and `error.Unexpected`
-//! otherwise. So the watch never needs a cancel on the operation's normal
-//! path: its owner calls `finish`, which stops the watch and takes its result,
-//! and the select is left with nothing to cancel.
+//! moved on to another task and interrupt that task's system call. So the
+//! watch never needs a cancel on the operation's normal path: its owner calls
+//! `finish`, which stops the watch and takes its result, and the select is
+//! left with nothing to cancel.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
 pub const Outcome = enum { stopped, cancelled, deadline };
-
-/// Borrows a cancellation flag and an absolute deadline for bounded operations.
-/// The owner keeps the flag alive until its watch has finished.
-pub const CancellationDeadline = struct {
-    cancel_flag: ?*const std.atomic.Value(bool) = null,
-    deadline: ?std.Io.Clock.Timestamp = null,
-
-    pub fn cancelled(condition: CancellationDeadline) bool {
-        return if (condition.cancel_flag) |flag| flag.load(.acquire) else false;
-    }
-
-    pub fn expired(condition: CancellationDeadline, io: std.Io) bool {
-        const limit = condition.deadline orelse return false;
-        const now = std.Io.Clock.Timestamp.now(io, limit.clock);
-        return !std.Io.Clock.Timestamp.compare(now, .lt, limit);
-    }
-};
 
 const poll_interval: std.Io.Timeout = .{ .duration = .{
     .raw = .fromMilliseconds(5),
@@ -175,7 +157,34 @@ fn raceRounds(io: std.Io, rounds: usize, end: EndRound) !void {
     }
 }
 
+/// A second start that fails the way `Select.concurrent` can, so a test can
+/// fail between the first task and the guard that should already cover it.
+fn secondStart() error{InjectedStartFailure}!void {
+    return error.InjectedStartFailure;
+}
+
+/// Starts the watch, then a second start that fails.
+fn startWatchThenFail(select: *std.Io.Select(TestEvent), watch: *TestWatch, flag: *std.atomic.Value(bool), io: std.Io) !void {
+    // The guard belongs before the first task, so a failed start leaves
+    // nothing of it running.
+    errdefer select.cancelDiscard();
+    try select.concurrent(.watch, TestWatch.run, .{ watch, io, TestCondition{ .flag = flag } });
+    try secondStart();
+}
+
+test "a failed start after the watch ends the watch" {
+    const io = std.testing.io;
+    var flag = std.atomic.Value(bool).init(false);
+    var watch: TestWatch = .{};
+    var buffer: [2]TestEvent = undefined;
+    var select: std.Io.Select(TestEvent) = .init(io, &buffer);
+    try std.testing.expectError(error.InjectedStartFailure, startWatchThenFail(&select, &watch, &flag, io));
+    // The guard ended the watch it started, so nothing is left to cancel.
+    try std.testing.expect(select.cancel() == null);
+}
+
 test "finish after the operation wins sends no cancellation signal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try skipWithoutSignals();
     SignalCounter.install();
     const result = raceRounds(std.testing.io, 200, .finish);
@@ -185,6 +194,7 @@ test "finish after the operation wins sends no cancellation signal" {
 }
 
 test "cancelling a running watch signals its worker thread" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The pattern `finish` replaces. If this stops signalling, the test above
     // no longer proves anything.
     try skipWithoutSignals();
@@ -202,6 +212,9 @@ test "watch reports cancellation and leaves the operation to finish" {
     var watch: TestWatch = .{};
     var buffer: [2]TestEvent = undefined;
     var select: std.Io.Select(TestEvent) = .init(io, &buffer);
+    // The select owns its tasks, which borrow this stack: a test that fails
+    // before the awaits ends them, whether one started or two.
+    errdefer select.cancelDiscard();
     try select.concurrent(.watch, TestWatch.run, .{ &watch, io, TestCondition{ .flag = &flag } });
     try select.concurrent(.op, eventOperation, .{ io, &done });
 
@@ -225,28 +238,11 @@ test "stop makes a running watch return stopped" {
     var watch: TestWatch = .{};
     var buffer: [1]TestEvent = undefined;
     var select: std.Io.Select(TestEvent) = .init(io, &buffer);
+    // The task borrows this stack: a test that fails before the await ends it.
+    errdefer select.cancelDiscard();
     try select.concurrent(.watch, TestWatch.run, .{ &watch, io, TestCondition{ .flag = &flag } });
     io.sleep(.fromMilliseconds(12), .awake) catch {};
     watch.stop(io);
     try std.testing.expectEqual(Outcome.stopped, try (try select.await()).watch);
     try std.testing.expect(select.cancel() == null);
-}
-
-test "watch ignores spurious wakeups until the absolute deadline" {
-    const io = std.testing.io;
-    const DeadlineWatch = Watch(CancellationDeadline);
-    var watch: DeadlineWatch = .{};
-    const limit = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(100) });
-    const Waker = struct {
-        fn run(target: *std.Io.Event) void {
-            for (0..20) |_| {
-                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-                std.testing.io.futexWake(std.Io.Event, target, 1);
-            }
-        }
-    };
-    const thread = try std.Thread.spawn(.{}, Waker.run, .{&watch.stopped});
-    defer thread.join();
-    try std.testing.expectEqual(Outcome.deadline, try DeadlineWatch.run(&watch, io, .{ .deadline = limit }));
-    try std.testing.expect(!std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io, .awake), .lt, limit));
 }

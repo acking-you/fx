@@ -101,14 +101,13 @@ pub const State = struct {
         var next = try capturePayload(alloc, active, actual);
         errdefer next.deinit(alloc);
 
-        active.picker.clearModelPickerFlow();
         active.picker.resetFilePickerIndex();
         removeBackingMetadata(alloc, active, actual);
         next.owns_snapshots = true;
         deleteInputRange(alloc, active, actual.start, actual.end);
         _ = active.edit.setCursor(actual.start);
         active.picker.reconcileInlinePickerAfterEdit(active.edit);
-        active.picker.resetActiveModelPickerIndex();
+        active.picker.resetActiveCompletionIndex();
 
         var previous = self.*;
         self.* = next;
@@ -638,7 +637,7 @@ fn insertInputSliceAssumeCapacity(
     active.edit.insertSliceAssumeCapacity(bytes);
     active.entities.shiftForInsert(alloc, insert_start, bytes.len);
     active.picker.reconcileInlinePickerAfterEdit(active.edit);
-    active.picker.resetActiveModelPickerIndex();
+    active.picker.resetActiveCompletionIndex();
 }
 
 fn removeRegisteredEntitiesOverlapping(

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -10,7 +11,7 @@ const tool_result_errors = @import("tool_result_errors.zig");
 const Allocator = std.mem.Allocator;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
 
-pub const Foreground = struct {
+pub const Command = struct {
     pub fn cancelledFailure(
         arena: Allocator,
         result: command_contract.RunCommandResult,
@@ -36,17 +37,17 @@ pub const Foreground = struct {
         result: command_contract.RunCommandResult,
     ) !?ToolExecutionResult {
         const command_result = result.command_result orelse return null;
-        const foreground = command_result.foreground;
-        if (foreground.termination_indeterminate) {
+        const command = command_result;
+        if (command.termination_indeterminate) {
             const details = [_]tool_result_errors.Detail{
-                .{ .name = "command", .value = .{ .string = foreground.command } },
-                .{ .name = "cwd", .value = .{ .string = foreground.cwd } },
+                .{ .name = "command", .value = .{ .string = command.command } },
+                .{ .name = "cwd", .value = .{ .string = command.cwd } },
                 .{ .name = "termination_indeterminate", .value = .{ .boolean = true } },
             };
             return .{
                 .status = .failure,
                 .model_output = try tool_result_errors.toolExecutionFailureJson(arena, .{
-                    .tool_name = "exec_command",
+                    .tool_name = "shell",
                     .message = "Command started, but its final process status could not be confirmed",
                     .details = &details,
                     .suggestion = "Do not retry the command unchanged because its side effects may already exist. Inspect the resulting state first.",
@@ -54,21 +55,21 @@ pub const Foreground = struct {
                 .command_result_json = try command_result.toJson(arena),
             };
         }
-        if ((foreground.exit_code == null or foreground.exit_code.? == 0) and
-            foreground.signal == null and
-            !foreground.timed_out) return null;
+        if ((command.exit_code == null or command.exit_code.? == 0) and
+            command.signal == null and
+            !command.timed_out) return null;
 
         var details: [6]tool_result_errors.Detail = undefined;
         var count: usize = 0;
-        details[count] = .{ .name = "command", .value = .{ .string = foreground.command } };
+        details[count] = .{ .name = "command", .value = .{ .string = command.command } };
         count += 1;
-        details[count] = .{ .name = "cwd", .value = .{ .string = foreground.cwd } };
+        details[count] = .{ .name = "cwd", .value = .{ .string = command.cwd } };
         count += 1;
-        if (foreground.exit_code) |code| {
+        if (command.exit_code) |code| {
             details[count] = .{ .name = "exit_code", .value = .{ .integer = code } };
             count += 1;
         }
-        if (foreground.signal) |signal| {
+        if (command.signal) |signal| {
             details[count] = .{ .name = "signal", .value = .{ .unsigned = signal } };
             count += 1;
         }
@@ -81,8 +82,8 @@ pub const Foreground = struct {
         return .{
             .status = .failure,
             .model_output = try tool_result_errors.toolExecutionFailureJson(arena, .{
-                .tool_name = "exec_command",
-                .message = if (foreground.exit_code != null) "Command exited with non-zero status" else "Command terminated before completing successfully",
+                .tool_name = "shell",
+                .message = if (command.exit_code != null) "Command exited with non-zero status" else "Command terminated before completing successfully",
                 .details = details[0..count],
                 .suggestion = "Inspect stderr and the command context, then fix the command or explain the blocker rather than retrying unchanged.",
             }),
@@ -102,7 +103,8 @@ pub const Foreground = struct {
             "cleanup_guarantee=best_effort\n" ++
             "message=command timed out; cleanup was attempted for the process group and tracked descendants, but fully detached descendants may remain\n";
         const output = if (timeout_ms) |ms|
-            try arena.print(
+            try fmt_rt.allocPrint(
+                arena,
                 "timeout=true\ntimeout_ms={d}\n" ++ cleanup,
                 .{ms},
             )
@@ -111,12 +113,12 @@ pub const Foreground = struct {
         return .{
             .status = .failure,
             .model_output = output,
-            .command_result_json = try (command_contract.CommandResult{ .foreground = .{
+            .command_result_json = try (command_contract.CommandResult{
                 .command = command,
                 .cwd = cwd,
                 .timed_out = true,
                 .duration_ms = if (started_ms) |started| elapsedMs(started, io_mod.milliTimestamp()) else null,
-            } }).toJson(arena),
+            }).toJson(arena),
             .tool_result_memory = .{
                 .command_process_presentation = .timed_out,
             },
@@ -130,7 +132,7 @@ pub const Foreground = struct {
         return .{
             .status = .failure,
             .model_output = try tool_result_errors.toolExecutionFailureJson(arena, .{
-                .tool_name = "exec_command",
+                .tool_name = "shell",
                 .message = "Command output could not be retained",
                 .details = &details,
                 .suggestion = "Do not retry unchanged. Inspect available command evidence, free storage if needed, or explain that complete output capture failed.",
@@ -159,33 +161,33 @@ fn expectContains(haystack: []const u8, needle: []const u8) !void {
 
 test "command result mapping preserves non-zero stderr envelope and JSON" {
     const alloc = std.testing.allocator;
-    const result = try Foreground.nonZeroFailure(alloc, .{
+    const result = try Command.nonZeroFailure(alloc, .{
         .output = "<stderr>\nbad [redacted]\n</stderr>",
-        .command_result = .{ .foreground = .{
+        .command_result = .{
             .command = "printf bad >&2; exit 7",
             .cwd = "/tmp/workspace",
             .exit_code = 7,
             .stderr_bytes = 15,
-        } },
+        },
     }) orelse return error.TestExpectedEqual;
     defer alloc.free(result.model_output);
     defer alloc.free(result.command_result_json.?);
 
     try expectContains(result.model_output, "Command exited with non-zero status");
     try expectContains(result.model_output, "\"stderr\":\"bad [redacted]\"");
-    try expectContains(result.command_result_json.?, "\"kind\":\"foreground\"");
+    try expectContains(result.command_result_json.?, "\"kind\":\"command\"");
     try expectContains(result.command_result_json.?, "\"exit_code\":7");
 }
 
 test "command result mapping reports indeterminate termination with structured evidence" {
     const alloc = std.testing.allocator;
-    const result = try Foreground.nonZeroFailure(alloc, .{
+    const result = try Command.nonZeroFailure(alloc, .{
         .output = "termination_indeterminate=true\n",
-        .command_result = .{ .foreground = .{
+        .command_result = .{
             .command = "printf effect > marker",
             .cwd = "/tmp/workspace",
             .termination_indeterminate = true,
-        } },
+        },
     }) orelse return error.TestExpectedEqual;
     defer alloc.free(result.model_output);
     defer alloc.free(result.command_result_json.?);
@@ -198,16 +200,16 @@ test "command result mapping reports indeterminate termination with structured e
 
 test "cancelled command mapping survives metadata serialization failure" {
     var failing = std.testing.FailingAllocator.init(
-        std.testing.allocator,
+        testing_allocator.no_resize,
         .{ .fail_index = 0 },
     );
-    const result = (try Foreground.cancelledFailure(failing.allocator(), .{
+    const result = (try Command.cancelledFailure(failing.allocator(), .{
         .output = "ignored",
         .cancelled = true,
-        .command_result = .{ .foreground = .{
+        .command_result = .{
             .command = "sleep 5",
             .cwd = "/tmp",
-        } },
+        },
     })) orelse return error.TestExpectedEqual;
     try std.testing.expect(result.cancelled);
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
@@ -217,7 +219,7 @@ test "cancelled command mapping survives metadata serialization failure" {
 
 test "command result mapping preserves timeout JSON" {
     const alloc = std.testing.allocator;
-    const timeout = try Foreground.timeoutFailure(
+    const timeout = try Command.timeoutFailure(
         alloc,
         "sleep 5",
         "/tmp/workspace",
@@ -241,8 +243,8 @@ test "command result mapping preserves timeout JSON" {
     );
 }
 
-test "foreground output capture failure is structured and recoverable" {
-    const result = try Foreground.outputCaptureFailure(std.testing.allocator);
+test "command output capture failure is structured and recoverable" {
+    const result = try Command.outputCaptureFailure(std.testing.allocator);
     defer std.testing.allocator.free(@constCast(result.model_output));
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);

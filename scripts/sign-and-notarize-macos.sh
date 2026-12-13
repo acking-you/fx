@@ -4,7 +4,9 @@ set -euo pipefail
 
 umask 077
 
-signing_identifier="${FX_SIGNING_IDENTIFIER:-fx}"
+signing_identity="Developer ID Application: Vercel, Inc (JW6Y669B67)"
+signing_identifier="com.vercel.fx"
+signing_team_id="JW6Y669B67"
 
 openssl_bin="${FX_SIGNING_OPENSSL_BIN:-/usr/bin/openssl}"
 security_bin="${FX_SIGNING_SECURITY_BIN:-/usr/bin/security}"
@@ -13,7 +15,23 @@ ditto_bin="${FX_SIGNING_DITTO_BIN:-/usr/bin/ditto}"
 xcrun_bin="${FX_SIGNING_XCRUN_BIN:-/usr/bin/xcrun}"
 jq_bin="${FX_SIGNING_JQ_BIN:-/usr/bin/jq}"
 
-binary_path="${1:?usage: sign-and-notarize-macos.sh <binary-path>}"
+binary_path="${1:?usage: sign-and-notarize-macos.sh <binary-path> [4096|16384]}"
+signing_page_size="${2-4096}"
+if [[ $# -gt 2 || ( "${signing_page_size}" != 4096 && "${signing_page_size}" != 16384 ) ]]; then
+    echo "Signature page size must be 4096 or 16384" >&2
+    exit 1
+fi
+if ! binary_archs="$("${xcrun_bin}" lipo -archs "${binary_path}")"; then
+    echo "Apple signing failed during architecture inspection" >&2
+    exit 1
+fi
+if [[ $# -eq 1 && "${binary_archs}" == arm64 ]]; then
+    signing_page_size=16384
+fi
+if [[ "${signing_page_size}" == 16384 && "${binary_archs}" != arm64 ]]; then
+    echo "16 KiB signature pages require a thin arm64 binary" >&2
+    exit 1
+fi
 for required_name in \
     APPLE_DEVELOPER_ID_P12_BASE64 \
     APPLE_DEVELOPER_ID_P12_PASSWORD \
@@ -73,12 +91,8 @@ if ! signing_identities="$(
 )"; then
     fail_stage "signing identity lookup"
 fi
-signing_identity="$({
-    printf '%s\n' "${signing_identities}" \
-        | /usr/bin/awk '/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]+[[:space:]]+"/ { print $2 }'
-} | /usr/bin/head -n 2)"
-if [[ -z "${signing_identity}" || "${signing_identity}" == *$'\n'* ]]; then
-    echo "Expected exactly one Developer ID signing identity" >&2
+if [[ "${signing_identities}" != *"${signing_identity}"* ]]; then
+    echo "Developer ID signing identity is unavailable" >&2
     exit 1
 fi
 
@@ -97,6 +111,7 @@ if ! "${codesign_bin}" \
     --identifier "${signing_identifier}" \
     --options runtime \
     --timestamp \
+    --pagesize "${signing_page_size}" \
     "${binary_path}"; then
     fail_stage "code signing"
 fi
@@ -113,12 +128,8 @@ if [[ "${signature_details}" != *"Identifier=${signing_identifier}"* ]]; then
     echo "Signed binary has the wrong signing identifier" >&2
     exit 1
 fi
-signing_team_id="$(
-    printf '%s\n' "${signature_details}" \
-        | /usr/bin/awk -F= '$1 == "TeamIdentifier" { print $2; exit }'
-)"
-if [[ -z "${signing_team_id}" ]]; then
-    echo "Signed binary is missing its team identifier" >&2
+if [[ "${signature_details}" != *"TeamIdentifier=${signing_team_id}"* ]]; then
+    echo "Signed binary has the wrong team identifier" >&2
     exit 1
 fi
 signed_cdhash="$(
@@ -160,6 +171,8 @@ if ! "${jq_bin}" -e \
     echo "Apple notarization log contains issues" >&2
     exit 1
 fi
+# $cdhash is a jq variable, so it must not expand in the shell.
+# shellcheck disable=SC2016
 if ! "${jq_bin}" -e \
     --arg cdhash "${signed_cdhash}" \
     '.ticketContents // [] | any(.cdhash == $cdhash)' \

@@ -12,6 +12,9 @@ zig-out/
 zig-pkg/
 sdk/dist/
 
+# Python bytecode written when the scripts run
+__pycache__/
+
 # Workspace-local runtime state
 /skills/
 
@@ -56,4 +59,5 @@ benchmarks/baseline.json
 .windsurf/
 .zencoder/
 
-/dist/native/
+# fx's Google OAuth client secret for hand builds (build.zig).
+/.google-oauth-client-secret

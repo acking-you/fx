@@ -1,5 +1,5 @@
 const std = @import("std");
-const gateway_client = @import("client.zig");
+const search_http = @import("search_http.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const web_search_contract = @import("../core/tooling/web_search_contract.zig");
@@ -70,9 +70,9 @@ fn execute(
     defer alloc.free(payload);
     try reportProgress(on_progress, progress_ctx, .{ .query_update = request.query });
 
-    var response = try gateway_client.fetchOpenAIJsonBounded(alloc, .{
+    var response = try search_http.postJson(alloc, .{
         .url = endpoint,
-        .api_key = api_key,
+        .bearer = api_key,
         .payload = payload,
         .cancel_flag = @constCast(request.cancel_flag),
         .deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{

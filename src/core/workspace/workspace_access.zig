@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const pathing = @import("pathing.zig");
@@ -63,6 +64,13 @@ pub const AccessScope = struct {
         return .{ .primary_directory = primary_directory, .additional_directories = &.{} };
     }
 
+    /// The folder a tool runs against when its call names none, such as the
+    /// shell tool without `cwd`: the scope's primary directory, or
+    /// `workspace_root` when the caller has no scope.
+    pub fn primaryDirectoryOf(scope: ?AccessScope, workspace_root: []const u8) []const u8 {
+        return (scope orelse primaryOnly(workspace_root)).primary_directory;
+    }
+
     pub fn additionalRootForPath(self: AccessScope, absolute_path: []const u8) ?[]const u8 {
         for (self.additional_directories) |entry| {
             if (entry.active and pathing.pathInside(entry.path, absolute_path)) return entry.path;
@@ -108,10 +116,10 @@ pub const WorkspaceAccess = struct {
         command_line_directories: []const []const u8,
         saved_suppressed: bool,
     ) Error!WorkspaceAccess {
-        var entries: std.ArrayList(Entry) = .empty;
+        var entries: collections.List(Entry) = .empty;
         errdefer entries.deinit(alloc);
         errdefer freeEntries(alloc, entries.items);
-        var saved_sources: std.ArrayList(SavedSource) = .empty;
+        var saved_sources: collections.List(SavedSource) = .empty;
         errdefer saved_sources.deinit(alloc);
         errdefer freeSavedSources(alloc, saved_sources.items);
 
@@ -583,19 +591,30 @@ fn canonicalExistingDirectory(
 
     const canonical = io_mod.realpathAlloc(alloc, absolute) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound => return error.PathNotFound,
+        error.FileNotFound,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.SymLinkLoop,
+        error.NameTooLong,
+        error.InputOutput,
+        => return error.PathNotFound,
+        error.NotDir => return error.NotDirectory,
         else => return error.InvalidPath,
     };
     errdefer alloc.free(canonical);
 
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), canonical, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    try statCanonicalDirectory(canonical);
+    if (std.mem.eql(u8, canonical, primary_directory)) return error.PrimaryDirectory;
+    return canonical;
+}
+
+fn statCanonicalDirectory(canonical: []const u8) Error!void {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), canonical, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return error.PathNotFound,
         error.NotDir => return error.NotDirectory,
         else => return error.InvalidPath,
     };
     if (stat.kind != .directory) return error.NotDirectory;
-    if (std.mem.eql(u8, canonical, primary_directory)) return error.PrimaryDirectory;
-    return canonical;
 }
 
 fn resolveObservedDirectory(
@@ -735,7 +754,7 @@ fn removeIdentity(
 
 fn appendOrMerge(
     alloc: Allocator,
-    entries: *std.ArrayList(Entry),
+    entries: *collections.List(Entry),
     owned_path: []u8,
     saved: bool,
     command_line: bool,
@@ -857,6 +876,40 @@ test "workspace access refreshes availability after a saved directory disappears
     try std.testing.expect(access.entries[0].available);
     try std.testing.expect(access.entries[0].active);
     try std.testing.expect((try access.stageAvailabilityRefresh(alloc, primary)) == null);
+}
+
+test "workspace access deactivates an observed root when its ancestor becomes unusable" {
+    for ([_]bool{ false, true }) |loop| {
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "primary");
+        try tmp.dir.createDirPath(std.testing.io, "parent/shared");
+        const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+        defer alloc.free(primary);
+        const shared = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "parent/shared");
+        defer alloc.free(shared);
+        var access = try WorkspaceAccess.init(alloc, primary, &.{shared}, &.{}, false);
+        defer access.deinit(alloc);
+        try tmp.dir.rename("parent", tmp.dir, "held", std.testing.io);
+        if (loop) {
+            try tmp.dir.symLink(std.testing.io, "parent", "parent", .{ .is_directory = true });
+        } else {
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "parent", .data = "not a directory" });
+        }
+        var unavailable = (try access.stageAvailabilityRefresh(alloc, primary)) orelse return error.TestExpectedRefresh;
+        access.deinit(alloc);
+        access = unavailable;
+        unavailable = .{};
+        try std.testing.expect(!access.entries[0].available);
+        try std.testing.expect(!access.scope(primary).contains(shared));
+        try tmp.dir.deleteFile(std.testing.io, "parent");
+        try tmp.dir.rename("held", tmp.dir, "parent", std.testing.io);
+        var restored = (try access.stageAvailabilityRefresh(alloc, primary)) orelse return error.TestExpectedRefresh;
+        defer restored.deinit(alloc);
+        try std.testing.expect(restored.entries[0].available);
+        try std.testing.expect(restored.scope(primary).contains(shared));
+    }
 }
 
 test "workspace access canonicalizes a saved directory restored through a symlinked ancestor" {
@@ -1438,4 +1491,41 @@ test "workspace access releases partial state across allocation failures" {
         try std.testing.expect(failing.has_induced_failure);
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
+}
+
+test "canonicalExistingDirectory and statCanonicalDirectory return NotDirectory when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "primary");
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+    defer alloc.free(primary);
+    const other = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "other");
+    defer alloc.free(other);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "child" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.PathNotFound, statCanonicalDirectory(missing));
+    try std.testing.expectError(error.PathNotFound, canonicalExistingDirectory(alloc, primary, missing));
+
+    try statCanonicalDirectory(other);
+    const resolved = try canonicalExistingDirectory(alloc, primary, other);
+    defer alloc.free(resolved);
+    try std.testing.expectEqualStrings(other, resolved);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "child" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDirectory, statCanonicalDirectory(parent_blocked));
+    try std.testing.expectError(error.NotDirectory, canonicalExistingDirectory(alloc, primary, parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "child" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDirectory, statCanonicalDirectory(ancestor_blocked));
+    try std.testing.expectError(error.NotDirectory, canonicalExistingDirectory(alloc, primary, ancestor_blocked));
 }

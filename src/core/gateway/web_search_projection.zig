@@ -76,7 +76,7 @@ pub fn projectToolsAlloc(
     return out.toOwnedSlice();
 }
 
-fn writeProjectedSearch(writer: *std.Io.Writer, kind: Kind) !void {
+pub fn writeProjectedSearch(writer: *std.Io.Writer, kind: Kind) !void {
     try writer.writeAll(switch (kind) {
         .function => unreachable,
         .codex_namespace => codex_web_run_namespace_json,

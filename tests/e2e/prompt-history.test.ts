@@ -15,6 +15,7 @@ import {
   FAKE_GATEWAY_MODEL,
   hasEmptyComposer,
   isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -22,7 +23,8 @@ import {
 
 const TIMEOUT = 20_000;
 const REJECTED_GATEWAY_AUTH = {
-  OPENAI_API_KEY: "e2e-placeholder",
+  AI_GATEWAY_API_KEY: "e2e-placeholder",
+  VERCEL_OIDC_TOKEN: "",
   NO_COLOR: "1",
 };
 
@@ -35,13 +37,14 @@ function rejectedGatewayEnv(
   return {
     ...REJECTED_GATEWAY_AUTH,
     HOME: home,
-    FX_RESPONSES_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_MODEL: FAKE_GATEWAY_MODEL,
   };
 }
 
 function currentComposerLine(pane: string): string {
-  return pane.split("\n").filter(isComposerLine).at(-1) ?? "";
+  return lastComposerLine(pane) ?? "";
 }
 
 function slashMenuRows(pane: string): string[] {
@@ -55,10 +58,10 @@ async function disablePromptHistory(
   settingsPath: string,
 ): Promise<void> {
   await session.sendText("/settings");
-  await session.waitForText("←→ Change", TIMEOUT);
+  await session.waitForText("←→ change", TIMEOUT);
   await session.sendLiteral("prompt history");
   await session.waitForPane(
-    (pane) => pane.includes("Prompt history") && !pane.includes("Startup scrollback"),
+    (pane) => pane.includes("Prompt history") && !pane.includes("Status line context"),
     TIMEOUT,
   );
   await session.sendKeys("Left");
@@ -74,7 +77,7 @@ async function disablePromptHistory(
   if (enabled !== false) throw new Error("Timed out disabling prompt history");
   await session.sendKeys("Escape");
   await session.waitForPane(
-    (pane) => hasEmptyComposer(pane) && !pane.includes("←→ Change"),
+    (pane) => hasEmptyComposer(pane) && !pane.includes("←→ change"),
     TIMEOUT,
   );
 }
@@ -115,9 +118,9 @@ describe.skipIf(!tmuxAvailable())("prompt history", () => {
         await session.sendText("PLAN10_PROMPT_HISTORY_SENTINEL");
         await session.waitForText("HTTP 401", TIMEOUT);
         await session.sendText("/help");
-        await session.waitForText("Tab Category", TIMEOUT);
+        await session.waitForText("Commands 44", TIMEOUT);
         await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.includes("Enter Open"), TIMEOUT);
+        await session.waitForPane((pane) => !pane.includes("enter open"), TIMEOUT);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
@@ -286,7 +289,8 @@ describe.skipIf(!tmuxAvailable())("prompt history", () => {
         expect(composer).not.toContain("PLAN10_HISTORY_DISABLED");
         expect(composer).toContain("/settings");
 
-        await session.sendKeys("C-p");
+        await session.sendKeys("Up");
+        await session.sendKeys("Up");
         recalled = await session.waitForPane(
           (pane) => {
             const current = currentComposerLine(pane);
@@ -301,7 +305,8 @@ describe.skipIf(!tmuxAvailable())("prompt history", () => {
         expect(composer).not.toContain("PLAN10_HISTORY_DISABLED");
         expect(composer).toContain("/quit");
 
-        await session.sendKeys("C-p");
+        await session.sendKeys("Up");
+        await session.sendKeys("Up");
         recalled = await session.waitForPane(
           (pane) => {
             const current = currentComposerLine(pane);

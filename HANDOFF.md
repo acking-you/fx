@@ -1,0 +1,260 @@
+# Handoff: rebuild the fx fork on latest upstream (2026-12-12)
+
+## Owner's decisions
+- Keep every byok capability (see `git show origin/byok:AGENTS.md`, "protected" list).
+- The fork serves as an SDK: drop MCP and user hooks entirely. Internal event hooks
+  (`src/core/hooks`, `src/builtins/hooks`) stay.
+- Port the other upstream sign-ins (Google/Gemini, Vercel AI Gateway, configured
+  providers) and the important upstream features (multi-agent, mods, sandbox runner,
+  session manager, ...). Upstream is the code skeleton.
+- CI must actually pass on GitHub, not only locally.
+- Keep doing code-review rounds and fixing until a round finds nothing.
+- Never overwrite `byok`; push new branches only. Merging into `byok` waits for the owner.
+- infx (acking-you/infx) moves to Zig 0.17.1 (the Zig this fx needs).
+
+## Branches (all on acking-you/fx)
+| Branch | Base | State |
+|---|---|---|
+| `sync/upstream-2026-12-12` | merge of byok 0dccefca + upstream 511ac2ffa | Backup, first version: byok code with upstream merged in, all byok behavior kept, upstream-only features (Gemini, multi-agent, mods, sandbox, session manager, MCP, hooks) NOT carried. Builds on all targets, 7608 tests pass (same 4 root-only failures as byok), infx 15/15. Details: `docs/fork-port/byok-merge-backup-DECISIONS.md`. |
+| `wip/upstream-rebuild` | upstream 511ac2ffa + C ABI commit 015417a3f | This doc + the three porting plans in `docs/fork-port/`. Starting point of the new approach. |
+| `wip/remove-mcp-hooks` | 015417a3f | MCP + user hooks removed (5 commits, ~229k lines deleted). Plan part C of `turn-compaction-removal.md`. The agent was in its final verification build when work stopped: re-run the build matrix below and compare `zig build test` with upstream. |
+| `wip/provider-port` | 015417a3f | `provider.md` implemented (14 commits): fx/provider/* ACP methods, BYOK binding (`byok` configured connection, `~/.fx/gateway-auth.json`), device-code sign-in for Codex/Grok, Codex CLI / Grok Build import, usage JSON, per-runtime env scope, embedded config fields provider/model/api_key/responses_base_url, ABI version 1, `/provider gateway <url> <key>`, `/logout gateway`, session/remove. Its final verification report was lost; re-verify. |
+
+## Progress log
+- Stage 1 (done, 2026-12-12): `wip/upstream-rebuild` now merges `wip/remove-mcp-hooks` and
+  `wip/provider-port`. Builds: native, libfx, wasm core/term, napi, macOS arm64/x86_64, Linux arm64,
+  benchmarks all compile. Windows does NOT compile: upstream has no Windows support (byok had it), so
+  Windows is its own stage below. Unit tests (`zig build test -Doptimize=ReleaseSafe`): only the
+  failures upstream already has in a root container remain (permission/deadline tests). The macOS
+  hash in `src/builtins/tools.zig` ("model-facing tool contract stays byte exact") still needs updating
+  from a Mac or from macOS CI output.
+- Stage 2a+2b (one commit, 2026-12-12): byok's Unified Exec engine ported wholesale
+  (`core/execution/{unified_exec,pseudo_terminal,command_artifact,exec_mode,lifecycle_prompt,exec_shell}.zig`,
+  `tools/shell/unified_exec.zig`). `exec_command`/`write_stdin` replace `shell`/`monitor` in the model
+  registry, toolbox placement and advertisement order (the hosted terminal service stays compiled, no
+  model entry). ACP: `fx/unifiedExec/{writeStdin,kill}`, `fx/backgroundTerminals/list`, `/ps`,
+  `_meta.fx.unifiedExec`/`processStatusCommand`/`backgroundTerminals`/`toolModes`, exec cards stream
+  `rawOutput.aggregatedOutput` and end with one merged terminal update (lifecycle title + result).
+  TUI/`fx ask` own a Manager; resume/reset terminates it. Verified: native, libfx ReleaseFast, wasm
+  core, napi core, macOS arm64 compile; filtered tests (unified, Unified Exec, ACP, admission, built-in,
+  registry, toolbox, placement, replay, runWithDeps, initialize) pass except two failures that also
+  fail on the parent commit or in a root container ("a toolbox open of a skill counts…",
+  "FXC-2260: ProcessObserver.abort…"). Linux tool-contract hash updated; the macOS hash needs a Mac.
+  Shell-only upstream tests were deleted or moved to exec_command. `fx/toolMode/set` answers
+  method-not-found until 2c.
+- Stage 2c (2026-12-12): bash-first tool mode as byok: `types.BashFirstPreference` auto|on|off
+  (auto = on unless the permission mode is ask), `tool_projection.Options.bash_first` hides
+  glob_files/grep_files (also behind toolbox) and adds the rg guidance when exec_command is
+  advertised; the default-shell sentence is always added with exec_command. ACP `fx/toolMode/set`
+  (`{bashFirst}` or `{mode}`), `bash_first` session config option, captured per prompt; TUI
+  `/bash-first [on|off|auto]`. Not ported: byok listed `bash-first` in ACP available commands, but
+  upstream only advertises commands ACP handles natively, so it is not listed. Three upstream
+  resume-projection tests that replayed `shell` records were deleted (they fail since 2b).
+- Stage 2d (2026-12-12): host tools for infx. `fx_runtime_create` config takes `instructions`
+  (≤256 KiB, replaces fx's system prompt as byok did), `native_tools` (bool, default true) and
+  `tools` (`{name,description,parameters,read_only}`; byok's limits: ≤128, names 1-128 bytes
+  `[A-Za-z0-9_-]`, never a native tool name or `run_command` even with native tools off, description
+  ≤4 KiB, object schema ≤64 KiB). At `initialize` (when the client sends no `libfx` capability) they
+  become `host_tool_runtime` tools (new optional `readOnly`: false → `requires_approval`, left out of
+  the read-only set; `max_name_bytes` 64 → 128), joined after the native tools unless `native_tools`
+  is false (then only host tools; `activeToolSet` honours `embedded_native_tools`). Calls go out as
+  `_infx/tool/call {sessionId,toolCallId,name,arguments}` and read `{output,is_error}`; an error
+  reply or bad/missing result is `Host tool request failed`. The `libfx` capability path and
+  `libfx/tool_call` are unchanged. Several runtimes per process and ABI 1 were already in place
+  from the provider port (`environment_scope`).
+- Stage 2e-1 (2026-12-12): `web_fetch` as byok. `url_policy` keeps only representability checks
+  (scheme http/https kept as written — no https upgrade —, length, control bytes, whitespace, percent
+  encoding, malformed host/port/IPv4); no credential, single-label, non-public, metadata-host or
+  port/protocol/host-change rejection. User info becomes `basic_credentials` (`Authorization: Basic`),
+  stays in `retrieval_url` (validate rewrites the input URL from it, so stripping it would drop the
+  credentials) and is hidden wherever a URL is shown (`url_reader.displayAlloc`); a relative redirect
+  keeps it. Redirects are followed across hosts/protocols/ports (`cross_host_redirect` result and
+  failure removed); `http_fetch` dials every DNS answer (no `NonPublicDnsAnswer`). Admission:
+  `requestPermissionOutcome` returns `.once` first for fx's `web_fetch` with a readable HTTP(S) URL,
+  so no rules, grants, session state, auto reviewer or prompt (an unreadable URL still goes through
+  admission and is refused). byok's description; Linux tool-contract hash updated. Kept: IPv6 zone
+  ids are refused (`ScopeIdRejected`) — an HTTP request cannot carry one (byok refuses them too, as a
+  malformed host). Not changed: `permissions.zig` `domain:` rule matching stays (unused by admission
+  for web_fetch now), `tests/tla/web/FetchAdmission.tla` and e2e TS tests still describe the old
+  policy.
+- infx auth fix (2026-12-12): the two infx auth failures ("Codex subscription sent a model list fx
+  could not read (HTTP 200)") were not an environment-scope problem — every ACP/auth/provider-job/catalog
+  worker starts through `io_mod.spawn`, which carries `environment_scope`, and the request did reach the
+  fixture. Upstream's `openai_codex_models.catalogFromBody` refused any catalog that does not list its
+  permission reviewer `gpt-5.6-luna` as malformed (HTTP 200); infx's fixture lists byok's reviewer
+  `gpt-5.4-mini` and `gpt-5.6-sol`. Now a catalog without the reviewer model loads (the reviewer still
+  asks for `gpt-5.6-luna`; if the account cannot use it, that review is unavailable and holds only the
+  action). Regression test "fork(byok): a Codex catalog without the reviewer model still loads".
+- Stage 2e-2 (2026-12-12): one `web_search` function on the Codex, Responses (incl. built-in
+  `byok`) and Grok routes, as byok. Ported byok's `core/gateway/web_search_projection.zig`
+  (+ `codex_web_run_tool.json`), `core/gateway/responses_search.zig`, `gateway/openai_codex_search.zig`
+  (`/backend-api/codex/alpha/search`, `chatgpt-account-id`, loopback-only override
+  `FX_TEST_OPENAI_CODEX_SEARCH_URL`) and `gateway/configured_responses_search.zig`
+  (`FX_WEB_SEARCH_API_KEY`/`_MODEL`/`_BASE_URL`); both POST through new `gateway/search_http.zig`
+  (bounded `gateway_client` operation) instead of byok's `fetchOpenAIJsonBounded`. byok's
+  `web_search_{contract,provider,runtime}` and `tools/web/search{,_args}` changes ported
+  (`commands_json`, `request_id`, `account_id`, `available_fn`, `configureForProvider`).
+  `provider_set.Bundle.web_search: WebSearchRoute{projection, executor, gateway_advertisement}`
+  replaces `fx_search`: codex → `codex_namespace` + Codex search; grok → `hosted` + configured search
+  (hosted only when the catalog's `supports_backend_search` says so, fallback caps say yes); configured
+  `openai-responses` → configured search, hosted for `byok` (fallback caps) or catalog-confirmed models;
+  chat-completions connections → no web_search. `responses_protocol.writeTools` projects per kind,
+  replays web_search calls/outputs as `namespace web / run` on Codex, maps a `web`/`run` stream call to
+  `web_search` (other namespaces fail), and keeps completed `web_search_call` items for replay beside
+  reasoning. Vercel gateway kept upstream: `web_search` stays `provider_executed` with
+  `writeWebSearchGatewayAdvertisement` there (`gateway_advertisement = true`); `tool_projection`
+  `web_search_function` sends the function schema (new `model_schema.description`, byok's text) on the
+  other routes, `web_search_available` hides it where the route has none. Hosts (ACP prompt/server,
+  `fx ask`, app runtime + child agents, `main.zig` snapshot) configure the shared runtime per route.
+  Linux tool-contract hash updated. Deviations: labels stay upstream `Searching`/`Searched` (upstream
+  labels every tool that way); `input_json` not ported; hosted `web_search_call` items are replayed
+  but not published as provider-tool start/complete events (upstream StreamCallbacks has none);
+  napi/wasm hosts give Codex/Grok no web_search route (hidden there); Darwin contract hash not
+  recomputed; byok's `docs/web-search.md` not ported (it describes byok's gateway handling).
+- infx after 2e-2 (`/tmp/libfx-s2b`, ReleaseFast, same cargo command): auth 4/4, tools 3/3, native 2/2,
+  cancellation 1/1 pass; acp 3/5 — only `sdk_and_two_acp_peers_share_session_and_disconnect_independently`
+  and `private_host_tool_method_disconnects_only_the_requesting_peer` fail, on `fx/turn/status`
+  "Method not found" (stage 3). Build matrix green (default, libfx ReleaseFast, wasm core ReleaseSmall,
+  napi core, aarch64-macos). Next: stage 3.
+- Stage 3a (2026-12-12): `fx/turn/steer` and `fx/turn/status` as a thin adapter on upstream's per-session
+  steering queue (`ActiveSessionState.steering`), answered at once on the read loop (not `waitsForActivePrompt`;
+  status also during a provider job and on wasm, steer method-not-found on wasm). byok's params, results and
+  error texts. The prompt worker names the turn before it runs (`job.turn_id = nextTurnId()` or the recovery
+  checkpoint's id, also for a report's turn) and stores it in `ActiveSessionState.active_turn_id`
+  (`server.noteActiveTurn`; reset as each prompt starts, so no race with `state.active_prompt`). Steering
+  runtime: `direct_accepting` admission for `fx/turn/steer` (`enqueueDirect`, `takeAllAt(...,
+  close_direct_if_empty)`): the final boundary that finds the queue empty closes it, so an accepted steer always
+  reaches a model request; `_meta.fx.steer` prompts keep upstream's rule. A user cancel closes it
+  (`closeDirect`); a report's turn reopens it unless cancelled (`reopenDirect`). Accepted steers are recorded in the
+  v2 session log like `_meta.fx.steer` prompts and replayed as `user_message_chunk` (`requestId:null`).
+  `cancelRequested` reads `cancel_intent`. `/ps` prints `Turn: running (turn-N)`/`starting`/`idle` and
+  `Pending steers: N` as byok. Initialize advertises `_meta.fx.turnSteer`/`turnStatus` (non-kernel; status
+  also on wasm). Deviation: invalid image blocks are detected by shape only (`data`/`mimeType` strings), any
+  image is "Steer input must contain text only"; resource blocks are refused (byok folded resource text in).
+  Tests: method parser, steering runtime admission, steer text parsing, boundary drain + replay, handler
+  end-to-end over all error texts. Build matrix green.
+- Stage 3b (2026-12-12): Codex route details (`src/gateway/openai_codex.zig`). Headers as byok sent them:
+  `thread-id` (= session id, beside `session-id`/`x-client-request-id`), `X-OpenAI-Fedramp: true` when the
+  token's `https://api.openai.com/auth` claim has `chatgpt_account_is_fedramp: true`
+  (`chatgpt_oauth.accountIsFedramp`; byok always sent false, so the claim name is unverified against a real
+  FedRAMP token), and an `x-codex-beta-features` slot (`betaFeatures`, filled by 3c); `extraHeaders` takes a
+  `HeaderOptions`. Body: `prompt_cache_key` = session id (`RequestData.session_id`, set by the orchestrator and
+  copied by `ModelRequest.data()`). `FX_CODEX_BASE_URL`: Codex's root (a base naming `/responses`,
+  `/responses/compact` or `/alpha/search` is cut back), https anywhere or http with a port on loopback, no
+  userinfo/query/fragment; invalid fails the request (`InvalidCodexBaseUrl`); used for `/responses` (CLI and host
+  transport) and `/alpha/search`; the loopback e2e env vars still win. Not ported: byok's per-route base URL
+  table. Tests: headers, prompt cache key, base URL normalization/validation, search endpoint, FedRAMP claim.
+  Build matrix green.
+- Stage 3c (2026-12-12): Codex remote compaction V2 in upstream's provider-block slot
+  (`ProviderCompaction.responses_trigger`; as built: `docs/fork-port/turn-compaction-removal.md` B3).
+  `openai_codex` (CLI and host transport) names it for every model; the compaction request is the
+  conversation's own request with one final `{"type":"compaction_trigger"}` and
+  `x-codex-beta-features: remote_compaction_v2`; a reply counts as a block only with exactly one final
+  `compaction` item with `encrypted_content` (`validateCompactionReply`). `responses_protocol` keeps the item
+  from the stream, keeps it under any replay selection and replays it verbatim (a stored trigger is refused).
+  `CompactorCaller` lost its AI Gateway guard (fallback model stays Gateway-only); TUI `/compact` defers to the
+  next message for Codex too. All compaction still goes through `compactor.compact` from
+  `orchestrator.compactContext`; `check-compactor-boundary.sh` passes. Last resort: on `ModelFailed`/
+  `SummaryIncomplete`/`SummaryTooLong` (not after a cancel) `compactor.compact` writes
+  `summarize.compact(.notes = false)`, traces `summary_fallback`, sets `Result.fallback_reason`, and the
+  orchestrator pushes byok's notice via `push_session_notice`. Upstream tests changed: the Codex "writes no
+  compaction block" test is inverted; two orchestrator compaction-activity tests no longer fail on a model
+  failure (one now fails at publication, the other's Timeout case expects the fallback and its notice).
+  Deviation: account binding of the checkpoint (B2 step 5) not built: the ChatGPT account id is only read from
+  the token in the transport, not where the body is built, and host-managed credentials have none; replay
+  stays filtered by provider + model. Consequences: on Codex fx's own summary keeps no raw turns; ACP
+  `/compact` (no conversation) writes fx's summary. Smoke: `fx ask` on the Codex route against a loopback fake
+  (`FX_CODEX_BASE_URL`) ran exec_command, sent `prompt_cache_key`/`thread-id`, auto-compacted with the
+  trigger + beta header and replayed the `compaction` item after the developer item.
+- infx after 2e-1 (`/tmp/libfx-s2` from this tree, `cargo test --offline --no-fail-fast --workspace
+  --no-default-features --exclude 'infx-native-*'`): tools 3/3, native 2/2, cancellation 1/1 pass;
+  acp 3/5 (`sdk_and_two_acp_peers_share_session_and_disconnect_independently` and
+  `private_host_tool_method_disconnects_only_the_requesting_peer` fail on `fx/turn/status`
+  method-not-found: stage 3); auth 2/4 (`codex_and_grok_oauth_complete_and_remain_observable`,
+  `device_codes_are_the_default_and_sdk_acp_share_authorization` fail after login with "Codex
+  subscription sent a model list fx could not read (HTTP 200)"). The fixture's `/codex/models` answer
+  is readable (checked with curl), so the catalog request most likely did not reach the fixture: the
+  runtime maps `FX_E2E_OPENAI_CODEX_MODELS_URL` to `FX_TEST_OPENAI_CODEX_MODELS_URL` only in its
+  scoped environment, and a thread that does not carry `environment_scope` reads the process
+  environment and asks chatgpt.com. Not investigated further (provider port, not stage 2); check the
+  catalog fetch thread first.
+
+- Stage 3 done (2026-12-12, 528c4dd82): 3a/3b/3c above committed; wasm host now names the Codex
+  compaction functions directly (it pulled in the threaded stream). Build matrix (native, libfx ReleaseFast,
+  wasm core, napi core, aarch64-macos) green; compaction/Codex/orchestrator/responses_protocol filtered tests
+  pass. infx against this libfx: all 15 tests pass (acp 5, auth 4, cancellation 1, native 2, tools 3).
+  Open issue for review: during infx's auth tests something still tried to reach the real
+  auth.openai.com (blocked by the sandbox proxy; tests still pass). Find which env alias is missing
+  (likely the OAuth token/refresh URL fixture name) so tests never touch real hosts.
+
+- Stage 4 done (2026-12-12): fx d7d5ca93b restores byok's `-Dgit-revision` option (infx's source
+  build passes it) and lets `build.zig` configure without `tests/fuzz/targets.json`, so a source archive
+  of src/ + build files builds libfx (checked: bundle in /tmp, `zig build libfx` rc=0). infx branch
+  `zig-0.17.1-fx-rebuild` (b47c443): Zig 0.17.1 checks and docs, `vendor/fx` -> d7d5ca93b,
+  bundle-native.py also ships `build_test_env.zig` and `build_cold_blobs.zig`, new `scripts/pin-zig.py`.
+  infx source build (`--features build-from-source`, ZIG=0.17.1): all 15 tests pass, clippy -D warnings
+  clean, fmt clean. Not done yet: `zig-toolchains.json` has 0.17.1 URLs but empty checksums, because
+  ziglang.org is blocked from the sandbox; run `scripts/pin-zig.py` where ziglang.org is reachable
+  (CI needs it for the automatic source-build job). `native-release.json` still pins fx v0.0.11 prebuilt
+  archives; it needs a new fx release (tag + archives) before the prebuilt path uses the rebuild.
+  The Windows source-build CI job will fail until stage 3b.
+
+- Stage 4b done (2026-12-13, 0297a3b2a, fast-forwarded from rb/windows / wip/windows-port): Windows is back.
+  `zig build libfx -Doptimize=ReleaseFast -Dtarget=x86_64-windows-msvc`, `zig build -Doptimize=ReleaseSafe
+  -Dtarget=x86_64-windows` and the Windows test binaries all compile (nothing could be run on Windows here).
+  What runs how on Windows, every stub and every skipped test: `docs/fork-port/windows.md`. Linux, macOS,
+  wasm and napi builds unchanged and green. Shell commands on Windows need Git Bash (upstream's shell layer
+  writes POSIX scripts, so byok's cmd/PowerShell drivers were not carried over). No proxy CONNECT on Windows.
+  Found while verifying, and present before the Windows work (at 9e763041e), so for stage 6: the full Linux
+  ReleaseSafe run has 7 tests where a shell call's row reads "shell" instead of the command (acp.history_pages,
+  2x acp.prompt, 2x tool_presentation, agent_adapter, tool_group_projection), one null panic in
+  app_session_runtime ("a resumed cancelled command row..."), and the two acp.server "Token Pass wait ends as
+  soon as..." tests hang (a thread spins). These are likely from the Unified Exec port (stage 2).
+
+- Stage 4c / step 4 done (2026-12-13, branch rb/ci pushed as `wip/ci`, CI run 49082473239 all 28 jobs
+  green at ec59eb866): the Linux test failures above are fixed (test fixtures moved to exec_command, the
+  Token Pass fixture got its steering queue, the 1 MiB-stack crash came from upstream's zstd fuzz TLS);
+  upstream's workflows are replaced by a byok-style set (`docs/fork-port/ci.md`: what runs, every dropped
+  job and why). Windows fixes found by CI: session publish closes the staged folder's handles for its
+  rename, no folder flush or folder chmod on Windows, byok's AFD abort for cancelling a silent stream.
+  The full Linux ReleaseSafe run now fails only the root-container permission/deadline tests.
+
+## Remaining steps, in order
+1. (done) Merge the two wip branches.
+2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
+   (port byok's exec engine wholesale; exec_command/write_stdin; fx/unifiedExec/{writeStdin,kill};
+   fx/backgroundTerminals/list; bash-first auto|on|off + fx/toolMode/set; host tools via `_infx/tool/call`
+   with approval for read_only=false; single `web_search`; `web_fetch` bypassing permissions;
+   C ABI must allow several runtimes per process and accept infx's config fields).
+3. Port turn control + Codex compaction: `docs/fork-port/turn-compaction-removal.md` parts A and B
+   (fx/turn/steer and fx/turn/status as adapters on upstream steering, steer admission flag;
+   Codex remote compaction via `compact_with_provider`; codex headers/prompt_cache_key/FX_CODEX_BASE_URL).
+3b. (done) Windows: see docs/fork-port/windows.md.
+4. (done, see stage 4c) Bring CI in: upstream's `.github/workflows` minus MCP/hooks/TLA-for-removed-code jobs and
+   upstream-only release/CDN/signing jobs that need secrets; push and make sure the runs are green.
+5. Verify: build matrix (below), `zig build test` vs upstream baseline (in a root container upstream
+   itself fails ~20 permission/deadline tests), infx tests against the new libfx, `fx ask` and TUI smoke.
+6. Review rounds (fresh reviewer each round) until one finds nothing.
+7. Final commit = merge with `byok` as first parent and the rebuilt tree; push as a new branch;
+   ask the owner before moving `byok`.
+8. infx: (done on branch zig-0.17.1-fx-rebuild except checksums/native release) bump
+   `native-release.json` to the new fx; update OAuth fixture env names per `provider.md`; run its tests and CI.
+   No infx change is needed for stages 2c-2e-1: `tools.rs`, `native.rs` (bashFirst, host tools,
+   two runtimes) and `cancellation.rs` pass unchanged; the acp/auth failures are fx-side (above).
+
+## Build / test
+Zig 0.17.1 (`pip install ziglang==0.17.1`). Matrix:
+```
+zig build
+zig build libfx -Doptimize=ReleaseFast
+zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
+zig build -Dwasm-surface=term -Doptimize=ReleaseSmall
+zig build -Dnapi-surface=core
+zig build -Dtarget=x86_64-windows
+zig build -Dtarget=aarch64-macos
+zig build -Dtarget=x86_64-macos
+zig build test            # -Dtest-filter=<name> for a subset
+```
+infx against a local libfx: put `libfx_core.a` and `fx.h` in a dir laid out as
+`crates/infx-sys/build.rs` expects, then
+`INFX_FX_LIB_DIR=<dir> cargo test --workspace --no-default-features --exclude 'infx-native-*'`.

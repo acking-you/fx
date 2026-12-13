@@ -2,17 +2,34 @@
 //! Each worker inherits its parent's snapshot without changing the process
 //! environment. The ordinary CLI path has no snapshot and no extra allocation.
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Cross-thread envelopes use the C allocator where libc is linked.
+const envelope_allocator = if (builtin.link_libc) std.heap.c_allocator else std.heap.page_allocator;
 
 threadlocal var active: ?*Environment = null;
 var original_vtable: *const std.Io.VTable = undefined;
 var scoped_vtable: std.Io.VTable = undefined;
+var installed = false;
 
 /// Install once before embedded workers start. Default child processes inherit
 /// the calling instance's environment; explicit child environments still win.
+/// Tasks started with `async`, `concurrent`, or a group run in the starting
+/// thread's environment too, though the pool's threads have none of their own.
 pub fn wrapIo(io: std.Io) std.Io {
+    if (installed) {
+        // Every wrapped Io shares one table, so it must wrap the same one.
+        std.debug.assert(original_vtable == io.vtable);
+        return .{ .userdata = io.userdata, .vtable = &scoped_vtable };
+    }
+    installed = true;
     original_vtable = io.vtable;
     scoped_vtable = io.vtable.*;
     scoped_vtable.processSpawn = spawnProcess;
+    scoped_vtable.async = scopedAsync;
+    scoped_vtable.concurrent = scopedConcurrent;
+    scoped_vtable.groupAsync = scopedGroupAsync;
+    scoped_vtable.groupConcurrent = scopedGroupConcurrent;
     return .{ .userdata = io.userdata, .vtable = &scoped_vtable };
 }
 
@@ -24,6 +41,133 @@ fn scopedOptions(options: std.process.SpawnOptions) std.process.SpawnOptions {
 
 fn spawnProcess(userdata: ?*anyopaque, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
     return original_vtable.processSpawn(userdata, scopedOptions(options));
+}
+
+/// A task's context, behind the environment it runs in and its own start.
+const TaskHeader = struct {
+    environment: *Environment,
+    start: *const anyopaque,
+    context_offset: usize,
+
+    fn context(self: *const TaskHeader) *const anyopaque {
+        return @ptrFromInt(@intFromPtr(self) + self.context_offset);
+    }
+};
+
+/// The context an Io implementation copies for a scoped task: a header that
+/// holds a reference to `environment`, then the task's own context. The Io
+/// copies it before the call returns, so the caller frees it after the call.
+const PackedContext = struct {
+    bytes: []u8,
+    alignment: std.mem.Alignment,
+
+    fn init(environment: *Environment, start: *const anyopaque, context: []const u8, context_alignment: std.mem.Alignment) ?PackedContext {
+        const alignment = context_alignment.max(.of(TaskHeader));
+        const offset = context_alignment.forward(@sizeOf(TaskHeader));
+        const len = offset + context.len;
+        const ptr = envelope_allocator.rawAlloc(len, alignment, @returnAddress()) orelse return null;
+        const header: *TaskHeader = @ptrCast(@alignCast(ptr));
+        header.* = .{ .environment = environment, .start = start, .context_offset = offset };
+        @memcpy(ptr[offset..len], context);
+        environment.retain();
+        return .{ .bytes = ptr[0..len], .alignment = alignment };
+    }
+
+    fn deinit(self: PackedContext) void {
+        envelope_allocator.rawFree(self.bytes, self.alignment, @returnAddress());
+    }
+
+    /// For a task its Io never started: the reference the task would release.
+    fn releaseUnstarted(self: PackedContext) void {
+        const header: *const TaskHeader = @ptrCast(@alignCast(self.bytes.ptr));
+        header.environment.release();
+    }
+};
+
+const ResultStart = *const fn (context: *const anyopaque, result: *anyopaque) void;
+const GroupStart = *const fn (context: *const anyopaque) void;
+
+fn runResultTask(context: *const anyopaque, result: *anyopaque) void {
+    const header: *const TaskHeader = @ptrCast(@alignCast(context));
+    defer header.environment.release();
+    const guard = enter(header.environment);
+    defer guard.leave();
+    const start: ResultStart = @ptrCast(@alignCast(header.start));
+    start(header.context(), result);
+}
+
+fn runGroupTask(context: *const anyopaque) void {
+    const header: *const TaskHeader = @ptrCast(@alignCast(context));
+    defer header.environment.release();
+    const guard = enter(header.environment);
+    defer guard.leave();
+    const start: GroupStart = @ptrCast(@alignCast(header.start));
+    start(header.context());
+}
+
+fn scopedAsync(
+    userdata: ?*anyopaque,
+    result: []u8,
+    result_alignment: std.mem.Alignment,
+    context: []const u8,
+    context_alignment: std.mem.Alignment,
+    start: ResultStart,
+) ?*std.Io.AnyFuture {
+    const environment = active orelse return original_vtable.async(userdata, result, result_alignment, context, context_alignment, start);
+    // Without room for the envelope the task runs unscoped, as it did before.
+    const envelope = PackedContext.init(environment, start, context, context_alignment) orelse
+        return original_vtable.async(userdata, result, result_alignment, context, context_alignment, start);
+    defer envelope.deinit();
+    return original_vtable.async(userdata, result, result_alignment, envelope.bytes, envelope.alignment, runResultTask);
+}
+
+fn scopedConcurrent(
+    userdata: ?*anyopaque,
+    result_len: usize,
+    result_alignment: std.mem.Alignment,
+    context: []const u8,
+    context_alignment: std.mem.Alignment,
+    start: ResultStart,
+) std.Io.ConcurrentError!*std.Io.AnyFuture {
+    const environment = active orelse return original_vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
+    const envelope = PackedContext.init(environment, start, context, context_alignment) orelse
+        return error.ConcurrencyUnavailable;
+    defer envelope.deinit();
+    return original_vtable.concurrent(userdata, result_len, result_alignment, envelope.bytes, envelope.alignment, runResultTask) catch |err| {
+        envelope.releaseUnstarted();
+        return err;
+    };
+}
+
+fn scopedGroupAsync(
+    userdata: ?*anyopaque,
+    group: *std.Io.Group,
+    context: []const u8,
+    context_alignment: std.mem.Alignment,
+    start: GroupStart,
+) void {
+    const environment = active orelse return original_vtable.groupAsync(userdata, group, context, context_alignment, start);
+    const envelope = PackedContext.init(environment, start, context, context_alignment) orelse
+        return original_vtable.groupAsync(userdata, group, context, context_alignment, start);
+    defer envelope.deinit();
+    original_vtable.groupAsync(userdata, group, envelope.bytes, envelope.alignment, runGroupTask);
+}
+
+fn scopedGroupConcurrent(
+    userdata: ?*anyopaque,
+    group: *std.Io.Group,
+    context: []const u8,
+    context_alignment: std.mem.Alignment,
+    start: GroupStart,
+) std.Io.ConcurrentError!void {
+    const environment = active orelse return original_vtable.groupConcurrent(userdata, group, context, context_alignment, start);
+    const envelope = PackedContext.init(environment, start, context, context_alignment) orelse
+        return error.ConcurrencyUnavailable;
+    defer envelope.deinit();
+    original_vtable.groupConcurrent(userdata, group, envelope.bytes, envelope.alignment, runGroupTask) catch |err| {
+        envelope.releaseUnstarted();
+        return err;
+    };
 }
 
 pub const Environment = struct {
@@ -81,15 +225,15 @@ pub fn spawn(config: std.Thread.SpawnConfig, comptime function: anytype, args: a
         args: @TypeOf(args),
 
         fn run(self: *@This()) @typeInfo(@TypeOf(function)).@"fn".return_type.? {
-            defer std.heap.c_allocator.destroy(self);
+            defer envelope_allocator.destroy(self);
             defer self.environment.release();
             const guard = enter(self.environment);
             defer guard.leave();
             return @call(.auto, function, self.args);
         }
     };
-    const payload = try std.heap.c_allocator.create(Payload);
-    errdefer std.heap.c_allocator.destroy(payload);
+    const payload = try envelope_allocator.create(Payload);
+    errdefer envelope_allocator.destroy(payload);
     environment.retain();
     errdefer environment.release();
     payload.* = .{ .environment = environment, .args = args };
@@ -119,4 +263,43 @@ test "embedded environment is inherited by nested workers and restores its calle
     worker.join();
     try std.testing.expect(current() == null);
     try std.testing.expect(observed);
+}
+
+test "tasks an embedded runtime starts run in its environment" {
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = wrapIo(threaded.io());
+    var values = std.process.Environ.Map.init(alloc);
+    try values.put("FX_SCOPE_TEST", "instance-b");
+    const environment = try Environment.create(alloc, values);
+    defer environment.release();
+    const Task = struct {
+        fn read(padding: [3]u64) bool {
+            std.debug.assert(padding[2] == 7);
+            const map = current() orelse return false;
+            return std.mem.eql(u8, map.get("FX_SCOPE_TEST") orelse return false, "instance-b");
+        }
+
+        fn mark(seen: *std.atomic.Value(bool)) void {
+            if (read(.{ 0, 0, 7 })) seen.store(true, .release);
+        }
+    };
+    const guard = enter(environment);
+    var concurrent = io.concurrent(Task.read, .{.{ 0, 0, 7 }}) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => {
+            guard.leave();
+            return error.SkipZigTest;
+        },
+    };
+    var eager = io.async(Task.read, .{.{ 0, 0, 7 }});
+    var seen: std.atomic.Value(bool) = .init(false);
+    var group: std.Io.Group = .init;
+    group.async(io, Task.mark, .{&seen});
+    guard.leave();
+    try std.testing.expect(concurrent.await(io));
+    try std.testing.expect(eager.await(io));
+    try group.await(io);
+    try std.testing.expect(seen.load(.acquire));
+    try std.testing.expect(current() == null);
 }

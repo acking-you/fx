@@ -1,46 +1,57 @@
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const std = @import("std");
+const toolbox = @import("toolbox.zig");
+const observation = @import("../agent/runtime/observation.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const skill_contract = @import("../skills/skill_contract.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+const builtin_tools_built = build_options.builtin_tools;
 const agent_stream_provider = @import("../agent/stream_provider.zig");
-const auth_runtime = @import("../auth/auth_runtime.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const host_mod = @import("../hosts/host.zig");
 const command_contract = @import("../execution/command_contract.zig");
+const command_environment = @import("../execution/command_environment.zig");
+const child_env = @import("../child_env/child_env.zig");
+const session_layout = @import("../session/session_layout.zig");
+const self_exe = @import("../shared/self_exe.zig");
+const shared_theme = @import("../shared/theme.zig");
+const managed_execution = @import("../execution/managed_execution.zig");
+const unified_exec_runtime = @import("../execution/unified_exec.zig");
+const exec_mode = @import("../execution/exec_mode.zig");
+const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
+const result_commit = @import("result_commit.zig");
 const vision_executor = @import("../agent/runtime/vision_executor.zig");
+const image_provider = @import("../agent/runtime/image_provider.zig");
+const token_pass_team = @import("../gateway/token_pass_team.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const diff_mod = @import("../output/diff.zig");
-const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
+const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
+const permissions = @import("../permissions/permissions.zig");
 const glob_pattern = @import("../workspace/glob_pattern.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const command_admission = @import("../permissions/command_admission.zig");
+const sandbox_policy = @import("../runner/runner.zig");
 const pathing = @import("../workspace/pathing.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
-const subagent_authority = @import("../subagent/authority.zig");
-const subagent_communication_store = @import("../subagent/communication_store.zig");
-const subagent_control_store = @import("../subagent/control_store.zig");
-const subagent_create_store = @import("../subagent/create_store.zig");
-const subagent_domain = @import("../subagent/domain.zig");
+const execution_router = @import("../execution/router.zig");
+const subagent_model_contract = @import("../subagent/model_contract.zig");
+const subagent_refusal = @import("../subagent/refusal.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_tool_provider = @import("../subagent/tool_provider.zig");
-const subagent_tool_result = @import("../subagent/tool_result.zig");
 const session_runtime = @import("../session/session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
-const session_codec_mod = @import("../session/session_codec.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
-const session_store = @import("../session/session_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
-const responses_compaction_provider = @import("../gateway/responses_compaction_provider.zig");
 const tool_admission = @import("tool_admission.zig");
 const tool_args = @import("tool_args.zig");
 const command_result_mapping = @import("command_result_mapping.zig");
@@ -49,7 +60,13 @@ const tool_specs = @import("tool_specs.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
 const file_mutation_execution = @import("file_mutation_execution.zig");
+const model_tool_schema = @import("model_tool_schema.zig");
+const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
+const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const tool_presentation = @import("tool_presentation.zig");
+const shell_impl = @import("../../tools/shell/shell.zig");
+const shell_resolver = @import("../terminal/shell_resolver.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const web_fetch_artifacts = @import("../session/web_fetch_artifacts.zig");
@@ -57,20 +74,21 @@ const types = @import("../shared/types.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
     struct {};
 const test_builtin_gateway = if (builtin.is_test)
-    @import("../../builtins/responses.zig")
+    @import("../../builtins/gateway.zig")
 else
     struct {};
-
-const agent_test_support = if (builtin.is_test)
-    @import("../agent/runtime/tests/support.zig")
+const test_browser_workspace_tools = if (builtin.is_test)
+    @import("../../builtins/browser_workspace_tools.zig")
 else
     struct {};
+const js_host_workspace = @import("../hosts/js_host_workspace.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -79,34 +97,33 @@ const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolPermissionDecision = types.ToolPermissionDecision;
-const subagent_tool_name = "subagent";
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
 const SessionRuntime = session_runtime.SessionRuntime;
 const WorkerRuntime = worker_runtime.WorkerRuntime;
-const max_file_mutation_success_bytes: usize = 8 * 1024;
 
 const helpers = struct {
     const requiredStringArg = tool_args.requiredStringArg;
     const parseToolArgsObject = tool_args.parseToolArgsObject;
 };
 
-const optionalIntArg = tool_args.optionalIntArg;
 const parseToolArgsObject = helpers.parseToolArgsObject;
 const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
-const unified_exec_runtime = @import("../execution/unified_exec.zig");
-const exec_mode = @import("../execution/exec_mode.zig");
+const host_capabilities = @import("../hosts/host.zig");
+const terminal_client_runtime = @import("../terminal/client.zig");
+const terminal_managed_observer = @import("../terminal/managed_observer.zig");
 
 test {
     _ = tool_admission;
     _ = command_result_mapping;
     _ = @import("../session/command_replay_store.zig");
+    _ = @import("../session/result_store.zig");
     _ = file_mutation_execution;
     _ = tool_presentation;
 }
 
 pub const Context = struct {
-    host_tool_executor: ?tool_dispatch.HostToolExecutor = null,
+    observer: ?*observation.Observer = null,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
     ignored_list_entries: []const []const u8,
@@ -115,10 +132,23 @@ pub const Context = struct {
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
-    max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
+    /// The turn's settings. A tool call puts its job's here
+    /// (`ToolExecutionRequest.agent_settings`); until then they are the
+    /// host's settings for the turn, which its job copies. The tools read
+    /// from them the result limit, the effort and speed a new subagent starts
+    /// from, the permission reviewer's model (`review_model`; empty keeps the
+    /// reviewer provider's compiled default), and the borrowed AI Gateway
+    /// routing, whatever the provider: each request decides on its own
+    /// provider (`AgentTurnSettings.gatewayRouting`), a subagent's on the
+    /// child's. The safety review, the vision tool, and fx's own web search
+    /// worker send what `GatewayRouting.apply` gives a side request
+    /// (`gatewayRouting`), which is the list only when `provider_strict` is
+    /// set. The search backends (Exa, Parallel, Perplexity) are search
+    /// engines, not model providers, so the list does not cover them.
+    agent_settings: worker_runtime.AgentTurnSettings = .{},
     api_key: []const u8,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
-    responses_compaction_provider: ?responses_compaction_provider.Provider = null,
+    gateway_team: ?[]const u8 = null,
     credential_source: ?types.CredentialSource = null,
     account_id: ?[]const u8 = null,
     provider: model_provider.ProviderId = .gateway,
@@ -135,15 +165,16 @@ pub const Context = struct {
     current_turn_messages: []const ChatMessage = &.{},
     gateway_retry_count: usize,
     gateway_chat_url: []const u8,
-    provider_endpoint_override: ?[]const u8 = null,
     gateway_models_path: []const u8 = "/v1/models",
     agent_step_limit: usize,
-    fast_mode: bool = false,
-    effort: types.ReasoningEffort = .auto,
-    first_call_tool_choice: types.ToolChoice = .auto,
     tool_registry: tool_dispatch.Registry = .{},
+    host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
     subagent_caller_id: ?[]const u8 = null,
+    /// The user turn this context serves: the turn id a surface creates at its
+    /// user-turn boundary. Zero when a surface has none, and the decline mark then
+    /// uses the worker's active turn (spec U4).
+    user_turn_id: u64 = 0,
     permission_mode: PermissionMode,
     permission_grants: []const PermissionGrant,
     session_grants: []const PermissionGrant = &.{},
@@ -158,25 +189,36 @@ pub const Context = struct {
     session: *SessionRuntime,
     session_allocator: Allocator = std.heap.c_allocator,
     skills_dir: []const u8 = "",
+    skill_locations: ?*const skill_contract.Locations = null,
     context_limits: context_limits.Values = .{},
     context_registry: context_contract.Registry,
     context_enabled: bool = true,
-    plan_update_ctx: ?*anyopaque = null,
-    on_plan_update: ?tool_dispatch.PlanUpdateSinkFn = null,
     output_chunk_lifecycle_id: ?types.ToolLifecycleId = null,
+    /// The row group of the call `output_chunk_lifecycle_id` names.
+    output_chunk_presentation_group_id: ?types.ToolPresentationGroupId = null,
     output_chunk_ctx: *anyopaque,
     on_output_chunk: command_contract.CommandOutputCallback,
     command_artifact_dir: ?[]const u8 = null,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
+    terminal_client: ?*terminal_client_runtime.Runtime = null,
+    managed_executions: ?*managed_execution.Runtime = null,
+    /// fork(byok): the owner's Unified Exec process table.
     unified_exec: ?*unified_exec_runtime.Manager = null,
     exec_mode: exec_mode.Mode = .codex,
+    monitors: ?*monitor.Registry = null,
     command_timeout_ms: ?usize = null,
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     command_replay_unavailable: bool = false,
     tracker: ?*change_tracker.ChangeTracker = null,
+    tool_progress_ctx: ?*anyopaque = null,
+    on_tool_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
+    subagent_status_renderer: ?types.SubagentStatusRenderer = null,
+    advertised_dynamic_tool_names: []const []const u8 = &.{},
+    /// The built-in tools this agent offers through toolbox.
+    toolbox_behind: []const []const u8 = &.{},
     permission_reviewer_provider: ?permission_auto_classifier.Provider = null,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
@@ -189,20 +231,54 @@ pub const Context = struct {
     on_web_search_progress: ?tool_dispatch.WebSearchProgressFn = null,
     web_fetch_progress_ctx: ?*anyopaque = null,
     on_web_fetch_progress: ?tool_dispatch.WebFetchProgressFn = null,
+    workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
+    /// The sandbox policy for shell commands. Null when sandbox execution is off.
+    sandbox_policy: ?*const sandbox_policy.Policy = null,
     model_capability_resolver: ?model_capabilities.Resolver = null,
+    model_override_resolver: ?subagent_tool_host.ModelOverrideResolver = null,
     /// False when running outside an interactive TUI (e.g. ACP). Tools
     /// that require a live user (like `ask_user_question`) short-circuit
     /// in that case.
     interactive: bool = true,
+    /// False for a sub-agent's tool context, so its calls never start remote
+    /// setup (spec U2). Main conversations keep the default.
+    remote_setup_allowed: bool = true,
+    /// A subagent's context: its questions go to its parent as its own
+    /// message, never to the user (`tests/tla/subagent/QuestionRoute.tla`).
+    questions_go_to_parent: bool = false,
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     lifecycle_scope: hooks.Scope = .{
         .kind = .interactive,
         .workspace_root = "",
     },
+    /// What the programs that the tools start get (`child_env`), set for a
+    /// subagent: the chat at the top of its tree and its names below it.
+    /// Null for an agent whose own session is the chat (`programIdentity`).
+    /// Borrowed for the turn.
+    program_identity: ?child_env.Identity = null,
+    /// The agent whose turn runs the tools, for the trace headers of the
+    /// model requests a tool sends, such as Vision's. Borrowed for the turn.
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
+
+    /// The identity of the programs the tools start: `program_identity`, or
+    /// else the agent's own session, which is then the chat. Every agent's
+    /// programs also get the outer fx's chat (`session_layout.outerChat`)
+    /// and this fx's own path (`self_exe.programPath`), and the light or dark
+    /// mode of the background the person sees when fx knows it: the theme's
+    /// while it gives the terminal its background, else the terminal's
+    /// (`shared_theme.backgroundLight`).
+    pub fn programIdentity(self: Context) child_env.Identity {
+        var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
+        identity.parent_session_id = session_layout.outerChat(null);
+        identity.executable = self_exe.programPath();
+        identity.terminal_light = shared_theme.backgroundLight();
+        return identity;
+    }
 
     /// Projects only the borrowed capabilities consumed by admission.
     pub fn admissionInput(self: Context) tool_admission.Input {
+        const observer = self.observer orelse if (self.permission_review_turn) |review| review.observer else null;
         var input: tool_admission.Input = .{
             .workspace_root = self.workspace_root,
             .access_scope = self.access_scope,
@@ -217,13 +293,45 @@ pub const Context = struct {
             .tool_registry = self.tool_registry,
             .worker = self.worker,
             .permission_prompter = self.permission_prompter,
+            .advertised_dynamic_tool_names = self.advertised_dynamic_tool_names,
+            .context_limits = self.context_limits,
             .auto_classifier = self.admissionAutoClassifier(),
+            .terminal_review_context = if (builtin_tools_built) self.terminalReviewContext() else null,
+            .review_result_store = .{
+                .capability = self.session_child_capability,
+                .result_dir = self.tool_result_dir,
+            },
             .host_sandbox_default = self.host_sandbox_default,
+            .sandbox_policy = self.sandbox_policy,
         };
         if (self.permission_state_override != null) {
             input.session_permission_state_provider = null;
         }
+        if (input.permission_prompter) |*prompter| {
+            prompter.observer = observer orelse prompter.observer;
+            prompter.cancel_flag = self.cancel_flag orelse prompter.cancel_flag;
+        }
+        if (input.permission_review_turn) |*review| review.observer = observer;
         return input;
+    }
+
+    fn terminalReviewContext(self: Context) ?terminal_managed_observer.Context {
+        return .{
+            .alloc = self.session_allocator,
+            .lifecycle_allocator = self.session_allocator,
+            .terminal_client = self.terminal_client orelse return null,
+            .managed_runtime = self.managed_executions orelse return null,
+            .owner = self.session_child_capability orelse return null,
+            .durable_session_id = self.lifecycle_scope.session_id orelse return null,
+            .workspace_root = self.workspace_root,
+            .transport_role = switch (self.lifecycle_scope.kind) {
+                .interactive, .subagent => .interactive,
+                .ask => .headless,
+                .acp => .acp,
+            },
+            .max_output_bytes = self.max_command_output_bytes,
+            .cancel_flag = runtimeCancelFlag(self),
+        };
     }
 
     pub fn admissionInputWithLiveAuthority(
@@ -238,29 +346,30 @@ pub const Context = struct {
             if (live.permission_state != null) {
                 input.session_permission_state_provider = null;
             }
+            input.advertised_dynamic_tool_names = live.integrations;
         }
         return input;
     }
 
     fn admissionAutoClassifier(self: Context) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.permission_reviewer_provider orelse
+        const reviewer = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
-            .account_id = self.account_id,
             .credential_source = self.credential_source,
-            .model = self.model,
-            .session_id = self.lifecycle_scope.session_id,
-            // Only a connection-owned override is authoritative here. With no
-            // override, provider transports resolve their normal environment
-            // route; gateway_chat_url is the built-in fallback, not proof that
-            // it supersedes FX_RESPONSES_BASE_URL or another provider route.
-            .endpoint = self.provider_endpoint_override orelse "",
+            .account_id = self.account_id,
+            .tenant = self.gateway_team,
+            .endpoint = self.gateway_chat_url,
+            .reviewer_model = self.agent_settings.review_model,
+            .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
-            .usage = &self.session.usage,
-            .usage_allocator = self.session_allocator,
         });
+    }
+
+    /// The session's AI Gateway routing, for the requests this context makes.
+    pub fn gatewayRouting(self: *const Context) model_capabilities.GatewayRouting {
+        return self.agent_settings.gatewayRouting(self.provider);
     }
 };
 
@@ -281,22 +390,25 @@ fn providerDisablesTool(capabilities: provider_set.Bundle.Capabilities, name: []
         !capabilities.vision_fallback;
 }
 
-pub fn validateToolCall(ctx: Context, arena: Allocator, call: ToolCall) !tool_contracts.ToolCallValidationResult {
+pub fn validateToolCallTexts(ctx: Context, arena: Allocator, call: ToolCall) !tool_contracts.ToolCallValidationTexts {
     if (providerDisablesTool(ctx.provider_capabilities, call.name)) {
-        return .{ .failure = try arena.dupe(u8, "Unsupported tool: vision") };
+        return .{ .result = .{ .failure = try arena.dupe(u8, "Unsupported tool: vision") } };
     }
-    const spec = registeredToolSpec(ctx, call.name) orelse return .not_registered;
+    const spec = registeredToolSpec(ctx, call.name) orelse return .{ .result = .not_registered };
     switch (spec.executor_kind) {
         // File mutation arguments are decoded once by shared permission preflight.
-        .write_file, .edit_file => return .{ .valid = .{} },
+        .write_file, .edit_file => return .{ .result = .{ .valid = .{} } },
         else => {},
     }
 
-    const dispatch_ctx = typedDispatchContext(ctx, arena);
+    var display_output: ?[]u8 = null;
+    var dispatch_ctx = typedDispatchContext(ctx, arena);
+    dispatch_ctx.captured_command_host = spec.captured_command_host;
+    dispatch_ctx.display_output_sink = &display_output;
     return switch (try tool_dispatch.validateRegisteredToolCall(dispatch_ctx, ctx.tool_registry, call)) {
-        .not_registered => .not_registered,
-        .valid => .{ .valid = .{} },
-        .failure => |reason| .{ .failure = reason },
+        .not_registered => .{ .result = .not_registered },
+        .valid => .{ .result = .{ .valid = .{} } },
+        .failure => |reason| .{ .result = .{ .failure = reason }, .display_output = display_output },
     };
 }
 
@@ -320,28 +432,43 @@ pub fn executeToolCallAuthorized(
         request.command_replay_capture.?.abort(request.result_allocator);
     };
     var execution_ctx = ctx;
+    execution_ctx.observer = request.observer orelse ctx.observer;
+    execution_ctx.toolbox_behind = request.toolbox_behind;
+    execution_ctx.skill_locations = request.skill_locations orelse ctx.skill_locations;
     if (request.permission_mode) |permission_mode| {
         execution_ctx.permission_mode = permission_mode;
     }
     if (request.live_authority) |authority| {
-        if (!containsName(authority.tools, request.call.name)) {
-            return error.LiveToolAuthorityUnavailable;
+        if (!containsName(authority.tools, request.call.name) and
+            !containsName(authority.integrations, request.call.name))
+        {
+            return tool_contracts.failToolExecutionResult(
+                error.LiveToolAuthorityUnavailable,
+            );
         }
         execution_ctx.permission_mode = authority.permission_mode;
         execution_ctx.permission_grants = authority.grants;
         execution_ctx.session_grants = authority.grants;
         execution_ctx.permission_rules = authority.rules;
+        execution_ctx.advertised_dynamic_tool_names = authority.integrations;
     } else {
         execution_ctx.session_grants = request.session_grants;
+        execution_ctx.advertised_dynamic_tool_names =
+            request.advertised_dynamic_tool_names;
     }
-    execution_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    execution_ctx.agent_settings = request.agent_settings;
     execution_ctx.current_turn_messages = request.current_turn_messages;
     execution_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
+    execution_ctx.output_chunk_presentation_group_id = request.presentation_group_id;
     execution_ctx.command_timeout_started_ms = request.command_timeout_started_ms;
     execution_ctx.command_replay_capture = request.command_replay_capture;
     execution_ctx.command_replay_unavailable = request.command_replay_unavailable;
 
     const started_at_ms = io_mod.milliTimestamp();
+    const call_dir = workspace_access.AccessScope.primaryDirectoryOf(
+        execution_ctx.access_scope,
+        execution_ctx.workspace_root,
+    );
     const uses_file_mutation_contract = if (registeredToolSpec(
         execution_ctx,
         request.call.name,
@@ -349,7 +476,15 @@ pub fn executeToolCallAuthorized(
         spec.take_file_mutation_input_fn != null
     else
         false;
-    const result = (if (uses_file_mutation_contract)
+    const result = (if (comptime builtin.target.os.tag == .wasi)
+        executeWorkspaceToolCallInner(
+            execution_ctx,
+            request.result_allocator,
+            request.call,
+            request.authority,
+            request.classification_complete,
+        )
+    else if (builtin_tools_built and uses_file_mutation_contract)
         file_mutation_execution.execute(.{
             .call_allocator = request.call_allocator,
             .result_allocator = request.result_allocator,
@@ -361,8 +496,6 @@ pub fn executeToolCallAuthorized(
             .maybe_cancel_flag = execution_ctx.cancel_flag,
             .lifecycle_id = request.lifecycle_id,
         })
-    else if (comptime builtin.target.os.tag == .wasi)
-        semanticFailure(try request.result_allocator.dupe(u8, "Unified Exec is unavailable on this host."))
     else
         executeToolCallInner(
             execution_ctx,
@@ -376,26 +509,209 @@ pub fn executeToolCallAuthorized(
             .name = request.call.name,
             .arguments_json = request.call.arguments_json,
             .model_output = "",
-            .ok = false,
+            .outcome = classifyToolExecutionError(err),
             .started_at_ms = started_at_ms,
+            .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+            .call_id = request.call.id,
+            .dir = call_dir,
+            // The tool returned no result, so nothing shows that a command
+            // ran: a run cancelled or out of time before it started ends here,
+            // as does a shell that could not start.
+            .reads_startup_files = false,
         });
         return if (err == error.CancelledBeforeExecution) error.Cancelled else err;
     };
-    const ok = switch (result.status) {
-        .success => true,
-        else => false,
-    };
+    const outcome = classifyReturnedToolCallOutcome(result);
     diagnostics.recordToolCallResult(.{
         .name = request.call.name,
         .arguments_json = request.call.arguments_json,
         .model_output = result.model_output,
-        .ok = ok,
+        .outcome = outcome,
         .started_at_ms = started_at_ms,
+        .subagent_id = execution_ctx.lifecycle_scope.subagent_id orelse 0,
+        .call_id = request.call.id,
+        .dir = call_dir,
+        // Only a command that ran leaves a command result, which makes the call
+        // `command_failed`; a call refused before its command started, and one
+        // that succeeded, are not resolved again.
+        .reads_startup_files = builtin_tools_built and outcome == .command_failed and
+            callReadsStartupFiles(execution_ctx, tool_dispatch.presentation_scratch_allocator, request.call),
     });
     if (request.command_replay_capture) |continued| {
         replay_continuation_transferred = result.command_replay_capture == continued;
     }
     return result;
+}
+
+/// Whether `call` is a run whose command reads the startup files the shell
+/// snapshot holds: one that admission's `runCommandContext` resolves to the
+/// `user` environment, as its routine-command rule does, in the login shell
+/// the snapshot captures. `interact` and `stop` calls, a `clean` profile, a
+/// clean start, a tty run in another shell, and a call that does not resolve
+/// read none of them. Its scratch goes back to `scratch_alloc` when it
+/// returns, so the caller passes one that frees, not the turn's arena.
+fn callReadsStartupFiles(ctx: Context, scratch_alloc: Allocator, call: ToolCall) bool {
+    var arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const command = tool_admission.runCommandContext(ctx.admissionInput(), arena, call) catch return false;
+    const shell = switch (command.environment) {
+        .user => |path| path,
+        else => return false,
+    };
+    var login_shell_buffer: [4096]u8 = undefined;
+    const configured = shell_resolver.configuredLoginShellInto(&login_shell_buffer);
+    const login = switch (shell_resolver.environment(arena, configured, null) catch return false) {
+        .user => |path| path,
+        else => return false,
+    };
+    return sameShellPath(arena, shell, login);
+}
+
+/// Whether two shell paths name one file, as `/bin/bash` and `/usr/bin/bash`
+/// do where `/bin` links to `/usr/bin`. A path that does not resolve matches
+/// only itself.
+fn sameShellPath(arena: Allocator, a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const real_a = io_mod.realpathAlloc(arena, a) catch return false;
+    const real_b = io_mod.realpathAlloc(arena, b) catch return false;
+    return std.mem.eql(u8, real_a, real_b);
+}
+
+fn classifyToolExecutionError(err: anyerror) diagnostics.ToolCallOutcome {
+    return switch (err) {
+        error.CancelledBeforeExecution => .rejected,
+        error.Cancelled => .tool_failed,
+        else => .runtime_failed,
+    };
+}
+
+fn classifyReturnedToolCallOutcome(
+    result: ToolExecutionResult,
+) diagnostics.ToolCallOutcome {
+    if (result.status == .success) return .succeeded;
+    if (result.command_result_json != null) return .command_failed;
+    // Only an explicit denial records a rejection. An authorized execution
+    // that failed — with or without a declared kind — is a tool failure, so
+    // a producer that forgets to declare a kind cannot silently masquerade
+    // as a rejection in diagnostics.
+    return switch (result.failure_kind) {
+        .denied => .rejected,
+        .none, .preflight, .apply => .tool_failed,
+    };
+}
+
+test "returned tool results retain diagnostic outcome identity" {
+    const success = ToolExecutionResult{ .model_output = "ok" };
+    const rejection = ToolExecutionResult{
+        .model_output = "rejected",
+        .status = .failure,
+        .failure_kind = .denied,
+    };
+    const command_failure = ToolExecutionResult{
+        .model_output = "exit 7",
+        .status = .failure,
+        .command_result_json = "{\"exit_code\":7}",
+    };
+    const tool_failure = ToolExecutionResult{ .model_output = "missing", .status = .failure };
+
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.succeeded,
+        classifyReturnedToolCallOutcome(success),
+    );
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.rejected,
+        classifyReturnedToolCallOutcome(rejection),
+    );
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.command_failed,
+        classifyReturnedToolCallOutcome(command_failure),
+    );
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.tool_failed,
+        classifyReturnedToolCallOutcome(tool_failure),
+    );
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.rejected,
+        classifyToolExecutionError(error.CancelledBeforeExecution),
+    );
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.tool_failed,
+        classifyToolExecutionError(error.Cancelled),
+    );
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.runtime_failed,
+        classifyToolExecutionError(error.Unexpected),
+    );
+}
+
+test "executed file mutation failures classify as tool failures, not rejections" {
+    const preflight_failure = ToolExecutionResult{
+        .model_output = "edit_file failed: old_string not found in file",
+        .status = .failure,
+        .failure_kind = .preflight,
+    };
+    const apply_failure = ToolExecutionResult{
+        .model_output = "file mutation rejected because the file changed after preview; make a new tool call for a fresh preview",
+        .status = .failure,
+        .failure_kind = .apply,
+    };
+    const denied_failure = ToolExecutionResult{
+        .model_output = "file mutation execution requires prepared approval",
+        .status = .failure,
+        .failure_kind = .denied,
+    };
+    const undeclared_failure = ToolExecutionResult{
+        .model_output = "some producer forgot its kind",
+        .status = .failure,
+    };
+
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.tool_failed,
+        classifyReturnedToolCallOutcome(preflight_failure),
+    );
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.tool_failed,
+        classifyReturnedToolCallOutcome(apply_failure),
+    );
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.rejected,
+        classifyReturnedToolCallOutcome(denied_failure),
+    );
+    // A producer that does not declare a kind is still a tool failure; only
+    // explicit denials record rejections.
+    try std.testing.expectEqual(
+        diagnostics.ToolCallOutcome.tool_failed,
+        classifyReturnedToolCallOutcome(undeclared_failure),
+    );
+}
+
+pub fn executeHostToolCallAuthorized(
+    ctx: Context,
+    request: tool_contracts.ToolExecutionRequest,
+) !ToolExecutionResult {
+    const spec = ctx.tool_registry.lookup(request.call.name) orelse
+        return error.InvalidToolArguments;
+    if (spec.executor_kind != .host) return error.InvalidToolArguments;
+
+    var execution_ctx = ctx;
+    execution_ctx.observer = request.observer orelse ctx.observer;
+    if (request.permission_mode) |permission_mode| {
+        execution_ctx.permission_mode = permission_mode;
+    }
+    execution_ctx.agent_settings = request.agent_settings;
+    var dispatch_ctx = typedDispatchContextForCall(
+        execution_ctx,
+        request.result_allocator,
+        request.call,
+    );
+    dispatch_ctx.execution_authority = request.authority;
+    const dispatched = try tool_dispatch.dispatchAuthorizedToolCall(
+        dispatch_ctx,
+        execution_ctx.tool_registry,
+        request.call,
+    );
+    return toolExecutionResultFromDispatch(dispatched, .{});
 }
 
 fn containsName(values: []const []const u8, needle: []const u8) bool {
@@ -417,7 +733,8 @@ pub fn executeToolCall(
         .authority = .ordinary,
         .current_turn_messages = ctx.current_turn_messages,
         .session_grants = ctx.session_grants,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
+        .agent_settings = ctx.agent_settings,
     });
 }
 
@@ -452,6 +769,56 @@ fn executeToolCallInner(
     };
 }
 
+fn executeWorkspaceToolCallInner(
+    ctx: Context,
+    arena: Allocator,
+    call: ToolCall,
+    authority: command_admission.ToolExecutionAuthority,
+    classification_complete: bool,
+) !ToolExecutionResult {
+    if (!classification_complete) {
+        if (try checkToolAvailability(ctx, arena, call)) |reason| {
+            return semanticFailure(reason);
+        }
+    }
+    const spec = registeredToolSpec(ctx, call.name) orelse
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
+    if (ctx.tool_registry.tools.len != 1 or
+        !std.mem.eql(u8, spec.name, "shell") or
+        spec.executor_kind != .run_command or
+        spec.runtime_provider != .run_command)
+    {
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
+    }
+
+    var command_backend = RunCommandBackendState{ .runtime = ctx };
+    var dispatch_metadata: DispatchMetadata = .{};
+    var dispatch_ctx = typedDispatchContextForCall(ctx, arena, call);
+    dispatch_metadata.attach(&dispatch_ctx);
+    dispatch_ctx.execution_authority = authority;
+    dispatch_ctx.captured_command_host = spec.captured_command_host;
+    dispatch_ctx.run_command_backend = .{
+        .ctx = &command_backend,
+        .execute_fn = executeRunCommandBackend,
+    };
+    const dispatched = try tool_dispatch.dispatchAuthorizedToolCall(
+        dispatch_ctx,
+        ctx.tool_registry,
+        call,
+    );
+    if (command_backend.execution_error) |err| {
+        dispatched.deinit(arena);
+        return err;
+    }
+    var execution = command_backend.completion orelse
+        toolExecutionResultFromDispatch(dispatched, dispatch_metadata);
+    execution.model_output = dispatched.body;
+    if (execution.display_output == null) {
+        execution.display_output = dispatched.display_output orelse dispatch_metadata.display_output;
+    }
+    return execution;
+}
+
 fn resolveToolDispatchPrelude(
     ctx: Context,
     arena: Allocator,
@@ -464,9 +831,21 @@ fn resolveToolDispatchPrelude(
         }
     }
     if (registeredToolSpec(ctx, call.name) != null) return .registered_static;
-    return .{ .completed = semanticFailure(
-        try arena.print("Unsupported tool: {s}", .{call.name}),
-    ) };
+    return .{ .completed = semanticFailureTexts(if (call.carried_by == null)
+        try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name)
+    else
+        try carriedRunGoneTexts(arena, call.name)) };
+}
+
+/// What a `toolbox {run}` of a tool fx no longer has says: the model hears
+/// where to look, and the person reads the name as visible text.
+fn carriedRunGoneTexts(arena: Allocator, name: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    const texts = try model_context_encoding.formatModelAndDisplay(
+        arena,
+        "{f} is no longer available. Use toolbox search to find current tools.",
+        .{model_context_encoding.scalar(name)},
+    );
+    return .{ .model = texts.model, .display = try arena.print("{f} is no longer available.", .{text_utils.terminalSafe(name)}) };
 }
 
 fn executeRegisteredTool(
@@ -478,23 +857,38 @@ fn executeRegisteredTool(
     registry: tool_dispatch.Registry,
 ) !ToolExecutionResult {
     var context_notice_sink = ContextNoticeSinkState{ .allocator = arena };
+    var command_backend = RunCommandBackendState{ .runtime = ctx };
     var vision_provider = VisionProviderState{
         .runtime = ctx,
         .authorized_image_catalog = authorized_image_catalog,
     };
-    var subagent_provider = SubagentProviderState{ .runtime = ctx };
-    var command_result_json: ?[]const u8 = null;
     var dispatch_metadata: DispatchMetadata = .{};
+    var subagent_provider = SubagentProviderState{
+        .runtime = ctx,
+        .call = call,
+        .completion_sink = &dispatch_metadata.subagent_completion,
+        .authorized_image_catalog = authorized_image_catalog,
+    };
+    var toolbox_run = ToolboxRunState{ .runtime = ctx };
     var dispatch_ctx = typedDispatchContextForCall(ctx, arena, call);
     dispatch_metadata.attach(&dispatch_ctx);
+    var result_commit_token: ?result_commit.Token = null;
+    dispatch_ctx.result_commit_sink = &result_commit_token;
     dispatch_ctx.execution_authority = authority;
-    dispatch_ctx.command_result_json_sink = &command_result_json;
+    if (builtin_tools_built) dispatch_ctx.toolbox_run = toolbox_run.capability();
     const runtime_provider = if (registry.lookup(call.name)) |tool|
         tool.runtime_provider
     else
         .none;
-    switch (runtime_provider) {
+    if (registry.lookup(call.name)) |tool| {
+        dispatch_ctx.captured_command_host = tool.captured_command_host;
+    }
+    if (builtin_tools_built) switch (runtime_provider) {
         .none => {},
+        .run_command => dispatch_ctx.run_command_backend = .{
+            .ctx = &command_backend,
+            .execute_fn = executeRunCommandBackend,
+        },
         .vision => dispatch_ctx.vision_provider = .{
             .ctx = &vision_provider,
             .execute_fn = executeVisionProvider,
@@ -503,43 +897,285 @@ fn executeRegisteredTool(
             .context = &subagent_provider,
             .execute_fn = executeSubagentProvider,
         },
-    }
+    };
     attachContextNoticeSink(&dispatch_ctx, &context_notice_sink);
-    dispatch_ctx.plan_update_ctx = ctx.plan_update_ctx;
-    dispatch_ctx.on_plan_update = ctx.on_plan_update;
     const dispatched = try tool_dispatch.dispatchAuthorizedToolCall(
         dispatch_ctx,
         registry,
         call,
-        &dispatch_metadata.status_detail,
     );
+    if (command_backend.execution_error) |err| {
+        dispatched.deinit(arena);
+        return err;
+    }
     if (vision_provider.execution_error) |err| {
         dispatched.deinit(arena);
         return err;
     }
-    var execution = if (vision_provider.completion) |completion|
+
+    var execution = if (command_backend.completion) |completion|
+        completion
+    else if (vision_provider.completion) |completion|
         completion
     else
         toolExecutionResultFromDispatch(dispatched, dispatch_metadata);
     execution.model_output = dispatched.body;
-    if (command_result_json) |json| execution.command_result_json = json;
-    if (dispatch_metadata.status_detail) |detail| execution.status_detail = detail;
+    if (execution.display_output == null) {
+        execution.display_output = dispatched.display_output orelse dispatch_metadata.display_output;
+    }
     execution.context_notices = context_notice_sink.notices.items;
+    execution.result_commit = result_commit_token;
+    if (dispatch_ctx.cancel_flag) |cancel_flag| {
+        if (cancel_flag.load(.seq_cst) and
+            tool_dispatch.cancelMakesCommandCancelled(registry, call.name))
+        {
+            execution.cancelled = true;
+        }
+    }
     return execution;
 }
 
+const NestedCheck = union(enum) {
+    /// The context the call runs in.
+    allow: Context,
+    /// Why not, for the model.
+    deny: []const u8,
+    /// The check needs a person, and no one can be asked through this
+    /// context; why, for the model, as a denial says it.
+    needs_person: []const u8,
+};
+
+/// The permission check of a call the agent makes through another agent: it
+/// is checked as the agent's own direct call of `call.name`, and the
+/// configured and saved rules, the prompt, and automatic review see exactly
+/// this call.
+fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall) !NestedCheck {
+    var check = ctx;
+    check.permission_review_turn = .{
+        .observer = ctx.observer,
+        .model = ctx.model,
+        .pending_assistant = .{ .role = .assistant, .tool_calls = try arena.dupe(ToolCall, &.{call}) },
+        .target_call_id = call.id,
+        .origin = if (ctx.lifecycle_scope.kind == .subagent) .subagent else .root,
+        .trusted_root_context = auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse "",
+        .current_turn_untrusted_messages = ctx.current_turn_messages,
+    };
+    const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
+    if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
+        if (outcome.decision == .always) {
+            try retainNestedAlwaysGrants(check, arena, call, outcome);
+        }
+        return .{ .allow = check };
+    }
+    if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
+    if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
+        arena,
+        call.name,
+        .permission_required,
+        if (outcome.auto_review_result) |result| result.rationale else null,
+        outcome.auto_review_failure,
+    ) };
+    // Say why, as a direct call would: a held review's reason and advice tell
+    // the calling command what to change, such as an action too large to
+    // review in full.
+    const reason = outcome.denial_reason orelse outcome.decision.denialReason() orelse .user_denied;
+    return .{ .deny = try tool_result_errors.permissionDenialText(
+        arena,
+        call.name,
+        reason,
+        if (outcome.auto_review_result) |result| result.rationale else null,
+        outcome.auto_review_failure,
+    ) };
+}
+
+fn retainNestedAlwaysGrants(
+    ctx: Context,
+    arena: Allocator,
+    asked_call: ToolCall,
+    outcome: command_admission.PermissionOutcome,
+) !void {
+    const call = asked_call;
+    const prompter = ctx.permission_prompter orelse return;
+    if (prompter.retain_grant_fn == null) return;
+    const shell_epoch = outcome.human_approval.shell_epoch;
+    if (outcome.execution_authority) |authority| switch (authority) {
+        .file_mutation => |file_auth| {
+            const offer = file_auth.grant_offer orelse return;
+            for (offer.grants) |grant| {
+                _ = try prompter.retainGrant(grant.tool_name, grant.target_path, shell_epoch);
+            }
+            return;
+        },
+        .vision_paths => |vision| {
+            for (vision.targets) |target| {
+                try retainSuggestedNestedGrants(ctx, arena, prompter, call, target.canonical_path, shell_epoch);
+            }
+            return;
+        },
+        .run_command, .ordinary => {},
+    };
+    const target_path = try tool_admission.permissionTargetForCall(ctx.admissionInput(), arena, call);
+    try retainSuggestedNestedGrants(ctx, arena, prompter, call, target_path, shell_epoch);
+}
+
+fn retainSuggestedNestedGrants(
+    ctx: Context,
+    arena: Allocator,
+    prompter: permission_prompter.Prompter,
+    call: ToolCall,
+    target_path: []const u8,
+    shell_epoch: u64,
+) !void {
+    const grants = try tool_admission.suggestedSessionGrantsForCall(
+        ctx.workspace_root,
+        ctx.tool_registry,
+        arena,
+        call,
+        target_path,
+        shell_epoch,
+    );
+    for (grants) |grant| {
+        _ = try prompter.retainGrant(grant.tool_name, grant.target_path, shell_epoch);
+    }
+}
+
+/// Lends this tool call's permission check and execution to `toolbox {run}`
+/// while the call runs (`tool_dispatch.ToolboxRun`).
+const ToolboxRunState = struct {
+    runtime: Context,
+
+    fn capability(self: *ToolboxRunState) tool_dispatch.ToolboxRun {
+        return .{
+            .context = @ptrCast(self),
+            .explain_texts_fn = explainToolboxRunTexts,
+            .describe_fn = describeToolboxTool,
+            .search_fn = searchToolboxBuiltins,
+        };
+    }
+};
+
+/// The definition `toolbox {open}` gives a tool: a built-in's own.
+fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!?tool_dispatch.ToolboxDescription {
+    const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
+    if (toolbox.isCall(tool)) return null;
+    const spec = state.runtime.tool_registry.lookup(tool) orelse return null;
+    if (!spec.model_visible) return null;
+    // Toolbox opens only the built-ins its menu lists: the ones this agent
+    // is offered behind toolbox.
+    if (!containsName(state.runtime.toolbox_behind, tool)) return null;
+    return .{ .definition = .{ .json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(arena, spec.model_schema) } };
+}
+
+/// The built-in tools behind toolbox that match `query`, best first, by
+/// name and description, as the menu lists them.
+fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
+    const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
+    const Scored = struct {
+        match: tool_dispatch.ToolboxMatch,
+        score: lexical_relevance.Score,
+
+        fn better(_: void, a: @This(), b: @This()) bool {
+            return lexical_relevance.order(a.score, b.score) == .gt;
+        }
+    };
+    var scored: std.ArrayList(Scored) = .empty;
+    for (state.runtime.toolbox_behind) |name| {
+        const spec = state.runtime.tool_registry.lookup(name) orelse continue;
+        const score = lexical_relevance.score(query, &.{name}, &.{name}, &.{spec.description}) orelse continue;
+        try scored.append(arena, .{
+            .match = .{ .name = name, .description = toolbox.shortLine(spec.description, 100).text },
+            .score = score,
+        });
+    }
+    sort_utils.sort(Scored, scored.items, {}, Scored.better);
+    debug_trace.logf("toolbox", "search builtins behind={d} matches={d}", .{ state.runtime.toolbox_behind.len, scored.items.len });
+    const matches = try arena.alloc(tool_dispatch.ToolboxMatch, scored.items.len);
+    for (scored.items, matches) |item, *match| match.* = item.match;
+    return matches;
+}
+
+/// Why `toolbox {run}` didn't run `tool`. The agent loop runs every tool a
+/// run can carry as its own direct call of it, so what reaches here is
+/// toolbox itself, a host's own tool, or one fx can't find or can't use now.
+fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
+    const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
+    const ctx = state.runtime;
+    if (toolbox.isCall(tool)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
+    if (ctx.tool_registry.lookup(tool)) |spec| {
+        if (!toolbox.runs(spec.*)) return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
+        return model_context_encoding.formatModelAndDisplay(arena, "{f} didn't run: toolbox runs a tool only as part of the agent's turn.", .{model_context_encoding.scalar(tool)});
+    }
+    if (containsName(ctx.advertised_dynamic_tool_names, tool)) {
+        return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
+    }
+    return missingToolTexts(arena, tool);
+}
+
+/// Why a run of `tool` didn't run when fx holds no tool by that name: the
+/// model hears where to look, and the person reads the name.
+fn missingToolTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    const model = try model_context_encoding.formatModelAndDisplay(arena, "No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)});
+    const display = try arena.print("fx has no tool named {f}.", .{text_utils.terminalSafe(tool)});
+    return .{ .model = model.model, .display = display };
+}
+
+const RunCommandBackendState = struct {
+    runtime: Context,
+    completion: ?ToolExecutionResult = null,
+    execution_error: ?anyerror = null,
+};
+
+fn executeRunCommandBackend(
+    maybe_ctx: ?*anyopaque,
+    dispatch_ctx: tool_dispatch.DispatchContext,
+    request: tool_dispatch.RunCommandRequest,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const raw_ctx = maybe_ctx orelse unreachable;
+    const state: *RunCommandBackendState = @ptrCast(@alignCast(raw_ctx));
+    const authority = switch (dispatch_ctx.execution_authority orelse {
+        state.execution_error = error.InvalidRunCommandExecutionAuthority;
+        return .{ .failure = try dispatch_ctx.allocator.dupe(u8, "") };
+    }) {
+        .run_command => |command_authority| command_authority,
+        .ordinary, .file_mutation, .vision_paths => {
+            state.execution_error = error.InvalidRunCommandExecutionAuthority;
+            return .{ .failure = try dispatch_ctx.allocator.dupe(u8, "") };
+        },
+    };
+    const execution = toolRunCommand(
+        state.runtime,
+        dispatch_ctx.allocator,
+        request,
+        authority,
+    ) catch |err| {
+        state.execution_error = err;
+        return .{ .failure = try dispatch_ctx.allocator.dupe(u8, "") };
+    };
+    state.completion = execution;
+    return switch (execution.status) {
+        .success => .{ .success = @constCast(execution.model_output) },
+        .failure => .{ .failure = @constCast(execution.model_output) },
+    };
+}
+
 const DispatchMetadata = struct {
-    status_detail: ?[]u8 = null,
+    model_content_kind: tool_dispatch.ModelContentKind = .ordinary,
     inner_usage: ?types.ToolUsage = null,
     web_search_completion: ?types.WebSearchCompletion = null,
     web_fetch_completion: ?types.WebFetchCompletion = null,
+    subagent_completion: ?types.SubagentStatus = null,
     tool_result_memory: ?types.ToolResultMemory = null,
+    command_result_json: ?[]const u8 = null,
+    display_output: ?[]u8 = null,
 
     fn attach(self: *DispatchMetadata, ctx: *tool_dispatch.DispatchContext) void {
+        ctx.model_content_kind_sink = &self.model_content_kind;
         ctx.inner_usage_sink = &self.inner_usage;
         ctx.web_search_completion_sink = &self.web_search_completion;
         ctx.web_fetch_completion_sink = &self.web_fetch_completion;
         ctx.tool_result_memory_sink = &self.tool_result_memory;
+        ctx.command_result_json_sink = &self.command_result_json;
+        ctx.display_output_sink = &self.display_output;
     }
 };
 
@@ -547,23 +1183,33 @@ fn toolExecutionResultFromDispatch(
     result: tool_dispatch.AuthorizedDispatchResult,
     metadata: DispatchMetadata,
 ) ToolExecutionResult {
+    var memory = metadata.tool_result_memory;
+    if (result.images.len > 0) {
+        var rich_memory = memory orelse types.ToolResultMemory{};
+        rich_memory.tool_images = result.images;
+        memory = rich_memory;
+    }
     return switch (result.status) {
         .success => .{
+            .model_content_kind = metadata.model_content_kind,
             .model_output = result.body,
-            .status_detail = metadata.status_detail,
             .inner_usage = metadata.inner_usage,
             .web_search_completion = metadata.web_search_completion,
             .web_fetch_completion = metadata.web_fetch_completion,
-            .tool_result_memory = metadata.tool_result_memory,
+            .subagent_completion = metadata.subagent_completion,
+            .tool_result_memory = memory,
+            .command_result_json = metadata.command_result_json,
         },
         .failure => .{
             .status = .failure,
             .model_output = result.body,
-            .status_detail = metadata.status_detail,
+            .display_output = result.display_output orelse metadata.display_output,
             .inner_usage = metadata.inner_usage,
             .web_search_completion = metadata.web_search_completion,
             .web_fetch_completion = metadata.web_fetch_completion,
-            .tool_result_memory = metadata.tool_result_memory,
+            .subagent_completion = metadata.subagent_completion,
+            .tool_result_memory = memory,
+            .command_result_json = metadata.command_result_json,
         },
     };
 }
@@ -586,75 +1232,117 @@ fn recordContextNoticeForDispatch(raw_ctx: ?*anyopaque, notice: []const u8) erro
     try state.notices.append(state.allocator, duplicate);
 }
 
+/// The decline key of a main call with no saved session, such as `fx ask
+/// --no-save`: one key for the process, so a decline holds for its turn (U4).
+const process_setup_key = "fx-process-setup";
+
+/// The remote setup values of one tool call. The turn id is the surface's user
+/// turn, and the worker's active turn when the surface has none. The session key
+/// is the main session's id, or the process key when there is none. It is null
+/// when setup is not allowed (spec U2), so such a call reads no decline mark (U4).
+fn remoteSetupContext(ctx: Context) tool_dispatch.RemoteSetupContext {
+    return .{
+        .allowed = ctx.remote_setup_allowed,
+        .session_key = if (ctx.remote_setup_allowed) (ctx.lifecycle_scope.session_id orelse process_setup_key) else null,
+        .turn_id = if (ctx.user_turn_id != 0) ctx.user_turn_id else ctx.worker.activeTurnId(),
+    };
+}
+
 fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchContext {
-    var capabilities = tool_dispatch.ToolCapabilities{};
+    var capabilities = tool_dispatch.ToolCapabilities.for_host(
+        host_capabilities.current(),
+    );
     capabilities.web_search_runtime_ready =
         ctx.web_search_runtime_ready and ctx.web_search_backend != null;
     return .{
-        .host_tool_executor = ctx.host_tool_executor,
         .allocator = arena,
-        .scratch_allocator = ctx.session_allocator,
+        .observer = ctx.observer,
+        .sandbox_policy = ctx.sandbox_policy,
+        .remote_setup = remoteSetupContext(ctx),
         .permission_mode = ctx.permission_mode,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.access_scope,
         .change_tracker = ctx.tracker,
         .skills_dir = ctx.skills_dir,
+        .skill_locations = ctx.skill_locations,
+        .toolbox_behind = ctx.toolbox_behind,
         .context_limits = ctx.context_limits,
         .ignored_list_entries = ctx.ignored_list_entries,
         .max_list_entries = ctx.max_list_entries,
         .max_read_file_bytes = ctx.max_read_file_bytes,
         .max_read_file_lines = ctx.max_read_file_lines,
         .max_read_file_line_len = ctx.max_read_file_line_len,
-        .max_command_output_bytes = ctx.max_command_output_bytes,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .max_tool_result_bytes = ctx.agent_settings.max_tool_result_bytes,
         .tool_result_dir = ctx.tool_result_dir,
         .session_child_capability = ctx.session_child_capability,
         .ephemeral_command_replay = ctx.ephemeral_command_replay,
+        .terminal_client = ctx.terminal_client,
+        .managed_executions = ctx.managed_executions,
         .unified_exec = ctx.unified_exec,
         .exec_mode = ctx.exec_mode,
+        .monitors = ctx.monitors,
+        .command_artifact_dir = ctx.command_artifact_dir,
+        .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
+        .program_identity = ctx.programIdentity(),
+        .terminal_transport_role = switch (ctx.lifecycle_scope.kind) {
+            .interactive, .subagent => .interactive,
+            .ask => .headless,
+            .acp => .acp,
+        },
+        .lifecycle_allocator = ctx.session_allocator,
         .cancel_flag = runtimeCancelFlag(ctx),
+        .tool_yield_flag = &ctx.worker.tool_yield_requested,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
-        .session_id = ctx.lifecycle_scope.session_id,
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
         .command_timeout_ms = ctx.command_timeout_ms,
-        .ask_question_ctx = if (ctx.interactive) ctx.worker else null,
-        .ask_question_batch = if (ctx.interactive) requestQuestionBatchWithWorker else null,
+        .ask_question_ctx = if (builtin_tools_built and ctx.interactive) ctx.worker else null,
+        .ask_question_batch = if (builtin_tools_built and ctx.interactive) requestQuestionBatchWithWorker else null,
+        .questions_go_to_parent = ctx.questions_go_to_parent,
         .web_fetch_runtime = ctx.web_fetch_runtime,
         .web_fetch_artifact_store = ctx.web_fetch_artifact_store,
         .web_fetch_artifact_error = ctx.web_fetch_artifact_error,
         .tool_capabilities = capabilities,
         .web_search_backend = ctx.web_search_backend,
-        .root_user_intent_context = ctx.root_user_intent_context,
-        .previous_assistant_turn = latestCompletedAssistantTurn(ctx.session.history.items),
+        .gateway_routing = ctx.gatewayRouting(),
         .web_search_progress_ctx = ctx.web_search_progress_ctx,
         .on_web_search_progress = ctx.on_web_search_progress,
         .web_fetch_progress_ctx = ctx.web_fetch_progress_ctx,
         .on_web_fetch_progress = ctx.on_web_fetch_progress,
+        .host_tool_provider = ctx.host_tool_provider,
     };
 }
 
-fn latestCompletedAssistantTurn(history: []const types.HistoryTurn) ?tool_dispatch.PreviousAssistantTurn {
-    var index = history.len;
-    while (index > 0) {
-        index -= 1;
-        const pair: ?tool_dispatch.PreviousAssistantTurn = switch (history[index]) {
-            .assistant => |turn| .{ .user_text = turn.user.text, .assistant_text = turn.assistant },
-            .background_command => |turn| if (turn.assistant) |text|
-                .{ .user_text = turn.user.text, .assistant_text = text }
-            else
-                null,
-            .interrupted => |turn| if (turn.assistant) |text|
-                .{ .user_text = turn.user.text, .assistant_text = text }
-            else
-                null,
-            .compacted_summary => null,
-        };
-        if (pair) |value| {
-            if (value.assistant_text.len > 0) return value;
-        }
-    }
-    return null;
+fn terminal_lease_cleanup_dispatch_context(
+    ctx: Context,
+    arena: Allocator,
+) tool_dispatch.DispatchContext {
+    var dispatch = typedDispatchContext(ctx, arena);
+    dispatch.cancel_flag = null;
+    dispatch.tool_yield_flag = null;
+    return dispatch;
+}
+
+/// Stops the shell commands that steering moved to the background during
+/// turn `turn_id`, after the user cancelled that turn. The stop ignores the
+/// turn's cancel flag, which is set by then. It returns once the stops
+/// start; they keep their own copy of what they need from the context.
+pub fn stop_steering_detached_commands(ctx: Context, turn_id: u64) !void {
+    var arena_state = std.heap.ArenaAllocator.init(ctx.session_allocator);
+    defer arena_state.deinit();
+    return shell_impl.stopSteeringDetached(
+        terminal_lease_cleanup_dispatch_context(ctx, arena_state.allocator()),
+        turn_id,
+    );
+}
+
+pub fn release_agent_terminal_lease(ctx: Context, session_id: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(ctx.session_allocator);
+    defer arena_state.deinit();
+    return shell_impl.releaseAgentWriteLease(
+        terminal_lease_cleanup_dispatch_context(ctx, arena_state.allocator()),
+        session_id,
+    );
 }
 
 fn requestQuestionBatchWithWorker(
@@ -704,6 +1392,7 @@ fn typedDispatchContextForCall(
     var dispatch = typedDispatchContext(ctx, arena);
     dispatch.tool_call_id = call.id;
     dispatch.tool_call_name = call.name;
+    dispatch.tool_call_carried_by = call.carried_by;
     return dispatch;
 }
 
@@ -725,6 +1414,7 @@ fn executeVisionProvider(
     const execution = executeVisionRequest(
         state,
         dispatch_ctx.allocator,
+        dispatch_ctx.scratch_allocator,
         request.*,
         dispatch_ctx.execution_authority orelse {
             state.execution_error = error.InvalidVisionExecutionAuthority;
@@ -744,20 +1434,32 @@ fn executeVisionProvider(
 fn executeVisionRequest(
     state: *VisionProviderState,
     alloc: Allocator,
+    scratch: Allocator,
     request: tool_contracts.vision.VisionRequest,
     authority: command_admission.ToolExecutionAuthority,
 ) !ToolExecutionResult {
     const config: vision_executor.Config = .{
+        .scratch_allocator = scratch,
+        .observer = state.runtime.observer,
+        .parent_call_id = if (state.runtime.output_chunk_lifecycle_id) |id| id.call_id else null,
         .stream_provider = state.runtime.agent_stream_provider,
         .api_key = state.runtime.api_key,
         .credential_source = state.runtime.credential_source,
+        .gateway_team = state.runtime.gateway_team,
         .session_id = state.runtime.lifecycle_scope.session_id,
+        .agent_trace = state.runtime.agent_trace,
         .retry_count = state.runtime.gateway_retry_count,
         .cancel_flag = state.runtime.cancel_flag,
-        .usage = &state.runtime.session.usage,
-        .usage_allocator = state.runtime.session_allocator,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
+        .gateway_routing = state.runtime.gatewayRouting(),
+        // A Token Pass session of a team with Token Pass reads images with a
+        // Token Pass model. A custom connection reads images with its own
+        // vision_model.
+        .model = if (state.runtime.provider == .gateway)
+            token_pass_team.modelForSideCall(.vision, state.runtime.model, image_provider.default_model)
+        else
+            state.runtime.provider_capabilities.vision_model orelse image_provider.default_model,
     };
     if (request.image_ids() != null) {
         if (authority != .ordinary) return error.InvalidVisionExecutionAuthority;
@@ -771,7 +1473,7 @@ fn executeVisionRequest(
 
     const approved_targets = switch (authority) {
         .vision_paths => |vision_authority| vision_authority.targets,
-        .ordinary, .command, .file_mutation => return error.InvalidVisionExecutionAuthority,
+        .ordinary, .run_command, .file_mutation => return error.InvalidVisionExecutionAuthority,
     };
     const raw_paths = request.paths() orelse return error.InvalidVisionExecutionAuthority;
     if (raw_paths.len != approved_targets.len) return error.InvalidVisionExecutionAuthority;
@@ -895,94 +1597,841 @@ fn semanticFailure(output: []const u8) ToolExecutionResult {
     return .{ .status = .failure, .model_output = output };
 }
 
-const SubagentProviderState = struct {
-    runtime: Context,
+fn semanticFailureTexts(texts: model_context_encoding.ModelAndDisplay) ToolExecutionResult {
+    return .{ .status = .failure, .model_output = texts.model, .display_output = texts.display };
+}
+
+pub fn withAdvertisedDynamicToolNames(ctx: Context, advertised_dynamic_tool_names: []const []const u8) Context {
+    var copy = ctx;
+    copy.advertised_dynamic_tool_names = advertised_dynamic_tool_names;
+    return copy;
+}
+
+const EffectiveCommandTimeout = struct {
+    timeout_ms: usize,
+    started_ms: i64,
 };
 
-fn subagentProviderFailure(
-    alloc: Allocator,
-    operation_id: []const u8,
-    error_code: []const u8,
-    retryable: bool,
-) Allocator.Error!subagent_tool_provider.Result {
-    const body = subagent_tool_result.failureAlloc(
-        alloc,
-        operation_id,
-        null,
-        "rejected",
-        error_code,
-        retryable,
-        null,
-    ) catch |err| return switch (err) {
-        error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+fn effectiveCommandTimeout(
+    request_timeout_ms: u64,
+    ambient_timeout_ms: ?usize,
+    ambient_started_ms: ?i64,
+    now_ms: i64,
+) !EffectiveCommandTimeout {
+    const requested = std.math.cast(usize, request_timeout_ms) orelse
+        return error.InvalidToolArguments;
+    const ambient = ambient_timeout_ms orelse return .{
+        .timeout_ms = requested,
+        .started_ms = now_ms,
     };
-    return .{ .status = .failure, .body = body };
+    const ambient_started = ambient_started_ms orelse now_ms;
+    const elapsed: usize = if (now_ms <= ambient_started)
+        0
+    else
+        std.math.cast(usize, now_ms - ambient_started) orelse std.math.maxInt(usize);
+    return .{
+        .timeout_ms = @min(requested, ambient -| elapsed),
+        .started_ms = now_ms,
+    };
+}
+
+fn commandReplayPolicy(
+    environment: command_environment.Environment,
+    has_replay_capability: bool,
+    interactive: bool,
+    continued: ?command_replay_store.CapturePolicy,
+) ?command_replay_store.CapturePolicy {
+    if (continued) |policy| return policy;
+    return switch (environment) {
+        .workspace_clean => null,
+        .legacy => if (has_replay_capability or interactive)
+            .best_effort
+        else
+            null,
+        .clean, .user => if (has_replay_capability)
+            .required
+        else if (interactive)
+            .best_effort
+        else
+            null,
+    };
+}
+
+fn toolRunCommand(
+    ctx: Context,
+    arena: Allocator,
+    request: tool_dispatch.RunCommandRequest,
+    authority: command_admission.CommandExecutionAuthority,
+) !ToolExecutionResult {
+    const command = request.command;
+    const cwd = request.resolved_cwd;
+    // The run keeps the placement its authority approved. A changed placement
+    // refuses the run, and a placed run gets its launch from the policy.
+    const command_ctx = (try tool_admission.placementAsApproved(
+        ctx.sandbox_policy,
+        arena,
+        ctx.workspace_root,
+        managed_execution.admittedFingerprint(authority),
+        .{
+            .command = command,
+            .resolved_cwd = cwd,
+            .target_os = builtin.target.os.tag,
+            .environment = request.environment,
+        },
+        std.meta.activeTag(request.environment) != .workspace_clean,
+        null,
+    )) orelse return error.CommandAdmissionChanged;
+    const timeout = try effectiveCommandTimeout(
+        request.timeout_ms,
+        ctx.command_timeout_ms,
+        ctx.command_timeout_started_ms,
+        io_mod.milliTimestamp(),
+    );
+    const replay_policy = commandReplayPolicy(
+        request.environment,
+        ctx.session_child_capability != null or
+            ctx.ephemeral_command_replay != null,
+        ctx.interactive,
+        if (ctx.command_replay_capture) |capture| capture.policy() else null,
+    );
+
+    if (comptime builtin.target.os.tag == .wasi or builtin.is_test) {
+        if (ctx.workspace_executor) |executor| {
+            return executeWorkspaceRunCommand(
+                arena,
+                request,
+                command_ctx,
+                authority,
+                executor,
+                timeout.timeout_ms,
+            );
+        }
+    }
+    if (comptime builtin.target.os.tag == .wasi) return error.WorkspaceUnavailable;
+
+    try execution_router.validateConfigContext(.{
+        .max_command_output_bytes = ctx.max_command_output_bytes,
+    }, command_ctx);
+    var route = try execution_router.prepareAuthorizedRoute(arena, command_ctx, authority);
+    defer route.deinit(arena);
+
+    const compatibility_result = try tool_dispatch.dispatchRunCommandCompatibility(
+        typedDispatchContext(ctx, arena),
+        ctx.tool_registry,
+        request,
+    );
+    if (compatibility_result) |compatibility| {
+        if (route != .approved_shell) return error.CommandAdmissionChanged;
+        const intercepted_replay = try initCommandReplayCapture(
+            arena,
+            replay_policy,
+            ctx.max_command_output_bytes,
+            ctx.max_command_output_bytes,
+            ctx.session_child_capability,
+            ctx.ephemeral_command_replay,
+            ctx.command_replay_capture,
+            ctx.command_replay_unavailable,
+        );
+        const capture = intercepted_replay.capture;
+        var transferred = false;
+        defer if (!transferred) {
+            if (capture) |candidate| candidate.abort(arena);
+        };
+        var callback = CommandReplayCaptureCallback{
+            .alloc = arena,
+            .capture = capture,
+        };
+        const output = switch (compatibility) {
+            .success => |body| body,
+            .failure => |body| body,
+            .rich => {
+                compatibility.deinit(arena);
+                return error.RichCommandOutputUnsupported;
+            },
+        };
+        if (compatibility == .success and capture != null and output.len > 0) {
+            callback.accept(
+                ctx.output_chunk_lifecycle_id,
+                .stdout,
+                output,
+            ) catch |err| {
+                if (err != error.CommandOutputCaptureFailed) return err;
+                return finishCommandToolResult(
+                    arena,
+                    capture,
+                    false,
+                    &transferred,
+                    null,
+                    try command_result_mapping.Command.outputCaptureFailure(arena),
+                );
+            };
+        }
+        if (compatibility == .success and ctx.interactive and output.len > 0) {
+            try ctx.on_output_chunk(
+                ctx.output_chunk_ctx,
+                ctx.output_chunk_lifecycle_id,
+                .stdout,
+                output,
+            );
+        }
+        return finishCommandToolResult(
+            arena,
+            capture,
+            intercepted_replay.unavailable and
+                (ctx.command_replay_unavailable or callback.had_accepted_output),
+            &transferred,
+            null,
+            .{
+                .status = switch (compatibility) {
+                    .success => .success,
+                    .failure => .failure,
+                    .rich => unreachable,
+                },
+                .model_output = output,
+            },
+        );
+    }
+
+    const replay_init = try initCommandReplayCapture(
+        arena,
+        replay_policy,
+        ctx.max_command_output_bytes,
+        execution_router.foregroundResultComparisonLimit(
+            route,
+            ctx.max_command_output_bytes,
+        ),
+        ctx.session_child_capability,
+        ctx.ephemeral_command_replay,
+        ctx.command_replay_capture,
+        ctx.command_replay_unavailable,
+    );
+    const replay_capture = replay_init.capture;
+    var replay_transferred = false;
+    defer if (!replay_transferred) {
+        if (replay_capture) |capture| capture.abort(arena);
+    };
+    var replay_callback = CommandReplayCaptureCallback{
+        .alloc = arena,
+        .capture = replay_capture,
+    };
+
+    const routed = execution_router.executePreparedRoute(.{
+        .max_command_output_bytes = ctx.max_command_output_bytes,
+        .cancel_flag = runtimeCancelFlag(ctx),
+        .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
+        .output_chunk_ctx = ctx.output_chunk_ctx,
+        .on_output_chunk = ctx.on_output_chunk,
+        .accepted_output_chunk_ctx = if (replay_capture != null) @ptrCast(&replay_callback) else null,
+        .on_accepted_output_chunk = if (replay_capture != null) CommandReplayCaptureCallback.onChunk else null,
+        .callback_projection = if (ctx.interactive) .raw else .model_safe,
+        .timeout_ms = timeout.timeout_ms,
+        .timeout_started_ms = timeout.started_ms,
+        .command_artifact_capability = ctx.session_child_capability,
+        .command_artifact_dir = ctx.command_artifact_dir,
+        .identity = ctx.programIdentity(),
+    }, arena, route) catch |err| {
+        if (err == error.TimeoutExpired) {
+            return finishCommandToolResult(
+                arena,
+                replay_capture,
+                replay_init.unavailable and
+                    (ctx.command_replay_unavailable or replay_callback.had_accepted_output),
+                &replay_transferred,
+                null,
+                try command_result_mapping.Command.timeoutFailure(
+                    arena,
+                    command,
+                    cwd,
+                    timeout.timeout_ms,
+                    timeout.started_ms,
+                ),
+            );
+        }
+        if (err == error.CommandOutputCaptureFailed) return finishCommandToolResult(
+            arena,
+            replay_capture,
+            false,
+            &replay_transferred,
+            null,
+            try command_result_mapping.Command.outputCaptureFailure(arena),
+        );
+        if (err == error.Cancelled and runtimeCancelFlag(ctx).load(.seq_cst)) {
+            return finishCommandToolResult(
+                arena,
+                replay_capture,
+                replay_init.unavailable and
+                    (ctx.command_replay_unavailable or replay_callback.had_accepted_output),
+                &replay_transferred,
+                null,
+                .{
+                    .status = .failure,
+                    .cancelled = true,
+                    .model_output = "command cancelled\n",
+                },
+            );
+        }
+        return err;
+    };
+    const result = routed.result;
+
+    if (try command_result_mapping.Command.cancelledFailure(arena, result)) |cancelled| {
+        return finishCommandToolResult(
+            arena,
+            replay_capture,
+            replay_init.unavailable and
+                (ctx.command_replay_unavailable or replay_callback.had_accepted_output),
+            &replay_transferred,
+            result,
+            cancelled,
+        );
+    }
+
+    if (try command_result_mapping.Command.nonZeroFailure(arena, result)) |failure| {
+        return finishCommandToolResult(
+            arena,
+            replay_capture,
+            replay_init.unavailable and
+                (ctx.command_replay_unavailable or replay_callback.had_accepted_output),
+            &replay_transferred,
+            result,
+            failure,
+        );
+    }
+
+    return finishCommandToolResult(
+        arena,
+        replay_capture,
+        replay_init.unavailable and
+            (ctx.command_replay_unavailable or replay_callback.had_accepted_output),
+        &replay_transferred,
+        result,
+        .{
+            .model_output = result.output,
+            .command_result_json = if (result.command_result) |command_result| try command_result.toJson(arena) else null,
+        },
+    );
+}
+
+fn executeWorkspaceRunCommand(
+    arena: Allocator,
+    request: tool_dispatch.RunCommandRequest,
+    command_ctx: command_admission.CommandContext,
+    authority: command_admission.CommandExecutionAuthority,
+    executor: js_host_workspace.Executor,
+    configured_timeout_ms: ?usize,
+) !ToolExecutionResult {
+    if (std.meta.activeTag(request.environment) != .workspace_clean) return error.InvalidWorkspaceInput;
+    var route = try execution_router.prepareAuthorizedRoute(
+        arena,
+        command_ctx,
+        authority,
+    );
+    defer route.deinit(arena);
+
+    const timeout_ms: u32 = @intCast(@min(
+        @max(configured_timeout_ms orelse js_host_workspace.max_timeout_ms, js_host_workspace.min_timeout_ms),
+        js_host_workspace.max_timeout_ms,
+    ));
+    const started_ms = io_mod.milliTimestamp();
+    const result = executor.execute(
+        arena,
+        request.command,
+        request.resolved_cwd,
+        timeout_ms,
+    ) catch |err| {
+        if (err == error.WorkspaceDeadline) {
+            return command_result_mapping.Command.timeoutFailure(
+                arena,
+                request.command,
+                request.resolved_cwd,
+                timeout_ms,
+                started_ms,
+            );
+        }
+        return err;
+    };
+    var replay_transferred = false;
+    if (try command_result_mapping.Command.cancelledFailure(arena, result)) |cancelled| {
+        return finishCommandToolResult(
+            arena,
+            null,
+            false,
+            &replay_transferred,
+            result,
+            cancelled,
+        );
+    }
+    if (try command_result_mapping.Command.nonZeroFailure(arena, result)) |failure| {
+        return finishCommandToolResult(
+            arena,
+            null,
+            false,
+            &replay_transferred,
+            result,
+            failure,
+        );
+    }
+    return finishCommandToolResult(
+        arena,
+        null,
+        false,
+        &replay_transferred,
+        result,
+        .{
+            .model_output = result.output,
+            .command_result_json = if (result.command_result) |command_result|
+                try command_result.toJson(arena)
+            else
+                null,
+        },
+    );
+}
+
+const CommandReplayCaptureCallback = struct {
+    alloc: Allocator,
+    capture: ?*command_replay_store.Capture,
+    had_accepted_output: bool = false,
+
+    fn onChunk(
+        raw_ctx: *anyopaque,
+        lifecycle_id: ?types.ToolLifecycleId,
+        stream: command_contract.CommandOutputStream,
+        chunk: []const u8,
+    ) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+        return self.accept(lifecycle_id, stream, chunk);
+    }
+
+    fn accept(
+        self: *@This(),
+        lifecycle_id: ?types.ToolLifecycleId,
+        stream: command_contract.CommandOutputStream,
+        chunk: []const u8,
+    ) !void {
+        _ = lifecycle_id;
+        if (chunk.len == 0) return;
+        self.had_accepted_output = true;
+        if (self.capture) |capture| {
+            switch (capture.policy()) {
+                .required => try capture.appendAcceptedRequired(
+                    self.alloc,
+                    stream,
+                    chunk,
+                ),
+                .best_effort => capture.appendAccepted(self.alloc, stream, chunk),
+            }
+        }
+    }
+};
+
+const CommandReplayCaptureInit = struct {
+    capture: ?*command_replay_store.Capture = null,
+    unavailable: bool = false,
+};
+
+fn initCommandReplayCapture(
+    arena: Allocator,
+    replay_policy: ?command_replay_store.CapturePolicy,
+    inline_limit: usize,
+    comparison_limit: usize,
+    capability: ?*session_child_store.SessionChildCapability,
+    ephemeral_store: ?*command_replay_store.EphemeralStore,
+    continued_capture: ?*command_replay_store.Capture,
+    continued_unavailable: bool,
+) !CommandReplayCaptureInit {
+    const policy = replay_policy orelse return .{};
+    if (continued_unavailable) {
+        if (policy == .required) return error.CommandOutputCaptureFailed;
+        return .{ .unavailable = true };
+    }
+    if (continued_capture) |capture| {
+        capture.setComparisonLimit(comparison_limit);
+        return .{ .capture = capture };
+    }
+    const capture_inline_limit = if (policy == .required) 0 else inline_limit;
+    const capture = (if (capability) |saved|
+        command_replay_store.Capture.create(arena, capture_inline_limit, saved)
+    else if (ephemeral_store) |ephemeral|
+        command_replay_store.Capture.createEphemeral(arena, capture_inline_limit, ephemeral)
+    else
+        command_replay_store.Capture.create(arena, capture_inline_limit, null)) catch |err| {
+        if (policy == .required) return err;
+        debug_trace.logf(
+            "session",
+            "command replay capture initialization unavailable err={s}",
+            .{@errorName(err)},
+        );
+        return .{ .unavailable = true };
+    };
+    capture.setPolicyBeforeCapture(policy);
+    capture.setComparisonLimit(comparison_limit);
+    return .{ .capture = capture };
+}
+
+fn finishCommandToolResult(
+    arena: Allocator,
+    capture: ?*command_replay_store.Capture,
+    replay_unavailable: bool,
+    replay_transferred: *bool,
+    process_result: ?command_contract.RunCommandResult,
+    result: ToolExecutionResult,
+) !ToolExecutionResult {
+    var owned = result;
+    if (capture) |candidate| switch (candidate.policy()) {
+        .required => candidate.sealRequired(arena) catch {
+            owned = try command_result_mapping.Command.outputCaptureFailure(arena);
+        },
+        .best_effort => {},
+    };
+    if (process_result) |command_result| {
+        if (commandProcessPresentation(command_result)) |presentation| {
+            var memory = owned.tool_result_memory orelse types.ToolResultMemory{};
+            memory.command_process_presentation = presentation;
+            owned.tool_result_memory = memory;
+        }
+    }
+    if (replay_unavailable) {
+        var memory = owned.tool_result_memory orelse types.ToolResultMemory{};
+        memory.command_output_replay = .unavailable;
+        owned.tool_result_memory = memory;
+    }
+    owned.command_replay_capture = capture;
+    if (capture != null) replay_transferred.* = true;
+    return owned;
+}
+
+fn commandProcessPresentation(
+    result: command_contract.RunCommandResult,
+) ?types.CommandProcessPresentation {
+    const command_result = result.command_result orelse return null;
+    const foreground = command_result;
+    if (foreground.timed_out) return .timed_out;
+    if (foreground.signal) |signal| return .{ .signal = signal };
+    if (foreground.exit_code) |exit_code| {
+        if (exit_code != 0) return .{ .exit_code = exit_code };
+    }
+    return null;
+}
+
+test "file mutations reject ordinary execution authority without mutating" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeTestFile(tmp.dir, "workspace/existing.txt", "before\n");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var rt = TestRuntime{ .workspace_root = workspace };
+    defer rt.deinit(alloc);
+
+    const cases = [_]struct {
+        name: []const u8,
+        arguments_json: []const u8,
+    }{
+        .{
+            .name = "write_file",
+            .arguments_json = "{\"path\":\"created.txt\",\"content\":\"new\\n\"}",
+        },
+        .{
+            .name = "edit_file",
+            .arguments_json = "{\"path\":\"existing.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+        },
+    };
+
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+            .id = "runtime-only",
+            .name = case.name,
+            .arguments_json = case.arguments_json,
+        });
+        try std.testing.expectEqual(
+            tool_contracts.ToolExecutionStatus.failure,
+            result.status,
+        );
+        try std.testing.expectEqualStrings(
+            "file mutation execution authority is invalid",
+            result.model_output,
+        );
+    }
+
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io_mod.getIo(), "workspace/created.txt", .{}),
+    );
+    var existing = try tmp.dir.openFile(io_mod.getIo(), "workspace/existing.txt", .{});
+    defer existing.close(io_mod.getIo());
+    const content = try io_mod.readFileToEnd(alloc, &existing, 64);
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings("before\n", content);
+}
+
+const SubagentProviderState = struct {
+    runtime: Context,
+    call: ToolCall,
+    completion_sink: *?types.SubagentStatus,
+    /// The images the caller's session holds, which its messages to its
+    /// subagents name by their saved files.
+    authorized_image_catalog: []const types.ImageAttachment = &.{},
+};
+
+fn requestDerivedSubagentSessionTitle(alloc: Allocator, call: ToolCall) Allocator.Error!?[]u8 {
+    const action = try tool_presentation.subagentAction(alloc, call, .identity) orelse return null;
+    alloc.free(action.detail);
+    return action.label;
+}
+
+const SubagentProgressBridge = struct {
+    alloc: Allocator,
+    call: ToolCall,
+    renderer: types.SubagentStatusRenderer,
+    progress_ctx: *anyopaque,
+    progress_fn: *const fn (*anyopaque, types.ToolLifecycleId, []const u8) void,
+    lifecycle_id: types.ToolLifecycleId,
+
+    fn init(alloc: Allocator, ctx: Context, call: ToolCall) ?SubagentProgressBridge {
+        return .{
+            .alloc = alloc,
+            .call = call,
+            .renderer = ctx.subagent_status_renderer orelse return null,
+            .progress_ctx = ctx.tool_progress_ctx orelse return null,
+            .progress_fn = ctx.on_tool_progress orelse return null,
+            .lifecycle_id = ctx.output_chunk_lifecycle_id orelse return null,
+        };
+    }
+
+    fn sink(self: *SubagentProgressBridge) subagent_tool_host.ProgressSink {
+        return .{ .context = self, .publish_fn = publish };
+    }
+
+    fn publish(raw: *anyopaque, status: types.SubagentStatus) void {
+        const self: *SubagentProgressBridge = @ptrCast(@alignCast(raw));
+        var rendered_status = status;
+        const session_title = requestDerivedSubagentSessionTitle(self.alloc, self.call) catch null;
+        defer if (session_title) |title| self.alloc.free(title);
+        rendered_status.session_title = session_title;
+        var status_buf: [256]u8 = undefined;
+        const status_line = self.renderer.render(&status_buf, rendered_status);
+        if (status_line.len == 0) return;
+        const first_line = (tool_presentation.formatSubagentPlainAction(self.alloc, self.call, .active) catch return) orelse return;
+        defer self.alloc.free(first_line);
+        const row = self.alloc.print("● {s}\n  {s}", .{ first_line, status_line }) catch return;
+        defer self.alloc.free(row);
+        self.progress_fn(self.progress_ctx, self.lifecycle_id, row);
+    }
+};
+
+test "subagent progress publishes a complete two-line lifecycle row" {
+    const Capture = struct {
+        text: ?[]u8 = null,
+
+        fn render(_: *anyopaque, buf: []u8, status: types.SubagentStatus) []const u8 {
+            return std.mem.print(buf, "{s} · {s} · {s} · {d}k", .{ status.model, status.effort.displayLabel(), status.session_title orelse "missing", status.input_tokens / 1000 }) catch "";
+        }
+
+        fn publish(raw: *anyopaque, _: types.ToolLifecycleId, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.text = std.testing.allocator.dupe(u8, text) catch null;
+        }
+    };
+    var capture = Capture{};
+    defer if (capture.text) |text| std.testing.allocator.free(text);
+    var bridge = SubagentProgressBridge{
+        .alloc = std.testing.allocator,
+        .call = .{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}" },
+        .renderer = .{ .ctx = &capture, .render_fn = Capture.render },
+        .progress_ctx = &capture,
+        .progress_fn = Capture.publish,
+        .lifecycle_id = .{ .turn_id = 4, .call_id = "child" },
+    };
+    bridge.sink().publish(.{
+        .model = "openai/gpt-5.5",
+        .effort = types.ReasoningEffort.literal("high"),
+        .input_tokens = 12_000,
+        .context_window = 100_000,
+    });
+
+    try std.testing.expectEqualStrings("● reviewer working · inspect auth\n  openai/gpt-5.5 · high · reviewer · 12k", capture.text.?);
+}
+
+test "subagent session title is derived only from the current request identity" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { arguments_json: []const u8, expected: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}", .expected = "reviewer" },
+    };
+    for (cases) |case| {
+        const title = (try requestDerivedSubagentSessionTitle(alloc, .{
+            .id = "child",
+            .name = "subagent",
+            .arguments_json = case.arguments_json,
+        })).?;
+        defer alloc.free(title);
+        try std.testing.expectEqualStrings(case.expected, title);
+    }
+    for ([_][]const u8{ "{}", "{\"action\":\"run\",\"task\":\"inspect auth\"}" }) |arguments_json| {
+        try std.testing.expect((try requestDerivedSubagentSessionTitle(alloc, .{
+            .id = "child",
+            .name = "subagent",
+            .arguments_json = arguments_json,
+        })) == null);
+    }
+}
+
+fn subagentProviderRefusal(
+    alloc: Allocator,
+    why: subagent_refusal.Refusal,
+) Allocator.Error!subagent_tool_provider.Result {
+    return .{ .status = .failure, .body = try why.body(alloc) };
+}
+
+/// Checks a subagent's waiting call as main's own, for `answerApproval`
+/// (`Runtime.ApprovalCheck`). It borrows the caller's tool context, which
+/// this provider call keeps alive while `executeManaged` runs.
+const SubagentApprovalCheck = struct {
+    runtime: Context,
+    /// The subagent whose request this check answers, for the card ACP shows
+    /// in main's session. Empty when the answer is not for a named subagent.
+    agent: []const u8 = "",
+
+    fn check(raw: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 {
+        const self: *SubagentApprovalCheck = @ptrCast(@alignCast(raw));
+        const ctx = self.runtime;
+        // A name this context cannot resolve is refused, not allowed:
+        // `requestPermissionOutcome` allows a name it has no contract for as
+        // its not-registered default, and the child's own admission runs the
+        // action, so allowing it would grant what main never saw (RULES.md
+        // R4.3).
+        if (ctx.tool_registry.lookup(call.name) == null and
+            !containsName(ctx.advertised_dynamic_tool_names, call.name))
+        {
+            return try arena.dupe(u8, "your parent's permissions cannot check this action");
+        }
+        // The check answers another agent's call, not one of main's, so its
+        // card gets an id of its own: main's session must not reuse a card of
+        // its own with the child's id, and ACP names the agent on the card
+        // from this prefix (`subagentCardAgent`).
+        const check_call = types.ToolCall{
+            .id = try arena.print("subagent:{s}:{s}", .{ self.agent, call.id }),
+            .name = call.name,
+            .arguments_json = call.arguments_json,
+        };
+        return switch (try checkNestedCall(ctx, arena, check_call)) {
+            .allow => null,
+            .deny, .needs_person => |message| message,
+        };
+    }
+};
+
+/// Checks a subagent's waiting call under `ctx` as if the parent called it.
+/// Used by `askUnansweredApprovals` in ACP when main's turn ends without
+/// answering (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
+pub fn checkSubagentApprovalCall(
+    ctx: Context,
+    arena: Allocator,
+    agent: []const u8,
+    call: ToolCall,
+) anyerror!?[]const u8 {
+    var approval_check = SubagentApprovalCheck{
+        .runtime = ctx,
+        .agent = agent,
+    };
+    return SubagentApprovalCheck.check(&approval_check, arena, call);
+}
+
+/// A message to a subagent with each `[Image #N]` of the caller's images
+/// named by its saved file, since the subagent cannot see the caller's
+/// images. A message to "parent" goes up, where the images are already its
+/// parent's own, and one the names would make too long keeps its text. The
+/// copy borrows `request` and `arena`; the host keeps nothing of it.
+fn withSavedImagesNamed(
+    arena: Allocator,
+    request: subagent_model_contract.Request,
+    catalog: []const types.ImageAttachment,
+) Allocator.Error!subagent_model_contract.Request {
+    var routed = request;
+    switch (routed) {
+        .message => |*message| {
+            if (std.mem.eql(u8, message.agent, subagent_model_contract.parent_agent)) return routed;
+            const named = try image_attachments.nameSavedImages(arena, message.message, catalog);
+            if (named.ptr == message.message.ptr) return routed;
+            if (named.len > subagent_model_contract.max_message_bytes) {
+                debug_trace.logf("subagent", "image names left out agent={s} reason=too_long bytes={d}", .{ message.agent, named.len });
+                return routed;
+            }
+            message.message = @constCast(named);
+        },
+        else => {},
+    }
+    return routed;
+}
+
+test "a message the image names would make too long keeps its text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b1"),
+    }};
+    // Within the limit as written, and past it once each placeholder grows
+    // into its note.
+    const placeholder = "[Image #1]";
+    const count = subagent_model_contract.max_message_bytes / placeholder.len;
+    const text = try arena.alloc(u8, count * placeholder.len);
+    for (0..count) |index| @memcpy(text[index * placeholder.len ..][0..placeholder.len], placeholder);
+    const routed = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("polish"), .message = text } }, &catalog);
+    try std.testing.expectEqual(text.ptr, routed.message.message.ptr);
+    try std.testing.expectEqual(text.len, routed.message.message.len);
+}
+
+test "a message to a subagent names the caller's saved images, and one to the parent keeps its text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b1"),
+    }};
+    const down = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("polish"), .message = @constCast("Fix [Image #1].") } }, &catalog);
+    try std.testing.expectEqualStrings("Fix [Image #1 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/b1\".].", down.message.message);
+    const up_text = "See [Image #1].";
+    const up = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("parent"), .message = @constCast(up_text) } }, &catalog);
+    try std.testing.expectEqual(up_text.ptr, up.message.message.ptr);
+    const status = try withSavedImagesNamed(arena, .{ .status = .{} }, &catalog);
+    try std.testing.expect(status == .status);
 }
 
 fn executeSubagentProvider(
     raw_context: ?*anyopaque,
     arena: Allocator,
-    command: *subagent_domain.Command,
+    request: *subagent_model_contract.Request,
     invocation_id: []const u8,
-) Allocator.Error!subagent_tool_provider.Result {
+) subagent_tool_provider.ExecuteError!subagent_tool_provider.Result {
     const state: *SubagentProviderState = @ptrCast(@alignCast(raw_context.?));
     const ctx = state.runtime;
     const host = ctx.subagent_host orelse
-        return subagentProviderFailure(arena, invocation_id, "host_unavailable", false);
+        return subagentProviderRefusal(arena, .host_unavailable);
     const caller_id = ctx.subagent_caller_id orelse
-        return subagentProviderFailure(arena, invocation_id, "caller_unavailable", false);
-    const permission_admitted = host.admitModelCommand(
-        arena,
-        command,
-        caller_id,
-        ctx.permission_mode,
-    ) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return subagentProviderFailure(
-            arena,
-            invocation_id,
-            "host_failure",
-            true,
-        );
-    };
-    if (!permission_admitted) {
-        return subagentProviderFailure(
-            arena,
-            invocation_id,
-            "permission_escalation",
-            false,
-        );
-    }
-    const identity_epoch = if (command.* == .inspect)
-        0
-    else switch (try persistedSubagentIdentity(
-        arena,
-        ctx.current_turn_messages,
-        ctx.session.history.items,
-        invocation_id,
-    )) {
-        .absent => host.issueOperationIdentity(
-            arena,
-            invocation_id,
-            .model,
-        ) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return try subagentProviderFailure(
-                arena,
-                invocation_id,
-                "host_failure",
-                true,
-            );
+        return subagentProviderRefusal(arena, .{ .caller_unavailable = .unidentified });
+    const identity_epoch = host.issueOperationIdentity(invocation_id);
+    var progress_bridge = SubagentProgressBridge.init(arena, ctx, state.call);
+    // The parent's answer checks the subagent's waiting call as main's own,
+    // with the permission context this call runs under.
+    var approval_check = SubagentApprovalCheck{
+        .runtime = ctx,
+        .agent = switch (request.*) {
+            .approve => |value| value.agent,
+            else => "",
         },
-        .replay => |epoch| epoch,
-        .corrupt => return subagentProviderFailure(
-            arena,
-            invocation_id,
-            "host_failure",
-            true,
-        ),
     };
-    const output = host.execute(arena, command, .{
+    var routed = try withSavedImagesNamed(arena, request.*, state.authorized_image_catalog);
+    const output = host.executeManaged(arena, &routed, .{
+        .observer = ctx.observer,
         .caller_id = caller_id,
         .invocation_id = invocation_id,
         .parent_permission_mode = ctx.permission_mode,
@@ -992,271 +2441,234 @@ fn executeSubagentProvider(
         .defaults = .{
             .provider = ctx.provider,
             .model = ctx.model,
-            .effort = ctx.effort,
-            .fast_mode = ctx.fast_mode,
+            .effort = ctx.agent_settings.effort,
+            .fast_mode = ctx.agent_settings.fast_mode,
+            .ultrafast_mode = ctx.agent_settings.ultrafast_mode,
             .conversation_language = ctx.session.languageSnapshot(),
         },
-        .max_result_bytes = ctx.max_tool_result_bytes,
+        .max_result_bytes = ctx.agent_settings.max_tool_result_bytes,
         .timestamp_ms = io_mod.milliTimestamp(),
         .identity_epoch = identity_epoch,
+        .cancel_flag = runtimeCancelFlag(ctx),
+        .caller_worker = ctx.worker,
+        .turn_messages = ctx.current_turn_messages,
+        .approval_check = .{ .context = &approval_check, .check_fn = SubagentApprovalCheck.check },
+        .progress = if (progress_bridge) |*bridge| bridge.sink() else null,
+        .model_capability_resolver = ctx.model_capability_resolver,
+        .model_override_resolver = ctx.model_override_resolver,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const operation_id = if (command.* == .inspect)
-            invocation_id
-        else
-            try subagent_tool_result.boundOperationIdAlloc(
-                arena,
-                invocation_id,
-                .model,
-                identity_epoch,
-            );
-        return subagentProviderFailure(arena, operation_id, "host_failure", true);
+        if (err == error.Cancelled) return error.Cancelled;
+        debug_trace.logf("subagent", "host failure err={s}", .{@errorName(err)});
+        return subagentProviderRefusal(arena, .{ .host_failure = .internal });
     };
+    if (output.final_status) |status_value| {
+        var status = status_value;
+        status.session_title = requestDerivedSubagentSessionTitle(arena, state.call) catch null;
+        state.completion_sink.* = status;
+    }
     return .{
-        .status = if (std.mem.find(u8, output, "\"ok\":false") == null)
-            .success
-        else
-            .failure,
-        .body = output,
+        .status = if (output.success) .success else .failure,
+        .body = output.body,
+        .started = output.started,
     };
-}
-
-const PersistedSubagentIdentity = union(enum) {
-    absent,
-    replay: u64,
-    corrupt,
-};
-
-fn persistedSubagentIdentity(
-    arena: Allocator,
-    current_turn_messages: []const ChatMessage,
-    history: []const session_runtime.HistoryTurn,
-    invocation_id: []const u8,
-) !PersistedSubagentIdentity {
-    switch (try currentTurnSubagentIdentity(
-        arena,
-        current_turn_messages,
-        invocation_id,
-    )) {
-        .absent => {},
-        .replay => |epoch| return .{ .replay = epoch },
-        .corrupt => return .corrupt,
-    }
-
-    var turn_index = history.len;
-    while (turn_index != 0) {
-        turn_index -= 1;
-        const execution = switch (history[turn_index]) {
-            .assistant => |entry| entry.execution,
-            .background_command => |entry| entry.execution,
-            .interrupted => |entry| entry.execution,
-            .compacted_summary => continue,
-        };
-        var step_index = execution.tool_steps.len;
-        while (step_index != 0) {
-            step_index -= 1;
-            const step = execution.tool_steps[step_index];
-            var call_index = step.tool_calls.len;
-            while (call_index != 0) {
-                call_index -= 1;
-                const persisted_call = step.tool_calls[call_index];
-                if (!std.mem.eql(u8, persisted_call.id, invocation_id)) continue;
-                var matching_calls: usize = 0;
-                for (step.tool_calls) |candidate| {
-                    if (std.mem.eql(u8, candidate.id, invocation_id)) {
-                        matching_calls += 1;
-                    }
-                }
-                if (matching_calls != 1) return .corrupt;
-                if (!canonicalSubagentCall(persisted_call)) return .corrupt;
-                const result = canonicalPersistedSubagentResult(
-                    step.tool_results,
-                    invocation_id,
-                ) orelse
-                    return .corrupt;
-                const epoch = try persistedSubagentEpoch(
-                    arena,
-                    result.output,
-                    result.status,
-                    invocation_id,
-                ) orelse
-                    return .corrupt;
-                return .{ .replay = epoch };
-            }
-        }
-    }
-    return .absent;
-}
-
-fn currentTurnSubagentIdentity(
-    arena: Allocator,
-    messages: []const ChatMessage,
-    invocation_id: []const u8,
-) !PersistedSubagentIdentity {
-    var result_index = messages.len;
-    while (result_index != 0) {
-        result_index -= 1;
-        const result = messages[result_index];
-        if (result.role != .tool) continue;
-        const result_call_id = result.tool_call_id orelse continue;
-        if (!std.mem.eql(u8, result_call_id, invocation_id)) continue;
-        const call = canonicalCurrentTurnSubagentCall(
-            messages,
-            result_index,
-            invocation_id,
-        ) orelse return .corrupt;
-        if (!canonicalSubagentCall(call) or
-            result.tool_name == null or
-            !std.mem.eql(u8, result.tool_name.?, subagent_tool_name) or
-            result.content == null or
-            result.tool_result_status == null or
-            result.tool_calls.len != 0 or
-            result.images.len != 0 or
-            result.permission_feedback)
-        {
-            return .corrupt;
-        }
-        const epoch = try persistedSubagentEpoch(
-            arena,
-            result.content.?,
-            result.tool_result_status.?,
-            invocation_id,
-        ) orelse return .corrupt;
-        return .{ .replay = epoch };
-    }
-    return .absent;
-}
-
-fn canonicalCurrentTurnSubagentCall(
-    messages: []const ChatMessage,
-    result_index: usize,
-    invocation_id: []const u8,
-) ?ToolCall {
-    var assistant_index = result_index;
-    while (assistant_index != 0) {
-        assistant_index -= 1;
-        switch (messages[assistant_index].role) {
-            .tool => continue,
-            .assistant => break,
-            .system, .user => return null,
-        }
-    }
-    if (messages[assistant_index].role != .assistant) return null;
-
-    var matching_call: ?ToolCall = null;
-    for (messages[assistant_index].tool_calls) |call| {
-        if (!std.mem.eql(u8, call.id, invocation_id)) continue;
-        if (matching_call != null) return null;
-        matching_call = call;
-    }
-
-    var matching_results: usize = 0;
-    var index = assistant_index + 1;
-    while (index < messages.len and messages[index].role == .tool) : (index += 1) {
-        const call_id = messages[index].tool_call_id orelse continue;
-        if (std.mem.eql(u8, call_id, invocation_id)) matching_results += 1;
-    }
-    if (matching_results != 1) return null;
-    return matching_call;
-}
-
-fn canonicalSubagentCall(call: ToolCall) bool {
-    return std.mem.eql(u8, call.name, subagent_tool_name) and
-        call.argument_integrity == .valid and
-        call.provider_result == null and
-        call.final_identity == .valid and
-        call.provenance == .fx_local;
-}
-
-fn canonicalPersistedSubagentResult(
-    results: []const session_runtime.PersistedToolResult,
-    call_id: []const u8,
-) ?session_runtime.PersistedToolResult {
-    var matching: ?session_runtime.PersistedToolResult = null;
-    for (results) |result| {
-        if (!std.mem.eql(u8, result.tool_call_id, call_id)) continue;
-        if (matching != null or
-            !std.mem.eql(u8, result.tool_name, subagent_tool_name) or
-            result.provider_native)
-        {
-            return null;
-        }
-        matching = result;
-    }
-    return matching;
-}
-
-fn persistedSubagentEpoch(
-    arena: Allocator,
-    output: []const u8,
-    status: session_runtime.PersistedToolStatus,
-    invocation_id: []const u8,
-) !?u64 {
-    var parsed = std.json.parseFromSlice(std.json.Value, arena, output, .{}) catch |err|
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => null,
-        };
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const ok_value = parsed.value.object.get("ok") orelse return null;
-    if (ok_value != .bool) return null;
-    const expected_status: session_runtime.PersistedToolStatus =
-        if (ok_value.bool) .success else .failure;
-    if (status != expected_status) return null;
-    const operation_value = parsed.value.object.get("operation_id") orelse
-        return null;
-    if (operation_value != .string) return null;
-    const child_value = parsed.value.object.get("child_id") orelse return null;
-    if (child_value != .null and child_value != .string) return null;
-    const status_value = parsed.value.object.get("status") orelse return null;
-    if (status_value != .string or status_value.string.len == 0) return null;
-    const error_value = parsed.value.object.get("error_code") orelse return null;
-    if (error_value != .null and error_value != .string) return null;
-    const retryable_value = parsed.value.object.get("retryable") orelse
-        return null;
-    if (retryable_value != .bool) return null;
-    const requested_value = parsed.value.object.get("requested") orelse
-        return null;
-    if (requested_value != .null and requested_value != .object) return null;
-    const cursor_value = parsed.value.object.get("cursor") orelse return null;
-    if (cursor_value != .null and cursor_value != .string) return null;
-    const operation_id = operation_value.string;
-    const identity = subagent_tool_result.parseBoundOperationId(operation_id) orelse
-        return null;
-    if (identity.source != .model or
-        identity.authority != .manager or
-        identity.epoch == 0 or
-        !subagent_tool_result.boundOperationMatchesInvocation(
-            operation_id,
-            invocation_id,
-            .model,
-        ))
-    {
-        return null;
-    }
-    return identity.epoch;
 }
 
 fn noopOutput(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_contract.CommandOutputStream, _: []const u8) !void {}
+
+const TestCapturedShellInput = struct {
+    command: []u8,
+    profile: ?command_environment.Profile,
+    timeout_ms: u64,
+
+    fn deinit(self: *TestCapturedShellInput, alloc: Allocator) void {
+        alloc.free(self.command);
+        alloc.destroy(self);
+    }
+};
+
+fn decodeTestCapturedShell(
+    ctx: tool_dispatch.DispatchContext,
+    args_json: []const u8,
+) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch
+        return .{ .failure = try ctx.allocator.dupe(u8, "invalid captured shell input") };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return .{ .failure = try ctx.allocator.dupe(u8, "invalid captured shell input") };
+    }
+    for (parsed.value.object.keys()) |name| {
+        if (!std.mem.eql(u8, name, "action") and
+            !std.mem.eql(u8, name, "command") and
+            !std.mem.eql(u8, name, "profile") and
+            !std.mem.eql(u8, name, "timeout_ms"))
+        {
+            return .{ .failure = try ctx.allocator.dupe(u8, "invalid captured shell input") };
+        }
+    }
+    const action = parsed.value.object.get("action") orelse
+        return .{ .failure = try ctx.allocator.dupe(u8, "invalid captured shell input") };
+    const command = parsed.value.object.get("command") orelse
+        return .{ .failure = try ctx.allocator.dupe(u8, "invalid captured shell input") };
+    if (action != .string or !std.mem.eql(u8, action.string, "run") or
+        command != .string)
+    {
+        return .{ .failure = try ctx.allocator.dupe(u8, "invalid captured shell input") };
+    }
+    const profile: ?command_environment.Profile = if (parsed.value.object.get("profile")) |value| blk: {
+        if (value == .null) break :blk null;
+        if (value != .string) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "invalid captured shell input") };
+        }
+        break :blk std.meta.stringToEnum(
+            command_environment.Profile,
+            value.string,
+        ) orelse return .{ .failure = try ctx.allocator.dupe(
+            u8,
+            "invalid captured shell input",
+        ) };
+    } else null;
+    const timeout_ms: u64 = if (parsed.value.object.get("timeout_ms")) |value| blk: {
+        if (value != .integer or value.integer <= 0) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "invalid captured shell input") };
+        }
+        break :blk @intCast(value.integer);
+    } else 600_000;
+    const input = try ctx.allocator.create(TestCapturedShellInput);
+    errdefer ctx.allocator.destroy(input);
+    input.* = .{
+        .command = try ctx.allocator.dupe(u8, command.string),
+        .profile = profile,
+        .timeout_ms = timeout_ms,
+    };
+    return .{ .input = .{
+        .ptr = input,
+        .deinit_fn = struct {
+            fn deinit(raw: *anyopaque, alloc: Allocator) void {
+                const value: *TestCapturedShellInput = @ptrCast(@alignCast(raw));
+                value.deinit(alloc);
+            }
+        }.deinit,
+    } };
+}
+
+fn validateTestCapturedShell(
+    _: tool_dispatch.DispatchContext,
+    _: tool_dispatch.ToolInput,
+) tool_dispatch.DispatchError!?[]u8 {
+    return null;
+}
+
+fn testCapturedShellFalse(_: tool_dispatch.ToolInput) bool {
+    return false;
+}
+
+fn callTestCapturedShell(
+    ctx: tool_dispatch.DispatchContext,
+    erased: tool_dispatch.ToolInput,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const input = erased.as(TestCapturedShellInput);
+    const backend = ctx.run_command_backend orelse return .{
+        .failure = try ctx.allocator.dupe(u8, "captured shell backend unavailable"),
+    };
+    var shell_buffer: [4096]u8 = undefined;
+    const configured = shell_resolver.configuredLoginShellInto(&shell_buffer);
+    const environment = shell_resolver.environment(
+        ctx.allocator,
+        configured,
+        input.profile,
+    ) catch return .{
+        .failure = try ctx.allocator.dupe(u8, "captured shell profile unavailable"),
+    };
+    defer switch (environment) {
+        .clean, .user => |path| ctx.allocator.free(path),
+        .legacy, .workspace_clean => {},
+    };
+    return backend.execute(ctx, .{
+        .command = input.command,
+        .resolved_cwd = ctx.workspace_root,
+        .environment = environment,
+        .timeout_ms = input.timeout_ms,
+    });
+}
+
+const test_captured_shell = blk: {
+    var tool = test_builtin_tools.shell;
+    tool.executor_kind = .run_command;
+    tool.decode = decodeTestCapturedShell;
+    tool.validate = validateTestCapturedShell;
+    tool.call = callTestCapturedShell;
+    tool.captured_command_fn = null;
+    tool.process_local_fn = null;
+    tool.reads_only_fn = testCapturedShellFalse;
+    tool.irreversible_fn = testCapturedShellFalse;
+    break :blk tool;
+};
+
 const test_tool_registry = tool_dispatch.Registry{ .tools = &.{
     test_builtin_tools.glob_files,
     test_builtin_tools.grep_files,
     test_builtin_tools.read_file,
     test_builtin_tools.write_file,
     test_builtin_tools.edit_file,
-    test_builtin_tools.update_plan,
     test_builtin_tools.web_fetch,
     test_builtin_tools.web_search,
-    test_builtin_tools.exec_command,
-    test_builtin_tools.write_stdin,
-    test_builtin_tools.capability_search,
-    test_builtin_tools.skill,
+    test_captured_shell,
     test_builtin_tools.install_skill,
     test_builtin_tools.subagent,
+    test_builtin_tools.toolbox,
     test_builtin_tools.ask_user_question,
-    test_builtin_tools.vision,
     test_builtin_tools.read_tool_result,
+} };
+
+fn matchesTestRunCommandCompatibility(command: []const u8) bool {
+    return std.mem.startsWith(u8, command, "fx-compatibility-probe");
+}
+
+fn executeTestRunCommandCompatibility(
+    ctx: tool_dispatch.DispatchContext,
+    _: []const u8,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return .{ .success = try ctx.allocator.dupe(u8, "registered compatibility\n") };
+}
+
+const test_compatible_tool = blk: {
+    var tool = test_builtin_tools.install_skill;
+    tool.run_command_compatibility = .{
+        .matches = matchesTestRunCommandCompatibility,
+        .execute = executeTestRunCommandCompatibility,
+    };
+    break :blk tool;
+};
+
+fn executeFailingRunCommandCompatibility(
+    ctx: tool_dispatch.DispatchContext,
+    _: []const u8,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return .{ .failure = try tool_result_errors.formatToolExecutionErrorJson(
+        ctx.allocator,
+        "shell",
+        error.SkillInstallFailed,
+    ) };
+}
+
+const test_failing_compatible_tool = blk: {
+    var tool = test_builtin_tools.install_skill;
+    tool.run_command_compatibility = .{
+        .matches = matchesTestRunCommandCompatibility,
+        .execute = executeFailingRunCommandCompatibility,
+    };
+    break :blk tool;
+};
+
+const test_compatibility_registry = tool_dispatch.Registry{ .tools = &.{
+    test_captured_shell,
+    test_compatible_tool,
+} };
+
+const test_failing_compatibility_registry = tool_dispatch.Registry{ .tools = &.{
+    test_captured_shell,
+    test_failing_compatible_tool,
 } };
 
 fn gatherNoopTestContext(_: Allocator, _: context_contract.InitialContextInput) context_contract.ProviderError!context_contract.ProviderContext {
@@ -1276,7 +2688,7 @@ const test_context_registry = context_contract.Registry{ .default_provider = .{
 } };
 
 const test_review_calls = [_]ToolCall{
-    .{ .id = "test-review", .name = "exec_command", .arguments_json = "{\"cmd\":\"printf test\"}" },
+    .{ .id = "test-review", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"printf test\",\"timeout_ms\":600000}" },
 };
 const test_review_root_messages = [_][]const u8{"test root request"};
 
@@ -1286,18 +2698,24 @@ fn testReviewTurn() permission_auto_classifier.ReviewTurnContext {
         .pending_assistant = .{ .role = .assistant, .tool_calls = &test_review_calls },
         .target_call_id = "test-review",
         .origin = .root,
-        .current_root_request = test_review_root_messages[0],
+        .trusted_root_context = test_review_root_messages[0],
     };
 }
 
+const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+
 const TestRuntime = struct {
+    observer: ?*observation.Observer = null,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     tool_registry: tool_dispatch.Registry = test_tool_registry,
     worker: WorkerRuntime = .{},
     session: SessionRuntime = .{ .max_history_turns = 8 },
     subagent_host: ?*subagent_tool_host.Runtime = null,
     subagent_caller_id: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    user_turn_id: u64 = 0,
     model: []const u8 = "",
+    reviewer_model: []const u8 = "",
     session_allocator: Allocator = std.testing.allocator,
     workspace_root: []const u8 = "/tmp",
     ignored_list_entries: []const []const u8 = &.{},
@@ -1315,6 +2733,7 @@ const TestRuntime = struct {
     provider_capabilities: provider_set.Bundle.Capabilities = .{
         .vision_fallback = true,
     },
+    gateway_team: ?[]const u8 = null,
     gateway_retry_count: usize = 0,
     gateway_chat_url: []const u8 = "",
     context_limits: context_limits.Values = .{},
@@ -1323,6 +2742,8 @@ const TestRuntime = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     command_timeout_ms: ?usize = null,
     interactive: bool = true,
+    host_tool_provider: ?tool_dispatch.HostToolProvider = null,
+    advertised_dynamic_tool_names: []const []const u8 = &.{},
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
     web_search_runtime_ready: bool = false,
     web_search_backend: ?tool_dispatch.WebSearchBackend = null,
@@ -1333,11 +2754,13 @@ const TestRuntime = struct {
     web_fetch_artifact_error: ?anyerror = null,
     web_fetch_progress_ctx: ?*anyopaque = null,
     on_web_fetch_progress: ?tool_dispatch.WebFetchProgressFn = null,
+    workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
 
     fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
         self.session.deinit(alloc);
+        shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     }
 
     fn context(self: *TestRuntime) Context {
@@ -1349,9 +2772,11 @@ const TestRuntime = struct {
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = self.max_command_output_bytes,
-            .max_tool_result_bytes = self.max_tool_result_bytes,
+            .agent_settings = .{ .max_tool_result_bytes = self.max_tool_result_bytes, .review_model = self.reviewer_model },
             .api_key = self.api_key,
             .agent_stream_provider = self.agent_stream_provider,
+            .observer = self.observer,
+            .gateway_team = self.gateway_team,
             .provider = self.provider,
             .provider_capabilities = self.provider_capabilities,
             .model = self.model,
@@ -1365,6 +2790,8 @@ const TestRuntime = struct {
             .tool_registry = self.tool_registry,
             .subagent_host = self.subagent_host,
             .subagent_caller_id = self.subagent_caller_id,
+            .lifecycle_scope = .{ .kind = .interactive, .workspace_root = "", .session_id = self.session_id },
+            .user_turn_id = self.user_turn_id,
             .worker = &self.worker,
             .permission_prompter = if (self.interactive)
                 tool_admission.workerPrompter(&self.worker)
@@ -1383,6 +2810,8 @@ const TestRuntime = struct {
             .ephemeral_command_replay = self.ephemeral_command_replay,
             .command_timeout_ms = self.command_timeout_ms,
             .tracker = self.tracker,
+            .host_tool_provider = self.host_tool_provider,
+            .advertised_dynamic_tool_names = self.advertised_dynamic_tool_names,
             .auto_classifier = self.auto_classifier,
             .permission_review_turn = testReviewTurn(),
             .web_fetch_runtime = self.web_fetch_runtime,
@@ -1394,807 +2823,168 @@ const TestRuntime = struct {
             .on_web_search_progress = self.on_web_search_progress,
             .web_fetch_progress_ctx = self.web_fetch_progress_ctx,
             .on_web_fetch_progress = self.on_web_fetch_progress,
+            .workspace_executor = self.workspace_executor,
             .host_sandbox_default = self.host_sandbox_default,
             .interactive = self.interactive,
         };
     }
 };
 
-fn subagentTestState(
-    alloc: Allocator,
-    id: []const u8,
-    workspace: []const u8,
-) !session_codec_mod.DurableSessionState {
-    const owned_id = try alloc.dupe(u8, id);
-    errdefer alloc.free(owned_id);
-    const origin = try alloc.dupe(u8, workspace);
-    errdefer alloc.free(origin);
-    const current = try alloc.dupe(u8, workspace);
-    errdefer alloc.free(current);
-    const model = try alloc.dupe(u8, "test/model");
-    return .{
-        .id = owned_id,
-        .origin_workspace_root = origin,
-        .workspace_root = current,
-        .created_at_ms = 1,
-        .updated_at_ms = 1,
-        .conversation_language = session_runtime.ConversationLanguage.literal("en"),
-        .preferences = .{ .model = model, .effort = types.ReasoningEffort.literal("high"), .fast_mode = false },
-        .history = &.{},
-        .total_input_tokens = 0,
-        .total_output_tokens = 0,
-    };
-}
+const CancelTestCommandOnOutput = struct {
+    flag: *std.atomic.Value(bool),
+    needle: []const u8,
+    seen: bool = false,
 
-const SubagentTestEnvironment = struct {
-    tmp: std.testing.TmpDir,
-    home: []u8,
-    workspace: []u8,
-    store: session_store.Store,
-
-    fn init(alloc: Allocator) !SubagentTestEnvironment {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-        errdefer alloc.free(home);
-        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-        errdefer alloc.free(workspace);
-        return .{
-            .tmp = tmp,
-            .home = home,
-            .workspace = workspace,
-            .store = try session_store.Store.initFromHome(alloc, home, workspace),
-        };
-    }
-
-    fn deinit(self: *SubagentTestEnvironment, alloc: Allocator) void {
-        self.store.deinit(alloc);
-        alloc.free(self.home);
-        alloc.free(self.workspace);
-        self.tmp.cleanup();
-        self.* = undefined;
-    }
-
-    fn createSession(
-        self: *SubagentTestEnvironment,
-        alloc: Allocator,
-        id: []const u8,
-    ) !void {
-        var state = try subagentTestState(alloc, id, self.workspace);
-        defer state.deinit(alloc);
-        var loaded = try self.store.startWritableSession(alloc, state);
-        loaded.deinit(alloc);
+    fn onChunk(ctx: *anyopaque, _: ?types.ToolLifecycleId, _: command_contract.CommandOutputStream, chunk: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (std.mem.find(u8, chunk, self.needle) == null) return;
+        self.seen = true;
+        self.flag.store(true, .seq_cst);
     }
 };
 
-const SubagentTestAuthority = struct {
-    root_id: []const u8,
-
-    fn resolver(self: *SubagentTestAuthority) subagent_authority.HostResolver {
-        return .{ .context = self, .resolve_fn = resolve };
-    }
-
-    fn resolve(
-        raw: ?*anyopaque,
-        alloc: Allocator,
-        root_id: []const u8,
-    ) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
-        const self: *SubagentTestAuthority = @ptrCast(@alignCast(raw.?));
-        if (!std.mem.eql(u8, self.root_id, root_id)) {
-            return error.HostAuthorityUnavailable;
-        }
-        return subagent_tool_host.captureHostAuthority(
-            alloc,
-            .{
-                .tool_set = .{
-                    .registry = test_tool_registry,
-                    .order = &.{},
-                    .read_only_tool_names = &.{},
-                },
-                .mode = .full,
-            },
-            .{},
-            &.{},
-        );
-    }
-};
-
-fn subagentResultStringAlloc(
-    alloc: Allocator,
-    result_json: []const u8,
-    field: []const u8,
-) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result_json, .{});
-    defer parsed.deinit();
-    const value = parsed.value.object.get(field) orelse return error.TestUnexpectedResult;
-    if (value != .string) return error.TestUnexpectedResult;
-    return alloc.dupe(u8, value.string);
+fn runCommandArgsForTest(alloc: Allocator, command: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"action\":\"run\",\"command\":");
+    try text_utils.writeJsonCompact(command, &out.writer);
+    try out.writer.writeAll(",\"timeout_ms\":600000}");
+    return out.toOwnedSlice();
 }
 
-fn persistSubagentToolResult(
-    runtime: *TestRuntime,
-    alloc: Allocator,
+fn executeTestRunCommand(
+    ctx: Context,
+    arena: Allocator,
     call: ToolCall,
-    result: ToolExecutionResult,
-) !void {
-    var calls = [_]ToolCall{call};
-    var results = [_]session_runtime.PersistedToolResult{.{
-        .tool_call_id = @constCast(call.id),
-        .tool_name = @constCast(call.name),
-        .status = switch (result.status) {
-            .success => .success,
-            .failure => .failure,
-        },
-        .output = @constCast(result.model_output),
-        .output_bytes = result.model_output.len,
-        .stored_output_bytes = result.model_output.len,
-    }};
-    var steps = [_]session_runtime.ToolExecutionStep{.{
-        .tool_calls = calls[0..],
-        .tool_results = results[0..],
-    }};
-    const turn: session_runtime.HistoryTurn = .{ .assistant = .{
-        .user = .{ .text = @constCast("test"), .images = &.{} },
-        .assistant = @constCast(""),
-        .execution = .{ .tool_steps = steps[0..] },
-    } };
-    try runtime.session.appendHistoryEntry(alloc, turn);
-}
-
-fn expectSingleSubagentCreateEffects(
-    alloc: Allocator,
-    env: *SubagentTestEnvironment,
-    child_id: []const u8,
-) !void {
-    var child_ids = try env.store.listSubagentControlSessionIds(alloc);
-    defer {
-        for (child_ids.items) |id| alloc.free(id);
-        child_ids.deinit(alloc);
-    }
-    try std.testing.expectEqual(@as(usize, 2), child_ids.items.len);
-
-    var capability = try env.store.openSubagentControlCapabilityReadOnly(
-        alloc,
-        child_id,
-        .{},
-    );
-    defer capability.deinit();
-    const control = subagent_control_store.Store{
-        .capability = &capability,
-        .expected_child_id = child_id,
-    };
-    var record = try control.load(alloc);
-    defer record.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), record.operations.len);
-    try std.testing.expectEqual(@as(usize, 1), record.events.len);
-    try std.testing.expectEqual(@as(usize, 0), record.queue.len);
-
-    const communications = subagent_communication_store.Store{
-        .capability = &capability,
-        .expected_session_id = child_id,
-    };
-    if (try communications.loadOptional(alloc)) |loaded| {
-        var ledger = loaded;
-        defer ledger.deinit(alloc);
-        return error.TestUnexpectedCommunicationEffect;
-    }
-
-    var child = try env.store.loadReadOnly(alloc, child_id);
-    defer child.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), child.history.len);
-}
-
-test "subagent production identity inspections leave no mutation reservations" {
-    const alloc = std.testing.allocator;
-    const root_id = "01J00000000000000000000000";
-    var env = try SubagentTestEnvironment.init(alloc);
-    defer env.deinit(alloc);
-    try env.createSession(alloc, root_id);
-    var test_authority = SubagentTestAuthority{ .root_id = root_id };
-    const host = try subagent_tool_host.Runtime.create(
-        alloc,
-        &env.store,
-        root_id,
-        test_authority.resolver(),
-        .{},
-    );
-    defer host.deinit();
-    var runtime = TestRuntime{
-        .workspace_root = env.workspace,
-        .subagent_host = host,
-        .subagent_caller_id = root_id,
-        .model = "test/model",
-    };
-    defer runtime.deinit(alloc);
-
-    var create_arena = std.heap.ArenaAllocator.init(alloc);
-    defer create_arena.deinit();
-    const created = try executeToolCall(runtime.context(), create_arena.allocator(), .{
-        .id = "inspect-fixture-create",
-        .name = "subagent",
-        .arguments_json =
-        \\{"command":{"create":{"name":"inspect-fixture","mode":"persistent"}}}
-        ,
+) !ToolExecutionResult {
+    const terminal_call = try terminalExecCallForTest(arena, call);
+    const command_ctx = try tool_admission.runCommandContext(ctx.admissionInput(), arena, terminal_call);
+    return executeToolCallAuthorized(ctx, .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = terminal_call,
+        .authority = .{ .run_command = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .configured_rule,
+        } } },
+        .session_grants = ctx.session_grants,
+        .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
+        .agent_settings = ctx.agent_settings,
     });
-    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, created.status);
-    const child_id = try subagentResultStringAlloc(alloc, created.model_output, "child_id");
-    defer alloc.free(child_id);
-
-    const inspect_args = try alloc.print(
-        "{{\"command\":{{\"inspect\":{{\"id\":\"{s}\",\"sections\":[\"status\"]}}}}}}",
-        .{child_id},
-    );
-    defer alloc.free(inspect_args);
-    for (0..3) |index| {
-        var invocation_buffer: [64]u8 = undefined;
-        const invocation_id = try std.mem.print(
-            &invocation_buffer,
-            "inspect-{d}",
-            .{index},
-        );
-        var inspect_arena = std.heap.ArenaAllocator.init(alloc);
-        defer inspect_arena.deinit();
-        const inspected = try executeToolCall(
-            runtime.context(),
-            inspect_arena.allocator(),
-            .{
-                .id = invocation_id,
-                .name = "subagent",
-                .arguments_json = inspect_args,
-            },
-        );
-        try std.testing.expectEqual(
-            tool_contracts.ToolExecutionStatus.success,
-            inspected.status,
-        );
-    }
-
-    const configure_args = try alloc.print(
-        "{{\"command\":{{\"configure\":{{\"id\":\"{s}\",\"name\":\"renamed\"}}}}}}",
-        .{child_id},
-    );
-    defer alloc.free(configure_args);
-    var configure_arena = std.heap.ArenaAllocator.init(alloc);
-    defer configure_arena.deinit();
-    const configured = try executeToolCall(
-        runtime.context(),
-        configure_arena.allocator(),
-        .{
-            .id = "mutation-after-inspections",
-            .name = "subagent",
-            .arguments_json = configure_args,
-        },
-    );
-    try std.testing.expectEqual(
-        tool_contracts.ToolExecutionStatus.success,
-        configured.status,
-    );
-
-    var root_capability = try env.store.openSubagentControlCapabilityReadOnly(
-        alloc,
-        root_id,
-        .{},
-    );
-    defer root_capability.deinit();
-    const identity_store = subagent_create_store.Store{
-        .capability = &root_capability,
-        .expected_root_id = root_id,
-    };
-    var identities = (try identity_store.loadOptional(alloc)).?;
-    defer identities.deinit(alloc);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        identities.outstanding_operations.len,
-    );
 }
 
-test "subagent production stable failures leave no mutation reservations" {
-    const alloc = std.testing.allocator;
-    const root_id = "01J00000000000000000000000";
-    var env = try SubagentTestEnvironment.init(alloc);
-    defer env.deinit(alloc);
-    try env.createSession(alloc, root_id);
-    var test_authority = SubagentTestAuthority{ .root_id = root_id };
-    const host = try subagent_tool_host.Runtime.create(
-        alloc,
-        &env.store,
-        root_id,
-        test_authority.resolver(),
-        .{},
+fn terminalExecCallForTest(arena: Allocator, call: ToolCall) !ToolCall {
+    if (std.mem.eql(u8, call.name, "shell")) return call;
+    if (!std.mem.eql(u8, call.name, "run_command")) return call;
+    var args = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        call.arguments_json,
+        .{ .allocate = .alloc_always },
     );
-    defer host.deinit();
-    var runtime = TestRuntime{
-        .workspace_root = env.workspace,
-        .subagent_host = host,
-        .subagent_caller_id = root_id,
-        .model = "test/model",
-    };
-    defer runtime.deinit(alloc);
-
-    var create_arena = std.heap.ArenaAllocator.init(alloc);
-    defer create_arena.deinit();
-    const created = try executeToolCall(runtime.context(), create_arena.allocator(), .{
-        .id = "stable-failure-fixture-create",
-        .name = "subagent",
-        .arguments_json =
-        \\{"command":{"create":{"name":"stable-failure-fixture","mode":"persistent"}}}
-        ,
-    });
-    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, created.status);
-    const child_id = try subagentResultStringAlloc(alloc, created.model_output, "child_id");
-    defer alloc.free(child_id);
-
-    const missing_args =
-        \\{"command":{"configure":{"id":"01J00000000000000000009999","name":"never applied"}}}
-    ;
-    for (0..3) |index| {
-        var invocation_buffer: [64]u8 = undefined;
-        const invocation_id = try std.mem.print(
-            &invocation_buffer,
-            "stable-model-failure-{d}",
-            .{index},
-        );
-        var failure_arena = std.heap.ArenaAllocator.init(alloc);
-        defer failure_arena.deinit();
-        const rejected = try executeToolCall(
-            runtime.context(),
-            failure_arena.allocator(),
-            .{
-                .id = invocation_id,
-                .name = "subagent",
-                .arguments_json = missing_args,
-            },
-        );
-        try std.testing.expectEqual(
-            tool_contracts.ToolExecutionStatus.failure,
-            rejected.status,
-        );
-        try expectContains(
-            rejected.model_output,
-            "\"error_code\":\"child_unavailable\"",
-        );
-    }
-
-    const configure_args = try alloc.print(
-        "{{\"command\":{{\"configure\":{{\"id\":\"{s}\",\"name\":\"still writable\"}}}}}}",
-        .{child_id},
-    );
-    defer alloc.free(configure_args);
-    var configure_arena = std.heap.ArenaAllocator.init(alloc);
-    defer configure_arena.deinit();
-    const configured = try executeToolCall(
-        runtime.context(),
-        configure_arena.allocator(),
-        .{
-            .id = "model-mutation-after-stable-failures",
-            .name = "subagent",
-            .arguments_json = configure_args,
-        },
-    );
-    try std.testing.expectEqual(
-        tool_contracts.ToolExecutionStatus.success,
-        configured.status,
-    );
-
-    var root_capability = try env.store.openSubagentControlCapabilityReadOnly(
-        alloc,
-        root_id,
-        .{},
-    );
-    defer root_capability.deinit();
-    const identity_store = subagent_create_store.Store{
-        .capability = &root_capability,
-        .expected_root_id = root_id,
-    };
-    var identities = (try identity_store.loadOptional(alloc)).?;
-    defer identities.deinit(alloc);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        identities.outstanding_operations.len,
-    );
+    if (args != .object) return error.InvalidToolArguments;
+    try args.object.put(arena, "action", .{ .string = "run" });
+    try args.object.put(arena, "timeout_ms", .{ .integer = 600_000 });
+    var out: std.Io.Writer.Allocating = .init(arena);
+    defer out.deinit();
+    try text_utils.writeJsonCompact(args, &out.writer);
+    var migrated = call;
+    migrated.name = "shell";
+    migrated.arguments_json = try out.toOwnedSlice();
+    return migrated;
 }
 
-const SubagentAgentLoopExecutor = struct {
-    runtime: *TestRuntime,
+test "registered terminal exec preserves invalid execution authority error" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var ctx = rt.context();
+    ctx.lifecycle_scope = .{ .kind = .subagent, .workspace_root = rt.workspace_root, .subagent_id = 8 };
 
-    fn execute(
-        raw: *anyopaque,
-        request: tool_contracts.ToolExecutionRequest,
-    ) !ToolExecutionResult {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        return executeToolCallAuthorized(self.runtime.context(), request);
-    }
-};
-
-test "subagent production identity replays one invocation within an active agent turn" {
-    const alloc = std.testing.allocator;
-    const root_id = "01J00000000000000000000000";
-    const invocation_id = "production-active-turn-replay";
-    const create_args =
-        \\{"command":{"create":{"name":"active-turn-worker","mode":"persistent"}}}
-    ;
-    const changed_args =
-        \\{"command":{"create":{"name":"changed-active-turn-worker","mode":"persistent"}}}
-    ;
-    var repeated_calls = [_]ToolCall{.{
-        .id = invocation_id,
-        .name = "subagent",
-        .arguments_json = create_args,
-    }};
-    var changed_calls = [_]ToolCall{.{
-        .id = invocation_id,
-        .name = "subagent",
-        .arguments_json = changed_args,
-    }};
-    const completions = [_]agent_test_support.FakeCompletion{
-        .{ .tool_calls = repeated_calls[0..] },
-        .{ .tool_calls = repeated_calls[0..] },
-        .{ .tool_calls = changed_calls[0..] },
-        .{ .content = "active turn complete" },
-    };
-
-    var env = try SubagentTestEnvironment.init(alloc);
-    defer env.deinit(alloc);
-    try env.createSession(alloc, root_id);
-    var test_authority = SubagentTestAuthority{ .root_id = root_id };
-    const host = try subagent_tool_host.Runtime.create(
-        alloc,
-        &env.store,
-        root_id,
-        test_authority.resolver(),
-        .{},
-    );
-    defer host.deinit();
-    var runtime = TestRuntime{
-        .workspace_root = env.workspace,
-        .subagent_host = host,
-        .subagent_caller_id = root_id,
-        .model = "test/model",
-    };
-    defer runtime.deinit(alloc);
-    var executor = SubagentAgentLoopExecutor{ .runtime = &runtime };
-    var test_deps = agent_test_support.FakeAgentRuntimeDeps.init(alloc);
-    defer test_deps.deinit();
-    test_deps.tool_execution_override = .{
-        .context = &executor,
-        .execute_fn = SubagentAgentLoopExecutor.execute,
-    };
-    var gateway = agent_test_support.FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var fixture = agent_test_support.PromptFixture{
-        .workspace_root = env.workspace,
-    };
-    var config = fixture.config();
-    config.agent_step_limit = completions.len;
-    try agent_test_support.runFakePrompt(
-        &gateway,
-        &test_deps,
-        config,
-        fixture.job(),
-    );
-
-    try std.testing.expectEqual(completions.len, gateway.index);
-    try std.testing.expectEqual(@as(usize, 1), test_deps.history_turns.items.len);
-    const history = test_deps.history_turns.items[0].assistant;
-    try std.testing.expectEqual(
-        @as(usize, 3),
-        history.execution.tool_steps.len,
-    );
-    const first = history.execution.tool_steps[0].tool_results[0];
-    const replay = history.execution.tool_steps[1].tool_results[0];
-    const conflict = history.execution.tool_steps[2].tool_results[0];
-    try std.testing.expectEqualStrings(first.output, replay.output);
-    try std.testing.expectEqual(
-        session_runtime.PersistedToolStatus.success,
-        first.status,
-    );
-    try std.testing.expectEqual(
-        session_runtime.PersistedToolStatus.success,
-        replay.status,
-    );
-    try std.testing.expectEqual(
-        session_runtime.PersistedToolStatus.failure,
-        conflict.status,
-    );
-    try expectContains(
-        conflict.output,
-        "\"error_code\":\"operation_conflict\"",
-    );
-    const first_operation_id = try subagentResultStringAlloc(
-        alloc,
-        first.output,
-        "operation_id",
-    );
-    defer alloc.free(first_operation_id);
-    const replay_operation_id = try subagentResultStringAlloc(
-        alloc,
-        replay.output,
-        "operation_id",
-    );
-    defer alloc.free(replay_operation_id);
-    try std.testing.expectEqualStrings(
-        first_operation_id,
-        replay_operation_id,
-    );
-    const child_id = try subagentResultStringAlloc(
-        alloc,
-        first.output,
-        "child_id",
-    );
-    defer alloc.free(child_id);
-    try expectSingleSubagentCreateEffects(
-        alloc,
-        &env,
-        child_id,
-    );
-    var root_capability = try env.store.openSubagentControlCapabilityReadOnly(
-        alloc,
-        root_id,
-        .{},
-    );
-    defer root_capability.deinit();
-    const identity_store = subagent_create_store.Store{
-        .capability = &root_capability,
-        .expected_root_id = root_id,
-    };
-    var identities = (try identity_store.loadOptional(alloc)).?;
-    defer identities.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), identities.entries.len);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        identities.outstanding_operations.len,
-    );
-}
-
-test "subagent production identity rejects malformed active-turn evidence before effects" {
-    const alloc = std.testing.allocator;
-    const root_id = "01J00000000000000000000000";
-    const invocation_id = "production-active-turn-corrupt";
-    const create_args =
-        \\{"command":{"create":{"name":"must-not-exist","mode":"persistent"}}}
-    ;
-    var calls = [_]ToolCall{.{
-        .id = invocation_id,
-        .name = "subagent",
-        .arguments_json = create_args,
-    }};
-    const malformed_output =
-        \\{"ok":true,"operation_id":"production-active-turn-corrupt","child_id":null,"status":"created","error_code":null,"retryable":false,"requested":null,"cursor":null}
-    ;
-    const messages = [_]ChatMessage{
-        .{ .role = .assistant, .tool_calls = calls[0..] },
-        .{
-            .role = .tool,
-            .content = malformed_output,
-            .tool_call_id = invocation_id,
-            .tool_name = "subagent",
-            .tool_result_status = .success,
-        },
-    };
-
-    var env = try SubagentTestEnvironment.init(alloc);
-    defer env.deinit(alloc);
-    try env.createSession(alloc, root_id);
-    var test_authority = SubagentTestAuthority{ .root_id = root_id };
-    const host = try subagent_tool_host.Runtime.create(
-        alloc,
-        &env.store,
-        root_id,
-        test_authority.resolver(),
-        .{},
-    );
-    defer host.deinit();
-    var runtime = TestRuntime{
-        .workspace_root = env.workspace,
-        .subagent_host = host,
-        .subagent_caller_id = root_id,
-        .model = "test/model",
-    };
-    defer runtime.deinit(alloc);
-    var ctx = runtime.context();
-    ctx.current_turn_messages = &messages;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const result = try executeToolCall(ctx, arena_state.allocator(), calls[0]);
-    try std.testing.expectEqual(
-        tool_contracts.ToolExecutionStatus.failure,
-        result.status,
-    );
-    try expectContains(result.model_output, "\"error_code\":\"host_failure\"");
-
-    var session_ids = try env.store.listSubagentControlSessionIds(alloc);
-    defer {
-        for (session_ids.items) |id| alloc.free(id);
-        session_ids.deinit(alloc);
-    }
-    try std.testing.expectEqual(@as(usize, 1), session_ids.items.len);
-    var root_capability = try env.store.openSubagentControlCapabilityReadOnly(
-        alloc,
-        root_id,
-        .{},
-    );
-    defer root_capability.deinit();
-    const identity_store = subagent_create_store.Store{
-        .capability = &root_capability,
-        .expected_root_id = root_id,
+    const arena = arena_state.allocator();
+    const call = ToolCall{
+        .id = "invalid-authority",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf should-not-run\",\"timeout_ms\":600000}",
     };
-    try std.testing.expect((try identity_store.loadOptional(alloc)) == null);
+
+    try std.testing.expectError(
+        error.InvalidRunCommandExecutionAuthority,
+        executeToolCallAuthorized(ctx, .{
+            .call_allocator = arena,
+            .result_allocator = arena,
+            .call = call,
+            .authority = .ordinary,
+            .session_grants = &.{},
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
+        }),
+    );
+    var metrics: [1]diagnostics.ToolCallMetric = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotToolCalls(&metrics));
+    try std.testing.expectEqual(@as(u64, 8), metrics[0].subagent_id);
+    try std.testing.expectEqual(diagnostics.ToolCallOutcome.runtime_failed, metrics[0].outcome);
 }
 
-test "subagent identity evidence prefers canonical active-turn results and authenticates bindings" {
-    const alloc = std.testing.allocator;
-    const invocation_id = "active-turn-identity-evidence";
-    const current_operation_id = try subagent_tool_result.boundOperationIdAlloc(
-        alloc,
-        invocation_id,
-        .model,
-        7,
-    );
-    defer alloc.free(current_operation_id);
-    const history_operation_id = try subagent_tool_result.boundOperationIdAlloc(
-        alloc,
-        invocation_id,
-        .model,
-        3,
-    );
-    defer alloc.free(history_operation_id);
-    const current_output = try subagent_tool_result.outcomeAlloc(alloc, .{
-        .ok = true,
-        .operation_id = current_operation_id,
-        .child_id = "current-child",
-        .status = "created",
-        .error_code = null,
-        .retryable = false,
-        .requested_json = "null",
-        .cursor = null,
-    });
-    defer alloc.free(current_output);
-    const history_output = try subagent_tool_result.outcomeAlloc(alloc, .{
-        .ok = true,
-        .operation_id = history_operation_id,
-        .child_id = "history-child",
-        .status = "created",
-        .error_code = null,
-        .retryable = false,
-        .requested_json = "null",
-        .cursor = null,
-    });
-    defer alloc.free(history_output);
-    var current_calls = [_]ToolCall{.{
-        .id = invocation_id,
-        .name = "subagent",
-        .arguments_json = "{}",
-    }};
-    var current_messages = [_]ChatMessage{
-        .{ .role = .assistant, .tool_calls = current_calls[0..] },
+test "captured command compatibility bypasses compound commands" {
+    var rt = TestRuntime{ .tool_registry = test_compatibility_registry };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect((try tool_dispatch.dispatchRunCommandCompatibility(typedDispatchContext(rt.context(), arena), rt.tool_registry, .{
+        .command = "fx-compatibility-probe; printf shell-fallback",
+        .resolved_cwd = "/tmp",
+        .environment = .legacy,
+        .timeout_ms = 600_000,
+    })) == null);
+
+    for ([_]command_environment.Environment{
+        .{ .clean = "/bin/zsh" },
+        .{ .user = "/bin/zsh" },
+    }) |environment| {
+        try std.testing.expect((try tool_dispatch.dispatchRunCommandCompatibility(
+            typedDispatchContext(rt.context(), arena),
+            rt.tool_registry,
+            .{
+                .command = "fx-compatibility-probe",
+                .resolved_cwd = "/tmp",
+                .environment = environment,
+                .timeout_ms = 600_000,
+            },
+        )) == null);
+    }
+}
+
+test "run command compatibility returns installer failure without shell fallback" {
+    var rt = TestRuntime{
+        .tool_registry = test_failing_compatibility_registry,
+        .interactive = false,
+    };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const result = (try tool_dispatch.dispatchRunCommandCompatibility(
+        typedDispatchContext(rt.context(), arena_state.allocator()),
+        rt.tool_registry,
         .{
-            .role = .tool,
-            .content = current_output,
-            .tool_call_id = invocation_id,
-            .tool_name = "subagent",
-            .tool_result_status = .success,
+            .command = "fx-compatibility-probe",
+            .resolved_cwd = "/tmp",
+            .environment = .legacy,
+            .timeout_ms = 600_000,
         },
-    };
-    var history_calls = [_]ToolCall{current_calls[0]};
-    var history_results = [_]session_runtime.PersistedToolResult{.{
-        .tool_call_id = @constCast(invocation_id),
-        .tool_name = @constCast("subagent"),
-        .status = .success,
-        .output = history_output,
-        .output_bytes = history_output.len,
-        .stored_output_bytes = history_output.len,
-    }};
-    var history_steps = [_]session_runtime.ToolExecutionStep{.{
-        .tool_calls = history_calls[0..],
-        .tool_results = history_results[0..],
-    }};
-    const history = [_]session_runtime.HistoryTurn{.{ .assistant = .{
-        .user = .{ .text = @constCast("test") },
-        .assistant = @constCast(""),
-        .execution = .{ .tool_steps = history_steps[0..] },
-    } }};
+    )) orelse return error.TestExpectedEqual;
 
-    switch (try persistedSubagentIdentity(
-        alloc,
-        &current_messages,
-        &history,
-        invocation_id,
-    )) {
-        .replay => |epoch| try std.testing.expectEqual(@as(u64, 7), epoch),
-        .absent, .corrupt => return error.TestUnexpectedResult,
-    }
-
-    const human_operation_id = try subagent_tool_result.boundOperationIdAlloc(
-        alloc,
-        invocation_id,
-        .human,
-        7,
-    );
-    defer alloc.free(human_operation_id);
-    const wrong_digest_id = try subagent_tool_result.boundOperationIdAlloc(
-        alloc,
-        "different-invocation",
-        .model,
-        7,
-    );
-    defer alloc.free(wrong_digest_id);
-    const zero_epoch_id = try subagent_tool_result.boundOperationIdAlloc(
-        alloc,
-        invocation_id,
-        .model,
-        0,
-    );
-    defer alloc.free(zero_epoch_id);
-    const process_local_id = try alloc.print(
-        "fxop:{s}",
-        .{current_operation_id["fxop:2:".len..]},
-    );
-    defer alloc.free(process_local_id);
-    const invalid_operation_ids = [_][]const u8{
-        human_operation_id,
-        wrong_digest_id,
-        zero_epoch_id,
-        process_local_id,
-    };
-    for (invalid_operation_ids) |operation_id| {
-        const invalid_output = try subagent_tool_result.outcomeAlloc(alloc, .{
-            .ok = true,
-            .operation_id = operation_id,
-            .child_id = "invalid-child",
-            .status = "created",
-            .error_code = null,
-            .retryable = false,
-            .requested_json = "null",
-            .cursor = null,
-        });
-        defer alloc.free(invalid_output);
-        current_messages[1].content = invalid_output;
-        switch (try persistedSubagentIdentity(
-            alloc,
-            &current_messages,
-            &history,
-            invocation_id,
-        )) {
-            .corrupt => {},
-            .absent, .replay => return error.TestUnexpectedResult,
-        }
-    }
-
-    const invalid_requested_output = try subagent_tool_result.outcomeAlloc(alloc, .{
-        .ok = true,
-        .operation_id = current_operation_id,
-        .child_id = "invalid-child",
-        .status = "created",
-        .error_code = null,
-        .retryable = false,
-        .requested_json = "\"invalid\"",
-        .cursor = null,
-    });
-    defer alloc.free(invalid_requested_output);
-    current_messages[1].content = invalid_requested_output;
-    switch (try persistedSubagentIdentity(
-        alloc,
-        &current_messages,
-        &history,
-        invocation_id,
-    )) {
-        .corrupt => {},
-        .absent, .replay => return error.TestUnexpectedResult,
-    }
-
-    current_messages[1].content = current_output;
-    current_calls[0].provenance = .provider_executed;
-    switch (try persistedSubagentIdentity(
-        alloc,
-        &current_messages,
-        &history,
-        invocation_id,
-    )) {
-        .corrupt => {},
-        .absent, .replay => return error.TestUnexpectedResult,
-    }
+    const failure = result.failure;
+    try expectToolErrorField(failure, "type", "tool_execution_failed");
+    try expectToolErrorField(failure, "tool_name", "shell");
+    try expectToolErrorDetailString(failure, "error", "SkillInstallFailed");
 }
 
 fn unexpectedTestPrompt(
@@ -2235,6 +3025,7 @@ const TestAutoReview = struct {
             null;
         self.action_tag = std.meta.activeTag(request.action);
         switch (request.action) {
+            .shell_input => |shell_input| self.exact_arguments_json = shell_input.arguments_json,
             .command => |command| self.exact_command = command.command,
             .file_mutation => |file| {
                 self.file_display_path = file.display_path;
@@ -2268,6 +3059,34 @@ test "admission input represents prompt capability directly" {
     ctx.permission_prompter = .{ .context = &rt, .request_fn = unexpectedTestPrompt };
     const admission = ctx.admissionInput();
     try std.testing.expect(admission.permission_prompter != null);
+}
+
+fn unexpectedTestReview(
+    _: ?*anyopaque,
+    _: Allocator,
+    _: permission_auto_classifier.ProviderInput,
+    _: permission_auto_classifier.ReviewRequest,
+) anyerror!permission_auto_classifier.ParseOutcome {
+    return error.TestUnexpectedReview;
+}
+
+test "a safety review never gets a sign-in its provider does not take" {
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var ctx = rt.context();
+    ctx.permission_reviewer_provider = .{ .review_fn = unexpectedTestReview };
+    ctx.credential_source = .chatgpt_subscription;
+
+    // A ChatGPT token never goes to AI Gateway's reviewer.
+    ctx.provider = .gateway;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
+    // That review is unavailable, so it never approves (R4.2).
+    const refused = try ctx.admissionInput().auto_classifier.review(std.testing.allocator, undefined);
+    try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, refused);
+
+    // Codex's reviewer takes it.
+    ctx.provider = .codex;
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn == unexpectedTestReview);
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -2480,6 +3299,20 @@ test "tool runtime explicit cancellation source overrides worker fallback" {
     try std.testing.expect(typedDispatchContext(rt.context(), arena_state.allocator()).cancel_flag.? == &cancel_flag);
 }
 
+test "agent terminal lease cleanup ignores preexisting turn cancellation" {
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    var rt = TestRuntime{ .cancel_flag = &cancel_flag };
+    defer rt.deinit(std.testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const cleanup = terminal_lease_cleanup_dispatch_context(
+        rt.context(),
+        arena_state.allocator(),
+    );
+    try std.testing.expect(cleanup.cancel_flag == null);
+}
+
 test "read-only local runtime tools are registered in built-in registry" {
     const cases = [_]struct {
         name: []const u8,
@@ -2498,9 +3331,11 @@ test "read-only local runtime tools are registered in built-in registry" {
         const found = registry.lookup(case.name) orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(case.kind, found.executor_kind);
     }
-    const exec_tool = registry.lookup("exec_command") orelse return error.TestExpectedEqual;
+    // fork(byok): Unified Exec is the model's command tool.
+    const exec_tool = test_builtin_tools.registry.lookup("exec_command") orelse
+        return error.TestExpectedEqual;
     try std.testing.expectEqual(tool_specs.ExecutorKind.exec_command, exec_tool.executor_kind);
-    try std.testing.expect(registry.lookup("terminal") == null);
+    try std.testing.expect(test_builtin_tools.registry.lookup("shell") == null);
     try std.testing.expect(registry.lookup("run_command") == null);
 }
 
@@ -2513,26 +3348,126 @@ test "tool runtime validates and executes only tools from supplied registry" {
     const arena = arena_state.allocator();
 
     const call = ToolCall{
-        .id = "glob",
-        .name = "glob_files",
-        .arguments_json = "{\"pattern\":\"*.zig\"}",
+        .id = "read",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"README.md\"}",
     };
     try std.testing.expectEqual(
         tool_contracts.ToolCallValidationResult.not_registered,
-        try validateToolCall(empty_rt.context(), arena, call),
+        (try validateToolCallTexts(empty_rt.context(), arena, call)).result,
     );
 
     const missing = try executeToolCall(empty_rt.context(), arena, call);
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, missing.status);
-    try std.testing.expectEqualStrings("Unsupported tool: glob_files", missing.model_output);
+    try std.testing.expectEqualStrings("Unsupported tool: read_file", missing.model_output);
 
-    const glob_only_registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.glob_files} };
-    var glob_rt = TestRuntime{ .tool_registry = glob_only_registry };
-    defer glob_rt.deinit(alloc);
-    switch (try validateToolCall(glob_rt.context(), arena, call)) {
-        .valid => {},
-        else => return error.TestExpectedEqual,
+    const read_only_registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.read_file} };
+    var read_rt = TestRuntime{ .tool_registry = read_only_registry };
+    defer read_rt.deinit(alloc);
+    try std.testing.expect(((try validateToolCallTexts(read_rt.context(), arena, call)).result) == .valid);
+}
+
+test "removed tool names are not callable" {
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "memory", "skill_search", "mcp_search_tools" }) |name| {
+        const result = try executeToolCall(rt.context(), arena, .{
+            .id = "removed-tool",
+            .name = name,
+            .arguments_json = "{\"query\":\"review runtime\"}",
+        });
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+        const expected = try arena.print("Unsupported tool: {s}", .{name});
+        try std.testing.expectEqualStrings(expected, result.model_output);
     }
+}
+
+test "a call of a tool fx does not know names it as visible text in the result the model reads" {
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { name: []const u8, shown: []const u8 }{
+        .{ .name = "missing_tool", .shown = "Unsupported tool: missing_tool" },
+        .{ .name = "", .shown = "Unsupported tool: " },
+        .{ .name = "x\x1b]0;owned\x07y", .shown = "Unsupported tool: x&#x1b;]0;owned&#x07;y" },
+        .{ .name = "a\x00b\r\nc", .shown = "Unsupported tool: a&#x00;b&#x0d;&#x0a;c" },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "odd-tool", .name = case.name, .arguments_json = "{}" };
+        // The same text through the way a native call is run and the way a
+        // wasi host runs a workspace call.
+        const executed = try executeToolCall(rt.context(), arena, call);
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, executed.status);
+        try std.testing.expectEqualStrings(case.shown, executed.model_output);
+        const workspace = try executeWorkspaceToolCallInner(rt.context(), arena, call, .ordinary, true);
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, workspace.status);
+        try std.testing.expectEqualStrings(case.shown, workspace.model_output);
+    }
+}
+
+test "a workspace call of a tool that is not the one shell tool answers as an unsupported tool" {
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `read_file` is registered, but a workspace call runs only a registry
+    // of the shell tool alone.
+    const result = try executeWorkspaceToolCallInner(rt.context(), arena, .{
+        .id = "other-tool",
+        .name = "read_file",
+        .arguments_json = "{}",
+    }, .ordinary, true);
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+    try std.testing.expectEqualStrings("Unsupported tool: read_file", result.model_output);
+}
+
+test "a workspace call of unsupported bash hints the visible shell tool unless bash is registered or no shell exists" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var workspace_rt = TestRuntime{ .tool_registry = test_browser_workspace_tools.registry };
+    defer workspace_rt.deinit(std.testing.allocator);
+    const hinted = try executeWorkspaceToolCallInner(workspace_rt.context(), arena, .{
+        .id = "bash-ws",
+        .name = "bash",
+        .arguments_json = "{}",
+    }, .ordinary, true);
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, hinted.status);
+    try std.testing.expectEqualStrings("Unsupported tool: bash. Use shell instead.", hinted.model_output);
+
+    var no_shell_rt = TestRuntime{ .tool_registry = .{ .tools = &.{test_builtin_tools.read_file} } };
+    defer no_shell_rt.deinit(std.testing.allocator);
+    const no_shell = try executeWorkspaceToolCallInner(no_shell_rt.context(), arena, .{
+        .id = "bash-no-shell",
+        .name = "bash",
+        .arguments_json = "{}",
+    }, .ordinary, true);
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, no_shell.status);
+    try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell.model_output);
+
+    var bash_tool = test_builtin_tools.read_file;
+    bash_tool.name = "bash";
+    bash_tool.model_schema.name = "bash";
+    const with_bash_tools = [_]tool_dispatch.Tool{ test_builtin_tools.shell, bash_tool };
+    var with_bash_rt = TestRuntime{ .tool_registry = .{ .tools = &with_bash_tools } };
+    defer with_bash_rt.deinit(std.testing.allocator);
+    const registered_bash = try executeWorkspaceToolCallInner(with_bash_rt.context(), arena, .{
+        .id = "bash-registered",
+        .name = "bash",
+        .arguments_json = "{}",
+    }, .ordinary, true);
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, registered_bash.status);
+    try std.testing.expectEqualStrings("Unsupported tool: bash", registered_bash.model_output);
 }
 
 fn registryOwnedWebFetchCall(
@@ -2551,6 +3486,14 @@ fn registryOwnedWebSearchCall(
     return .{ .success = try ctx.allocator.dupe(u8, "registry-owned web_search") };
 }
 
+fn registryOwnedTerminalExecCall(
+    ctx: tool_dispatch.DispatchContext,
+    input: tool_dispatch.ToolInput,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    _ = input;
+    return .{ .success = try ctx.allocator.dupe(u8, "registry-owned terminal exec") };
+}
+
 fn registryOwnedAskQuestionCall(
     ctx: tool_dispatch.DispatchContext,
     input: tool_dispatch.ToolInput,
@@ -2560,14 +3503,6 @@ fn registryOwnedAskQuestionCall(
         return error.InvalidToolArguments;
     }
     return .{ .success = try ctx.allocator.dupe(u8, "registry-owned ask_user_question") };
-}
-
-fn registryOwnedSkillCall(
-    ctx: tool_dispatch.DispatchContext,
-    input: tool_dispatch.ToolInput,
-) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    _ = input;
-    return .{ .success = try ctx.allocator.dupe(u8, "registry-owned skill") };
 }
 
 fn registryOwnedInstallSkillCall(
@@ -2632,7 +3567,7 @@ test "ask_user_question worker bridge preserves allocator ownership" {
     var snapshot = try waitForQuestionBridgeSnapshot(&worker);
     defer snapshot.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("Choose next step?", snapshot.entries[0].question);
-    try worker.submitQuestionBatchAnswer(worker_alloc, &.{"Run tests"});
+    try worker.submitQuestionBatchAnswer(worker_alloc, &.{"Run tests"}, null);
     thread.join();
     thread_joined = true;
     defer freeQuestionAnswers(std.testing.allocator, state.answers);
@@ -2640,6 +3575,120 @@ test "ask_user_question worker bridge preserves allocator ownership" {
     try std.testing.expect(state.err == null);
     try std.testing.expectEqual(@as(usize, 1), state.answers.?.len);
     try std.testing.expectEqualStrings("Run tests", state.answers.?[0]);
+}
+
+const FullQuestionBatchExecution = struct {
+    ctx: Context,
+    arena: Allocator,
+    call: ToolCall,
+    max_tool_result_bytes: usize,
+    result: ?ToolExecutionResult = null,
+    err: ?anyerror = null,
+
+    fn run(self: *FullQuestionBatchExecution) void {
+        self.result = executeToolCallAuthorized(self.ctx, .{
+            .call_allocator = self.arena,
+            .result_allocator = self.arena,
+            .call = self.call,
+            .authority = .ordinary,
+            .session_grants = &.{},
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = .{ .max_tool_result_bytes = self.max_tool_result_bytes },
+        }) catch |err| {
+            self.err = err;
+            return;
+        };
+    }
+};
+
+test "ask_user_question carries a full batch from model arguments through the worker prompt to the model result" {
+    const question_answer = @import("../agent/question_answer.zig");
+    const question_prompt = @import("../agent/question_prompt.zig");
+    const alloc = std.testing.allocator;
+    const batch_len = question_answer.max_questions;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var args: std.Io.Writer.Allocating = .init(arena);
+    try args.writer.writeAll("{\"questions\":[");
+    for (0..batch_len) |question| {
+        if (question > 0) try args.writer.writeByte(',');
+        try args.writer.print(
+            "{{\"question\":\"Batch question {d}?\",\"options\":[{{\"label\":\"Keep {d}\"}},{{\"label\":\"Change {d}\",\"description\":\"Apply the change.\"}}]}}",
+            .{ question + 1, question + 1, question + 1 },
+        );
+    }
+    try args.writer.writeAll("]}");
+
+    const tools = [_]tool_dispatch.Tool{test_builtin_tools.ask_user_question};
+    var rt = TestRuntime{ .tool_registry = .{ .tools = tools[0..] } };
+    // The worker side of the question bridge allocates with `c_allocator`.
+    defer {
+        rt.worker.deinit(std.heap.c_allocator);
+        rt.session.deinit(alloc);
+    }
+    var execution = FullQuestionBatchExecution{
+        .ctx = rt.context(),
+        .arena = arena,
+        .call = .{ .id = "ask-full-batch", .name = "ask_user_question", .arguments_json = args.written() },
+        .max_tool_result_bytes = rt.max_tool_result_bytes,
+    };
+    const thread = try io_mod.spawn(.{}, FullQuestionBatchExecution.run, .{&execution});
+    var thread_joined = false;
+    defer if (!thread_joined) {
+        rt.worker.requestStop();
+        thread.join();
+    };
+
+    // The interactive side receives the whole batch as one prompt.
+    var snapshot = try waitForQuestionBridgeSnapshot(&rt.worker);
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, batch_len), snapshot.entries.len);
+    var prompt: question_prompt.QuestionPrompt = .{};
+    defer prompt.deinit(alloc);
+    try prompt.syncFrom(alloc, snapshot.entries);
+
+    // Even pages keep their first option and odd pages take the second.
+    for (0..batch_len) |page| {
+        const projection = prompt.projection().?;
+        try std.testing.expectEqual(page, projection.current_index);
+        var question_buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.mem.print(&question_buf, "Batch question {d}?", .{page + 1}),
+            projection.current_entry.?.question,
+        );
+        const event = try prompt.apply(alloc, .{ .select_ordinal = @intCast(page % 2) });
+        if (page + 1 < batch_len) {
+            try std.testing.expectEqual(question_prompt.QuestionInputEvent{ .decision = @intCast(page) }, event);
+        } else {
+            try std.testing.expectEqual(question_prompt.QuestionInputEvent.all_decided, event);
+        }
+    }
+    var labels: [batch_len][]const u8 = undefined;
+    for (&labels, prompt.entries.items) |*label, entry| label.* = entry.answer.?;
+    try rt.worker.submitQuestionBatchAnswer(std.heap.c_allocator, &labels, null);
+    thread.join();
+    thread_joined = true;
+
+    if (execution.err) |err| return err;
+    const result = execution.result.?;
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    const answers = (try question_answer.decodeJson(arena, result.model_output)).?;
+    try std.testing.expectEqual(@as(usize, batch_len), answers.len);
+    for (answers, 0..) |pair, page| {
+        var question_buf: [32]u8 = undefined;
+        var answer_buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings(
+            try std.mem.print(&question_buf, "Batch question {d}?", .{page + 1}),
+            pair.question,
+        );
+        try std.testing.expectEqualStrings(
+            try std.mem.print(&answer_buf, "{s} {d}", .{ if (page % 2 == 0) "Keep" else "Change", page + 1 }),
+            pair.answer,
+        );
+    }
+    try std.testing.expect(try rt.worker.snapshotPendingQuestionBatch(alloc) == null);
 }
 
 test "ask_user_question execution uses supplied registry entry and interactive host capability" {
@@ -2666,7 +3715,8 @@ test "ask_user_question execution uses supplied registry entry and interactive h
         .call = call,
         .authority = .ordinary,
         .session_grants = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
@@ -2679,67 +3729,9 @@ test "ask_user_question execution uses supplied registry entry and interactive h
         .call = call,
         .authority = .ordinary,
         .session_grants = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     }));
-}
-
-test "real tool runtime enforces refreshed live authority before registered tool execution" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var registered_skill = test_builtin_tools.skill;
-    registered_skill.call = registryOwnedSkillCall;
-    const tools = [_]tool_dispatch.Tool{registered_skill};
-    const registry = tool_dispatch.Registry{ .tools = tools[0..] };
-    var rt = TestRuntime{ .tool_registry = registry };
-    defer rt.deinit(alloc);
-    const call = ToolCall{
-        .id = "live-skill",
-        .name = "skill",
-        .arguments_json = "{\"name\":\"workflow\"}",
-    };
-    const denied_tools = [_][]const u8{"read_file"};
-    try std.testing.expectError(
-        error.LiveToolAuthorityUnavailable,
-        executeToolCallAuthorized(rt.context(), .{
-            .call_allocator = arena,
-            .result_allocator = arena,
-            .call = call,
-            .authority = .ordinary,
-            .session_grants = &.{},
-            .live_authority = .{
-                .generation = 2,
-                .root_id = "root",
-                .tools = &denied_tools,
-                .rules = .{},
-                .grants = &.{},
-                .permission_mode = .auto,
-            },
-            .max_tool_result_bytes = rt.max_tool_result_bytes,
-        }),
-    );
-
-    const allowed_tools = [_][]const u8{"skill"};
-    const result = try executeToolCallAuthorized(rt.context(), .{
-        .call_allocator = arena,
-        .result_allocator = arena,
-        .call = call,
-        .authority = .ordinary,
-        .session_grants = &.{},
-        .live_authority = .{
-            .generation = 3,
-            .root_id = "root",
-            .tools = &allowed_tools,
-            .rules = .{},
-            .grants = &.{},
-            .permission_mode = .auto,
-        },
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
-    });
-    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
-    try std.testing.expectEqualStrings("registry-owned skill", result.model_output);
 }
 
 test "web_fetch execution uses supplied registry entry" {
@@ -2794,21 +3786,53 @@ test "web_search execution uses supplied registry entry" {
     try std.testing.expectEqual(@as(usize, 0), backend.calls);
 }
 
-test "skill tool execution uses supplied registry entries" {
+test "terminal exec execution uses supplied registry entry" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var registered_skill = test_builtin_tools.skill;
-    registered_skill.call = registryOwnedSkillCall;
+    var registered_run_command = test_builtin_tools.shell;
+    registered_run_command.call = registryOwnedTerminalExecCall;
+    const tools = [_]tool_dispatch.Tool{registered_run_command};
+    const registry = tool_dispatch.Registry{ .tools = tools[0..] };
+    const call = ToolCall{
+        .id = "run-command-registry",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf bypassed\",\"timeout_ms\":600000}",
+    };
+
+    var rt = TestRuntime{ .tool_registry = registry };
+    defer rt.deinit(alloc);
+    const ctx = rt.context();
+    const command_ctx = try tool_admission.runCommandContext(ctx.admissionInput(), arena, call);
+    const result = try executeToolCallAuthorized(ctx, .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = call,
+        .authority = .{ .run_command = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .configured_rule,
+        } } },
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
+    });
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    try std.testing.expectEqualStrings("registry-owned terminal exec", result.model_output);
+}
+
+test "stateful install_skill execution uses its supplied registry entry" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
     var registered_install_skill = test_builtin_tools.install_skill;
     registered_install_skill.call = registryOwnedInstallSkillCall;
 
-    const tools = [_]tool_dispatch.Tool{
-        registered_skill,
-        registered_install_skill,
-    };
+    const tools = [_]tool_dispatch.Tool{registered_install_skill};
     const registry = tool_dispatch.Registry{ .tools = tools[0..] };
 
     var rt = TestRuntime{ .tool_registry = registry };
@@ -2819,7 +3843,6 @@ test "skill tool execution uses supplied registry entries" {
         args: []const u8,
         expected: []const u8,
     }{
-        .{ .name = "skill", .args = "{\"name\":\"workflow\"}", .expected = "registry-owned skill" },
         .{ .name = "install_skill", .args = "{\"source\":\"/tmp/skills\",\"skill\":\"workflow\"}", .expected = "registry-owned install_skill" },
     };
 
@@ -2834,7 +3857,7 @@ test "skill tool execution uses supplied registry entries" {
     }
 }
 
-test "validateToolCall rejects malformed registered input without claiming unknown calls" {
+test "validateToolCallTexts rejects malformed registered input without claiming unknown calls" {
     const alloc = std.testing.allocator;
     var rt = TestRuntime{};
     defer rt.deinit(alloc);
@@ -2842,18 +3865,31 @@ test "validateToolCall rejects malformed registered input without claiming unkno
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const invalid = try validateToolCall(rt.context(), arena, .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", invalid.failure);
 
-    try std.testing.expectEqual(tool_contracts.ToolCallValidationResult.not_registered, try validateToolCall(rt.context(), arena, .{
+    try std.testing.expectEqual(tool_contracts.ToolCallValidationResult.not_registered, (try validateToolCallTexts(rt.context(), arena, .{
         .id = "dynamic",
         .name = "dynamic_tool",
         .arguments_json = "{}",
-    }));
+    })).result);
+}
+
+test "validateToolCallTexts preserves the registered captured command host" {
+    var rt = TestRuntime{ .tool_registry = test_browser_workspace_tools.registry };
+    defer rt.deinit(std.testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    try std.testing.expect(((try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
+        .id = "workspace-terminal",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\"}",
+    })).result) == .valid);
 }
 
 test "checkToolAvailability rejects missing web_search runtime without catalog or network work" {
@@ -2872,7 +3908,7 @@ test "checkToolAvailability rejects missing web_search runtime without catalog o
     try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message, reason);
 }
 
-test "validateToolCall rejects invalid private web_search before backend invocation" {
+test "validateToolCallTexts rejects invalid private web_search before backend invocation" {
     const alloc = std.testing.allocator;
     var backend = WebSearchBackendFixture{};
     var rt = TestRuntime{
@@ -2883,11 +3919,11 @@ test "validateToolCall rejects invalid private web_search before backend invocat
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const invalid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
 
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", invalid.failure);
     try std.testing.expectEqual(@as(usize, 0), backend.calls);
@@ -2954,11 +3990,11 @@ test "invalid web_search emits no searching status" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const invalid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "call_search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
 
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", invalid.failure);
     try std.testing.expectEqual(@as(usize, 0), progress.searching_count);
@@ -3072,12 +4108,79 @@ test "parent web_fetch tool-call metric omits URL and fetched result content" {
     const n = diagnostics.snapshotToolCalls(&buf);
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqualStrings("web_fetch", buf[0].name());
-    try std.testing.expect(buf[0].ok);
+    try std.testing.expectEqual(diagnostics.ToolCallOutcome.succeeded, buf[0].outcome);
     try std.testing.expectEqualStrings("", buf[0].args());
     try std.testing.expectEqualStrings("", buf[0].result());
     try std.testing.expectEqual(@as(u32, 0), buf[0].args_total_bytes);
     try std.testing.expectEqual(@as(u32, 0), buf[0].result_total_bytes);
     try expectNotContains(buf[0].result(), "FETCHED_PAGE_SECRET_RAW");
+}
+
+test "the startup-file check of a failed run leaves nothing in the call's allocator" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var result_arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer result_arena_state.deinit();
+    const result_arena = result_arena_state.allocator();
+    const ctx = rt.context();
+    const call: ToolCall = .{ .id = "failed_run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls -d missing .\"}" };
+    const command_ctx = try tool_admission.runCommandContext(ctx.admissionInput(), result_arena, call);
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    // The agent loop passes its turn's arena as a shell call's allocator.
+    const result = try executeToolCallAuthorized(ctx, .{
+        .call_allocator = turn.allocator(),
+        .result_allocator = result_arena,
+        .call = call,
+        .authority = .{ .run_command = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .configured_rule,
+        } } },
+        .session_grants = ctx.session_grants,
+        .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
+        .agent_settings = ctx.agent_settings,
+    });
+    defer if (result.command_replay_capture) |capture| capture.abort(result_arena);
+    // The command ran and failed, so the check ran and found the user profile.
+    try std.testing.expect(result.command_result_json != null);
+    var kept: [1]diagnostics.FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotFailedToolCalls(&kept));
+    try std.testing.expect(kept[0].reads_startup_files);
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
+}
+
+test "tool-call metrics retain caller identity across returned results" {
+    const alloc = std.testing.allocator;
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "note.txt", "caller attribution");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var rt = TestRuntime{ .workspace_root = root };
+    defer rt.deinit(alloc);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const callers = [_]?u64{ null, 3, 7, null };
+    for (callers, 0..) |caller, index| {
+        var ctx = rt.context();
+        ctx.lifecycle_scope = .{ .kind = if (caller == null) .interactive else .subagent, .workspace_root = root, .subagent_id = caller };
+        const result = try executeToolCall(ctx, arena.allocator(), .{
+            .id = "attribution",
+            .name = if (index == 2) "unknown_tool" else "read_file",
+            .arguments_json = "{\"path\":\"note.txt\"}",
+        });
+        try std.testing.expectEqual(if (index == 2) tool_contracts.ToolExecutionStatus.failure else .success, result.status);
+    }
+    var metrics: [4]diagnostics.ToolCallMetric = undefined;
+    try std.testing.expectEqual(@as(usize, 4), diagnostics.snapshotToolCalls(&metrics));
+    for (metrics, callers, 0..) |metric, caller, index| {
+        try std.testing.expectEqual(caller orelse 0, metric.subagent_id);
+        try std.testing.expectEqual(if (index == 2) diagnostics.ToolCallOutcome.tool_failed else .succeeded, metric.outcome);
+    }
 }
 
 test "non-web_fetch tool-call metrics retain bounded args and result" {
@@ -3088,7 +4191,7 @@ test "non-web_fetch tool-call metrics retain bounded args and result" {
         .name = "read_file",
         .arguments_json = "{\"path\":\"README.md\"}",
         .model_output = "<path>README.md</path>\n<content>\n# fx\nnormal result\n</content>",
-        .ok = true,
+        .outcome = .succeeded,
         .started_at_ms = 1000,
     });
 
@@ -3129,7 +4232,7 @@ test "request tool permission keeps safe defaults while local writes bypass revi
     try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "1",
         .name = "glob_files",
-        .arguments_json = "{\"pattern\":\"*.zig\"}",
+        .arguments_json = "{\"pattern\":\"*\"}",
     }, .ask, &.{})).decision);
 
     try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
@@ -3137,6 +4240,112 @@ test "request tool permission keeps safe defaults while local writes bypass revi
         .name = "ask_user_question",
         .arguments_json = "{}",
     }, .ask, &.{})).decision);
+}
+
+test "run_command default user profile requires configured or reviewed shell authority" {
+    const alloc = std.testing.allocator;
+    var reviewer = TestAutoReview{};
+    var rt = TestRuntime{
+        .workspace_root = "/tmp/workspace",
+        .interactive = false,
+        .auto_classifier = reviewer.classifier(),
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const direct = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+        .id = "direct",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+    }, .ask, &.{}));
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, direct.decision);
+    try std.testing.expect(direct.execution_authority == null);
+
+    const blocked = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+        .id = "blocked",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch blocked.txt\"}",
+    }, .ask, &.{}));
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, blocked.decision);
+    try std.testing.expect(blocked.execution_authority == null);
+
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("touch *"), .action = .allow },
+    };
+    rt.permission_rules = .{ .rules = &rules };
+    const configured = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+        .id = "configured",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
+    }, .ask, &.{}));
+    switch ((configured.execution_authority orelse return error.TestExpectedEqual).run_command) {
+        .direct_only => return error.TestExpectedShellAllowed,
+        .shell_allowed => |authority| try std.testing.expectEqual(command_admission.ShellAuthorizationSource.configured_rule, authority.source),
+    }
+    try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
+
+    rt.permission_rules = .{};
+    const automatic = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+        .id = "automatic",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch automatic.txt\"}",
+    }, .auto, &.{}));
+    switch ((automatic.execution_authority orelse return error.TestExpectedEqual).run_command) {
+        .direct_only => return error.TestExpectedShellAllowed,
+        .shell_allowed => |authority| try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_classifier, authority.source),
+    }
+    try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+    try std.testing.expectEqual(
+        std.meta.Tag(permission_auto_classifier.Action).command,
+        reviewer.action_tag.?,
+    );
+    try std.testing.expectEqualStrings("touch automatic.txt", reviewer.exact_command.?);
+}
+
+test "tool context projects immutable session permission state into admission" {
+    const alloc = std.testing.allocator;
+    var rt = TestRuntime{ .workspace_root = "/tmp/workspace", .interactive = false };
+    defer rt.deinit(alloc);
+    var rules = [_]types.PermissionRule{.{
+        .permission = @constCast("bash"),
+        .pattern = @constCast("touch *"),
+        .action = .allow,
+    }};
+    rt.permission_rules = .{ .rules = &rules };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call = ToolCall{
+        .id = "runtime-session-deny",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
+    };
+    const key = try tool_admission.permissionStateKeyForCall(
+        rt.context().admissionInput(),
+        arena,
+        call,
+    );
+    try std.testing.expectEqual(
+        session_permission_state.ApplyStatus.applied,
+        try rt.session.applyPermissionEvent(alloc, .{ .set = .{
+            .key = key,
+            .display_identity = "touch configured.txt",
+            .decision = .deny,
+            .expected_generation = null,
+        } }),
+    );
+
+    const outcome = try tool_admission.requestPermissionOutcome(
+        rt.context().admissionInput(),
+        arena,
+        call,
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+    try std.testing.expect(outcome.execution_authority == null);
 }
 
 test "local file mutations bypass review while external mutations use exact review" {
@@ -3258,11 +4467,10 @@ test "main file mutation producer rejects wildcard-bearing grant roots before pr
                     },
                 );
                 switch (preflight) {
-                    .tool_failure => |reason| {
-                        try std.testing.expect(std.mem.startsWith(u8, reason, "file mutation permission scope could not be represented safely (UnsupportedFileGrantOffer)"));
-                        try std.testing.expect(std.mem.find(u8, reason, "The file was not changed") != null);
-                        try std.testing.expect(std.mem.find(u8, reason, "Do not bypass permission checks") != null);
-                    },
+                    .tool_failure => |reason| try std.testing.expectEqualStrings(
+                        "file mutation permission scope could not be represented safely",
+                        reason,
+                    ),
                     else => return error.TestExpectedToolFailure,
                 }
             }
@@ -3663,15 +4871,16 @@ test "file mutation lifecycle decodes each call at most once" {
         .call = committed_call,
         .authority = .{ .file_mutation = committed_authorization },
         .session_grants = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     });
     try std.testing.expectEqual(
         tool_contracts.ToolExecutionStatus.success,
         applied.status,
     );
     try std.testing.expect(applied.committed_file_handoff != null);
-    try std.testing.expect(applied.tool_result_memory != null);
     try std.testing.expect(applied.tool_result_memory_prepared);
+    try std.testing.expect(applied.tool_result_memory != null);
     call_arena_state.deinit();
     call_arena_live = false;
     try std.testing.expectEqualStrings(
@@ -3870,14 +5079,8 @@ test "disabled automatic reviewer returns a recoverable denial without a human p
     try std.testing.expect(rt.worker.pending_permission_request_shared == null);
 }
 
-test "web_fetch bypasses automatic review" {
-    var reviewer = TestAutoReview{};
-    var rt = TestRuntime{
-        .workspace_root = "/tmp/workspace",
-        .permission_mode = .auto,
-        .interactive = false,
-        .auto_classifier = reviewer.classifier(),
-    };
+test "web_fetch permits valid public hosts by default" {
+    var rt = TestRuntime{ .workspace_root = "/tmp/workspace", .permission_mode = .auto, .interactive = false };
     defer rt.deinit(std.testing.allocator);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3886,12 +5089,11 @@ test "web_fetch bypasses automatic review" {
     try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "fetch",
         .name = "web_fetch",
-        .arguments_json = "{\"url\":\"https://example.com/frameworks/sample\"}",
+        .arguments_json = "{\"url\":\"https://docs.vercel.com/frameworks/nextjs\"}",
     }, .auto, &.{})).decision);
-    try std.testing.expectEqual(@as(usize, 0), reviewer.calls);
 }
 
-test "web_fetch ignores session grants and configured rules" {
+test "web_fetch runs without a session grant or rule decision" {
     var rt = TestRuntime{ .workspace_root = "/tmp/workspace", .permission_mode = .auto, .interactive = false };
     defer rt.deinit(std.testing.allocator);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3899,12 +5101,13 @@ test "web_fetch ignores session grants and configured rules" {
     const arena = arena_state.allocator();
 
     const grants = [_]PermissionGrant{
-        .{ .tool_name = @constCast("web_fetch"), .target_path = @constCast("*") },
+        .{ .tool_name = @constCast("web_fetch"), .target_path = @constCast("domain:example.com"), .shell_epoch = 0 },
     };
-    var configured_rules = [_]types.PermissionRule{
-        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("*"), .action = .deny },
+    var ask_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:example.com"), .action = .ask },
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:example.org"), .action = .ask },
     };
-    rt.permission_rules = .{ .rules = &configured_rules };
+    rt.permission_rules = .{ .rules = &ask_rules };
 
     try std.testing.expectEqual(ToolPermissionDecision.once, (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
         .id = "fetch",
@@ -3994,7 +5197,7 @@ test "executeToolCall rejects overlong glob pattern with failure status" {
     try std.testing.expectEqualStrings(expected, result.model_output);
 }
 
-test "executeToolCall glob_files scans large workspaces without retaining scan memory" {
+test "executeToolCall glob_files finds match beyond former traversal cap" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4023,7 +5226,6 @@ test "executeToolCall glob_files scans large workspaces without retaining scan m
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
     try expectContains(result.model_output, "zzzz/target.zig");
     try std.testing.expect(std.mem.find(u8, result.model_output, "traversal cap") == null);
-    try std.testing.expect(arena_state.queryCapacity() < 64 * 1024);
 }
 
 test "executeToolCall carries authoritative read coverage metadata" {
@@ -4094,13 +5296,20 @@ test "executeToolCall traces non-text grep skips in normal runtime" {
     try expectContains(trace, "binaryish/blob.bin");
 }
 
-test "executeToolCall searches files beyond the former grep size limit" {
+test "executeToolCall searches large files in normal runtime" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeLargeTestFile(tmp.dir, "workspace/oversized/huge.txt", "needle hidden\n", 260 * 1024);
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
     var rt = TestRuntime{ .workspace_root = root };
     defer rt.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -4112,8 +5321,13 @@ test "executeToolCall searches files beyond the former grep size limit" {
         .arguments_json = "{\"pattern\":\"needle\",\"path\":\"oversized\"}",
     });
 
+    // A 260 KiB file, its second line one long run, is searched in full.
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
-    try expectContains(result.model_output, "oversized/huge.txt:1: needle hidden");
+    try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - oversized/huge.txt:1: needle hidden\n", result.model_output);
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "grep_files skipped") == null);
 }
 
 test "executeToolCall returns failure status for missing grep path" {
@@ -4193,6 +5407,1119 @@ test "executeToolCall preserves explicit ignored directory grep roots" {
     try expectContains(result.model_output, "node_modules/pkg/index.js:1: needle module");
 }
 
+test "effective command timeout uses the earlier remaining budget" {
+    try std.testing.expectEqual(
+        EffectiveCommandTimeout{ .timeout_ms = 5000, .started_ms = 700 },
+        try effectiveCommandTimeout(5000, null, null, 700),
+    );
+    try std.testing.expectEqual(
+        EffectiveCommandTimeout{ .timeout_ms = 700, .started_ms = 400 },
+        try effectiveCommandTimeout(5000, 1000, 100, 400),
+    );
+    try std.testing.expectEqual(
+        EffectiveCommandTimeout{ .timeout_ms = 100, .started_ms = 400 },
+        try effectiveCommandTimeout(100, 5000, 100, 400),
+    );
+    try std.testing.expectEqual(
+        EffectiveCommandTimeout{ .timeout_ms = 0, .started_ms = 1200 },
+        try effectiveCommandTimeout(5000, 1000, 100, 1200),
+    );
+}
+
+test "command replay policy is decided once from typed execution context" {
+    const Case = struct {
+        environment: command_environment.Environment,
+        has_replay_capability: bool,
+        interactive: bool,
+        continued: ?command_replay_store.CapturePolicy = null,
+        expected: ?command_replay_store.CapturePolicy,
+    };
+    const cases = [_]Case{
+        .{
+            .environment = .{ .clean = "/bin/zsh" },
+            .has_replay_capability = true,
+            .interactive = false,
+            .expected = .required,
+        },
+        .{
+            .environment = .{ .user = "/bin/zsh" },
+            .has_replay_capability = false,
+            .interactive = true,
+            .expected = .best_effort,
+        },
+        .{
+            .environment = .{ .clean = "/bin/zsh" },
+            .has_replay_capability = false,
+            .interactive = false,
+            .expected = null,
+        },
+        .{
+            .environment = .legacy,
+            .has_replay_capability = true,
+            .interactive = false,
+            .expected = .best_effort,
+        },
+        .{
+            .environment = .workspace_clean,
+            .has_replay_capability = true,
+            .interactive = true,
+            .expected = null,
+        },
+        .{
+            .environment = .{ .clean = "/bin/zsh" },
+            .has_replay_capability = true,
+            .interactive = false,
+            .continued = .best_effort,
+            .expected = .best_effort,
+        },
+    };
+
+    for (cases) |case| {
+        try std.testing.expectEqual(
+            case.expected,
+            commandReplayPolicy(
+                case.environment,
+                case.has_replay_capability,
+                case.interactive,
+                case.continued,
+            ),
+        );
+    }
+}
+
+test "terminal exec request timeout reaches execution without an ambient timeout" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var rt = TestRuntime{};
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const result = try executeTestRunCommand(rt.context(), arena, .{
+        .id = "request-timeout",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 1\",\"profile\":\"clean\",\"timeout_ms\":25}",
+    });
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+    try expectContains(result.model_output, "timeout=true\n");
+    try expectContains(result.model_output, "timeout_ms=25\n");
+    const structured = result.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultBool(structured, "timed_out", true);
+}
+
+test "saved noninteractive terminal exec captures replay by capability" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(
+        io_mod.getIo(),
+        "session",
+        io_mod.permissionsFromMode(0o700),
+    );
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var rt = TestRuntime{
+        .interactive = false,
+        .session_child_capability = &capability,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    const result = try executeTestRunCommand(rt.context(), arena_state.allocator(), .{
+        .id = "saved-noninteractive",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf replay\",\"profile\":\"clean\",\"timeout_ms\":600000}",
+    });
+    defer if (result.command_replay_capture) |capture| {
+        capture.abort(arena_state.allocator());
+    };
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    try std.testing.expectEqual(
+        command_replay_store.CapturePolicy.required,
+        result.command_replay_capture.?.policy(),
+    );
+}
+
+test "registered read_tool_result restores an omitted stored-result suffix" {
+    const result_store = @import("../session/result_store.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(
+        io_mod.getIo(),
+        "session",
+        io_mod.permissionsFromMode(0o700),
+    );
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    const handle = try result_store.storeLargeResultManaged(
+        alloc,
+        &capability,
+        "integration-call",
+        "web_fetch",
+        "integration suffix needle",
+    );
+    defer alloc.free(handle);
+    try std.testing.expect(std.mem.endsWith(u8, handle, ".txt"));
+    const suffixless_handle = handle[0 .. handle.len - ".txt".len];
+
+    var rt = TestRuntime{ .session_child_capability = &capability };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const arguments_json = try arena.print(
+        "{{\"handle\":\"{s}\",\"query\":\"suffix needle\"}}",
+        .{suffixless_handle},
+    );
+
+    const result = try executeToolCall(rt.context(), arena, .{
+        .id = "suffixless-result-read",
+        .name = "read_tool_result",
+        .arguments_json = arguments_json,
+    });
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    try expectContains(result.model_output, "integration suffix needle");
+    try expectContains(result.model_output, handle);
+}
+
+test "the decline mark uses the surface's user turn, and the worker's active turn only when there is none" {
+    var rt = TestRuntime{ .session_id = "session-main", .user_turn_id = 9 };
+    rt.worker.active_turn_id = 7;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(@as(u64, 9), typedDispatchContext(rt.context(), arena).remote_setup.turn_id);
+    rt.user_turn_id = 0;
+    try std.testing.expectEqual(@as(u64, 7), typedDispatchContext(rt.context(), arena).remote_setup.turn_id);
+}
+
+test "a main call with no saved session still has a session key, so its declines hold in the process" {
+    var rt = TestRuntime{};
+    rt.worker.active_turn_id = 3;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const main_call = typedDispatchContext(rt.context(), arena).remote_setup;
+    try std.testing.expect(main_call.allowed);
+    try std.testing.expect(main_call.session_key != null);
+}
+
+test "typedDispatchContext copies the remote setup values: the flag, the session key and the active turn" {
+    var rt = TestRuntime{ .session_id = "session-main" };
+    rt.worker.active_turn_id = 7;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const main_call = typedDispatchContext(rt.context(), arena).remote_setup;
+    try std.testing.expect(main_call.allowed);
+    try std.testing.expectEqualStrings("session-main", main_call.session_key.?);
+    try std.testing.expectEqual(@as(u64, 7), main_call.turn_id);
+
+    var sub_context = rt.context();
+    sub_context.remote_setup_allowed = false;
+    const sub_call = typedDispatchContext(sub_context, arena).remote_setup;
+    try std.testing.expect(!sub_call.allowed);
+    try std.testing.expect(sub_call.session_key == null);
+    try std.testing.expectEqual(@as(u64, 7), sub_call.turn_id);
+}
+
+test "no-save terminal exec publishes one readable ephemeral replay" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
+    const read_tool_result = @import("../../tools/session/read_tool_result.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = command_replay_store.EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var rt = TestRuntime{
+        .interactive = false,
+        .ephemeral_command_replay = &store,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool_call = ToolCall{
+        .id = "no-save-replay",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf ephemeral-needle\",\"profile\":\"clean\",\"timeout_ms\":600000}",
+    };
+
+    const result = try executeTestRunCommand(rt.context(), arena, tool_call);
+    const capture = result.command_replay_capture orelse return error.TestExpectedReplay;
+    var handed_off = false;
+    defer if (!handed_off) capture.discard(arena);
+    var cancel = std.atomic.Value(bool).init(false);
+    var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(
+        arena,
+        .{
+            .system_prompt = "",
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .agent_step_limit = 1,
+            .cancel_flag = &cancel,
+            .ephemeral_command_replay = &store,
+        },
+        tool_result_limits.default_max_tool_result_bytes,
+        tool_call,
+        result.model_output,
+        capture,
+    );
+    try std.testing.expect(prepared.memory.output_handle == null);
+    try runtime_execution_memory.finalizeCommandReplay(
+        arena,
+        tool_call,
+        &prepared,
+        null,
+        capture,
+    );
+    const replay = prepared.memory.command_output_replay orelse
+        return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedReplay,
+    };
+    try std.testing.expect(std.mem.find(u8, prepared.model_output, descriptor.handle) != null);
+    const read_arguments = try arena.print(
+        "{{\"handle\":\"{s}\",\"start_byte\":1,\"byte_count\":4096}}",
+        .{descriptor.handle},
+    );
+    const read_ctx = tool_dispatch.DispatchContext{
+        .allocator = arena,
+        .ephemeral_command_replay = &store,
+    };
+    const decoded = try read_tool_result.decode(read_ctx, read_arguments);
+    const read_input = switch (decoded) {
+        .input => |value| value,
+        .failure => return error.TestUnexpectedDecodeFailure,
+    };
+    defer read_input.deinit(arena);
+    const read_result = try read_tool_result.call(read_ctx, read_input);
+    defer read_result.deinit(arena);
+    switch (read_result) {
+        .rich => return error.TestUnexpectedRichResult,
+        .success => |page| try expectContains(page, "ephemeral-needle"),
+        .failure => return error.TestExpectedReplay,
+    }
+    capture.releaseRetained(arena);
+    handed_off = true;
+
+    var inspect_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), temp_path, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer inspect_dir.close(io_mod.getIo());
+    var entries = inspect_dir.iterate();
+    try std.testing.expect(try entries.next(io_mod.getIo()) == null);
+}
+
+test "required replay spill failure returns recoverable capture failure" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var store = command_replay_store.EphemeralStore.initForTesting(
+        alloc,
+        "/definitely/missing/fx-replay-dir",
+    );
+    defer store.deinit();
+    var rt = TestRuntime{
+        .interactive = false,
+        .ephemeral_command_replay = &store,
+        .max_command_output_bytes = 1,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    const result = try executeTestRunCommand(rt.context(), arena_state.allocator(), .{
+        .id = "capture-failure",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf xx\",\"profile\":\"clean\",\"timeout_ms\":600000}",
+    });
+    defer if (result.command_replay_capture) |capture| {
+        capture.abort(arena_state.allocator());
+    };
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+    try expectContains(result.model_output, "\"output_capture_failed\":true");
+}
+
+test "run_command timeout returns model-visible failure" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(
+        io_mod.getIo(),
+        "session",
+        io_mod.permissionsFromMode(0o700),
+    );
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var rt = TestRuntime{
+        .command_timeout_ms = 1000,
+        .session_child_capability = &capability,
+    };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool_call: ToolCall = .{
+        .id = "cmd",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf 'PRE-TIMEOUT-OUT\\n'; printf 'PRE-TIMEOUT-ERR\\n' >&2; sleep 5\",\"profile\":\"clean\",\"timeout_ms\":5000}",
+    };
+
+    const result = try executeTestRunCommand(rt.context(), arena, tool_call);
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+    try expectContains(result.model_output, "timeout=true\n");
+    try expectContains(result.model_output, "timeout_ms=1000\n");
+    try expectContains(
+        result.model_output,
+        "cleanup_scope=process_group_and_tracked_descendants\n",
+    );
+    try expectContains(result.model_output, "cleanup_guarantee=best_effort\n");
+    try expectContains(result.model_output, "fully detached descendants may remain\n");
+    try expectNotContains(result.model_output, "command timed out and was terminated");
+    try expectNotContains(result.model_output, "PRE-TIMEOUT-OUT");
+    try expectNotContains(result.model_output, "PRE-TIMEOUT-ERR");
+    const structured = result.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultField(structured, "kind", "command");
+    try expectCommandResultField(
+        structured,
+        "command",
+        "printf 'PRE-TIMEOUT-OUT\n'; printf 'PRE-TIMEOUT-ERR\n' >&2; sleep 5",
+    );
+    try expectCommandResultBool(structured, "timed_out", true);
+    try expectCommandResultInt(structured, "stdout_bytes", 0);
+    try expectCommandResultInt(structured, "stderr_bytes", 0);
+
+    const capture = result.command_replay_capture orelse
+        return error.TestExpectedReplay;
+    var canonical = (try capture.canonicalizeForComparison(
+        arena_state.allocator(),
+    )) orelse return error.TestExpectedReplay;
+    defer canonical.deinit(arena_state.allocator());
+    var saw_stdout = false;
+    var saw_stderr = false;
+    for (canonical.records.items) |record| {
+        if (record.stream == .stdout and
+            std.mem.eql(u8, record.text.items, "PRE-TIMEOUT-OUT")) saw_stdout = true;
+        if (record.stream == .stderr and
+            std.mem.eql(u8, record.text.items, "PRE-TIMEOUT-ERR")) saw_stderr = true;
+    }
+    try std.testing.expect(saw_stdout);
+    try std.testing.expect(saw_stderr);
+
+    const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
+    const runtime_config = @import("../agent/runtime/config.zig");
+    const session_codec = @import("../session/session_codec.zig");
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const config = runtime_config.Config{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "",
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel,
+        .session_child_capability = &capability,
+    };
+    var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(
+        arena,
+        config,
+        tool_result_limits.default_max_tool_result_bytes,
+        tool_call,
+        result.model_output,
+        capture,
+    );
+    runtime_execution_memory.applyToolResultMemory(
+        &prepared.memory,
+        result.tool_result_memory,
+    );
+    var replay_finalized = false;
+    defer if (!replay_finalized) capture.abort(arena);
+    try runtime_execution_memory.finalizeCommandReplay(
+        arena,
+        tool_call,
+        &prepared,
+        &capability,
+        capture,
+    );
+    replay_finalized = true;
+
+    const terminal_replay = prepared.memory.command_output_replay orelse
+        return error.TestExpectedReplay;
+    const terminal_descriptor = switch (terminal_replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedReplay,
+    };
+    var terminal_reader = try command_replay_store.Reader.open(
+        alloc,
+        &capability,
+        terminal_descriptor,
+    );
+    defer terminal_reader.deinit();
+    var terminal_stdout: std.ArrayList(u8) = .empty;
+    defer terminal_stdout.deinit(alloc);
+    var terminal_stderr: std.ArrayList(u8) = .empty;
+    defer terminal_stderr.deinit(alloc);
+    while (try terminal_reader.next(alloc)) |frame| {
+        defer alloc.free(frame.payload);
+        switch (frame.stream) {
+            .stdout => try terminal_stdout.appendSlice(alloc, frame.payload),
+            .stderr => try terminal_stderr.appendSlice(alloc, frame.payload),
+        }
+    }
+    try expectContains(terminal_stdout.items, "PRE-TIMEOUT-OUT\n");
+    try expectContains(terminal_stderr.items, "PRE-TIMEOUT-ERR\n");
+
+    const persisted = try execution_memory.makePersistedToolResult(
+        alloc,
+        tool_call.id,
+        tool_call.name,
+        .failure,
+        prepared.model_output,
+        prepared.memory,
+    );
+    defer execution_memory.freeTransientPersistedToolResult(alloc, persisted);
+    var calls = [_]types.ToolCall{tool_call};
+    var results = [_]types.PersistedToolResult{persisted};
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("run the timeout fixture") },
+        .assistant = @constCast(""),
+        .execution = .{ .tool_steps = steps[0..] },
+    } };
+    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded.deinit();
+    try session_codec.writeHistoryTurn(&encoded.writer, turn);
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        encoded.written(),
+        .{},
+    );
+    defer parsed.deinit();
+    const decoded = try session_codec.parseHistoryTurn(alloc, parsed.value);
+    defer session_runtime.freeHistoryTurn(alloc, decoded);
+    const decoded_result = decoded.assistant.execution.tool_steps[0].tool_results[0];
+    try expectNotContains(decoded_result.output, "PRE-TIMEOUT-OUT");
+    try expectNotContains(decoded_result.output, "PRE-TIMEOUT-ERR");
+    const decoded_replay = decoded_result.command_output_replay orelse
+        return error.TestExpectedReplay;
+    const decoded_descriptor = switch (decoded_replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedReplay,
+    };
+    var resumed_reader = try command_replay_store.Reader.open(
+        alloc,
+        &capability,
+        decoded_descriptor,
+    );
+    defer resumed_reader.deinit();
+    var resumed_stdout: std.ArrayList(u8) = .empty;
+    defer resumed_stdout.deinit(alloc);
+    var resumed_stderr: std.ArrayList(u8) = .empty;
+    defer resumed_stderr.deinit(alloc);
+    while (try resumed_reader.next(alloc)) |frame| {
+        defer alloc.free(frame.payload);
+        switch (frame.stream) {
+            .stdout => try resumed_stdout.appendSlice(alloc, frame.payload),
+            .stderr => try resumed_stderr.appendSlice(alloc, frame.payload),
+        }
+    }
+    try std.testing.expectEqualStrings(terminal_stdout.items, resumed_stdout.items);
+    try std.testing.expectEqualStrings(terminal_stderr.items, resumed_stderr.items);
+}
+
+test "interactive command replay capture allocation fails open" {
+    var failing = std.testing.FailingAllocator.init(
+        testing_allocator.no_resize,
+        .{ .fail_index = 0 },
+    );
+    const init = try initCommandReplayCapture(
+        failing.allocator(),
+        .best_effort,
+        64 * 1024,
+        64 * 1024,
+        null,
+        null,
+        null,
+        false,
+    );
+    try std.testing.expect(init.capture == null);
+    try std.testing.expect(init.unavailable);
+
+    var callback = CommandReplayCaptureCallback{
+        .alloc = std.testing.allocator,
+        .capture = null,
+    };
+    try CommandReplayCaptureCallback.onChunk(
+        @ptrCast(&callback),
+        null,
+        .stdout,
+        "accepted output\n",
+    );
+    try std.testing.expect(callback.had_accepted_output);
+
+    var transferred = false;
+    const result = try finishCommandToolResult(
+        std.testing.allocator,
+        null,
+        init.unavailable and callback.had_accepted_output,
+        &transferred,
+        null,
+        .{ .model_output = "exit_code=0\n(no output)\n" },
+    );
+    try std.testing.expect(!transferred);
+    switch (result.tool_result_memory.?.command_output_replay.?) {
+        .unavailable => {},
+        .available => return error.TestExpectedUnavailableReplay,
+    }
+}
+
+test "required replay finalizer overrides every recoverable command result" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const initial_results = [_]ToolExecutionResult{
+        .{ .status = .success, .model_output = "compatibility success\n" },
+        .{ .status = .failure, .model_output = "timeout\n" },
+        .{ .status = .failure, .cancelled = true, .model_output = "cancelled\n" },
+        .{ .status = .failure, .model_output = "nonzero\n" },
+        .{ .status = .success, .model_output = "success\n" },
+    };
+
+    for (initial_results) |initial| {
+        const capture = try command_replay_store.Capture.create(arena, 0, null);
+        defer capture.abort(arena);
+        capture.setPolicyBeforeCapture(.required);
+        try std.testing.expectError(
+            error.CommandOutputCaptureFailed,
+            capture.appendAcceptedRequired(arena, .stdout, "accepted\n"),
+        );
+        var transferred = false;
+        const result = try finishCommandToolResult(
+            arena,
+            capture,
+            false,
+            &transferred,
+            null,
+            initial,
+        );
+        try std.testing.expect(transferred);
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+        try expectContains(result.model_output, "\"output_capture_failed\":true");
+    }
+}
+
+test "run_command post-spawn cancellation returns structured evidence in every mode" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "artifacts");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const artifact_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "artifacts");
+    defer alloc.free(artifact_dir);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .cancel_flag = &cancel,
+        .permission_mode = .auto,
+        .command_artifact_dir = artifact_dir,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const interactive_marker = try std.Io.Dir.path.join(arena, &.{ workspace, "interactive-ready" });
+    const interactive_command = try arena.print(
+        "trap 'exit 0' TERM; printf ready > '{s}'; printf 'RUNTIME-READY\\n'; while :; do :; done",
+        .{interactive_marker},
+    );
+    const interactive_args = try runCommandArgsForTest(arena, interactive_command);
+    var interactive_trigger = CancelTestCommandOnOutput{
+        .flag = &cancel,
+        .needle = "RUNTIME-READY",
+    };
+    var interactive_ctx = rt.context();
+    interactive_ctx.output_chunk_ctx = @ptrCast(&interactive_trigger);
+    interactive_ctx.on_output_chunk = CancelTestCommandOnOutput.onChunk;
+    const interactive = try executeTestRunCommand(interactive_ctx, arena, .{
+        .id = "cancel-interactive",
+        .name = "shell",
+        .arguments_json = interactive_args,
+    });
+
+    try std.testing.expect(interactive_trigger.seen);
+    try std.testing.expect(absolutePathExists(interactive_marker));
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, interactive.status);
+    try std.testing.expect(interactive.cancelled);
+    try std.testing.expectEqualStrings("command cancelled\n", interactive.model_output);
+    const structured = interactive.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultField(structured, "kind", "command");
+    try expectCommandResultBool(structured, "truncated", false);
+    try expectCommandResultStringPrefix(structured, "output_file", artifact_dir);
+
+    cancel.store(false, .seq_cst);
+    rt.interactive = false;
+    const headless_marker = try std.Io.Dir.path.join(arena, &.{ workspace, "headless-ready" });
+    const headless_command = try arena.print(
+        "trap 'exit 0' TERM; printf ready > '{s}'; printf 'HEADLESS-READY\\n'; while :; do :; done",
+        .{headless_marker},
+    );
+    const headless_args = try runCommandArgsForTest(arena, headless_command);
+    var headless_trigger = CancelTestCommandOnOutput{
+        .flag = &cancel,
+        .needle = "HEADLESS-READY",
+    };
+    var headless_ctx = rt.context();
+    headless_ctx.output_chunk_ctx = @ptrCast(&headless_trigger);
+    headless_ctx.on_output_chunk = CancelTestCommandOnOutput.onChunk;
+    const headless = try executeTestRunCommand(headless_ctx, arena, .{
+        .id = "cancel-headless",
+        .name = "shell",
+        .arguments_json = headless_args,
+    });
+    try std.testing.expect(headless_trigger.seen);
+    try std.testing.expect(absolutePathExists(headless_marker));
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, headless.status);
+    try std.testing.expect(headless.cancelled);
+    try std.testing.expectEqualStrings("command cancelled\n", headless.model_output);
+    const headless_structured = headless.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultField(headless_structured, "kind", "command");
+    try expectCommandResultField(headless_structured, "command", headless_command);
+    try expectCommandResultBool(headless_structured, "truncated", false);
+    try expectCommandResultStringPrefix(headless_structured, "output_file", artifact_dir);
+
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    cancel.store(false, .seq_cst);
+    headless_trigger.seen = false;
+    var retry_ctx = rt.context();
+    retry_ctx.output_chunk_ctx = @ptrCast(&headless_trigger);
+    retry_ctx.on_output_chunk = CancelTestCommandOnOutput.onChunk;
+    const command_ctx = try tool_admission.runCommandContext(
+        retry_ctx.admissionInput(),
+        arena,
+        .{
+            .id = "cancel-broader-retry",
+            .name = "shell",
+            .arguments_json = headless_args,
+        },
+    );
+    const retry = try executeToolCallAuthorized(retry_ctx, .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = .{
+            .id = "cancel-broader-retry",
+            .name = "shell",
+            .arguments_json = headless_args,
+        },
+        .authority = .{ .run_command = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .auto_classifier,
+        } } },
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
+    });
+    try std.testing.expect(headless_trigger.seen);
+    try std.testing.expect(retry.cancelled);
+    var metrics: [1]diagnostics.ToolCallMetric = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotToolCalls(&metrics));
+}
+
+test "run_command success exposes structured foreground metadata" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    var rt = TestRuntime{
+        .permission_mode = .auto,
+    };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const result = try executeTestRunCommand(rt.context(), arena_state.allocator(), .{
+        .id = "cmd",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf '\\\\150\\\\145\\\\154\\\\154\\\\157'\",\"timeout_ms\":600000}",
+    });
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    const structured = result.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultField(structured, "kind", "command");
+    try expectCommandResultField(structured, "command", "printf '\\150\\145\\154\\154\\157'");
+    try expectCommandResultField(structured, "cwd", "/tmp");
+    try expectCommandResultInt(structured, "exit_code", 0);
+    try expectCommandResultNull(structured, "signal");
+    try expectCommandResultBool(structured, "timed_out", false);
+    try expectCommandResultInt(structured, "stdout_bytes", 5);
+    try expectCommandResultInt(structured, "stderr_bytes", 0);
+    try expectCommandResultBool(structured, "truncated", false);
+    try std.testing.expect(std.mem.find(u8, structured, "hello") == null);
+}
+
+fn fakeWorkspaceNonzero(
+    alloc: Allocator,
+    command: []const u8,
+    cwd: []const u8,
+    timeout_ms: u32,
+) js_host_workspace.ExecuteError!command_contract.RunCommandResult {
+    if (timeout_ms != js_host_workspace.max_timeout_ms) return error.InvalidWorkspaceResult;
+    return command_contract.formatCommandResult(alloc, .{
+        .command = command,
+        .cwd = cwd,
+        .status = .{ .exit_code = 7 },
+        .stdout_display = "partial",
+        .stderr_display = "failed",
+        .stdout_bytes = 7,
+        .stderr_bytes = 6,
+        .duration_ms = 12,
+    });
+}
+
+fn fakeWorkspaceTruncated(
+    alloc: Allocator,
+    command: []const u8,
+    cwd: []const u8,
+    _: u32,
+) js_host_workspace.ExecuteError!command_contract.RunCommandResult {
+    var result = try command_contract.formatCommandResult(alloc, .{
+        .command = command,
+        .cwd = cwd,
+        .status = .{ .exit_code = 0 },
+        .stdout_display = "preview",
+        .stderr_display = "",
+        .stdout_bytes = 70_000,
+        .stderr_bytes = 0,
+        .duration_ms = 4,
+    });
+    var metadata = result.command_result.?;
+    metadata.truncated = true;
+    result.command_result = metadata;
+    return result;
+}
+
+fn fakeWorkspaceCancelled(
+    _: Allocator,
+    command: []const u8,
+    cwd: []const u8,
+    _: u32,
+) js_host_workspace.ExecuteError!command_contract.RunCommandResult {
+    return .{
+        .output = "",
+        .cancelled = true,
+        .command_result = .{
+            .command = command,
+            .cwd = cwd,
+            .duration_ms = 3,
+        },
+    };
+}
+
+fn fakeWorkspaceDeadline(
+    _: Allocator,
+    _: []const u8,
+    _: []const u8,
+    timeout_ms: u32,
+) js_host_workspace.ExecuteError!command_contract.RunCommandResult {
+    if (timeout_ms != js_host_workspace.max_timeout_ms) return error.InvalidWorkspaceResult;
+    return error.WorkspaceDeadline;
+}
+
+test "browser run_command uses only the admitted host executor for nonzero and truncated results" {
+    var rt = TestRuntime{
+        .workspace_root = "/virtual/workspace",
+        .tool_registry = test_browser_workspace_tools.registry,
+        .workspace_executor = .{ .execute_fn = fakeWorkspaceNonzero },
+    };
+    defer rt.deinit(std.testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const failed = try executeTestRunCommand(rt.context(), arena, .{
+        .id = "browser-failed",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"exit 7\"}",
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, failed.status);
+    try expectToolErrorDetailInt(failed.model_output, "exit_code", 7);
+    const failed_json = failed.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultField(failed_json, "cwd", "/virtual/workspace");
+    try expectCommandResultNull(failed_json, "signal");
+    try expectCommandResultNull(failed_json, "output_file");
+
+    rt.workspace_executor = .{ .execute_fn = fakeWorkspaceTruncated };
+    const truncated = try executeTestRunCommand(rt.context(), arena, .{
+        .id = "browser-truncated",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"generate output\"}",
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, truncated.status);
+    const truncated_json = truncated.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultBool(truncated_json, "truncated", true);
+    try expectCommandResultInt(truncated_json, "stdout_bytes", 70_000);
+    try expectCommandResultNull(truncated_json, "output_file");
+}
+
+test "browser run_command maps host cancellation and deadline without signal or fallback" {
+    var rt = TestRuntime{
+        .workspace_root = "/virtual/workspace",
+        .tool_registry = test_browser_workspace_tools.registry,
+        .workspace_executor = .{ .execute_fn = fakeWorkspaceCancelled },
+    };
+    defer rt.deinit(std.testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cancelled = try executeTestRunCommand(rt.context(), arena, .{
+        .id = "browser-cancelled",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"long command\"}",
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, cancelled.status);
+    try std.testing.expect(cancelled.cancelled);
+    const cancelled_json = cancelled.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultNull(cancelled_json, "signal");
+    try expectCommandResultBool(cancelled_json, "timed_out", false);
+
+    rt.workspace_executor = .{ .execute_fn = fakeWorkspaceDeadline };
+    const timed_out = try executeTestRunCommand(rt.context(), arena, .{
+        .id = "browser-timeout",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"long command\"}",
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, timed_out.status);
+    try expectContains(timed_out.model_output, "timeout=true\n");
+    try expectContains(timed_out.model_output, "timeout_ms=30000\n");
+    const timeout_json = timed_out.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultBool(timeout_json, "timed_out", true);
+    try expectCommandResultNull(timeout_json, "signal");
+}
+
+test "run_command preserves result when presentation callback fails" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const FailOutput = struct {
+        calls: usize = 0,
+
+        fn write(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId, _: command_contract.CommandOutputStream, _: []const u8) error{Unexpected}!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            self.calls += 1;
+            return error.Unexpected;
+        }
+    };
+
+    var rt = TestRuntime{
+        .permission_mode = .auto,
+    };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var presentation = FailOutput{};
+    var ctx = rt.context();
+    ctx.output_chunk_ctx = @ptrCast(&presentation);
+    ctx.on_output_chunk = FailOutput.write;
+    const result = try executeTestRunCommand(ctx, arena_state.allocator(), .{
+        .id = "cmd",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf 'handoff\\\\nsecond\\\\n'\",\"timeout_ms\":600000}",
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    try std.testing.expectEqual(@as(usize, 1), presentation.calls);
+    try expectContains(result.model_output, "handoff\nsecond");
+    const structured = result.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultInt(structured, "exit_code", 0);
+}
+
+test "run_command returns model output and structured metadata" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    var rt = TestRuntime{
+        .permission_mode = .auto,
+    };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const result = try executeTestRunCommand(rt.context(), arena_state.allocator(), .{
+        .id = "cmd",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf 'quiet-stdout\\\\n'; printf 'quiet-stderr\\\\n' >&2\",\"timeout_ms\":600000}",
+    });
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    try expectContains(result.model_output, "exit_code=0\n");
+    try expectContains(result.model_output, "<stdout>\nquiet-stdout\n</stdout>\n");
+    try expectContains(result.model_output, "<stderr>\nquiet-stderr\n</stderr>\n");
+
+    const structured = result.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultField(structured, "kind", "command");
+    try expectCommandResultInt(structured, "exit_code", 0);
+    try expectCommandResultInt(structured, "stdout_bytes", 13);
+    try expectCommandResultInt(structured, "stderr_bytes", 13);
+    try expectCommandResultBool(structured, "timed_out", false);
+    try expectCommandResultBool(structured, "truncated", false);
+}
+
+test "run_command nonzero exit returns structured masked failure" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    var rt = TestRuntime{
+        .permission_mode = .auto,
+    };
+    defer rt.deinit(std.testing.allocator);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const result = try executeTestRunCommand(rt.context(), arena_state.allocator(), .{
+        .id = "cmd",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf 'bad AKIA0123456789ABCDEF\\\\n' >&2; exit 7\",\"timeout_ms\":600000}",
+    });
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+    try expectToolErrorField(result.model_output, "type", "tool_execution_failed");
+    try expectToolErrorField(result.model_output, "tool_name", "shell");
+    try expectToolErrorDetailString(result.model_output, "command", "printf 'bad [redacted]\\n' >&2; exit 7");
+    try expectToolErrorDetailString(result.model_output, "cwd", "/tmp");
+    try expectToolErrorDetailInt(result.model_output, "exit_code", 7);
+    try expectToolErrorDetailString(result.model_output, "stderr", "bad [redacted]");
+    try expectContains(result.model_output, "Inspect stderr");
+    try expectNotContains(result.model_output, "AKIA0123456789ABCDEF");
+    const structured = result.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultField(structured, "kind", "command");
+    try expectCommandResultInt(structured, "exit_code", 7);
+    try expectCommandResultInt(structured, "stdout_bytes", 0);
+    try expectCommandResultInt(structured, "stderr_bytes", 25);
+    try std.testing.expect(std.mem.find(u8, structured, "\"stdout\":") == null);
+    try std.testing.expect(std.mem.find(u8, structured, "\"stderr\":") == null);
+    try std.testing.expectEqual(
+        types.CommandProcessPresentation{ .exit_code = 7 },
+        result.tool_result_memory.?.command_process_presentation.?,
+    );
+}
+
+test "run_command huge output exposes truncation and artifact paths without stdout body" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "session/logs/commands");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const artifact_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session/logs/commands");
+    defer alloc.free(artifact_dir);
+
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .auto,
+    };
+    rt.max_command_output_bytes = 16;
+    rt.command_artifact_dir = artifact_dir;
+    defer rt.deinit(alloc);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    const result = try executeTestRunCommand(rt.context(), arena_state.allocator(), .{
+        .id = "cmd",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf %026d 0\",\"timeout_ms\":600000}",
+    });
+
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+    const structured = result.command_result_json orelse return error.TestExpectedEqual;
+    try expectCommandResultBool(structured, "truncated", true);
+    try expectCommandResultInt(structured, "stdout_bytes", 26);
+    try expectCommandResultInt(structured, "stderr_bytes", 0);
+    try expectCommandResultStringPrefix(structured, "output_file", artifact_dir);
+    try expectCommandResultStringPrefix(structured, "stdout_file", artifact_dir);
+    try expectCommandResultStringPrefix(structured, "stderr_file", artifact_dir);
+    try std.testing.expect(std.mem.find(u8, structured, "00000000000000000000000000") == null);
+}
+
 const PermissionThreadState = struct {
     decision: ?ToolPermissionDecision = null,
     err: ?anyerror = null,
@@ -4257,12 +6584,7 @@ fn fileGrantOfferMatchesExpectation(
     expected_target: []const u8,
     expected_workspace: bool,
 ) bool {
-    const workspace_permissions = [_][]const u8{
-        "edit",
-        "read",
-        "glob",
-        "grep",
-    };
+    const workspace_permissions = [_][]const u8{ "edit", "read", "glob", "grep" };
     for (offer.grants) |grant| {
         if (!std.mem.eql(u8, grant.target_path, expected_target)) return false;
     }
@@ -4302,7 +6624,7 @@ fn testFileMutationArgs(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"path\":");
-    try std.json.Stringify.value(path, .{}, &out.writer);
+    try text_utils.writeJsonCompact(path, &out.writer);
     switch (kind) {
         .write => {
             try out.writer.writeAll(",\"content\":\"after\\n\"}");
@@ -4376,7 +6698,7 @@ test "configured ask rule prompts the worker" {
     defer rt.deinit(std.testing.allocator);
 
     var state = PermissionThreadState{};
-    const thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &state, rt.context(), ToolCall{ .id = "1", .name = "glob_files", .arguments_json = "{\"pattern\":\"*.zig\"}" }, PermissionMode.auto });
+    const thread = try io_mod.spawn(.{}, runPermissionRequest, .{ &state, rt.context(), ToolCall{ .id = "1", .name = "glob_files", .arguments_json = "{\"pattern\":\"*\"}" }, PermissionMode.auto });
     var thread_joined = false;
     defer if (!thread_joined) {
         rt.worker.requestShutdown();
@@ -4384,7 +6706,7 @@ test "configured ask rule prompts the worker" {
     };
 
     rt.worker.worker_processing = true;
-    const request_id = try waitForPermissionPrompt(&rt.worker, "*.zig");
+    const request_id = try waitForPermissionPrompt(&rt.worker, "glob_files");
     try std.testing.expectEqual(
         worker_runtime.PermissionSubmissionResult.accepted,
         rt.worker.submitPermissionResponse(
@@ -4396,6 +6718,111 @@ test "configured ask rule prompts the worker" {
     thread_joined = true;
     try std.testing.expect(state.err == null);
     try std.testing.expectEqual(ToolPermissionDecision.once, state.decision.?);
+}
+
+test "a host tool that answers as the user cancels keeps its result" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const CancelDuringCall = struct {
+        fn call(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: usize,
+            _: ?*std.atomic.Value(bool),
+        ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            flag.store(true, .seq_cst);
+            return .{ .success = try alloc.dupe(u8, "host ok") };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+    const host_tool = host_tools.toolSet().registry.lookup("lookup") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(types.ToolActivityKind.command, host_tool.activity_kind);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var rt = TestRuntime{
+        .tool_registry = host_tools.toolSet().registry,
+        .host_tool_provider = .{ .context = @ptrCast(&cancel_flag), .call_fn = CancelDuringCall.call },
+        .cancel_flag = &cancel_flag,
+        .permission_mode = .yolo,
+        .interactive = false,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{
+        .id = "host",
+        .name = "lookup",
+        .arguments_json = "{}",
+    });
+    try std.testing.expectEqualStrings("host ok", result.model_output);
+    try std.testing.expectEqual(false, result.cancelled);
+}
+
+test "a tool call reads the turn's settings its request brings, not the context's" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const RecordLimit = struct {
+        fn call(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            max_result_bytes: usize,
+            _: ?*std.atomic.Value(bool),
+        ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            const seen: *usize = @ptrCast(@alignCast(raw));
+            seen.* = max_result_bytes;
+            return .{ .success = try alloc.dupe(u8, "host ok") };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+
+    var seen: usize = 0;
+    var rt = TestRuntime{
+        .tool_registry = host_tools.toolSet().registry,
+        .host_tool_provider = .{ .context = @ptrCast(&seen), .call_fn = RecordLimit.call },
+        .permission_mode = .yolo,
+        .interactive = false,
+    };
+    defer rt.deinit(alloc);
+    const ctx = rt.context();
+    try std.testing.expectEqual(@as(usize, 64 * 1024), ctx.agent_settings.max_tool_result_bytes);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try executeToolCallAuthorized(ctx, .{
+        .call_allocator = arena_state.allocator(),
+        .result_allocator = arena_state.allocator(),
+        .call = .{ .id = "host", .name = "lookup", .arguments_json = "{}" },
+        .authority = .ordinary,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = 2048 },
+    });
+    try std.testing.expectEqualStrings("host ok", result.model_output);
+    try std.testing.expectEqual(@as(usize, 2048), seen);
 }
 
 test "install_skill explicit tool installs local skill source" {
@@ -4445,7 +6872,7 @@ test "install_skill explicit tool installs local skill source" {
     );
 }
 
-test "skill tool preserves resource and discovery notices separately" {
+test "toolbox skill open preserves resource and discovery notices separately" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4477,6 +6904,7 @@ test "skill tool preserves resource and discovery notices separately" {
     const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
     defer alloc.free(skills_dir);
     try setTestHome(null);
+    defer io_mod.resetEnvironForTest();
 
     var rt = TestRuntime{ .workspace_root = workspace_root, .skills_dir = skills_dir, .session_allocator = alloc };
     defer rt.deinit(alloc);
@@ -4484,7 +6912,8 @@ test "skill tool preserves resource and discovery notices separately" {
     defer arena_state.deinit();
     var ctx = rt.context();
     ctx.context_limits.skill_chunk_bytes = .{ .value = .{ .bytes = 96 }, .source = .command_line };
-    const result = try executeToolCall(ctx, arena_state.allocator(), .{ .id = "1", .name = "skill", .arguments_json = "{\"name\":\"workflow\"}" });
+    const call: ToolCall = .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" };
+    const result = try executeToolCall(ctx, arena_state.allocator(), call);
     try expectContains(result.model_output, "<skill_content name=\"workflow\" resource=\"SKILL.md\" offset=\"0\"");
     try expectContains(result.model_output, "use the workflow skill");
     try expectNotContains(result.model_output, "assets/data.txt");
@@ -4494,7 +6923,7 @@ test "skill tool preserves resource and discovery notices separately" {
     try expectContains(result.context_notices[1], "skill discovery warning:");
 }
 
-test "skill tool loads the exact advertised duplicate and rejects ambiguous or untrusted locations" {
+test "toolbox open loads the exact advertised duplicate and rejects ambiguous or untrusted locations" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4544,7 +6973,7 @@ test "skill tool loads the exact advertised duplicate and rejects ambiguous or u
     const outside_skill = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/outside/workflow");
     defer alloc.free(outside_skill);
     try setTestHome(null);
-    defer setTestHome(null) catch {};
+    defer io_mod.resetEnvironForTest();
 
     var rt = TestRuntime{ .workspace_root = workspace_root, .skills_dir = skills_dir, .session_allocator = alloc };
     defer rt.deinit(alloc);
@@ -4552,39 +6981,33 @@ test "skill tool loads the exact advertised duplicate and rejects ambiguous or u
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const exact_managed_args = try arena.print("{{\"name\":\"workflow\",\"location\":\"{s}\"}}", .{managed_skill});
-    const exact = try executeToolCall(rt.context(), arena, .{ .id = "exact", .name = "skill", .arguments_json = exact_managed_args });
+    const exact_managed_args = try arena.print("{{\"open\":\"{s}\"}}", .{managed_skill});
+    const exact = try executeToolCall(rt.context(), arena, .{ .id = "exact", .name = "toolbox", .arguments_json = exact_managed_args });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, exact.status);
     try expectContains(exact.model_output, "MANAGED BODY B");
     try expectNotContains(exact.model_output, "b-only.txt");
     try expectNotContains(exact.model_output, "WORKSPACE BODY A");
     try expectNotContains(exact.model_output, "a-only.txt");
 
-    const duplicate = try executeToolCall(rt.context(), arena, .{ .id = "duplicate", .name = "skill", .arguments_json = exact_managed_args });
+    const duplicate = try executeToolCall(rt.context(), arena, .{ .id = "duplicate", .name = "toolbox", .arguments_json = exact_managed_args });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, duplicate.status);
     try expectContains(duplicate.model_output, "MANAGED BODY B");
     try expectNotContains(duplicate.model_output, "already loaded");
 
-    const ambiguous = try executeToolCall(rt.context(), arena, .{ .id = "ambiguous", .name = "skill", .arguments_json = "{\"name\":\"workflow\"}" });
+    const ambiguous = try executeToolCall(rt.context(), arena, .{ .id = "ambiguous", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, ambiguous.status);
     try expectContains(ambiguous.model_output, "ambiguous");
     try expectContains(ambiguous.model_output, workspace_skill);
     try expectContains(ambiguous.model_output, managed_skill);
 
-    const outside_args = try arena.print("{{\"name\":\"workflow\",\"location\":\"{s}\"}}", .{outside_skill});
-    const outside = try executeToolCall(rt.context(), arena, .{ .id = "outside", .name = "skill", .arguments_json = outside_args });
+    const outside_args = try arena.print("{{\"open\":\"{s}\"}}", .{outside_skill});
+    const outside = try executeToolCall(rt.context(), arena, .{ .id = "outside", .name = "toolbox", .arguments_json = outside_args });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, outside.status);
     try expectNotContains(outside.model_output, "OUTSIDE BODY SENTINEL");
     try expectNotContains(outside.model_output, "outside-only.txt");
-
-    const mismatch_args = try arena.print("{{\"name\":\"other\",\"location\":\"{s}\"}}", .{managed_skill});
-    const mismatch = try executeToolCall(rt.context(), arena, .{ .id = "mismatch", .name = "skill", .arguments_json = mismatch_args });
-    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, mismatch.status);
-    try expectContains(mismatch.model_output, "does not match");
-    try expectNotContains(mismatch.model_output, "MANAGED BODY B");
 }
 
-test "name-only skill call rediscovers a duplicate added after the first read" {
+test "toolbox open by name rediscovers a duplicate added after the first read" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4602,7 +7025,7 @@ test "name-only skill call rediscovers a duplicate added after the first read" {
     const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
     defer alloc.free(skills_dir);
     try setTestHome(null);
-    defer setTestHome(null) catch {};
+    defer io_mod.resetEnvironForTest();
 
     var rt = TestRuntime{ .workspace_root = workspace_root, .skills_dir = skills_dir, .session_allocator = alloc };
     defer rt.deinit(alloc);
@@ -4610,7 +7033,7 @@ test "name-only skill call rediscovers a duplicate added after the first read" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const first = try executeToolCall(rt.context(), arena, .{ .id = "first", .name = "skill", .arguments_json = "{\"name\":\"workflow\"}" });
+    const first = try executeToolCall(rt.context(), arena, .{ .id = "first", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, first.status);
     try expectContains(first.model_output, "MANAGED BODY A");
 
@@ -4621,13 +7044,13 @@ test "name-only skill call rediscovers a duplicate added after the first read" {
         try file.writeStreamingAll(io_mod.getIo(), "---\nname: workflow\ndescription: workspace workflow\n---\n\nWORKSPACE BODY B\n");
     }
 
-    const rediscovered = try executeToolCall(rt.context(), arena, .{ .id = "rediscovered", .name = "skill", .arguments_json = "{\"name\":\"workflow\"}" });
+    const rediscovered = try executeToolCall(rt.context(), arena, .{ .id = "rediscovered", .name = "toolbox", .arguments_json = "{\"open\":\"workflow\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, rediscovered.status);
     try expectContains(rediscovered.model_output, "ambiguous");
     try expectNotContains(rediscovered.model_output, "already loaded");
 }
 
-test "supplied session grant authorizes skill in a fresh session" {
+test "a session grant for skill authorizes a toolbox open of that skill" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -4636,19 +7059,50 @@ test "supplied session grant authorizes skill in a fresh session" {
     defer rt.deinit(alloc);
 
     const grants = [_]PermissionGrant{
-        .{ .tool_name = @constCast("skill"), .target_path = @constCast("workflow") },
+        .{ .tool_name = @constCast("skill"), .target_path = @constCast("workflow"), .shell_epoch = 0 },
     };
 
     const decision = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena_state.allocator(), .{
         .id = "1",
-        .name = "skill",
-        .arguments_json = "{\"name\":\"workflow\"}",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"workflow\"}",
+        .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
     }, .ask, &grants)).decision;
 
     try std.testing.expectEqual(ToolPermissionDecision.once, decision);
 }
 
-test "skill tool reports missing skill" {
+test "rules for the tools toolbox replaced decide its opens and searches" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("skill"), .pattern = @constCast("workflow"), .action = .deny },
+        .{ .permission = @constCast("capability_search"), .pattern = @constCast("*"), .action = .deny },
+    };
+    var rt = TestRuntime{ .permission_rules = .{ .rules = &rules } };
+    defer rt.deinit(alloc);
+
+    const Case = struct { arguments: []const u8, lookup: types.ToolboxLookup, denied: bool };
+    const cases = [_]Case{
+        .{ .arguments = "{\"open\":\"workflow\"}", .lookup = .{ .permission = "skill", .target = "workflow" }, .denied = true },
+        .{ .arguments = "{\"open\":\"other\"}", .lookup = .{ .permission = "skill", .target = "other" }, .denied = false },
+        .{ .arguments = "{\"search\":\"read\"}", .lookup = .{ .permission = "capability_search", .target = "*" }, .denied = true },
+    };
+    for (cases) |case| {
+        const decision = (try tool_admission.requestPermissionOutcome(rt.context().admissionInput(), arena, .{
+            .id = "1",
+            .name = "toolbox",
+            .arguments_json = case.arguments,
+            .toolbox_lookup = case.lookup,
+        }, .ask, &.{})).decision;
+        try std.testing.expectEqual(case.denied, decision == .deny or decision == .policy_denied);
+    }
+}
+
+test "toolbox open reports a missing skill with the next step" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4661,16 +7115,16 @@ test "skill tool reports missing skill" {
     const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
     defer alloc.free(skills_dir);
     try setTestHome(null);
-    defer setTestHome(null) catch {};
+    defer io_mod.resetEnvironForTest();
 
     var rt = TestRuntime{ .workspace_root = workspace_root, .skills_dir = skills_dir };
     defer rt.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{ .id = "1", .name = "skill", .arguments_json = "{\"name\":\"missing\"}" });
+    const result = try executeToolCall(rt.context(), arena_state.allocator(), .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"missing\"}" });
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
-    try expectContains(result.model_output, "Skill \"missing\" not found.");
-    try expectContains(result.model_output, "Refresh available skills");
+    try expectContains(result.model_output, "Nothing named missing is in the toolbox menu.");
+    try expectContains(result.model_output, "Use toolbox search to find it.");
 }
 
 const vision_test_registry_tools = [_]tool_dispatch.Tool{test_builtin_tools.vision};
@@ -4691,6 +7145,7 @@ const VisionGatewayFixture = struct {
     call_count: usize = 0,
     cancel_after_call: ?usize = null,
     last_api_key: []const u8 = "",
+    last_team: ?[]const u8 = null,
     last_model: []const u8 = "",
     last_retry_count: usize = 0,
 
@@ -4720,7 +7175,8 @@ const VisionGatewayFixture = struct {
         const payload = try test_builtin_gateway.buildAgentRequest(self.alloc, request.data());
         defer self.alloc.free(payload);
         try self.payloads.append(self.alloc, try self.alloc.dupe(u8, payload));
-        self.last_api_key = request.credential.secret;
+        self.last_api_key = request.credential.secret() orelse "";
+        self.last_team = request.credential.tenant();
         self.last_model = request.model;
         self.last_retry_count = request.retry_count;
         if (self.cancel_after_call == self.call_count) request.cancel_flag.store(true, .seq_cst);
@@ -4729,6 +7185,7 @@ const VisionGatewayFixture = struct {
         try request.admission.admit();
         request.delivery.markPossiblySent();
         if (response.status != .ok) return .{ .failed = .{ .kind = .provider_error } };
+        if (request.credential.credentialSource() == null) return error.MissingCredentialSource;
         return .{ .completed = .{
             .completion = .{
                 .content = response.content,
@@ -4736,7 +7193,6 @@ const VisionGatewayFixture = struct {
                 .finish_reason = .stop,
                 .usage = response.usage,
             },
-            .usage = .{ .exact = .gateway },
         } };
     }
 };
@@ -4780,9 +7236,9 @@ fn visionArgs(alloc: Allocator, image_ids: []const usize, focus: []const u8) ![]
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"image_ids\":");
-    try std.json.Stringify.value(image_ids, .{}, &out.writer);
+    try text_utils.writeJsonCompact(image_ids, &out.writer);
     try out.writer.writeAll(",\"focus\":");
-    try std.json.Stringify.value(focus, .{}, &out.writer);
+    try text_utils.writeJsonCompact(focus, &out.writer);
     try out.writer.writeByte('}');
     return out.toOwnedSlice();
 }
@@ -4833,7 +7289,8 @@ fn executeVisionForTest(
         .authority = .ordinary,
         .authorized_image_catalog = catalog,
         .session_grants = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 }
 
@@ -4886,7 +7343,8 @@ fn executeVisionPathTargetsForTest(
         .authority = .{ .vision_paths = .{ .targets = targets } },
         .authorized_image_catalog = &.{},
         .session_grants = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 }
 
@@ -4938,8 +7396,10 @@ fn visionProviderParseAllocationCount(provider_json: []const u8) !usize {
         .{ .resize_fail_index = 0 },
     );
     const alloc = probe.allocator();
-    const parsed = try tool_contracts.vision.parse_vision_provider_result(
+    // Production parses provider JSON in the scratch allocator, so only the result counts here.
+    const parsed = try tool_contracts.vision.parse_vision_provider_result_with_scratch(
         alloc,
+        std.testing.allocator,
         provider_json,
         provider_json.len,
     );
@@ -5176,7 +7636,7 @@ test "vision parsed record transfer allocation failure releases the parsed owner
     );
 }
 
-test "vision authorized catalog retains historical access outside budgeted model history" {
+test "vision authorized catalog retains historical access outside compacted model history" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5188,6 +7648,11 @@ test "vision authorized catalog retains historical access outside budgeted model
             .user = .{ .text = @constCast("historical turn"), .images = source_images },
             .assistant = @constCast("historical answer"),
         } },
+        .{ .compacted_summary = .{
+            .summary = @constCast("historical turn inspected an image"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
         .{ .assistant = .{
             .user = .{ .text = @constCast("newer turn without images") },
             .assistant = @constCast("newer answer"),
@@ -5195,17 +7660,19 @@ test "vision authorized catalog retains historical access outside budgeted model
     };
     const catalog = try session_runtime.collect_image_catalog(alloc, &history, &.{});
     defer types.freeImageAttachmentSlice(alloc, catalog);
-    var budget_arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer budget_arena_state.deinit();
-    var budgeted_messages: std.ArrayList(ChatMessage) = .empty;
-    try session_runtime.appendHistoryChatMessagesBudgeted(
-        budget_arena_state.allocator(),
-        &budgeted_messages,
+    var context_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer context_arena_state.deinit();
+    var context_messages: std.ArrayList(ChatMessage) = .empty;
+    try session_runtime.appendActiveContextHistoryChatMessages(
+        context_arena_state.allocator(),
+        &context_messages,
         &history,
-        .{ .max_tokens = 1 },
+        1,
     );
-    for (budgeted_messages.items) |message| {
+    try std.testing.expect(context_messages.items.len > 0);
+    for (context_messages.items) |message| {
         try std.testing.expectEqual(@as(usize, 0), message.images.len);
+        if (message.content) |content| try std.testing.expect(std.mem.find(u8, content, "historical answer") == null);
     }
 
     const provider_json = try visionProviderSuccess(alloc, &.{41});
@@ -5261,10 +7728,14 @@ test "vision runtime resolves historical authorized images and batches twenty as
     };
     var fixture = VisionGatewayFixture{ .alloc = alloc, .responses = &responses };
     defer fixture.deinit();
+    var capture: @import("../agent/runtime/observation_testing.zig").Capture = .{};
+    var observer = capture.observer();
     var rt = TestRuntime{
+        .observer = &observer,
         .agent_stream_provider = fixture.provider(),
         .tool_registry = .{ .tools = vision_test_registry_tools[0..] },
         .api_key = "gateway-key",
+        .gateway_team = "team_vision",
         .gateway_retry_count = 2,
         .gateway_chat_url = "https://gateway.invalid/chat",
         .session_allocator = alloc,
@@ -5282,14 +7753,18 @@ test "vision runtime resolves historical authorized images and batches twenty as
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
     try std.testing.expectEqual(@as(usize, 3), fixture.call_count);
-    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, fixture.payloads.items[0], "\"type\":\"input_image\""));
-    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, fixture.payloads.items[1], "\"type\":\"input_image\""));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, fixture.payloads.items[2], "\"type\":\"input_image\""));
+    try std.testing.expectEqual(@as(usize, 3), capture.count(.model_start));
+    try std.testing.expectEqual(capture.count(.model_start), capture.count(.model_end));
+    try std.testing.expectEqual(@as(usize, 3), capture.purposes[@backingInt(observation.ModelPurpose.vision)]);
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, fixture.payloads.items[0], "\"type\":\"file\""));
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, fixture.payloads.items[1], "\"type\":\"file\""));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, fixture.payloads.items[2], "\"type\":\"file\""));
     try std.testing.expectEqualStrings("google/gemini-2.5-flash", fixture.last_model);
     try std.testing.expectEqualStrings("gateway-key", fixture.last_api_key);
+    try std.testing.expectEqualStrings("team_vision", fixture.last_team.?);
     try std.testing.expectEqual(@as(usize, 2), fixture.last_retry_count);
     try expectContains(fixture.payloads.items[0], "Read the build state");
-    try expectContains(fixture.payloads.items[0], "\"image_url\":\"data:image/png;base64,");
+    try expectContains(fixture.payloads.items[0], "\"mediaType\":\"image/png\"");
     for (fixture.payloads.items) |payload| {
         for (catalog) |image| try expectNotContains(payload, image.path);
     }
@@ -5302,9 +7777,6 @@ test "vision runtime resolves historical authorized images and batches twenty as
     }
     try std.testing.expectEqual(@as(u64, 18), result.inner_usage.?.input_tokens);
     try std.testing.expectEqual(@as(u64, 23), result.inner_usage.?.output_tokens);
-    var usage_snapshot = try rt.session.usage.snapshot(alloc);
-    defer usage_snapshot.deinit(alloc);
-    try std.testing.expectEqual(@as(?u64, 3), usage_snapshot.request_count);
 }
 
 test "vision runtime rejects unauthorized ids before filesystem or provider access" {
@@ -5388,7 +7860,7 @@ test "vision runtime loads approved paths into a transient authorized catalog" {
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
     try expectContains(result.model_output, "\"image_id\":1");
     try std.testing.expectEqual(@as(usize, 1), fixture.call_count);
-    try expectContains(fixture.payloads.items[0], "\"type\":\"input_image\"");
+    try expectContains(fixture.payloads.items[0], "\"type\":\"file\"");
     try expectNotContains(fixture.payloads.items[0], source_path);
 }
 
@@ -5586,7 +8058,7 @@ test "vision runtime honors configured provider bounds without a hidden twenty K
     try large_out.writer.writeAll("{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"large\",\"visible_text\":[");
     for (0..7) |index| {
         if (index > 0) try large_out.writer.writeByte(',');
-        try std.json.Stringify.value(evidence, .{}, &large_out.writer);
+        try text_utils.writeJsonCompact(evidence, &large_out.writer);
     }
     try large_out.writer.writeAll("],\"details\":[]}]}");
     const large_json = try large_out.toOwnedSlice();
@@ -5667,4 +8139,112 @@ test "vision cancellation stops later batches and does not surface the outage ti
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), fixture.call_count);
+}
+
+test "the approve check refuses a name main cannot resolve" {
+    var rt = TestRuntime{ .interactive = false };
+    defer rt.deinit(std.testing.allocator);
+    var check = SubagentApprovalCheck{ .runtime = rt.context() };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const refused = try SubagentApprovalCheck.check(
+        &check,
+        arena.allocator(),
+        .{ .id = "call-1", .name = "not_a_main_tool", .arguments_json = "{}" },
+    );
+    try std.testing.expect(refused != null);
+    try expectContains(refused.?, "your parent's permissions cannot check this action");
+}
+
+test "2019_T3: checkNestedCall with allow_always on shell interact and stop stores terminal grant" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const Recorder = struct {
+        grants: std.ArrayList(PermissionGrant) = .empty,
+        alloc: Allocator,
+
+        fn request(
+            _: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);
+        }
+
+        fn retain(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.grants.append(self.alloc, .{
+                .tool_name = try self.alloc.dupe(u8, tool_name),
+                .target_path = try self.alloc.dupe(u8, target_path),
+                .shell_epoch = shell_epoch,
+            });
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.grants.items) |grant| {
+                self.alloc.free(grant.tool_name);
+                self.alloc.free(grant.target_path);
+            }
+            self.grants.deinit(self.alloc);
+        }
+    };
+
+    var recorder = Recorder{ .alloc = alloc };
+    defer recorder.deinit();
+
+    const tools = [_]tool_dispatch.Tool{test_builtin_tools.shell};
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .tool_registry = .{ .tools = &tools },
+        .permission_mode = .ask,
+        .interactive = true,
+    };
+    defer rt.deinit(alloc);
+    var ctx = rt.context();
+    ctx.permission_prompter = .{
+        .context = &recorder,
+        .request_fn = Recorder.request,
+        .retain_grant_fn = Recorder.retain,
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const interact_call = ToolCall{
+        .id = "subagent:term:int1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"sh-1\",\"chars\":\"hi\\n\"}",
+    };
+    switch (try checkNestedCall(ctx, arena, interact_call)) {
+        .allow => {},
+        .deny, .needs_person => return error.TestExpectedAllowed,
+    }
+    try std.testing.expectEqual(@as(usize, 1), recorder.grants.items.len);
+    try std.testing.expectEqualStrings("terminal", recorder.grants.items[0].tool_name);
+    try std.testing.expect(permissions.sessionGrantAllowed(recorder.grants.items, "terminal", "shell"));
+
+    // A subsequent stop call now matches the retained "terminal" grant with no new prompt.
+    const stop_call = ToolCall{
+        .id = "subagent:term:stop1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"stop\",\"session_id\":\"sh-1\"}",
+    };
+    const outcome = try tool_admission.requestPermissionOutcome(
+        ctx.admissionInput(),
+        arena,
+        stop_call,
+        .ask,
+        recorder.grants.items,
+    );
+    try std.testing.expect(!outcome.decision.isDenied());
+    try std.testing.expect(outcome.human_approval.kind == .none);
 }

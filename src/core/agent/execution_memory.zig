@@ -4,7 +4,10 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -21,23 +24,28 @@ pub fn makePersistedToolResult(
     errdefer alloc.free(tool_call_id);
     const tool_name = try alloc.dupe(u8, tool_name_src);
     errdefer alloc.free(tool_name);
-    const output = try redactText(alloc, output_src);
+    const output = try alloc.dupe(u8, output_src);
     errdefer alloc.free(output);
     const output_handle = if (memory) |info| if (info.output_handle) |handle| try alloc.dupe(u8, handle) else null else null;
     errdefer if (output_handle) |handle| alloc.free(handle);
-    const preview = if (memory) |info| if (info.preview) |text| try redactText(alloc, text) else null else null;
+    const preview = if (memory) |info| if (info.preview) |text| try alloc.dupe(u8, text) else null else null;
     errdefer if (preview) |text| alloc.free(text);
     const command_output_replay = if (memory) |info| if (info.command_output_replay) |replay|
         try types.dupeCommandOutputReplay(alloc, replay)
     else
         null else null;
     errdefer if (command_output_replay) |replay| types.freeCommandOutputReplay(alloc, replay);
-    const command_artifact_handle = if (memory) |info| if (info.command_artifact_handle) |handle|
-        try alloc.dupe(u8, handle)
-    else
-        null else null;
-    errdefer if (command_artifact_handle) |handle| alloc.free(handle);
+    const tool_image_handle = if (memory) |info| if (info.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null else null;
+    errdefer if (tool_image_handle) |handle| alloc.free(handle);
+    const tool_images = if (memory) |info| if (tool_image_handle == null) try types.dupeToolImages(alloc, info.tool_images) else try alloc.alloc(types.ToolImage, 0) else try alloc.alloc(types.ToolImage, 0);
+    errdefer types.freeToolImages(alloc, tool_images);
+    const opened_record = try types.dupeOpenedRecord(alloc, if (memory) |info| info.opened_record else null);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory) |info| if (info.display_output) |value| try alloc.dupe(u8, value) else null else null;
+    errdefer if (display_output) |value| alloc.free(value);
     var result: types.PersistedToolResult = .{
+        .tool_images = tool_images,
+        .tool_image_handle = tool_image_handle,
         .tool_call_id = tool_call_id,
         .tool_name = tool_name,
         .status = status,
@@ -48,14 +56,18 @@ pub fn makePersistedToolResult(
         .stored_output_bytes = if (memory) |info| info.stored_output_bytes else output.len,
         .truncated = if (memory) |info| info.truncated else false,
         .provider_native = false,
+        .review_feedback = if (memory) |info| info.review_feedback else false,
         .created_at_ms = io_mod.milliTimestamp(),
         .command_output_replay = command_output_replay,
-        .command_artifact_handle = command_artifact_handle,
         .command_process_presentation = if (memory) |info| info.command_process_presentation else null,
+        .terminal_action_presentation = if (memory) |info| info.terminal_action_presentation else null,
+        .subagent_started = if (memory) |info| info.subagent_started else false,
+        .opened_record = opened_record,
+        .display_output = display_output,
     };
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {
-            result.committed_file_presentation = dupeRedactedCommittedFilePresentation(
+            result.committed_file_presentation = dupeCommittedFilePresentation(
                 alloc,
                 presentation,
             ) catch |err| blk: {
@@ -78,6 +90,26 @@ pub fn buildNormalChatExecutionMemory(
     return buildNormalExecutionMemory(ChatMessageAdapter, alloc, messages);
 }
 
+test "completed tool exchange retains provider replay with its assistant" {
+    const alloc = std.testing.allocator;
+    const state = types.ProviderReplay{
+        .source = .{ .provider = .gateway, .model = "test/model" },
+        .parts_json = "[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"opaque\"}}}]",
+    };
+    const calls = [_]ToolCall{.{ .id = "read", .name = "read_file", .arguments_json = "{ \"path\": \"file\" }" }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = &calls, .provider_replay = state },
+        .{ .role = .tool, .tool_call_id = "read", .tool_name = "read_file", .content = "contents", .tool_result_status = .success },
+    };
+    const execution = try buildNormalChatExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+    const stored = execution.tool_steps[0].provider_replay orelse return error.TestExpectedProviderReplay;
+    try std.testing.expectEqualStrings(state.parts_json, stored.parts_json);
+    try std.testing.expectEqualStrings(state.source.model, stored.source.model);
+    try std.testing.expect(stored.parts_json.ptr != state.parts_json.ptr);
+}
+
 pub fn buildNormalMessageExecutionMemory(
     alloc: Allocator,
     messages: []const message.Message,
@@ -85,19 +117,7 @@ pub fn buildNormalMessageExecutionMemory(
     return buildNormalExecutionMemory(MessageAdapter, alloc, messages);
 }
 
-test "active-turn user inputs are retained as durable execution memory" {
-    const alloc = std.testing.allocator;
-    const messages = [_]types.ChatMessage{
-        .{ .role = .assistant, .content = "partial" },
-        .{ .role = .user, .content = "continue the original task", .is_turn_input = true },
-    };
-    const memory = try buildNormalChatExecutionMemory(alloc, &messages);
-    defer types.freeExecutionMemory(alloc, memory);
-    try std.testing.expectEqual(@as(usize, 1), memory.user_inputs.len);
-    try std.testing.expectEqualStrings("continue the original task", memory.user_inputs[0].text);
-}
-
-pub fn dupeCompletedRedactedToolCalls(
+pub fn dupeCompletedPersistedToolCalls(
     alloc: Allocator,
     calls: []const ToolCall,
     results: []const types.PersistedToolResult,
@@ -117,7 +137,7 @@ pub fn dupeCompletedRedactedToolCalls(
         };
         if (!completed) continue;
 
-        const duplicated = try dupeRedactedToolCall(alloc, call);
+        const duplicated = try dupePersistedToolCall(alloc, call);
         copy.append(alloc, duplicated) catch |err| {
             types.freeToolCall(alloc, duplicated);
             return err;
@@ -126,111 +146,19 @@ pub fn dupeCompletedRedactedToolCalls(
     return copy.toOwnedSlice(alloc);
 }
 
-pub fn redactText(alloc: Allocator, text: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, text) catch
-        return error.OutOfMemory;
+/// Display-only projection: masks secret-shaped spans and returns an owned
+/// copy. Persisted history must use verbatim copies instead.
+pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
+    const masked = try text_utils.maskSecrets(alloc, text);
     if (masked.ptr == text.ptr) return alloc.dupe(u8, text);
     return @constCast(masked);
 }
 
-/// Returns a durable copy only when every retained Responses output item is
-/// safe to persist verbatim. A secret in any item invalidates the whole
-/// authoritative sequence so callers can fall back to the already-redacted
-/// typed reasoning, assistant, and tool-call projections without corrupting
-/// cross-item identifiers or replay order.
-pub fn dupePersistableResponsesProviderOutputItems(
-    alloc: Allocator,
-    items: []const types.ResponsesProviderOutputItem,
-) !?[]types.ResponsesProviderOutputItem {
-    for (items) |item| {
-        if (!try responsesProviderOutputItemIsPersistenceSafe(alloc, item.json)) {
-            return null;
-        }
-    }
-    return try types.dupeResponsesProviderOutputItems(alloc, items);
-}
-
-fn responsesProviderOutputItemIsPersistenceSafe(
-    alloc: Allocator,
-    json: []const u8,
-) !bool {
-    const masked = text_utils.maskSecrets(alloc, json) catch
-        return error.OutOfMemory;
-    if (masked.ptr != json.ptr) {
-        alloc.free(@constCast(masked));
-        return false;
-    }
-
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-
-    const object = parsed.value.object;
-    const type_value = object.get("type") orelse return false;
-    if (type_value != .string) return false;
-    if (std.mem.eql(u8, type_value.string, "function_call") or
-        std.mem.eql(u8, type_value.string, "custom_tool_call"))
-    {
-        const payload_key = if (std.mem.eql(u8, type_value.string, "function_call"))
-            "arguments"
-        else
-            "input";
-        if (object.get(payload_key)) |payload| {
-            if (payload != .string) return false;
-            const tool_name = if (object.get("name")) |name|
-                if (name == .string) name.string else ""
-            else
-                "";
-            const redacted = try redactToolArgumentsJson(
-                alloc,
-                tool_name,
-                payload.string,
-            );
-            defer alloc.free(redacted);
-            if (!std.mem.eql(u8, redacted, payload.string)) return false;
-        }
-    }
-    return !(try jsonValueContainsCredentialField(alloc, parsed.value));
-}
-
-fn jsonValueContainsCredentialField(
-    alloc: Allocator,
-    value: std.json.Value,
-) !bool {
-    switch (value) {
-        .object => |object| {
-            var iter = object.iterator();
-            while (iter.next()) |entry| {
-                if (isCredentialArgumentKey(entry.key_ptr.*)) return true;
-                if (try jsonValueContainsCredentialField(alloc, entry.value_ptr.*)) return true;
-            }
-        },
-        .array => |array| {
-            for (array.items) |item| {
-                if (try jsonValueContainsCredentialField(alloc, item)) return true;
-            }
-        },
-        .string => |text| {
-            const masked = text_utils.maskSecrets(alloc, text) catch
-                return error.OutOfMemory;
-            if (masked.ptr != text.ptr) {
-                alloc.free(@constCast(masked));
-                return true;
-            }
-        },
-        else => {},
-    }
-    return false;
-}
-
-fn dupeRedactedCommittedFilePresentation(
+fn dupeCommittedFilePresentation(
     alloc: Allocator,
     presentation: types.CommittedFilePresentation,
 ) !types.CommittedFilePresentation {
-    const path = try redactText(alloc, presentation.path);
+    const path = try alloc.dupe(u8, presentation.path);
     errdefer alloc.free(path);
     const lines = try alloc.alloc(types.CommittedFilePresentationLine, presentation.lines.len);
     errdefer alloc.free(lines);
@@ -243,17 +171,17 @@ fn dupeRedactedCommittedFilePresentation(
             .kind = line.kind,
             .old_line = line.old_line,
             .new_line = line.new_line,
-            .text = try redactText(alloc, line.text),
+            .text = try alloc.dupe(u8, line.text),
         };
         copied_lines += 1;
     }
     const previous_content = if (presentation.previous_content) |content|
-        try redactText(alloc, content)
+        try alloc.dupe(u8, content)
     else
         null;
     errdefer if (previous_content) |content| alloc.free(content);
     const after_content = if (presentation.after_content) |content|
-        try redactText(alloc, content)
+        try alloc.dupe(u8, content)
     else
         null;
     errdefer if (after_content) |content| alloc.free(content);
@@ -262,6 +190,15 @@ fn dupeRedactedCommittedFilePresentation(
         .call_id = try durableIdentifier(alloc, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+    const content_handle = if (presentation.content_handle) |handle|
+        try alloc.dupe(u8, handle)
+    else
+        null;
+    errdefer if (content_handle) |handle| alloc.free(handle);
+    const review_lines = if (presentation.review_lines) |rows|
+        try types.dupeCommittedFilePresentationLines(alloc, rows)
+    else
+        null;
     return .{
         .path = path,
         .kind = presentation.kind,
@@ -272,6 +209,8 @@ fn dupeRedactedCommittedFilePresentation(
         .previous_content = previous_content,
         .after_content = after_content,
         .lifecycle_id = lifecycle_id,
+        .content_handle = content_handle,
+        .review_lines = review_lines,
     };
 }
 
@@ -285,10 +224,17 @@ pub fn appendFileEvidenceForTool(
     const action = fileEvidenceActionForTool(call.name);
     if (action == .unknown) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    const object = parsed.value.object;
+    // The arguments parse in scratch: `alloc` is often the turn's arena,
+    // which frees nothing until the turn ends, and the evidence copies what
+    // it keeps.
+    var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), call.arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    if (parsed != .object) return;
+    const object = parsed.object;
 
     const path = switch (action) {
         .search => non_empty_string_field(object, "path") orelse
@@ -333,7 +279,14 @@ pub fn findToolCallById(calls: []const ToolCall, id: []const u8) ?ToolCall {
 }
 
 const ChatMessageAdapter = struct {
+    fn standalone(value: Message) bool {
+        return value.standalone_response or value.provider_replay != null;
+    }
     pub const Message = types.ChatMessage;
+
+    fn providerReplay(value: Message) ?types.ProviderReplay {
+        return value.provider_replay;
+    }
 
     fn isAssistant(value: Message) bool {
         return value.role == .assistant;
@@ -347,16 +300,12 @@ const ChatMessageAdapter = struct {
         return value.role == .user;
     }
 
-    fn isTurnInput(value: Message) bool {
-        return value.is_turn_input;
-    }
-
-    fn images(value: Message) []const types.ImageAttachment {
-        return value.images;
-    }
-
     fn isPermissionFeedback(value: Message) bool {
         return value.role == .user and value.permission_feedback;
+    }
+
+    fn isContextNote(value: Message) bool {
+        return value.role == .system and value.context_note;
     }
 
     fn toolCalls(value: Message) []const ToolCall {
@@ -377,43 +326,26 @@ const ChatMessageAdapter = struct {
 
     fn toolResultMemory(value: Message) ?types.ToolResultMemory {
         return value.tool_result_memory;
+    }
+
+    fn toolResultCreatedAtMs(value: Message) ?i64 {
+        return value.tool_result_created_at_ms;
     }
 
     fn content(value: Message) ?[]const u8 {
         return value.content;
     }
-
-    fn reasoning(value: Message) ?[]const u8 {
-        return value.reasoning;
-    }
-
-    fn reasoningItemId(value: Message) ?[]const u8 {
-        return value.reasoning_item_id;
-    }
-
-    fn reasoningEncryptedContent(value: Message) ?[]const u8 {
-        return value.reasoning_encrypted_content;
-    }
-
-    fn reasoningItems(value: Message) []const types.ResponsesReasoningItem {
-        return value.reasoning_items;
-    }
-
-    fn responsesProviderOutputItems(value: Message) []const types.ResponsesProviderOutputItem {
-        return value.responses_provider_output_items;
-    }
-
-    fn responsesMessageOutputIndex(value: Message) ?u32 {
-        return value.responses_message_output_index;
-    }
-
-    fn responsesOutputSequenceComplete(value: Message) bool {
-        return value.responses_output_sequence_complete;
-    }
 };
 
 const MessageAdapter = struct {
+    fn standalone(_: Message) bool {
+        return false;
+    }
     pub const Message = message.Message;
+
+    fn providerReplay(_: Message) ?types.ProviderReplay {
+        return null;
+    }
 
     fn isAssistant(value: Message) bool {
         return value.role == .assistant;
@@ -427,16 +359,13 @@ const MessageAdapter = struct {
         return value.role == .user;
     }
 
-    fn isTurnInput(_: Message) bool {
-        return false;
-    }
-
-    fn images(_: Message) []const types.ImageAttachment {
-        return &.{};
-    }
-
     fn isPermissionFeedback(value: Message) bool {
         return value.role == .user and value.permission_feedback;
+    }
+
+    /// This message type carries no context notes.
+    fn isContextNote(_: Message) bool {
+        return false;
     }
 
     fn toolCalls(value: Message) []const ToolCall {
@@ -459,36 +388,12 @@ const MessageAdapter = struct {
         return value.tool_result_memory;
     }
 
+    fn toolResultCreatedAtMs(_: Message) ?i64 {
+        return null;
+    }
+
     fn content(value: Message) ?[]const u8 {
         return if (value.content) |content_value| content_value.asText() else null;
-    }
-
-    fn reasoning(_: Message) ?[]const u8 {
-        return null;
-    }
-
-    fn reasoningItemId(_: Message) ?[]const u8 {
-        return null;
-    }
-
-    fn reasoningEncryptedContent(_: Message) ?[]const u8 {
-        return null;
-    }
-
-    fn reasoningItems(_: Message) []const types.ResponsesReasoningItem {
-        return &.{};
-    }
-
-    fn responsesProviderOutputItems(_: Message) []const types.ResponsesProviderOutputItem {
-        return &.{};
-    }
-
-    fn responsesMessageOutputIndex(_: Message) ?u32 {
-        return null;
-    }
-
-    fn responsesOutputSequenceComplete(_: Message) bool {
-        return false;
     }
 };
 
@@ -511,32 +416,23 @@ fn buildNormalExecutionMemory(
         }
         files.deinit(alloc);
     }
-    var user_inputs: std.ArrayList(types.UserTurn) = .empty;
-    errdefer {
-        for (user_inputs.items) |user| types.freeUserTurn(alloc, user);
-        user_inputs.deinit(alloc);
-    }
-
-    for (messages) |msg| {
-        if (!Adapter.isUser(msg) or !Adapter.isTurnInput(msg)) continue;
-        const text = Adapter.content(msg) orelse "";
-        const copied_text = try alloc.dupe(u8, text);
-        const images = types.dupeImageAttachmentSlice(alloc, Adapter.images(msg)) catch |err| {
-            alloc.free(copied_text);
-            return err;
-        };
-        user_inputs.append(alloc, .{ .text = copied_text, .images = images }) catch |err| {
-            alloc.free(copied_text);
-            types.freeImageAttachmentSlice(alloc, images);
-            return err;
-        };
-    }
 
     var i: usize = 0;
     while (i < messages.len) {
         const msg = messages[i];
         const tool_calls = Adapter.toolCalls(msg);
-        if (!Adapter.isAssistant(msg) or tool_calls.len == 0) {
+        if (!Adapter.isAssistant(msg)) {
+            i += 1;
+            continue;
+        }
+        if (tool_calls.len == 0) {
+            if (Adapter.standalone(msg)) {
+                const assistant = if (Adapter.content(msg)) |content| try alloc.dupe(u8, content) else null;
+                errdefer if (assistant) |text| alloc.free(text);
+                const replay = try dupeUnchangedProviderReplay(alloc, Adapter.providerReplay(msg), Adapter.content(msg), assistant, &.{}, &.{});
+                errdefer if (replay) |value| types.freeProviderReplay(alloc, value);
+                try tool_steps.append(alloc, .{ .assistant = assistant, .provider_replay = replay });
+            }
             i += 1;
             continue;
         }
@@ -553,15 +449,18 @@ fn buildNormalExecutionMemory(
 
         var j = i + 1;
         var last_result_index: ?usize = null;
-        while (j < messages.len and Adapter.isTool(messages[j])) : (j += 1) {
+        // A context note sits between steps; it never ends a step's results
+        // or feedback, and `buildExecutionMemory` records it (D93).
+        while (j < messages.len and (Adapter.isTool(messages[j]) or Adapter.isContextNote(messages[j]))) : (j += 1) {
             const result_msg = messages[j];
+            if (Adapter.isContextNote(result_msg)) continue;
             const tool_call_id = Adapter.toolCallId(result_msg) orelse continue;
             const call = findToolCallById(tool_calls, tool_call_id) orelse continue;
             const output = Adapter.content(result_msg) orelse "";
             const status = Adapter.toolResultStatus(result_msg) orelse
                 return error.MissingToolResultStatus;
             const result_memory = Adapter.toolResultMemory(result_msg);
-            const record = try makePersistedToolResult(
+            var record = try makePersistedToolResult(
                 alloc,
                 tool_call_id,
                 Adapter.toolName(result_msg) orelse call.name,
@@ -569,6 +468,11 @@ fn buildNormalExecutionMemory(
                 output,
                 result_memory,
             );
+            // The result keeps the time it was made, so every rebuild of the
+            // turn records it alike.
+            if (Adapter.toolResultCreatedAtMs(result_msg)) |stamp| {
+                if (stamp > 0) record.created_at_ms = stamp;
+            }
             var owns_record = true;
             errdefer if (owns_record) {
                 freeTransientPersistedToolResult(alloc, record);
@@ -586,7 +490,7 @@ fn buildNormalExecutionMemory(
             );
         }
 
-        while (j < messages.len and Adapter.isUser(messages[j])) : (j += 1) {
+        while (j < messages.len and (Adapter.isUser(messages[j]) or Adapter.isContextNote(messages[j]))) : (j += 1) {
             const feedback_msg = messages[j];
             if (!Adapter.isPermissionFeedback(feedback_msg)) continue;
             const text = Adapter.content(feedback_msg) orelse
@@ -605,61 +509,23 @@ fn buildNormalExecutionMemory(
         }
 
         const assistant = if (Adapter.content(msg)) |content|
-            try redactText(alloc, content)
+            try alloc.dupe(u8, content)
         else
             null;
         errdefer if (assistant) |text| alloc.free(text);
-        const reasoning_source = Adapter.reasoning(msg);
-        const reasoning_item_id_source = Adapter.reasoningItemId(msg);
-        const reasoning_encrypted_content_source = Adapter.reasoningEncryptedContent(msg);
-        const reasoning_items_source = Adapter.reasoningItems(msg);
-        const provider_output_items_source = Adapter.responsesProviderOutputItems(msg);
-        const has_responses_identity =
-            reasoning_items_source.len > 0 or
-            (reasoning_item_id_source != null and reasoning_item_id_source.?.len > 0) or
-            (reasoning_encrypted_content_source != null and
-                reasoning_encrypted_content_source.?.len > 0);
-        const reasoning = if (has_responses_identity)
-            if (reasoning_source) |value| try alloc.dupe(u8, value) else null
-        else
-            null;
-        errdefer if (reasoning) |value| alloc.free(value);
-        const reasoning_item_id = if (has_responses_identity)
-            if (reasoning_item_id_source) |value| try alloc.dupe(u8, value) else null
-        else
-            null;
-        errdefer if (reasoning_item_id) |value| alloc.free(value);
-        const reasoning_encrypted_content = if (has_responses_identity)
-            if (reasoning_encrypted_content_source) |value| try alloc.dupe(u8, value) else null
-        else
-            null;
-        errdefer if (reasoning_encrypted_content) |value| alloc.free(value);
-        const reasoning_items = try types.dupeResponsesReasoningItems(alloc, reasoning_items_source);
-        errdefer types.freeResponsesReasoningItems(alloc, reasoning_items);
-        const maybe_provider_output_items = try dupePersistableResponsesProviderOutputItems(
-            alloc,
-            provider_output_items_source,
-        );
-        const provider_output_items = maybe_provider_output_items orelse @constCast(&.{});
-        errdefer types.freeResponsesProviderOutputItems(alloc, provider_output_items);
-        const persisted_calls = try dupeCompletedRedactedToolCalls(
+        const persisted_calls = try dupeCompletedPersistedToolCalls(
             alloc,
             tool_calls,
             results.items,
         );
         errdefer types.freeToolCallSlice(alloc, persisted_calls);
+        const replay = try dupeUnchangedProviderReplay(alloc, Adapter.providerReplay(msg), Adapter.content(msg), assistant, tool_calls, persisted_calls);
+        errdefer if (replay) |value| types.freeProviderReplay(alloc, value);
         const owned_results = try results.toOwnedSlice(alloc);
         errdefer types.freePersistedToolResults(alloc, owned_results);
         const step = types.ToolExecutionStep{
             .assistant = assistant,
-            .responses_message_output_index = Adapter.responsesMessageOutputIndex(msg),
-            .reasoning = reasoning,
-            .reasoning_item_id = reasoning_item_id,
-            .reasoning_encrypted_content = reasoning_encrypted_content,
-            .reasoning_items = reasoning_items,
-            .responses_provider_output_items = provider_output_items,
-            .responses_output_sequence_complete = Adapter.responsesOutputSequenceComplete(msg) and
-                maybe_provider_output_items != null,
+            .provider_replay = replay,
             .tool_calls = persisted_calls,
             .tool_results = owned_results,
         };
@@ -667,17 +533,12 @@ fn buildNormalExecutionMemory(
         i = j;
     }
 
-    const owned_tool_steps = try tool_steps.toOwnedSlice(alloc);
-    errdefer types.freeToolExecutionSteps(alloc, owned_tool_steps);
     const owned_files = try files.toOwnedSlice(alloc);
     errdefer types.freeFileEvidenceSlice(alloc, owned_files);
-    const owned_user_inputs = try user_inputs.toOwnedSlice(alloc);
-    errdefer types.freeUserTurnSlice(alloc, owned_user_inputs);
     markStaleFileEvidence(owned_files);
     return .{
-        .tool_steps = owned_tool_steps,
+        .tool_steps = try tool_steps.toOwnedSlice(alloc),
         .files = owned_files,
-        .user_inputs = owned_user_inputs,
     };
 }
 
@@ -706,13 +567,35 @@ pub fn freeTransientToolExecutionStep(
     step: types.ToolExecutionStep,
 ) void {
     if (step.assistant) |assistant| alloc.free(assistant);
-    if (step.reasoning) |reasoning| alloc.free(reasoning);
-    if (step.reasoning_item_id) |item_id| alloc.free(item_id);
-    if (step.reasoning_encrypted_content) |content| alloc.free(content);
-    types.freeResponsesReasoningItems(alloc, step.reasoning_items);
-    types.freeResponsesProviderOutputItems(alloc, step.responses_provider_output_items);
+    if (step.provider_replay) |replay| types.freeProviderReplay(alloc, replay);
     types.freeToolCallSlice(alloc, step.tool_calls);
     types.freePersistedToolResults(alloc, step.tool_results);
+}
+
+/// Caller owns the copy. Never bind signed metadata to incomplete history.
+pub fn dupeUnchangedProviderReplay(
+    alloc: Allocator,
+    replay: ?types.ProviderReplay,
+    source_text: ?[]const u8,
+    stored_text: ?[]const u8,
+    source_calls: []const ToolCall,
+    stored_calls: []const ToolCall,
+) !?types.ProviderReplay {
+    const value = replay orelse return null;
+    var unchanged = std.mem.eql(u8, source_text orelse "", stored_text orelse "") and source_calls.len == stored_calls.len;
+    if (unchanged) for (source_calls, stored_calls) |source, stored| {
+        if (!std.mem.eql(u8, source.id, stored.id) or !std.mem.eql(u8, source.name, stored.name) or
+            !try @import("../shared/json_comparison.zig").serializedEqual(alloc, source.arguments_json, stored.arguments_json))
+        {
+            unchanged = false;
+            break;
+        }
+    };
+    if (!unchanged) {
+        debug_trace.logf("session", "provider replay omitted reason=incomplete_association", .{});
+        return null;
+    }
+    return try types.dupeProviderReplay(alloc, value);
 }
 
 pub fn freeTransientPersistedToolResult(
@@ -722,6 +605,8 @@ pub fn freeTransientPersistedToolResult(
     alloc.free(result.tool_call_id);
     alloc.free(result.tool_name);
     alloc.free(result.output);
+    types.freeToolImages(alloc, result.tool_images);
+    if (result.tool_image_handle) |handle| alloc.free(handle);
     if (result.output_handle) |handle| alloc.free(handle);
     if (result.preview) |preview| alloc.free(preview);
     types.freePermissionFeedback(alloc, result.permission_feedback);
@@ -731,7 +616,8 @@ pub fn freeTransientPersistedToolResult(
     if (result.command_output_replay) |replay| {
         types.freeCommandOutputReplay(alloc, replay);
     }
-    if (result.command_artifact_handle) |handle| alloc.free(handle);
+    types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |value| alloc.free(value);
 }
 
 fn appendPersistedPermissionFeedback(
@@ -739,14 +625,14 @@ fn appendPersistedPermissionFeedback(
     result: *types.PersistedToolResult,
     text: []const u8,
 ) !void {
-    const redacted = try redactText(alloc, text);
-    errdefer alloc.free(redacted);
+    const owned = try alloc.dupe(u8, text);
+    errdefer alloc.free(owned);
 
     const prior = result.permission_feedback;
     const appended = try alloc.alloc([]u8, prior.len + 1);
     errdefer alloc.free(appended);
     @memcpy(appended[0..prior.len], prior);
-    appended[prior.len] = redacted;
+    appended[prior.len] = owned;
     if (prior.len > 0) alloc.free(prior);
     result.permission_feedback = appended;
 }
@@ -761,23 +647,17 @@ pub fn freeTransientFileEvidence(
     alloc.free(file.tool_name);
 }
 
-pub fn dupeRedactedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
+pub fn dupePersistedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
     const id = try durableIdentifier(alloc, call.id);
     errdefer alloc.free(id);
     const name = try alloc.dupe(u8, call.name);
     errdefer alloc.free(name);
-    const arguments_json = try redactToolArgumentsJson(
-        alloc,
-        call.name,
-        call.arguments_json,
-    );
+    const arguments_json = try alloc.dupe(u8, call.arguments_json);
     errdefer alloc.free(arguments_json);
     const provisional_id = if (call.provisional_id) |value| try durableIdentifier(alloc, value) else null;
     errdefer if (provisional_id) |value| alloc.free(value);
-    const provider_result = if (call.provider_result) |result| try redactText(alloc, result) else null;
+    const provider_result = if (call.provider_result) |result| try alloc.dupe(u8, result) else null;
     errdefer if (provider_result) |result| alloc.free(result);
-    const responses_item_id = if (call.responses_item_id) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (responses_item_id) |value| alloc.free(value);
     return .{
         .id = id,
         .name = name,
@@ -786,8 +666,6 @@ pub fn dupeRedactedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
         .provider_result = provider_result,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
-        .responses_item_id = responses_item_id,
-        .responses_output_index = call.responses_output_index,
     };
 }
 
@@ -795,23 +673,43 @@ const ArgumentRedactionPolicy = struct {
     web_fetch: bool = false,
 };
 
+/// Client-facing display projection of tool-call arguments: a call's start
+/// for every host, and ACP replay. Persisted history keeps arguments
+/// verbatim; only display surfaces mask. Each string is masked on its own,
+/// so valid JSON stays valid. Text deeper than any JSON fx writes
+/// (`json_depth.stringify_max_depth`), or that does not parse, is masked as
+/// text (`maskUnreadArguments`), so the walk stays shallow.
 pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,
-) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch {
-        return redactText(alloc, arguments_json);
-    };
-    defer parsed.deinit();
-
+) Allocator.Error![]u8 {
     const policy = ArgumentRedactionPolicy{
         .web_fetch = std.mem.eql(u8, tool_name, "web_fetch"),
     };
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return maskUnreadArguments(alloc, policy, arguments_json);
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return maskUnreadArguments(alloc, policy, arguments_json),
+    };
+    defer parsed.deinit();
+    if (policy.web_fetch and parsed.value != .object) return maskUnreadArguments(alloc, policy, arguments_json);
+
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false);
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+/// Arguments that are not a JSON value fx writes, or for web_fetch not an
+/// object. No reader can tell a web_fetch call's URL in them, so none of
+/// them shows: they show as one JSON string, as `url_reader` shows a URL it
+/// cannot read. Other text is masked as text.
+fn maskUnreadArguments(alloc: Allocator, policy: ArgumentRedactionPolicy, arguments_json: []const u8) Allocator.Error![]u8 {
+    if (policy.web_fetch) return alloc.dupe(u8, "\"" ++ url_reader.unreadable_text ++ "\"");
+    return maskTextForDisplay(alloc, arguments_json);
 }
 
 fn writeRedactedJsonValue(
@@ -822,7 +720,7 @@ fn writeRedactedJsonValue(
     redact_value: bool,
 ) !void {
     if (redact_value) {
-        try std.json.Stringify.value("[REDACTED]", .{}, writer);
+        try text_utils.writeJsonCompact("[REDACTED]", writer);
         return;
     }
 
@@ -834,18 +732,23 @@ fn writeRedactedJsonValue(
             while (iter.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
-                if (policy.web_fetch and
-                    std.mem.eql(u8, entry.key_ptr.*, "url") and
-                    entry.value_ptr.* == .string)
-                {
-                    const display_url = try text_utils.redactUrlForDisplay(
-                        alloc,
-                        entry.value_ptr.string,
-                    );
-                    defer alloc.free(display_url);
-                    try writeMaskedJsonString(alloc, writer, display_url);
+                if (policy.web_fetch and std.mem.eql(u8, entry.key_ptr.*, "url")) {
+                    // The display rule is the whole mask here: a second
+                    // `maskSecrets` pass would cut a URL's tail after a
+                    // `key=` it sees (FXC-2944), so ACP, `fx ask` and
+                    // libfx show what `url_reader.writeDisplay` shows. A
+                    // `url` that is not a string holds no URL a reader
+                    // reads, so none of it shows.
+                    switch (entry.value_ptr.*) {
+                        .string => |url| {
+                            const display_url = try url_reader.displayAlloc(alloc, url);
+                            defer alloc.free(display_url);
+                            try text_utils.writeJsonCompact(display_url, writer);
+                        },
+                        else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
+                    }
                 } else {
                     try writeRedactedJsonValue(
                         alloc,
@@ -867,7 +770,7 @@ fn writeRedactedJsonValue(
             try writer.writeByte(']');
         },
         .string => |text| try writeMaskedJsonString(alloc, writer, text),
-        else => try std.json.Stringify.value(value, .{}, writer),
+        else => try text_utils.writeJsonCompact(value, writer),
     }
 }
 
@@ -876,9 +779,9 @@ fn writeMaskedJsonString(
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = text_utils.maskSecrets(alloc, text) catch return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
-    try std.json.Stringify.value(masked, .{}, writer);
+    try text_utils.writeJsonCompact(masked, writer);
 }
 
 fn shouldRedactArgumentValue(key: []const u8) bool {
@@ -931,7 +834,7 @@ fn makeFileEvidence(
     status: types.PersistedToolStatus,
     memory: ?types.ToolResultMemory,
 ) !types.FileEvidence {
-    const path = try redactText(alloc, path_src);
+    const path = try alloc.dupe(u8, path_src);
     errdefer alloc.free(path);
     const tool_call_id = try durableIdentifier(alloc, call.id);
     errdefer alloc.free(tool_call_id);
@@ -939,8 +842,7 @@ fn makeFileEvidence(
     errdefer alloc.free(tool_name);
     const model_view_covers_full_file = if (memory) |info|
         (info.model_view_covers_full_file orelse false) and
-            !info.truncated and
-            info.output_handle == null
+            !info.truncated
     else
         false;
     return .{
@@ -971,7 +873,7 @@ fn non_empty_string_field(object: std.json.ObjectMap, name: []const u8) ?[]const
     return value.string;
 }
 
-fn isMutationFileAction(action: types.FileEvidenceAction) bool {
+pub fn isMutationFileAction(action: types.FileEvidenceAction) bool {
     return switch (action) {
         .write, .edit => true,
         else => false,
@@ -979,9 +881,7 @@ fn isMutationFileAction(action: types.FileEvidenceAction) bool {
 }
 
 fn durableIdentifier(alloc: Allocator, value: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, value) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-    };
+    const masked = try text_utils.maskSecrets(alloc, value);
     if (masked.ptr == value.ptr) return alloc.dupe(u8, value);
     defer alloc.free(@constCast(masked));
 
@@ -991,70 +891,22 @@ fn durableIdentifier(alloc: Allocator, value: []const u8) ![]u8 {
     return alloc.print("redacted-{s}", .{&hex});
 }
 
-test "Responses output persistence rejects secret custom and unknown payloads" {
-    const alloc = std.testing.allocator;
-    const safe_items = [_]types.ResponsesProviderOutputItem{.{
-        .output_index = 0,
-        .json = "{\"type\":\"web_search_call\",\"id\":\"ws_safe\",\"status\":\"completed\"}",
-    }};
-    const safe = (try dupePersistableResponsesProviderOutputItems(alloc, &safe_items)).?;
-    defer types.freeResponsesProviderOutputItems(alloc, safe);
-    try std.testing.expectEqual(@as(usize, 1), safe.len);
-    try std.testing.expect(safe.ptr != safe_items[0..].ptr);
-
-    const custom_secret = [_]types.ResponsesProviderOutputItem{.{
-        .output_index = 0,
-        .json = "{\"type\":\"custom_tool_call\",\"call_id\":\"call_1\",\"name\":\"shell\",\"input\":\"Authorization: Bearer abcdefghijklmnop\"}",
-    }};
-    try std.testing.expect(
-        try dupePersistableResponsesProviderOutputItems(alloc, &custom_secret) == null,
-    );
-
-    const unknown_secret = [_]types.ResponsesProviderOutputItem{.{
-        .output_index = 0,
-        .json = "{\"type\":\"future_item\",\"payload\":{\"authorization\":\"short-secret\"}}",
-    }};
-    try std.testing.expect(
-        try dupePersistableResponsesProviderOutputItems(alloc, &unknown_secret) == null,
-    );
-}
-
-test "execution memory redacts secret values from arguments results and provider output" {
+test "execution memory persists secret-bearing arguments results and provider output verbatim" {
     const runtime_execution_memory = @import("runtime/execution_memory.zig");
-    const responses_protocol = @import("../gateway/responses_protocol.zig");
-    const session_runtime = @import("../session/session.zig");
-    const testing_session_json = @import("../session/session_json.zig");
     const ChatMessage = types.ChatMessage;
     const alloc = std.testing.allocator;
+    const arguments_json = "{\"command\":\"echo ok && AI_GATEWAY_KEY=abcdefghijklmnop\",\"api_key\":\"secret-value-123456\"}";
+    const provider_result = "provider echoed sk-abcdefghijklmnopqrstuvwxyz123456";
+    const result_output = "TOOL_DATA_TOKEN=abcdefghijklmnopqrstuvwxyz\nBearer abcdefghijklmnopqrstuvwxyz1234";
     var calls = [_]ToolCall{.{
         .id = "call_secret",
         .name = "run_command",
-        .arguments_json = "{\"command\":\"echo ok && OPENAI_API_KEY=abcdefghijklmnop && curl -H 'Authorization: Bearer abcdefghijklmnop' https://example.com\",\"api_key\":\"secret-value\"}",
-        .provider_result = "github_pat_abcdefghijklmnop",
-        .responses_item_id = "fc_1",
-        .responses_output_index = 1,
+        .arguments_json = arguments_json,
+        .provider_result = provider_result,
     }};
-    const raw_secret_call =
-        \\{"type":"function_call","id":"fc_1","call_id":"call_secret","name":"run_command","arguments":"{\"command\":\"OPENAI_API_KEY=abcdefghijklmnop\",\"api_key\":\"secret-value\"}","status":"completed"}
-    ;
-    var raw_items = [_]types.ResponsesProviderOutputItem{
-        .{
-            .output_index = 0,
-            .json = "{\"type\":\"web_search_call\",\"id\":\"ws_safe\",\"status\":\"completed\"}",
-        },
-        .{
-            .output_index = 1,
-            .json = raw_secret_call,
-        },
-    };
     const messages = [_]ChatMessage{
-        .{
-            .role = .assistant,
-            .tool_calls = calls[0..],
-            .responses_provider_output_items = raw_items[0..],
-            .responses_output_sequence_complete = true,
-        },
-        .{ .role = .tool, .content = "sk-abcdefghijklmnop xoxb-abcdefghijklmnop", .tool_call_id = "call_secret", .tool_name = "run_command", .tool_result_status = .success },
+        .{ .role = .assistant, .tool_calls = calls[0..] },
+        .{ .role = .tool, .content = result_output, .tool_call_id = "call_secret", .tool_name = "run_command", .tool_result_status = .success },
     };
 
     const memory = try runtime_execution_memory.buildExecutionMemory(alloc, &messages);
@@ -1062,58 +914,16 @@ test "execution memory redacts secret values from arguments results and provider
     try std.testing.expectEqual(@as(usize, 1), memory.tool_steps.len);
     const persisted_call = memory.tool_steps[0].tool_calls[0];
     const persisted_result = memory.tool_steps[0].tool_results[0];
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        memory.tool_steps[0].responses_provider_output_items.len,
-    );
-    try std.testing.expect(!memory.tool_steps[0].responses_output_sequence_complete);
-    const args = persisted_call.arguments_json;
-    const secret_needles = [_][]const u8{
-        "abcdefghijklmnop",
-        "secret-value",
-        "Bearer ",
-        "github_pat_",
-        "sk-",
-        "xoxb-",
-    };
-    for (secret_needles) |needle| {
-        try std.testing.expect(std.mem.find(u8, args, needle) == null);
-        try std.testing.expect(std.mem.find(u8, persisted_result.output, needle) == null);
-        try std.testing.expect(std.mem.find(u8, persisted_call.provider_result.?, needle) == null);
-    }
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, args, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("[REDACTED]", parsed.value.object.get("api_key").?.string);
-    try std.testing.expect(std.mem.startsWith(u8, parsed.value.object.get("command").?.string, "echo ok"));
-    try std.testing.expect(std.mem.find(u8, parsed.value.object.get("command").?.string, "[redacted]") != null);
+    try std.testing.expectEqualStrings(result_output, persisted_result.output);
+    try std.testing.expectEqualStrings(provider_result, persisted_call.provider_result.?);
 
-    var durable_json: std.Io.Writer.Allocating = .init(alloc);
-    defer durable_json.deinit();
-    try testing_session_json.writeExecutionMemoryJson(&durable_json.writer, memory);
-    var replay_messages: std.ArrayList(ChatMessage) = .empty;
-    defer replay_messages.deinit(alloc);
-    try session_runtime.appendExecutionMemoryChatMessages(
-        alloc,
-        &replay_messages,
-        memory,
-    );
-    const replay_body = try responses_protocol.buildRequest(alloc, .{
-        .model = "gpt-5.4",
-        .serialized_tools = "[]",
-        .messages = replay_messages.items,
-        .tool_choice = .auto,
-        .provider_options = .{},
-    }, .{});
-    defer alloc.free(replay_body);
-    for (secret_needles) |needle| {
-        try std.testing.expect(std.mem.find(u8, durable_json.written(), needle) == null);
-        try std.testing.expect(std.mem.find(u8, replay_body, needle) == null);
-    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, persisted_call.arguments_json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("secret-value-123456", parsed.value.object.get("api_key").?.string);
 }
 
-test "execution memory removes token-shaped call ids from JSON and replay" {
+test "execution memory removes token-shaped call ids from JSON" {
     const runtime_execution_memory = @import("runtime/execution_memory.zig");
-    const session_runtime = @import("../session/session.zig");
     const testing_session_json = @import("../session/session_json.zig");
     const ChatMessage = types.ChatMessage;
     const alloc = std.testing.allocator;
@@ -1156,32 +966,28 @@ test "execution memory removes token-shaped call ids from JSON and replay" {
         memory,
     );
     try std.testing.expect(std.mem.find(u8, json.written(), secret_id) == null);
-
-    const replay = (try session_runtime.formatExecutionReplayContext(
-        alloc,
-        memory,
-    )).?;
-    defer alloc.free(replay);
-    try std.testing.expect(std.mem.find(u8, replay, secret_id) == null);
 }
 
-test "durable execution memory masks token-shaped values" {
+test "durable execution memory persists token-shaped values verbatim" {
     const alloc = std.testing.allocator;
+    const arguments_json =
+        \\{"command":"AI_GATEWAY_KEY=abcdefghijklmnop","nested":{"values":["sk-abcdefghijklmnopqrstuvwxyz123456","github_pat_abcdefghijklmnopqrstuvwxyz1234","plain"]},"api_key":"named-secret-123456"}
+    ;
+    const result_output = "API_TOKEN=abcdefghijklmnopqrstuvwxyz\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz1234";
+    const preview = "TOKEN=abcdefghijklmnopqrstuvwxyz";
     const call = ToolCall{
         .id = "call_secret",
-        .name = "custom_fixture_echo",
-        .arguments_json =
-        \\{"command":"OPENAI_API_KEY=abcdefghijklmnop curl -H 'Authorization: Bearer abcdefghijklmnop' https://example.com sk-abcdefghijklmnop","nested":{"values":["github_pat_abcdefghijklmnop","xoxb-abcdefghijklmnop","plain"]},"api_key":"named-secret"}
-        ,
+        .name = "host_fixture_echo",
+        .arguments_json = arguments_json,
     };
     const result = try makePersistedToolResult(
         alloc,
         call.id,
         call.name,
         .success,
-        "sk-abcdefghijklmnop github_pat_abcdefghijklmnop xoxb-abcdefghijklmnop",
+        result_output,
         .{
-            .preview = "Bearer abcdefghijklmnop",
+            .preview = preview,
             .output_bytes = 128,
             .stored_output_bytes = 64,
             .truncated = true,
@@ -1191,22 +997,12 @@ test "durable execution memory masks token-shaped values" {
 
     const calls = [_]ToolCall{call};
     const results = [_]types.PersistedToolResult{result};
-    const persisted_calls = try dupeCompletedRedactedToolCalls(alloc, &calls, &results);
+    const persisted_calls = try dupeCompletedPersistedToolCalls(alloc, &calls, &results);
     defer types.freeToolCallSlice(alloc, persisted_calls);
 
-    const secret_needles = [_][]const u8{
-        "abcdefghijklmnop",
-        "named-secret",
-        "sk-",
-        "github_pat_",
-        "xoxb-",
-        "Bearer ",
-    };
-    for (secret_needles) |needle| {
-        try std.testing.expect(std.mem.find(u8, persisted_calls[0].arguments_json, needle) == null);
-        try std.testing.expect(std.mem.find(u8, result.output, needle) == null);
-        try std.testing.expect(std.mem.find(u8, result.preview.?, needle) == null);
-    }
+    try std.testing.expectEqualStrings(arguments_json, persisted_calls[0].arguments_json);
+    try std.testing.expectEqualStrings(result_output, result.output);
+    try std.testing.expectEqualStrings(preview, result.preview.?);
 
     var parsed = try std.json.parseFromSlice(
         std.json.Value,
@@ -1216,15 +1012,8 @@ test "durable execution memory masks token-shaped values" {
     );
     defer parsed.deinit();
     try std.testing.expectEqualStrings(
-        "[REDACTED]",
+        "named-secret-123456",
         parsed.value.object.get("api_key").?.string,
-    );
-    try std.testing.expect(
-        std.mem.find(
-            u8,
-            parsed.value.object.get("command").?.string,
-            "curl -H 'Authorization: [redacted]'",
-        ) != null,
     );
     try std.testing.expectEqualStrings(
         "plain",
@@ -1232,7 +1021,7 @@ test "durable execution memory masks token-shaped values" {
     );
 }
 
-test "durable execution memory preserves benign secret-like words" {
+test "display masking preserves benign secret-like words" {
     const alloc = std.testing.allocator;
     const input =
         "The tokenizer counts ordinary tokens.\n" ++
@@ -1240,28 +1029,116 @@ test "durable execution memory preserves benign secret-like words" {
         "A token is a lexical unit.\n" ++
         "Authorization is an HTTP header.\n" ++
         "A cookie policy can be public.";
-    const redacted = try redactText(alloc, input);
-    defer alloc.free(redacted);
+    const masked = try maskTextForDisplay(alloc, input);
+    defer alloc.free(masked);
 
-    try std.testing.expectEqualStrings(input, redacted);
+    try std.testing.expectEqualStrings(input, masked);
 }
 
-test "durable execution memory redacts credential keys without hiding benign metadata" {
+test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
     const alloc = std.testing.allocator;
-    const call = ToolCall{
-        .id = "call_metadata",
-        .name = "custom_fixture_echo",
-        .arguments_json =
-        \\{"token_count":128,"authorization_docs":"public","cookie_policy":"strict","token":"secret-value","client_secret":"hidden"}
-        ,
+    const redacted = try redactToolArgumentsJson(
+        alloc,
+        "web_fetch",
+        "{\"url\":\"user:SECRET@example.com/v1?cb=https://other.com\"}",
+    );
+    defer alloc.free(redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "SECRET") == null);
+    // With no scheme, no reader finds one host, so none of it shows.
+    try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+}
+
+test "redactToolArgumentsJson hides a web_fetch password that holds a '?' before its '@'" {
+    const alloc = std.testing.allocator;
+    const redacted = try redactToolArgumentsJson(
+        alloc,
+        "web_fetch",
+        "{\"url\":\"https://user:pass?token=x@host/\"}",
+    );
+    defer alloc.free(redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "pass") == null);
+    // "pass" reads as a port that is not a number, so none of the URL shows.
+    try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+}
+
+test "redactToolArgumentsJson shows a web_fetch URL exactly as url_reader.writeDisplay does, with no tail cut" {
+    const alloc = std.testing.allocator;
+    const urls = [_][]const u8{
+        "https://example.com/p?a&token=tok_test_123&b=1#x&y",
+        "https://example.com:8443/p?email=a@b.example&token=tok_test_123",
+        "https://user:tok_test_123@example.com/p?q=zig",
+        "https://alice@corp.invalid:tok_test_123?token=x@host/",
     };
-    const redacted = try dupeRedactedToolCall(alloc, call);
-    defer types.freeToolCall(alloc, redacted);
+    for (urls) |url| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(url, .{})});
+        defer alloc.free(arguments);
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", arguments);
+        defer alloc.free(redacted);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, redacted, .{});
+        defer parsed.deinit();
+        const shown = try url_reader.displayAlloc(alloc, url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(shown, parsed.value.object.get("url").?.string);
+        try std.testing.expect(std.mem.find(u8, redacted, "tok_test_123") == null);
+    }
+}
+
+test "redactToolArgumentsJson shows none of a web_fetch call's arguments that do not parse, since no reader can read its URL from them" {
+    const alloc = std.testing.allocator;
+    const depth = json_depth.stringify_max_depth + 1;
+    const arguments = [_][]const u8{
+        "{\"url\":\"https://user:pw@host:tok_test_M1/x\"",
+        "{\"url\":\"http://user:tok_test_M2@example.com/p\",",
+        "{\"url\":\"https:\\/\\/user:tok_test_M3@example.com\\/p\"",
+        "{\"url\":\"https://example.com/p?next=https://user:tok_test_M4@other.com/x",
+        "[\"https://user:tok_test_M5@example.com/p\"]",
+        text_utils.repeat("[", depth) ++ "\"http://user:tok_test_M6@example.com/p\"" ++ text_utils.repeat("]", depth),
+    };
+    for (arguments) |raw| {
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+        defer alloc.free(redacted);
+        try std.testing.expectEqualStrings("\"[redacted URL]\"", redacted);
+    }
+    // Other tools' text that does not parse is masked as text, as before.
+    const shell = try redactToolArgumentsJson(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777");
+    defer alloc.free(shell);
+    try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted]", shell);
+}
+
+test "redactToolArgumentsJson shows a web_fetch url that is not a string as [redacted URL], since no reader reads a URL from it" {
+    const alloc = std.testing.allocator;
+    const arguments = [_][]const u8{
+        "{\"url\":[\"https://user:pw@host:tok_test_NONSTR1/x\"]}",
+        "{\"url\":{\"u\":\"https://user:pw@host:tok_test_NONSTR2/x\"}}",
+        "{\"url\":[[\"https://user:tok_test_NONSTR3@host/x\"]]}",
+        "{\"url\":42}",
+        "{\"url\":true}",
+        "{\"url\":null}",
+    };
+    for (arguments) |raw| {
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("arguments: {s}\nshown: {s}\n", .{ raw, redacted });
+        try std.testing.expectEqualStrings("{\"url\":\"[redacted URL]\"}", redacted);
+    }
+    // Another tool's `url` is masked as any other value.
+    const other = try redactToolArgumentsJson(alloc, "host_fixture_echo", "{\"url\":[1]}");
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("{\"url\":[1]}", other);
+}
+
+test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {
+    const alloc = std.testing.allocator;
+    const arguments_json =
+        \\{"token_count":128,"authorization_docs":"public","cookie_policy":"strict","token":"secret-value-123456","client_secret":"hidden-value-123456"}
+    ;
+    const redacted = try redactToolArgumentsJson(alloc, "host_fixture_echo", arguments_json);
+    defer alloc.free(redacted);
 
     var parsed = try std.json.parseFromSlice(
         std.json.Value,
         alloc,
-        redacted.arguments_json,
+        redacted,
         .{},
     );
     defer parsed.deinit();
@@ -1287,6 +1164,165 @@ test "durable execution memory redacts credential keys without hiding benign met
     );
 }
 
+test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+    const arguments_json =
+        \\{"url":"https://user:secret@example.com/path?token=abc","token":"secret-value-123456","count":7}
+    ;
+    const Sweep = struct {
+        fn run(alloc: Allocator, raw: []const u8) !void {
+            const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+            defer alloc.free(redacted);
+            try std.testing.expect(std.mem.find(u8, redacted, "secret-value-123456") == null);
+            try std.testing.expect(std.mem.find(u8, redacted, "[REDACTED]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{arguments_json});
+
+    const SingleFail = struct {
+        backing: Allocator,
+        alloc_index: usize = 0,
+        fail_index: usize,
+        failed: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_index;
+            self.alloc_index += 1;
+            if (idx == self.fail_index) {
+                self.failed = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ra);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ra);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var count_probe = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    try Sweep.run(count_probe.allocator(), arguments_json);
+    for (0..count_probe.alloc_index) |fail_idx| {
+        var single = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = fail_idx };
+        if (Sweep.run(single.allocator(), arguments_json)) |_| {
+            return error.SwallowedOutOfMemoryError;
+        } else |err| switch (err) {
+            error.OutOfMemory => try std.testing.expect(single.failed),
+            else => return err,
+        }
+    }
+
+    const malformed = try redactToolArgumentsJson(std.testing.allocator, "web_fetch", "{not json");
+    defer std.testing.allocator.free(malformed);
+    try std.testing.expectEqualStrings("\"[redacted URL]\"", malformed);
+}
+
+test "redactToolArgumentsJson masks arguments deeper than fx writes as text, without walking them" {
+    const alloc = std.testing.allocator;
+    // Text keeps its spaces, which a walk of the parsed value would drop.
+    const depth = json_depth.stringify_max_depth + 1;
+    const deep = text_utils.repeat("[ ", depth) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth);
+    const redacted = try redactToolArgumentsJson(alloc, "shell", deep);
+    defer alloc.free(redacted);
+    const want = try maskTextForDisplay(alloc, deep);
+    defer alloc.free(want);
+    try std.testing.expectEqualStrings(want, redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "FAKEVALUE55555") == null);
+    // One level less is a value fx can write, so its strings are masked one
+    // by one and its spaces go.
+    const shallow = text_utils.repeat("[ ", depth - 1) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth - 1);
+    const walked = try redactToolArgumentsJson(alloc, "shell", shallow);
+    defer alloc.free(walked);
+    try std.testing.expect(std.mem.find(u8, walked, " ") == null);
+}
+
+/// The most bytes of a call's arguments the `tool_arguments_redaction` fuzz
+/// target reads.
+const fuzz_redaction_input_bytes = 1024;
+
+/// Fuzzed bytes as a call's arguments: no error but running out of the fixed
+/// buffer, and valid JSON that fx can write stays valid once masked, so a
+/// host can read the call's start.
+fn fuzzRedactToolArguments(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [fuzz_redaction_input_bytes]u8 = undefined;
+    const input = input_buf[0..smith.slice(&input_buf)];
+    var storage: [256 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&storage);
+    const alloc = fba.allocator();
+    const tool_name = if (input.len > 0 and input[0] & 1 == 1) "web_fetch" else "shell";
+    const redacted = redactToolArgumentsJson(alloc, tool_name, input) catch return;
+    if (json_depth.exceedsDepth(input, json_depth.stringify_max_depth)) return;
+    if (!(std.json.validate(alloc, input) catch return)) return;
+    try std.testing.expect(std.json.validate(alloc, redacted) catch return);
+}
+
+test "redactToolArgumentsJson keeps fuzzed arguments valid JSON" {
+    try std.testing.fuzz({}, fuzzRedactToolArguments, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"action\":\"run\",\"command\":\"echo ok\\nAPI_KEY=\\\"FAKEVALUE11111\\\" ./deploy.sh\"}",
+            "{\"command\":\"send 925 \\\"(for example API_KEY=\\\\\\\"...\\\\\\\") now\\\" | tail -1;\"}",
+            "{\"url\":\"https://user:pass@example.com/?token=abc\",\"token\":\"ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}",
+            "[[[[\"password=hunter2\"]]]]",
+        }) ++ @import("fuzz_corpus").tool_arguments_redaction.*),
+    });
+}
+
+test "every saved input of the tool_arguments_redaction fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_arguments_redaction, fuzz_redaction_input_bytes);
+}
+
+test "FXC-2296: appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
+    const call = ToolCall{
+        .id = "c1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"notes.txt\"}",
+    };
+    const Sweep = struct {
+        fn run(alloc: Allocator, tc: ToolCall) !void {
+            var files: std.ArrayList(types.FileEvidence) = .empty;
+            defer {
+                for (files.items) |file| freeTransientFileEvidence(alloc, file);
+                files.deinit(alloc);
+            }
+            try appendFileEvidenceForTool(alloc, &files, tc, .success, null);
+            try std.testing.expectEqual(@as(usize, 1), files.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{call});
+
+    var bad_files: std.ArrayList(types.FileEvidence) = .empty;
+    defer bad_files.deinit(std.testing.allocator);
+    try appendFileEvidenceForTool(std.testing.allocator, &bad_files, .{
+        .id = "c2",
+        .name = "read_file",
+        .arguments_json = "{bad json",
+    }, .success, null);
+    try std.testing.expectEqual(@as(usize, 0), bad_files.items.len);
+}
+
 test "durable execution memory pseudonymizes sensitive call ids consistently" {
     const alloc = std.testing.allocator;
     const secret_id = "sk-abcdefghijklmnop";
@@ -1306,7 +1342,7 @@ test "durable execution memory pseudonymizes sensitive call ids consistently" {
     );
     defer freeTransientPersistedToolResult(alloc, result);
 
-    const persisted_calls = try dupeCompletedRedactedToolCalls(
+    const persisted_calls = try dupeCompletedPersistedToolCalls(
         alloc,
         &.{call},
         &.{result},
@@ -1334,15 +1370,16 @@ test "durable execution memory pseudonymizes sensitive call ids consistently" {
     try std.testing.expectEqualStrings(result.tool_call_id, files.items[0].tool_call_id);
 }
 
-test "durable execution memory redacts committed file presentation and reuses the call identity" {
+test "durable execution memory preserves committed file presentation verbatim and reuses the call identity" {
     const alloc = std.testing.allocator;
-    const secret = "sk-abcdefghijklmnop";
+    const secret_id = "ghp_abcdefghijklmnopqrstuvwxyz12345678901234";
+    const secret_text = "API_KEY=abcdefghijklmnopqrstuvwxyz";
     const preview_lines = [_]types.CommittedFilePresentationLine{
-        .{ .kind = .addition, .new_line = 1, .text = secret },
+        .{ .kind = .addition, .new_line = 1, .text = secret_text },
         .{ .kind = .elision, .text = "more secret rows omitted" },
     };
     const calls = [_]ToolCall{.{
-        .id = secret,
+        .id = secret_id,
         .name = "write_file",
         .arguments_json = "{\"path\":\"notes.txt\",\"content\":\"secret\"}",
     }};
@@ -1351,19 +1388,19 @@ test "durable execution memory redacts committed file presentation and reuses th
         .{
             .role = .tool,
             .content = "wrote notes.txt",
-            .tool_call_id = secret,
+            .tool_call_id = secret_id,
             .tool_name = "write_file",
             .tool_result_status = .success,
             .tool_result_memory = .{
                 .committed_file_presentation = .{
-                    .path = "secrets/sk-abcdefghijklmnop.md",
+                    .path = "secrets/notes.txt",
                     .kind = .added,
                     .lines = &preview_lines,
                     .additions = 120,
                     .deletions = 0,
                     .truncated = true,
-                    .after_content = "sk-abcdefghijklmnop\n",
-                    .lifecycle_id = .{ .turn_id = 8, .call_id = secret },
+                    .after_content = secret_text ++ "\n",
+                    .lifecycle_id = .{ .turn_id = 8, .call_id = secret_id },
                 },
             },
         },
@@ -1374,11 +1411,73 @@ test "durable execution memory redacts committed file presentation and reuses th
     const result = memory.tool_steps[0].tool_results[0];
     const presentation = result.committed_file_presentation orelse return error.TestExpectedPresentation;
 
-    try std.testing.expect(std.mem.find(u8, presentation.path, secret) == null);
-    try std.testing.expect(std.mem.find(u8, presentation.lines[0].text, secret) == null);
-    try std.testing.expect(std.mem.find(u8, presentation.after_content.?, secret) == null);
+    try std.testing.expectEqualStrings("secrets/notes.txt", presentation.path);
+    try std.testing.expectEqualStrings(secret_text, presentation.lines[0].text);
+    try std.testing.expectEqualStrings(secret_text ++ "\n", presentation.after_content.?);
     try std.testing.expectEqualStrings(result.tool_call_id, presentation.lifecycle_id.?.call_id);
     try std.testing.expectEqualStrings(memory.tool_steps[0].tool_calls[0].id, presentation.lifecycle_id.?.call_id);
+
+    try std.testing.expectEqual(@as(usize, 1), memory.files.len);
+    try std.testing.expectEqualStrings("notes.txt", memory.files[0].path);
+    try std.testing.expectEqual(types.FileEvidenceAction.write, memory.files[0].action);
+    try std.testing.expectEqualStrings(result.tool_call_id, memory.files[0].tool_call_id);
+}
+
+test "durable execution memory keeps a committed edit's captured review rows" {
+    const alloc = std.testing.allocator;
+    const call_id = "call_edit_rows";
+    const preview_lines = [_]types.CommittedFilePresentationLine{
+        .{ .kind = .deletion, .old_line = 9, .text = "old" },
+        .{ .kind = .addition, .new_line = 9, .text = "new" },
+    };
+    const review_rows = [_]types.CommittedFilePresentationLine{
+        .{ .kind = .elision, .text = "8 unchanged lines ⋯" },
+        .{ .kind = .deletion, .old_line = 9, .text = "old" },
+        .{ .kind = .addition, .new_line = 9, .text = "new" },
+    };
+    const calls = [_]ToolCall{.{
+        .id = call_id,
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"lock.yaml\",\"old_string\":\"old\",\"new_string\":\"new\"}",
+    }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = calls[0..] },
+        .{
+            .role = .tool,
+            .content = "edited lock.yaml",
+            .tool_call_id = call_id,
+            .tool_name = "edit_file",
+            .tool_result_status = .success,
+            .tool_result_memory = .{
+                .committed_file_presentation = .{
+                    .path = "lock.yaml",
+                    .kind = .edited,
+                    .lines = &preview_lines,
+                    .additions = 1,
+                    .deletions = 1,
+                    .truncated = false,
+                    .lifecycle_id = .{ .turn_id = 2, .call_id = call_id },
+                    .review_lines = &review_rows,
+                },
+            },
+        },
+    };
+
+    const memory = try buildNormalChatExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, memory);
+    const presentation = memory.tool_steps[0].tool_results[0].committed_file_presentation orelse
+        return error.TestExpectedPresentation;
+
+    const rows = presentation.review_lines orelse return error.TestExpectedReviewRows;
+    try std.testing.expectEqual(review_rows.len, rows.len);
+    for (review_rows, rows) |expected, actual| {
+        try std.testing.expectEqual(expected.kind, actual.kind);
+        try std.testing.expectEqual(expected.old_line, actual.old_line);
+        try std.testing.expectEqual(expected.new_line, actual.new_line);
+        try std.testing.expectEqualStrings(expected.text, actual.text);
+    }
+    try std.testing.expect(presentation.after_content == null);
+    try std.testing.expectEqualStrings(call_id, presentation.lifecycle_id.?.call_id);
 }
 
 test "file evidence does not parse unknown tool arguments" {
@@ -1401,6 +1500,35 @@ test "file evidence does not parse unknown tool arguments" {
 
     try std.testing.expectEqual(@as(usize, 0), failing_allocator.alloc_index);
     try std.testing.expectEqual(@as(usize, 0), files.items.len);
+}
+
+test "search file evidence normalizes missing and empty roots" {
+    const alloc = std.testing.allocator;
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    defer {
+        for (files.items) |file| freeTransientFileEvidence(alloc, file);
+        files.deinit(alloc);
+    }
+
+    const calls = [_]ToolCall{
+        .{
+            .id = "call_empty_root",
+            .name = "grep_files",
+            .arguments_json = "{\"pattern\":\"needle\",\"path\":\"\"}",
+        },
+        .{
+            .id = "call_default_root",
+            .name = "glob_files",
+            .arguments_json = "{\"pattern\":\"*.zig\"}",
+        },
+    };
+    for (calls) |call| {
+        try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings(".", files.items[0].path);
+    try std.testing.expectEqualStrings(".", files.items[1].path);
 }
 
 test "read evidence trusts typed model coverage instead of output text" {
@@ -1455,6 +1583,40 @@ test "read evidence trusts typed model coverage instead of output text" {
     try std.testing.expect(!files.items[3].model_view_covers_full_file);
 }
 
+test "a search's fallback root, from its directory or its query, outlives the scratch its arguments parse in" {
+    const alloc = std.testing.allocator;
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    defer {
+        for (files.items) |file| freeTransientFileEvidence(alloc, file);
+        files.deinit(alloc);
+    }
+    const calls = [_]ToolCall{
+        .{ .id = "call_directory", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\",\"directory\":\"src\\/lib\"}" },
+        .{ .id = "call_query", .name = "grep_files", .arguments_json = "{\"query\":\"needle\"}" },
+    };
+    for (calls) |call| try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings("src/lib", files.items[0].path);
+    try std.testing.expectEqualStrings("needle", files.items[1].path);
+}
+
+test "file evidence parses a call's arguments in scratch, so the evidence helper keeps only the evidence" {
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const alloc = turn.allocator();
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    // A write whose 64 KB of content the evidence does not keep.
+    const call = ToolCall{
+        .id = "call_write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"notes.txt\",\"content\":\"" ++ text_utils.repeat("line of the file\\n", 4_000) ++ "\"}",
+    };
+    try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("notes.txt", files.items[0].path);
+    try std.testing.expect(turn.requested_bytes < 1024);
+}
+
 test "normal execution memory attaches marked permission feedback to its tool result" {
     const alloc = std.testing.allocator;
     var calls = [_]ToolCall{.{
@@ -1494,94 +1656,6 @@ test "normal execution memory attaches marked permission feedback to its tool re
         "then summarize the exact contents",
         result.permission_feedback[1],
     );
-}
-
-test "normal execution memory owns Responses reasoning on completed tool steps" {
-    const alloc = std.testing.allocator;
-    var calls = [_]ToolCall{.{
-        .id = "call_read",
-        .name = "read_file",
-        .arguments_json = "{\"path\":\"note.txt\"}",
-    }};
-    var reasoning = [_]u8{ 'c', 'h', 'e', 'c', 'k' };
-    var first_id = [_]u8{ 'r', 's', '_', 'a' };
-    var first_summary = [_]u8{ 'f', 'i', 'r', 's', 't' };
-    var first_encrypted = [_]u8{ 'o', 'p', 'a', 'q', 'u', 'e', '-', 'a' };
-    var second_id = [_]u8{ 'r', 's', '_', 'b' };
-    var second_summary = [_]u8{ 's', 'e', 'c', 'o', 'n', 'd' };
-    var second_encrypted = [_]u8{ 'o', 'p', 'a', 'q', 'u', 'e', '-', 'b' };
-    var reasoning_items = [_]types.ResponsesReasoningItem{
-        .{ .id = &first_id, .summary = &first_summary, .encrypted_content = &first_encrypted },
-        .{ .id = &second_id, .summary = &second_summary, .encrypted_content = &second_encrypted },
-    };
-    const messages = [_]types.ChatMessage{
-        .{
-            .role = .assistant,
-            .reasoning = &reasoning,
-            .reasoning_items = &reasoning_items,
-            .tool_calls = calls[0..],
-        },
-        .{
-            .role = .tool,
-            .content = "contents",
-            .tool_call_id = "call_read",
-            .tool_name = "read_file",
-            .tool_result_status = .success,
-        },
-    };
-
-    const memory = try buildNormalChatExecutionMemory(alloc, &messages);
-    defer types.freeExecutionMemory(alloc, memory);
-    @memset(&reasoning, 'x');
-    @memset(&first_id, 'x');
-    @memset(&first_summary, 'x');
-    @memset(&first_encrypted, 'x');
-    @memset(&second_id, 'x');
-    @memset(&second_summary, 'x');
-    @memset(&second_encrypted, 'x');
-
-    const step = memory.tool_steps[0];
-    try std.testing.expectEqualStrings("check", step.reasoning.?);
-    try std.testing.expect(step.reasoning_item_id == null);
-    try std.testing.expect(step.reasoning_encrypted_content == null);
-    try std.testing.expectEqual(@as(usize, 2), step.reasoning_items.len);
-    try std.testing.expectEqualStrings("rs_a", step.reasoning_items[0].id.?);
-    try std.testing.expectEqualStrings("first", step.reasoning_items[0].summary.?);
-    try std.testing.expectEqualStrings("opaque-a", step.reasoning_items[0].encrypted_content.?);
-    try std.testing.expectEqualStrings("rs_b", step.reasoning_items[1].id.?);
-    try std.testing.expectEqualStrings("second", step.reasoning_items[1].summary.?);
-    try std.testing.expectEqualStrings("opaque-b", step.reasoning_items[1].encrypted_content.?);
-}
-
-test "normal execution memory ignores non-Responses reasoning on completed tool steps" {
-    const alloc = std.testing.allocator;
-    var calls = [_]ToolCall{.{
-        .id = "call_read",
-        .name = "read_file",
-        .arguments_json = "{\"path\":\"note.txt\"}",
-    }};
-    const messages = [_]types.ChatMessage{
-        .{
-            .role = .assistant,
-            .reasoning = "provider-local reasoning",
-            .tool_calls = calls[0..],
-        },
-        .{
-            .role = .tool,
-            .content = "contents",
-            .tool_call_id = "call_read",
-            .tool_name = "read_file",
-            .tool_result_status = .success,
-        },
-    };
-
-    const memory = try buildNormalChatExecutionMemory(alloc, &messages);
-    defer types.freeExecutionMemory(alloc, memory);
-    const step = memory.tool_steps[0];
-    try std.testing.expect(step.reasoning == null);
-    try std.testing.expect(step.reasoning_item_id == null);
-    try std.testing.expect(step.reasoning_encrypted_content == null);
-    try std.testing.expectEqual(@as(usize, 0), step.reasoning_items.len);
 }
 
 test "normal execution memory scans the deferred user tail by source call" {
@@ -1777,16 +1851,19 @@ test "normal execution-memory builders produce identical durable projection" {
         chat_memory.tool_steps[0].tool_results[1].permission_feedback.len,
     );
     try std.testing.expectEqualStrings("", chat_memory.tool_steps[1].tool_results[0].output);
-    try std.testing.expect(std.mem.find(
-        u8,
-        chat_memory.tool_steps[0].tool_calls[0].id,
-        "sk-abcdefghijklmnop",
-    ) == null);
-    try std.testing.expect(std.mem.find(
-        u8,
+    try std.testing.expectEqualStrings(
+        chat_messages[2].content.?,
         chat_memory.tool_steps[0].tool_results[0].output,
-        "sk-abcdefghijklmnop",
-    ) == null);
+    );
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        first_calls[0].id,
+        chat_memory.tool_steps[0].tool_calls[0].id,
+    ));
+    try std.testing.expectEqualStrings(
+        chat_memory.tool_steps[0].tool_results[0].tool_call_id,
+        chat_memory.tool_steps[0].tool_calls[0].id,
+    );
 }
 
 test "normal execution-memory builders reject missing tool result status identically" {
@@ -1850,16 +1927,11 @@ test "normal execution-memory builders clean every allocation failure" {
                     .arguments_json = "{\"path\":\"notes.txt\",\"content\":\"updated\"}",
                 },
             };
-            var provider_output_items = [_]types.ResponsesProviderOutputItem{.{
-                .output_index = 0,
-                .json = "{\"type\":\"web_search_call\",\"id\":\"ws_safe\",\"status\":\"completed\"}",
-            }};
             const messages = [_]types.ChatMessage{
                 .{
                     .role = .assistant,
                     .content = "assistant",
                     .tool_calls = calls[0..],
-                    .responses_provider_output_items = provider_output_items[0..],
                 },
                 .{
                     .role = .tool,
@@ -1889,16 +1961,11 @@ test "normal execution-memory builders clean every allocation failure" {
 
             const memory = buildNormalChatExecutionMemory(alloc, &messages) catch |err|
                 return switch (err) {
-                    error.WriteFailed => error.OutOfMemory,
                     else => err,
                 };
             defer types.freeExecutionMemory(alloc, memory);
             try std.testing.expectEqual(@as(usize, 2), memory.files.len);
             try std.testing.expect(memory.files[0].stale);
-            try std.testing.expectEqual(
-                @as(usize, 1),
-                memory.tool_steps[0].responses_provider_output_items.len,
-            );
         }
     };
     const MessageCheck = struct {
@@ -1945,7 +2012,6 @@ test "normal execution-memory builders clean every allocation failure" {
 
             const memory = buildNormalMessageExecutionMemory(alloc, &messages) catch |err|
                 return switch (err) {
-                    error.WriteFailed => error.OutOfMemory,
                     else => err,
                 };
             defer types.freeExecutionMemory(alloc, memory);
@@ -2103,33 +2169,4 @@ fn expectOptionalStringEqual(
     } else {
         try std.testing.expect(actual == null);
     }
-}
-
-test "search file evidence normalizes missing and empty roots" {
-    const alloc = std.testing.allocator;
-    var files: std.ArrayList(types.FileEvidence) = .empty;
-    defer {
-        for (files.items) |file| freeTransientFileEvidence(alloc, file);
-        files.deinit(alloc);
-    }
-
-    const calls = [_]ToolCall{
-        .{
-            .id = "call_empty_root",
-            .name = "grep_files",
-            .arguments_json = "{\"pattern\":\"needle\",\"path\":\"\"}",
-        },
-        .{
-            .id = "call_default_root",
-            .name = "glob_files",
-            .arguments_json = "{\"pattern\":\"*.zig\"}",
-        },
-    };
-    for (calls) |call| {
-        try appendFileEvidenceForTool(alloc, &files, call, .success, null);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), files.items.len);
-    try std.testing.expectEqualStrings(".", files.items[0].path);
-    try std.testing.expectEqualStrings(".", files.items[1].path);
 }

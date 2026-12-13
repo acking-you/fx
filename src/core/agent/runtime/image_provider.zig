@@ -1,28 +1,37 @@
 const std = @import("std");
+const observation = @import("observation.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const types = @import("../../shared/types.zig");
+const model_capabilities = @import("../../config/model_capabilities.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
-const session_usage = @import("../../session/session_usage.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
 
-const model = "google/gemini-2.5-flash";
+/// The model that reads images for the vision tool unless the caller names
+/// another.
+pub const default_model = "google/gemini-2.5-flash";
 
 pub const Request = struct {
+    model: []const u8 = default_model,
+    observer: ?*observation.Observer = null,
+    parent_call_id: ?[]const u8 = null,
     stream_provider: agent_stream_provider.Provider,
     api_key: []const u8,
     credential_source: ?types.CredentialSource = null,
+    gateway_team: ?[]const u8,
     session_id: ?[]const u8 = null,
+    agent_trace: ?agent_stream_provider.AgentTrace = null,
     retry_count: usize,
     cancel_flag: *std.atomic.Value(bool),
-    usage: ?*session_usage.Usage = null,
-    usage_allocator: Allocator = std.heap.c_allocator,
     trace_ctx: debug_trace.TraceContext,
     capture_limit_bytes: usize,
     response_format: agent_stream_provider.StructuredResponseFormat,
+    /// The session's AI Gateway routing; the request sends what a side
+    /// request sends.
+    gateway_routing: model_capabilities.GatewayRouting = .{},
 };
 
 pub const Result = struct {
@@ -43,10 +52,8 @@ pub fn inspect(
     images: []const image_attachments.VerifiedSnapshot,
     request: Request,
 ) !Result {
-    const messages = [_]ChatMessage{
-        .{ .role = .system, .content = system_prompt },
-        .{ .role = .user, .content = user_prompt },
-    };
+    const instructions = [_]ChatMessage{.{ .role = .system, .content = system_prompt }};
+    const messages = [_]ChatMessage{.{ .role = .user, .content = user_prompt }};
     var capture = StreamCapture{
         .alloc = alloc,
         .max_bytes = request.capture_limit_bytes,
@@ -58,16 +65,25 @@ pub fn inspect(
         request.stream_provider,
         alloc,
         .{
-            .credential = .{
-                .secret = request.api_key,
-                .source = request.credential_source,
-            },
+            .observer = request.observer,
+            .parent_call_id = request.parent_call_id,
+            .purpose = .vision,
+            .credential = if (request.credential_source == .host_managed)
+                .host_managed
+            else
+                .{ .direct = .{
+                    .secret_bytes = request.api_key,
+                    .source = request.credential_source orelse .ai_gateway_api_key,
+                    .tenant_context = request.gateway_team,
+                } },
             .session_id = request.session_id,
-            .model = model,
+            .agent_trace = request.agent_trace,
+            .model = request.model,
             .retry_count = request.retry_count,
+            .instructions = &instructions,
             .messages = &messages,
             .tool_choice = .none,
-            .provider_options = .{},
+            .provider_options = request.gateway_routing.apply(.{}, .side),
             .budget = .{ .cancel_flag = request.cancel_flag },
             .verified_images = images,
             .response_format = request.response_format,
@@ -78,8 +94,6 @@ pub fn inspect(
             .events = .{ .context = &capture, .emit_fn = onEvent },
             .cancel_flag = request.cancel_flag,
         },
-        request.usage,
-        request.usage_allocator,
     );
     defer streamed.deinit(alloc);
 

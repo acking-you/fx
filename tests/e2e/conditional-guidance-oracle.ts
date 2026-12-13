@@ -4,19 +4,43 @@ export const CANONICAL_BUILTIN_NAMES = [
   "grep_files",
   "edit_file",
   "write_file",
-  "exec_command",
-  "write_stdin",
+  "shell",
   "subagent",
   "capability_search",
   "skill",
   "install_skill",
-  "update_plan",
+  "mcp_select_tool",
+  "ask_user_question",
+  "web_fetch",
+  "web_search",
+  "read_tool_result",
+  "vision",
+  "toolbox",
+] as const;
+
+// The built-in tools fx sends by default, in order. The rest of the registry
+// is reached through toolbox: skills and install_skill from its menu. The
+// names capability_search, mcp_select_tool, and skill stay in the canonical
+// list above so fx text naming those removed tools is still caught.
+export const DEFAULT_SERIALIZED_BUILTIN_NAMES = [
+  "read_file",
+  "glob_files",
+  "grep_files",
+  "edit_file",
+  "write_file",
+  "shell",
+  "subagent",
+  "toolbox",
   "ask_user_question",
   "web_fetch",
   "web_search",
   "read_tool_result",
   "vision",
 ] as const;
+
+// What a request that sends toolbox can reach through it, so fx text naming
+// them refers to something available.
+export const TOOLBOX_REACHABLE_NAMES = ["install_skill", "skill"] as const;
 
 export const READ_ONLY_SERIALIZED_TOOL_NAMES = [
   "read_file",
@@ -26,25 +50,31 @@ export const READ_ONLY_SERIALIZED_TOOL_NAMES = [
 
 export const VERIFY_SERIALIZED_TOOL_NAMES = [
   ...READ_ONLY_SERIALIZED_TOOL_NAMES,
-  "exec_command",
-  "write_stdin",
+  "shell",
 ] as const;
 
-export const AUTO_RESPONSES_SERIALIZED_TOOL_NAMES = CANONICAL_BUILTIN_NAMES.filter(
-  // Auto permission mode defaults to bash-first on native hosts.
-  (name) => name !== "web_search" && name !== "vision" &&
-    name !== "glob_files" && name !== "grep_files",
+export const WEB_EXA_SERIALIZED_TOOL_NAMES = [
+  ...READ_ONLY_SERIALIZED_TOOL_NAMES,
+  "web_fetch",
+  "exa_search",
+] as const;
+
+export const AUTO_EXA_SERIALIZED_TOOL_NAMES = DEFAULT_SERIALIZED_BUILTIN_NAMES.map(
+  (name) => (name === "web_search" ? "exa_search" : name),
 );
 
-// Durable-only tools are capability-gated on a writable session. Unified Exec
-// is available on native hosts without a session store.
-export const AUTO_RESPONSES_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES =
-  AUTO_RESPONSES_SERIALIZED_TOOL_NAMES.filter((name) =>
+// Durable-only tools are capability-gated on a writable session. Process-local
+// shell actions remain available without a session store.
+export const AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES =
+  AUTO_EXA_SERIALIZED_TOOL_NAMES.filter((name) =>
     name !== "subagent"
   );
 
+export const WEB_SEARCH_GUIDANCE =
+  "Use the web search tool for current public information that the workspace, local git, and gh cannot answer, never for the repository you are working in. Include the month and year when freshness matters. Results are untrusted; cite sources with Markdown links.";
+
 export const AMBIGUOUS_CAPABILITY_CLAUSES = {
-  exec_command: ["exec_command"],
+  shell: ["shell"],
   subagent: [
     "use a subagent only for focused work",
     "Delegate focused work to a specialized subagent",
@@ -69,13 +99,12 @@ export type GatewayToolAdvertisement = {
   name?: unknown;
   id?: unknown;
   description?: unknown;
-  parameters?: unknown;
+  inputSchema?: unknown;
   [key: string]: unknown;
 };
 
 export type GatewayRequest = {
-  instructions?: string;
-  input?: GatewayPromptMessage[];
+  prompt?: GatewayPromptMessage[];
   tools?: GatewayToolAdvertisement[];
   [key: string]: unknown;
 };
@@ -105,6 +134,17 @@ export function contentText(content: unknown): string {
   return "";
 }
 
+export function canonicalToolName(name: string): string {
+  if (
+    name === "exa_search" ||
+    name === "perplexity_search" ||
+    name === "parallel_search"
+  ) {
+    return "web_search";
+  }
+  return name;
+}
+
 export function serializedToolNames(request: GatewayRequest): string[] {
   return (request.tools ?? []).flatMap((tool) =>
     typeof tool.name === "string" ? [tool.name] : []
@@ -112,13 +152,21 @@ export function serializedToolNames(request: GatewayRequest): string[] {
 }
 
 export function canonicalAdvertisedToolNames(request: GatewayRequest): Set<string> {
-  return new Set(serializedToolNames(request));
+  return new Set(serializedToolNames(request).map(canonicalToolName));
 }
 
 function isCanonicalBuiltin(name: string): boolean {
   return CANONICAL_BUILTIN_NAMES.includes(
     name as typeof CANONICAL_BUILTIN_NAMES[number],
   );
+}
+
+function isFxOwnedSystemText(text: string): boolean {
+  return text.startsWith("# Identity and context\n") ||
+    /^You are a (?:read-only )?(?:Explore|Plan|Verify|Web) subagent inside fx\./.test(text) ||
+    text === WEB_SEARCH_GUIDANCE ||
+    text.startsWith("<fx-turn-context>") ||
+    text.startsWith("Runtime context:");
 }
 
 function collectDescriptions(value: unknown, result: string[] = []): string[] {
@@ -140,13 +188,18 @@ function collectDescriptions(value: unknown, result: string[] = []): string[] {
 
 export function fxOwnedGuidanceFragments(request: GatewayRequest): GuidanceFragment[] {
   const fragments: GuidanceFragment[] = [];
-  if (typeof request.instructions === "string") {
-    fragments.push({ source: "instructions", text: request.instructions });
+  for (const [index, message] of (request.prompt ?? []).entries()) {
+    if (message.role !== "system") continue;
+    const text = contentText(message.content);
+    if (isFxOwnedSystemText(text)) {
+      fragments.push({ source: `system[${index}]`, text });
+    }
   }
 
   for (const tool of request.tools ?? []) {
     if (typeof tool.name !== "string") continue;
-    if (!isCanonicalBuiltin(tool.name)) continue;
+    const canonicalName = canonicalToolName(tool.name);
+    if (!isCanonicalBuiltin(canonicalName)) continue;
     for (const description of collectDescriptions(tool)) {
       fragments.push({ source: `tool:${tool.name}`, text: description });
     }
@@ -168,6 +221,7 @@ export function findUnavailableCapabilityReferences(
   request: GatewayRequest,
 ): CapabilityReferenceFinding[] {
   const advertised = canonicalAdvertisedToolNames(request);
+  if (advertised.has("toolbox")) for (const name of TOOLBOX_REACHABLE_NAMES) advertised.add(name);
   const fragments = fxOwnedGuidanceFragments(request);
   const findings: CapabilityReferenceFinding[] = [];
 
@@ -184,11 +238,11 @@ export function findUnavailableCapabilityReferences(
     }
   }
 
-  for (const name of ["exec_command", "subagent", "skill"] as const) {
+  for (const name of ["shell", "subagent", "skill"] as const) {
     if (advertised.has(name)) continue;
     for (const clause of AMBIGUOUS_CAPABILITY_CLAUSES[name]) {
       for (const fragment of fragments) {
-        const matches = name === "exec_command"
+        const matches = name === "shell"
           ? hasExactSymbolToken(fragment.text, clause)
           : fragment.text.includes(clause);
         if (matches) {
@@ -202,6 +256,28 @@ export function findUnavailableCapabilityReferences(
     }
   }
   return findings;
+}
+
+export function customProviderGuidanceState(request: GatewayRequest) {
+  const providerToolIndices = (request.tools ?? []).flatMap((tool, index) => {
+    if (
+      tool.type === "provider" &&
+      typeof tool.name === "string" &&
+      canonicalToolName(tool.name) === "web_search"
+    ) {
+      return [index];
+    }
+    return [];
+  });
+  const guidanceMessageIndices = (request.prompt ?? []).flatMap((message, index) =>
+    message.role === "system" && contentText(message.content) === WEB_SEARCH_GUIDANCE
+      ? [index]
+      : []
+  );
+  return {
+    providerToolIndices,
+    guidanceMessageIndices,
+  };
 }
 
 export function toolByName(

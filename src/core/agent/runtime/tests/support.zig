@@ -1,27 +1,30 @@
 const std = @import("std");
+const text_utils = @import("../../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
+const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const types = @import("../../../shared/types.zig");
-const secret = @import("../../../auth/secret.zig");
+const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const builtin_context = @import("../../../../builtins/context.zig");
-const builtin_gateway = @import("../../../../builtins/responses.zig");
+const builtin_gateway = @import("../../../../builtins/gateway.zig");
+const gateway_client = @import("../../../../gateway/client.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
-const session_usage = @import("../../../session/session_usage.zig");
-const model_provider = @import("../../../config/model_provider.zig");
 const command_replay_store = @import("../../../session/command_replay_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
+const model_catalog = @import("../../../gateway/model_catalog.zig");
 const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
+const close_latch = @import("../../../shared/close_latch.zig");
 const pathing = @import("../../../workspace/pathing.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../../../tooling/tool_runtime.zig");
@@ -38,8 +41,10 @@ else
 const runtime_config = @import("../config.zig");
 const runtime_deps = @import("../deps.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
-const model_response_recovery = @import("../model_response_recovery.zig");
+const runtime_observation = @import("../observation.zig");
+const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
+const runtime_request_recovery = @import("../request_recovery.zig");
 const runtime_tool_contracts = @import("../tool_contracts.zig");
 
 const Allocator = std.mem.Allocator;
@@ -55,7 +60,6 @@ const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const Config = runtime_config.Config;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
-const ToolCallValidationResult = runtime_tool_contracts.ToolCallValidationResult;
 const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationReport;
 
@@ -113,7 +117,7 @@ pub const VisionAgentToolRuntime = struct {
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = 64 * 1024,
-            .max_tool_result_bytes = 64 * 1024,
+            .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
             .api_key = "key",
             .agent_stream_provider = self.agent_stream_provider,
             .model = "anthropic/claude-opus-4.6",
@@ -150,7 +154,7 @@ fn discardVisionToolOutput(
     _: []const u8,
 ) anyerror!void {}
 
-const test_tools = [_]tool_dispatch.Tool{
+pub const test_tools = [_]tool_dispatch.Tool{
     builtin_tools.glob_files,
     builtin_tools.grep_files,
     builtin_tools.read_file,
@@ -158,22 +162,24 @@ const test_tools = [_]tool_dispatch.Tool{
     builtin_tools.edit_file,
     builtin_tools.web_fetch,
     builtin_tools.web_search,
-    builtin_tools.exec_command,
-    builtin_tools.skill,
+    builtin_tools.shell,
     builtin_tools.install_skill,
     builtin_tools.subagent,
+    builtin_tools.toolbox,
     builtin_tools.ask_user_question,
     builtin_tools.read_tool_result,
 };
 const test_tool_registry = tool_dispatch.Registry{ .tools = test_tools[0..] };
 
 fn testExecutionAuthority(call: ToolCall) command_admission.ToolExecutionAuthority {
-    if (!std.mem.eql(u8, call.name, "exec_command")) return .ordinary;
-    return .{ .command = .{ .shell_allowed = .{
+    if (!std.mem.eql(u8, call.name, "shell")) return .ordinary;
+    if (std.mem.find(u8, call.arguments_json, "\"action\":\"run\"") == null) {
+        return .ordinary;
+    }
+    return .{ .run_command = .{ .shell_allowed = .{
         .fingerprint = .{
             .command = call.arguments_json,
             .resolved_cwd = "",
-            .background = false,
             .target_os = builtin.target.os.tag,
         },
         .source = .interactive_once,
@@ -182,40 +188,74 @@ fn testExecutionAuthority(call: ToolCall) command_admission.ToolExecutionAuthori
 
 pub const FakeCompletion = struct {
     status: std.http.Status = .ok,
+    daily_limit: bool = false,
+    needs_account_change: bool = false,
     err_body: ?[]const u8 = null,
+    failure_schema: ?[]const u8 = null,
+    failure_request_shape: ?[]const u8 = null,
+    renews_credential_on_replay: bool = false,
     retry_after_seconds: ?u64 = null,
     pre_admission_error: ?anyerror = null,
     pre_send_error: ?anyerror = null,
     stream_error: ?anyerror = null,
+    /// Recorded with `stream_error`, as a custom connection records the
+    /// wait its own bound ended.
+    expired_wait: ?agent_stream_provider.ExpiredWait = null,
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
     chunks: []const []const u8 = &.{},
+    /// How many reasoning blocks start, with no text, before the reasoning chunks.
+    reasoning_starts: usize = 0,
     reasoning_chunks: []const []const u8 = &.{},
     content: ?[]const u8 = null,
-    responses_message_output_index: ?u32 = null,
-    reasoning: ?[]const u8 = null,
-    reasoning_item_id: ?[]const u8 = null,
-    reasoning_encrypted_content: ?[]const u8 = null,
-    reasoning_items: []const types.ResponsesReasoningItem = &.{},
-    responses_provider_output_items: []const types.ResponsesProviderOutputItem = &.{},
-    responses_output_sequence_complete: bool = false,
+    provider_state_json: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
     streamed_tool_starts: []const ToolCall = &.{},
+    /// Provider-run calls whose final results stream in after the starts.
+    streamed_provider_results: []const ToolCall = &.{},
+    /// Text the reply streams after its tool starts and provider results.
+    chunks_after_tool_starts: []const []const u8 = &.{},
     provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null,
+    provider_failure_cause: ?types.ProviderFailureCause = null,
     provider_failure_detail: ?[]const u8 = null,
-    provider_failure_metadata: ?types.ProviderFailureMetadata = null,
     finish_reason: ?types.ProviderFinishReason = null,
+    /// The provider's own stop reason, such as Gemini's MALFORMED_FUNCTION_CALL.
+    finish_reason_raw: []const u8 = "",
     omit_finish: bool = false,
     usage: types.Usage = .{},
     generation_id: ?[]const u8 = null,
-    billing: ?types.ProviderBilling = null,
-    exact_usage_provider: ?model_provider.ProviderId = null,
+    /// The model the reply names, when it names one (`config/served_model.zig`).
+    served_model: ?[]const u8 = null,
     delivery_ambiguous: bool = false,
-    pause_before_output: bool = false,
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
     cancel_during_tool_stream: bool = false,
+    /// Set while this request is on the wire, before its answer, as when
+    /// the user signs in during a resend.
+    set_before_answer: ?*std.atomic.Value(bool) = null,
 };
+
+/// Fails a model request whose prompt ends on an assistant message, and one the
+/// runtime had to continue unless the test expects that repair.
+pub fn expectReplyablePromptTail(alloc: Allocator, payload: []const u8, allow_continuation: bool) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const prompt = parsed.value.object.get("prompt") orelse return;
+    if (prompt != .array or prompt.array.items.len == 0) return;
+    const tail = prompt.array.items[prompt.array.items.len - 1];
+    if (tail != .object) return;
+    const role = tail.object.get("role") orelse return;
+    if (role != .string) return;
+    if (std.mem.eql(u8, role.string, "assistant")) return error.TestAssistantPrefillRequest;
+    if (allow_continuation or !std.mem.eql(u8, role.string, "user")) return;
+    const content = tail.object.get("content") orelse return;
+    if (content != .array or content.array.items.len != 1 or content.array.items[0] != .object) return;
+    const text = content.array.items[0].object.get("text") orelse return;
+    if (text == .string and std.mem.eql(u8, text.string, runtime_orchestrator.assistant_tail_continuation_prompt)) {
+        return error.TestAssistantTailContinued;
+    }
+}
 
 pub const FakeGateway = struct {
     alloc: Allocator,
@@ -224,9 +264,30 @@ pub const FakeGateway = struct {
     request_bodies: std.ArrayList([]u8) = .empty,
     request_models: std.ArrayList([]u8) = .empty,
     request_api_keys: std.ArrayList([]u8) = .empty,
+    /// The Vercel team each request sent, null for none.
+    request_teams: std.ArrayList(?[]u8) = .empty,
     request_session_ids: std.ArrayList(?[]u8) = .empty,
     admitted_requests: usize = 0,
-    recovery_pause_flag: ?*std.atomic.Value(bool) = null,
+    observe_request: ?*const fn (agent_stream_provider.ModelRequest) anyerror!void = null,
+    /// A continued tail means history projection ended on an assistant
+    /// message. Only tests of that repair may accept it.
+    allow_assistant_tail_continuation: bool = false,
+    /// A provider compaction request sends the start of the conversation,
+    /// which ends on a reply; the compaction option is what it asks for.
+    /// Only tests that answer one with a block may accept it.
+    allow_compaction_reply_tail: bool = false,
+    /// False builds each request as the custom connections and the direct
+    /// routes do, without looking at the cancel; the Gateway's own build
+    /// returns `error.Cancelled` once the cancel is set.
+    build_sees_cancel: bool = true,
+    /// The person cancels once, while the first request after this many
+    /// requests is built; the Gateway's build then sees the cancel, unless
+    /// `build_sees_cancel` is false.
+    cancel_build_after_requests: ?usize = null,
+    /// The person cancels once, during the first build whose body holds this
+    /// text, such as the rebuild that leaves an image out; that build sees
+    /// the cancel.
+    cancel_at_build_with: ?[]const u8 = null,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -239,6 +300,8 @@ pub const FakeGateway = struct {
         self.request_models.deinit(self.alloc);
         for (self.request_api_keys.items) |api_key| self.alloc.free(api_key);
         self.request_api_keys.deinit(self.alloc);
+        for (self.request_teams.items) |team| if (team) |value| self.alloc.free(value);
+        self.request_teams.deinit(self.alloc);
         for (self.request_session_ids.items) |session_id| {
             if (session_id) |id| self.alloc.free(id);
         }
@@ -249,7 +312,34 @@ pub const FakeGateway = struct {
         var result = builtin_gateway.agent_stream_provider;
         result.context = self;
         result.stream_fn = fakeGatewayStream;
+        if (!self.build_sees_cancel) result.build_request_fn = buildIgnoringCancel;
+        if (self.cancel_build_after_requests != null or self.cancel_at_build_with != null) result.build_request_fn = buildCancelling;
         return result;
+    }
+
+    fn buildCancelling(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+        const self: *FakeGateway = @ptrCast(@alignCast(raw.?));
+        if (self.cancel_build_after_requests) |after| if (self.request_bodies.items.len >= after) {
+            self.cancel_build_after_requests = null;
+            request.budget.?.cancel_flag.?.store(true, .seq_cst);
+        };
+        const body = if (self.build_sees_cancel)
+            try builtin_gateway.buildAgentRequest(alloc, request)
+        else
+            try buildIgnoringCancel(raw, alloc, request);
+        if (self.cancel_at_build_with) |text| if (std.mem.find(u8, body, text) != null) {
+            self.cancel_at_build_with = null;
+            request.budget.?.cancel_flag.?.store(true, .seq_cst);
+            alloc.free(body);
+            return error.Cancelled;
+        };
+        return body;
+    }
+
+    fn buildIgnoringCancel(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+        var unchecked = request;
+        unchecked.budget = null;
+        return builtin_gateway.buildAgentRequest(alloc, unchecked);
     }
 
     fn stream(
@@ -257,17 +347,36 @@ pub const FakeGateway = struct {
         alloc: Allocator,
         request: agent_stream_provider.ModelRequest,
     ) !agent_stream_provider.Result {
-        const payload = try builtin_gateway.buildAgentRequest(alloc, request.data());
-        defer alloc.free(payload);
+        // The fake stands for the provider and its transport, so it holds
+        // once a close saved, as every real request holds where it opens
+        // (`net_proxy.open`).
+        close_latch.holdWhileClosing("request");
+        if (self.observe_request) |observe| try observe(request);
+        const payload = request.prepared_request_body orelse
+            try builtin_gateway.buildAgentRequest(alloc, request.data());
+        defer if (request.prepared_request_body == null) alloc.free(payload);
+        if (!(self.allow_compaction_reply_tail and request.purpose == .compaction)) {
+            try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        }
         try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
         try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
-        try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret));
-        const session_id = if (request.session_id) |id| try self.alloc.dupe(u8, id) else null;
-        errdefer if (session_id) |id| self.alloc.free(id);
-        try self.request_session_ids.append(self.alloc, session_id);
+        try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
+        // Each copy is the list's once it is in it, so a request that then
+        // fails frees it only at `deinit`.
+        {
+            const team = if (request.credential.tenant()) |value| try self.alloc.dupe(u8, value) else null;
+            errdefer if (team) |value| self.alloc.free(value);
+            try self.request_teams.append(self.alloc, team);
+        }
+        {
+            const session_id = if (request.session_id) |id| try self.alloc.dupe(u8, id) else null;
+            errdefer if (session_id) |id| self.alloc.free(id);
+            try self.request_session_ids.append(self.alloc, session_id);
+        }
         if (self.index >= self.completions.len) return error.TestUnexpectedGatewayRequest;
         const completion = self.completions[self.index];
         self.index += 1;
+        if (completion.set_before_answer) |flag| flag.store(true, .seq_cst);
         if (completion.pre_admission_error) |err| return err;
         try request.admission.admit();
         self.admitted_requests += 1;
@@ -280,19 +389,16 @@ pub const FakeGateway = struct {
 
         if (completion.stream_error) |err| {
             recordNetworkFailureEvidence(request, err);
+            request.attempt_evidence.expired_wait = completion.expired_wait;
             return err;
         }
 
-        if (completion.pause_before_output) {
-            if (self.recovery_pause_flag) |flag| flag.store(true, .seq_cst);
-            request.cancel_flag.store(true, .seq_cst);
-            return error.Cancelled;
-        }
         if (completion.cancel_before_output) {
             request.cancel_flag.store(true, .seq_cst);
             return .{ .completed = .{} };
         }
 
+        for (0..completion.reasoning_starts) |_| request.events.emit(.reasoning_started);
         for (completion.reasoning_chunks) |chunk| request.events.emit(.{ .reasoning_delta = chunk });
         for (completion.chunks) |chunk| {
             request.events.emit(.{ .content_delta = chunk });
@@ -305,6 +411,8 @@ pub const FakeGateway = struct {
         for (completion.streamed_tool_starts) |call| {
             request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name } });
         }
+        for (completion.streamed_provider_results) |call| request.events.emit(.{ .provider_tool_result = call });
+        for (completion.chunks_after_tool_starts) |chunk| request.events.emit(.{ .content_delta = chunk });
         if (completion.stream_error_after_tool_starts) |err| {
             recordNetworkFailureEvidence(request, err);
             return err;
@@ -316,10 +424,21 @@ pub const FakeGateway = struct {
         if (completion.status != .ok) {
             const err_body = if (completion.err_body) |body| try alloc.dupe(u8, body) else null;
             errdefer if (err_body) |value| alloc.free(value);
+            const failure_schema = if (completion.failure_schema) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (failure_schema) |value| alloc.free(value);
+            const failure_request_shape = if (completion.failure_request_shape) |value| try alloc.dupe(u8, value) else null;
             return .{ .failed = .{
-                .kind = failureKind(completion.status),
+                .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(completion.status), err_body),
+                .daily_limit = completion.daily_limit,
+                .needs_account_change = completion.needs_account_change,
+                .http_status = completion.status,
                 .detail = err_body,
                 .retry_after_seconds = completion.retry_after_seconds,
+                .diagnostics = .{
+                    .schema = failure_schema,
+                    .request_shape = failure_request_shape,
+                },
+                .renews_credential_on_replay = completion.renews_credential_on_replay,
                 .ownership = .owned,
             } };
         }
@@ -327,80 +446,34 @@ pub const FakeGateway = struct {
         return .{ .completed = .{
             .completion = .{
                 .content = completion.content,
-                .responses_message_output_index = completion.responses_message_output_index,
-                .reasoning = completion.reasoning,
-                .reasoning_item_id = completion.reasoning_item_id,
-                .reasoning_encrypted_content = completion.reasoning_encrypted_content,
-                .reasoning_items = completion.reasoning_items,
-                .responses_provider_output_items = completion.responses_provider_output_items,
-                .responses_output_sequence_complete = completion.responses_output_sequence_complete,
+                .provider_state_json = completion.provider_state_json,
                 .tool_calls = completion.tool_calls,
                 .provider_result_identity_failure = completion.provider_result_identity_failure,
+                .provider_failure_cause = completion.provider_failure_cause,
                 .provider_failure_detail = completion.provider_failure_detail,
-                .provider_failure_metadata = completion.provider_failure_metadata,
                 .delivery_ambiguous = completion.delivery_ambiguous,
                 .finish_reason = if (completion.omit_finish)
                     null
                 else
                     completion.finish_reason orelse if (completion.tool_calls.len > 0) .tool_calls else .stop,
+                .finish_reason_raw = types.ProviderFinishRaw.init(completion.finish_reason_raw),
                 .usage = completion.usage,
                 .generation_id = completion.generation_id,
-                .billing = completion.billing,
+                .served_model = completion.served_model,
             },
-            .usage = if (completion.exact_usage_provider) |provider_id|
-                .{ .exact = provider_id }
-            else
-                .{ .unavailable = .possibly_billed },
         } };
     }
 
+    /// The production classification, recorded as `src/builtins/gateway.zig`
+    /// records it for the real gateway.
     fn recordNetworkFailureEvidence(
         request: agent_stream_provider.ModelRequest,
         err: anyerror,
     ) void {
-        const cause: agent_stream_provider.NetworkFailureCause = if (err == error.SystemResumed)
-            .system_resumed
-        else if (err == error.TlsInitializationFailed or
-            err == error.ConnectionSetupTimedOut or
-            err == error.UnknownHostName or
-            err == error.NameServerFailure or
-            err == error.NoAddressReturned or
-            err == error.DetectingNetworkConfigurationFailed or
-            err == error.AddressUnavailable or
-            err == error.ConnectionPending or
-            err == error.ConnectionRefused or
-            err == error.HostUnreachable or
-            err == error.NetworkUnreachable or
-            err == error.NetworkDown or
-            err == error.WouldBlock or
-            err == error.WriteFailed or
-            err == error.ReadFailed or
-            err == error.HttpConnectionClosing or
-            err == error.ConnectionResetByPeer or
-            err == error.ConnectionTimedOut or
-            err == error.Timeout)
-            .transport_interrupted
-        else
-            return;
-        request.attempt_evidence.network_failure = .{
-            .cause = cause,
-            .delivery = request.delivery.load(),
-        };
-    }
-
-    fn failureKind(status: std.http.Status) agent_stream_provider.FailureKind {
-        return switch (status) {
-            .bad_request => .invalid_request,
-            .unauthorized => .unauthorized,
-            .forbidden => .forbidden,
-            .payload_too_large => .request_too_large,
-            .too_many_requests => .rate_limited,
-            .internal_server_error => .server_error,
-            .bad_gateway => .bad_gateway,
-            .service_unavailable => .unavailable,
-            .gateway_timeout => .gateway_timeout,
-            else => .provider_error,
-        };
+        request.attempt_evidence.network_failure = gateway_client.networkFailureEvidence(
+            err,
+            request.delivery.load(),
+        );
     }
 };
 
@@ -440,6 +513,7 @@ pub const PermissionRequestOverride = struct {
         []const PermissionGrant,
         ?runtime_tool_contracts.LiveToolAuthority,
         ?runtime_tool_contracts.LivePermissionRevalidation,
+        []const []const u8,
     ) anyerror!command_admission.PermissionOutcome,
 };
 
@@ -457,9 +531,11 @@ fn captureReviewAuthority(
 ) ![]u8 {
     var captured: std.ArrayList(u8) = .empty;
     errdefer captured.deinit(alloc);
-    if (review_turn.current_root_request.len > 0) {
-        try captured.appendSlice(alloc, review_turn.current_root_request);
-        try captured.append(alloc, '\n');
+    if (review_turn.trusted_root_context.len > 0) {
+        try captured.appendSlice(alloc, review_turn.trusted_root_context);
+        if (!std.mem.endsWith(u8, review_turn.trusted_root_context, "\n")) {
+            try captured.append(alloc, '\n');
+        }
     }
     return captured.toOwnedSlice(alloc);
 }
@@ -472,15 +548,28 @@ pub const FakeAgentRuntimeDeps = struct {
     tool_registry: tool_dispatch.Registry = test_tool_registry,
     context_registry: ?context_contract.Registry = null,
     context_enabled: bool = false,
+    image_folder_rules: bool = false,
     root_permission_mode: ?PermissionMode = null,
+    cache_warmer: ?*cache_warmer.Warmer = null,
+    /// Records each usage the agent loop saves, as a saved session would.
+    record_usages: bool = false,
+    recorded_usages: std.ArrayList(types.Usage) = .empty,
     execute_mutex: std.Io.Mutex = .init,
     log: std.ArrayList([]u8) = .empty,
     texts: std.ArrayList([]u8) = .empty,
-    thoughts: std.ArrayList([]u8) = .empty,
+    assistant_sources: std.ArrayList([]u8) = .empty,
+    /// For each `answer_break`, how many `assistant_sources` came before it.
+    answer_break_at: std.ArrayList(usize) = .empty,
     system_notices: std.ArrayList([]u8) = .empty,
+    /// Notices the core pushes as session notices, such as an effort the
+    /// model does not offer. The CLI shows each one as a system notice.
+    session_notices: std.ArrayList([]u8) = .empty,
+    /// The topic of each session notice, in the same order.
+    session_notice_topics: std.ArrayList([]u8) = .empty,
     interactive_notices: std.ArrayList(types.SemanticNotice) = .empty,
     context_notices: std.ArrayList([]u8) = .empty,
     route_recovery_statuses: std.ArrayList(types.RouteRecoveryStatus) = .empty,
+    saved_route_recovery_statuses: std.ArrayList(types.RouteRecoveryStatus) = .empty,
     permission_names: std.ArrayList([]u8) = .empty,
     permission_call_ids: std.ArrayList([]u8) = .empty,
     permission_user_intent_contexts: std.ArrayList([]u8) = .empty,
@@ -493,6 +582,11 @@ pub const FakeAgentRuntimeDeps = struct {
     executed_names: std.ArrayList([]u8) = .empty,
     executed_call_ids: std.ArrayList([]u8) = .empty,
     rejected_names: std.ArrayList([]u8) = .empty,
+    failed_names: std.ArrayList([]u8) = .empty,
+    /// The text each rejected or failed record shows, as ACP's
+    /// `tool_call_update` does: the display text, else the model's.
+    rejected_shown: std.ArrayList([]u8) = .empty,
+    failed_shown: std.ArrayList([]u8) = .empty,
     inner_usage_names: std.ArrayList([]u8) = .empty,
     inner_usages: std.ArrayList(types.ToolUsage) = .empty,
     validated_names: std.ArrayList([]u8) = .empty,
@@ -501,15 +595,22 @@ pub const FakeAgentRuntimeDeps = struct {
     last_validated_arguments: ?[]u8 = null,
     last_permission_arguments: ?[]u8 = null,
     last_executed_arguments: ?[]u8 = null,
+    last_permission_credential: ?[]u8 = null,
+    last_execute_credential: ?[]u8 = null,
     last_execute_root_user_intent_context: ?[]u8 = null,
     last_execute_root_user_messages: std.ArrayList([]u8) = .empty,
     last_execute_root_user_evidence_complete: bool = false,
     last_execute_permission_mode: ?PermissionMode = null,
     propagated_grants: std.ArrayList(PermissionGrant) = .empty,
     event_grants: std.ArrayList(PermissionGrant) = .empty,
+    /// Makes the shell approval epoch advance once, after the first answer and
+    /// before the grant that answer keeps is recorded.
+    refresh_before_record: bool = false,
+    refresh_count: usize = 0,
     last_execute_grants: std.ArrayList(PermissionGrant) = .empty,
     last_live_authority_generation: ?u64 = null,
     last_live_authority_tool_count: usize = 0,
+    last_live_authority_integration_count: usize = 0,
     last_live_authority_rule_count: usize = 0,
     last_live_authority_grant_count: usize = 0,
     last_frozen_file_grants: std.ArrayList(PermissionGrant) = .empty,
@@ -520,15 +621,19 @@ pub const FakeAgentRuntimeDeps = struct {
     permission_errors: []const ?anyerror = &.{},
     permission_human_approvals: []const command_admission.HumanApprovalProvenance = &.{},
     permission_request_override: ?PermissionRequestOverride = null,
+    validate_tool_call_texts_override: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!runtime_tool_contracts.ToolCallValidationTexts = null,
     permission_wait_index: ?usize = null,
     permission_waiting: ?*std.atomic.Value(bool) = null,
     permission_release: ?*std.atomic.Value(bool) = null,
     tool_execution_override: ?ToolExecutionOverride = null,
+    catalog_failure: ?model_catalog.FailureCategory = null,
     permission_failure_names: []const []const u8 = &.{},
     permission_index: usize = 0,
     exec_plans: []const FakeExecPlan = &.{},
     execute_delegate: ?ExecuteDelegate = null,
     exec_index: usize = 0,
+    /// Set to true when a tool runs, as Ctrl+G during a step does.
+    set_on_exec: ?*std.atomic.Value(bool) = null,
     successful_effect_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     execute_timeout_started_ms: std.ArrayList(?i64) = .empty,
     permission_target: []const u8 = "/tmp/workspace/file.txt",
@@ -541,17 +646,10 @@ pub const FakeAgentRuntimeDeps = struct {
     swap_link_on_execute_name: ?[]const u8 = null,
     swap_link_on_execute: ?[]const u8 = null,
     swap_link_target_on_execute: ?[]const u8 = null,
+    create_file_on_execute_name: ?[]const u8 = null,
+    create_file_on_execute_path: ?[]const u8 = null,
+    create_file_on_execute_content: []const u8 = "",
     static_context_text: ?[]const u8 = null,
-    parent_turn_context_text: ?[]const u8 = null,
-    parent_turn_context_texts: []const []const u8 = &.{},
-    parent_turn_context_index: usize = 0,
-    parent_turn_context_after_execute: ?[]const u8 = null,
-    parent_turn_context_sequence: ?u64 = null,
-    parent_turn_prepare_count: usize = 0,
-    parent_turn_ack_count: usize = 0,
-    parent_turn_last_ack_sequence: u64 = 0,
-    parent_turn_last_ack_prepare_count: usize = 0,
-    parent_turn_ack_contract_valid: bool = true,
     runtime_context_text: ?[]const u8 = null,
     runtime_context_texts: []const []const u8 = &.{},
     runtime_context_index: usize = 0,
@@ -559,6 +657,7 @@ pub const FakeAgentRuntimeDeps = struct {
     last_execute_grant_count: usize = 0,
     command_complete_count: usize = 0,
     route_recovery_clear_count: usize = 0,
+    model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     finish_event_count: usize = 0,
     finish_event_attempt_count: usize = 0,
     finish_event_error: ?anyerror = null,
@@ -567,7 +666,16 @@ pub const FakeAgentRuntimeDeps = struct {
     finalized_outcome: ?types.TurnPresentationOutcome = null,
     finalized_disposition: ?types.ProviderCompletionDisposition = null,
     finalization_error: ?anyerror = null,
+    /// When set, the host stops steering-detached commands, and this is
+    /// its answer to whether an interrupted turn was cancelled by the user.
+    /// Both hooks write to `log`.
+    steering_detached_explicit_cancel: ?bool = null,
+    terminal_lease_cleanup_ids: std.ArrayList([]u8) = .empty,
+    terminal_lease_cleanup_errors: []const ?anyerror = &.{},
+    terminal_lease_cleanup_index: usize = 0,
     finish_assistant_text: ?[]u8 = null,
+    finish_presentation_text: ?[]u8 = null,
+    finish_user_input_id: ?u64 = null,
     finish_summary: ?types.TurnSummary = null,
     finish_projection: ?types.FinishedPromptProjection = null,
     finish_terminal_outcome: ?types.TurnPresentationOutcome = null,
@@ -577,6 +685,7 @@ pub const FakeAgentRuntimeDeps = struct {
     background_history_log_path: ?[]u8 = null,
     background_event_log_path: ?[]u8 = null,
     history_turns: std.ArrayList(HistoryTurn) = .empty,
+    compaction_prefixes: std.ArrayList(?HistoryTurn) = .empty,
     interrupted_history_count: usize = 0,
     interrupted_event_count: usize = 0,
     interrupted_tool_name: ?[]u8 = null,
@@ -586,11 +695,35 @@ pub const FakeAgentRuntimeDeps = struct {
     diff_count: usize = 0,
     diff_preview: ?[]u8 = null,
     token_updates: std.ArrayList(types.TurnTokenProgress) = .empty,
+    /// Every turn phase the runtime published, in order.
+    turn_phases: std.ArrayList(types.TurnPhase) = .empty,
     lifecycle_events: std.ArrayList(types.ToolLifecycleEvent) = .empty,
     cancel_on_text: ?*std.atomic.Value(bool) = null,
     cancel_on_text_match: ?[]const u8 = null,
     cancel_on_auto_retry_status: ?*std.atomic.Value(bool) = null,
     cancel_on_auto_retry_attempt: ?usize = null,
+    /// Presses Enter (sets the flag) when a request waits for the user.
+    continue_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// Presses Esc (sets the flag) when a request waits for the user.
+    cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// With `cancel_on_need_user`: only a wait whose status names this many
+    /// sends so far and whose wording holds `cancel_on_need_user_text`.
+    cancel_on_need_user_attempt: ?usize = null,
+    cancel_on_need_user_text: ?[]const u8 = null,
+    /// What the host's cancel decided the turn's "Cancelled" line asks
+    /// (`AgentRuntimeDeps.cancel_question`); null leaves the hook unset.
+    cancel_question: ?types.CancelQuestion = null,
+    /// The host's instrumentation, which sees each step start.
+    observer: ?*runtime_observation.Observer = null,
+    /// Asks for a compaction when a request is sent again, as a `/compact`
+    /// the person sends while it retries does: `runFakePrompt` points
+    /// `pending_compaction` at the running agent.
+    compact_on_retrying: bool = false,
+    pending_compaction: ?*runtime_agent.Agent = null,
+    /// Closes the sign-in (sets the flag) when a request waits for one.
+    sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
+    /// Records prompts handed back to the composer.
+    record_restored_prompt: bool = false,
     cancel_on_permission: ?*std.atomic.Value(bool) = null,
     cancel_on_permission_name: ?[]const u8 = null,
     cancel_on_execute: ?*std.atomic.Value(bool) = null,
@@ -598,8 +731,9 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_on_execute_index: ?usize = null,
     cancel_on_execute_delay_ms: u64 = 0,
     ordinary_cancel_on_execute_name: ?[]const u8 = null,
+    /// A one-thread host's pulse, such as the browser terminal's.
+    cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     session_context: ?*session_runtime.SessionRuntime = null,
-    usage: ?*session_usage.Usage = null,
     validation_not_registered_names: []const []const u8 = &.{},
     validation_failure_names: []const []const u8 = &.{},
     validation_results: []const ?[]const u8 = &.{},
@@ -616,55 +750,193 @@ pub const FakeAgentRuntimeDeps = struct {
     command_replay_output: ?[]const u8 = null,
     command_replay_capability: ?*session_child_store.SessionChildCapability = null,
     last_file_request_allocators_distinct: bool = false,
-    route_recovery_decisions: []const runtime_deps.RouteRecoveryDecision = &.{},
-    enable_route_recovery: bool = true,
-    route_recovery_index: usize = 0,
-    route_recovery_count: usize = 0,
-    last_route_recovery_replay_safe: bool = false,
-    last_route_recovery_fast_mode: bool = false,
-    last_route_recovery_finish_reason: ?types.ProviderFinishReason = null,
-    last_route_recovery_unsafe_reason: ?types.RouteRecoveryUnsafeReason = null,
+    /// Answers to the out-of-credits picker, in order; past the end it cancels.
+    out_of_credits_choices: []const runtime_deps.OutOfCreditsChoice = &.{},
+    out_of_credits_index: usize = 0,
+    out_of_credits_count: usize = 0,
+    /// The window closes while the out-of-credits picker is up: every
+    /// request in flight is closed, as SIGHUP does, before the answer.
+    close_window_at_out_of_credits: bool = false,
+    /// The Gateway model a subagent's waiting request continues on, as the
+    /// view's picker chose it; taken once. Null: the request keeps its model.
+    continue_model: ?[]const u8 = null,
+    /// Answers to the daily-limit picker, in order; past the end it cancels.
+    daily_limit_choices: []const runtime_deps.DailyLimitChoice = &.{},
+    daily_limit_index: usize = 0,
+    daily_limit_count: usize = 0,
+    daily_limit_last_offer_api_key: ?bool = null,
     default_model_capabilities: model_capabilities.Capabilities = .{
         .image_input_support = .non_native,
-        .prompt_caching = true,
         .context_window = 1_000_000,
     },
     capability_overrides: []const ModelCapabilityOverride = &.{},
     available_capability_overrides: []const ModelCapabilityOverride = &.{},
     capability_queries: std.ArrayList([]u8) = .empty,
     cancel_on_capability_resolution: ?*std.atomic.Value(bool) = null,
+    /// Set, and the question cancelled, at the first capability question only.
+    cancel_first_capability_resolution: ?*std.atomic.Value(bool) = null,
     cancel_after_capability_resolution: ?*std.atomic.Value(bool) = null,
     credential_refresh_tokens: []const []const u8 = &.{},
-    credential_refresh_account_ids: []const ?[]const u8 = &.{},
+    /// The team each refreshed token comes with, by index; past its end, or
+    /// null, the refresh keeps the request's team.
+    credential_refresh_teams: []const ?[]const u8 = &.{},
     credential_refresh_index: usize = 0,
     credential_refresh_sources: std.ArrayList(types.CredentialSource) = .empty,
     credential_refresh_modes: std.ArrayList(runtime_deps.CredentialRefreshMode) = .empty,
+    /// The rejected token each refresh carried, in the order of the modes.
+    credential_refresh_rejected: std.ArrayList(?[]u8) = .empty,
     credential_refresh_error: ?anyerror = null,
-    last_credential_refresh_expected_account: ?[]const u8 = null,
+    /// A forced refresh finds nothing, as when the refresh token is rejected.
+    credential_refresh_fail_force: bool = false,
+    /// The login a `.stored` read finds, as another fx process saves one;
+    /// those reads are counted here and nowhere else.
+    credential_stored_token: ?[]const u8 = null,
+    credential_stored_reads: usize = 0,
+    /// Only this many forced refreshes work; later ones find nothing, as
+    /// when the refresh token is revoked during the turn.
+    credential_refresh_force_successes: ?usize = null,
+    credential_refresh_force_count: usize = 0,
+    last_credential_refresh_expected_account: ?[]u8 = null,
     enable_interactive_notices: bool = false,
+    /// Wires `read_capabilities_for_launch_effort`, which answers with the
+    /// capabilities `resolve_model_capabilities` gives and this as whether
+    /// the catalog was read.
+    launch_effort_catalog_read: ?bool = null,
+    /// What each `settle_launch_effort` call settled, in order.
+    settled_launch_efforts: std.ArrayList(model_capabilities.SettledLaunchEffort) = .empty,
     enable_recovery_checkpoint: bool = false,
+    /// Wire `start_workspace_capture` and log each of its steps, and each
+    /// tool the turn executes, in order in `capture_log`.
+    record_workspace_capture: bool = false,
+    capture_log: std.ArrayList([]u8) = .empty,
+    /// How many `capture:settle` lines `capture_log` held when the turn was marked.
+    settles_when_marked: ?usize = null,
+    /// Keeps the recovery module's record, as a host that resumes requests
+    /// does.
+    enable_recovery_record: bool = false,
+    /// The newest record the hook saved; null once cleared.
+    recovery_record: ?[32]u8 = null,
+    /// The own resend's try and cause the newest saved record went with.
+    recovery_own_resend: ?types.OwnResend = null,
+    recovery_record_writes: usize = 0,
+    recovery_record_clears: usize = 0,
+    /// The next record saves through `save_recovery_record` fail, as a
+    /// write that does not land.
+    recovery_record_save_failures: usize = 0,
+    /// The turn has pieces on disk, so a save between sends lands.
+    recovery_turn_written: bool = true,
+    /// Wires `append_turn_piece` as a session log that keeps the turn open
+    /// until its end (`session_log_turns`), counting the pieces it takes.
+    enable_session_log: bool = false,
+    session_log_pieces: usize = 0,
+    /// Records the session log took with its pieces: a send's record goes in
+    /// the write before that send.
+    session_log_record_saves: usize = 0,
+    /// Wires `save_prompt_images`, counting the saves: a session writes each
+    /// prompt image before the request, which opens an image turn on disk.
+    enable_prompt_image_save: bool = false,
+    prompt_image_saves: usize = 0,
+    /// Returned by `save_prompt_images` after it counts the save, as a host
+    /// whose save fails returns it; null saves.
+    prompt_image_save_error: ?anyerror = null,
+    /// How many times the turn was marked as yielded (`mark_turn_yielded`).
+    turn_yielded_marks: usize = 0,
+    /// The host marks a yielded turn; false is a host that saves no session.
+    enable_turn_yield_marks: bool = true,
+    /// Returned by `mark_turn_yielded` instead of marking.
+    turn_yield_mark_error: ?anyerror = null,
+    /// What `hold_for_restart` returns; null is a host with no hold.
+    restart_hold_end: ?AgentRuntimeDeps.RestartHoldEnd = null,
+    /// How many times a turn held for a restart.
+    restart_holds: usize = 0,
+    /// The stop request a `go_on` or `cancelled` hold clears, as a cancelled
+    /// restart does (`RestartPhase.takeBack`). A prompt sent while the
+    /// restart waits cancels it and then the turn, so a turn can see either.
+    restart_yield_flag: ?*std.atomic.Value(bool) = null,
+    /// `recovery_record_writes` when the turn held, so a test can see the
+    /// writes after it.
+    recovery_record_writes_at_hold: usize = 0,
+    /// Each record save in order: `S` for one the module made, `P` for one a
+    /// turn piece carried (`appendSessionLogPiece`). `record_saves_at_hold`
+    /// and `checkpoints_at_hold` count them when the turn held.
+    record_saves: [64]u8 = @splat(0),
+    record_save_count: usize = 0,
+    record_saves_at_hold: usize = 0,
+    checkpoints_at_hold: usize = 0,
+    /// Returned by every session writer check; null confirms the writer.
+    session_writer_error: ?anyerror = null,
+    session_writer_checks: usize = 0,
     recovery_checkpoints: std.ArrayList(session_codec.RecoveryCheckpoint) = .empty,
     recovery_checkpoint_error: ?anyerror = null,
     recovery_checkpoint_error_at: ?usize = null,
     recovery_checkpoint_calls: usize = 0,
+    recovery_checkpoint_clears: usize = 0,
+    /// Records each prompt the runtime hands back to the composer.
+    capture_restored_prompts: bool = false,
+    restored_prompts: std.ArrayList([]u8) = .empty,
     cancel_on_recovery_reservation: ?*std.atomic.Value(bool) = null,
-    pause_on_auto_retry_status: bool = false,
-    recovery_pause_flag: ?*std.atomic.Value(bool) = null,
+    cancel_on_settled_checkpoint: ?*std.atomic.Value(bool) = null,
     route_recovery_status_error_attempt: ?usize = null,
+    steering_messages: []const []const u8 = &.{},
+    /// Who wrote the fake's steering messages.
+    steering_author: worker_runtime.MessageAuthor = .user,
+    steering_take_at: usize = 1,
+    steering_take_count: usize = 0,
+    /// The steering at `steering_take_at` cannot join the turn, as a
+    /// `$skill` or image steer cannot, so the turn hands off to it.
+    steering_handoff: bool = false,
+    /// How many texts the turn had shown when it last took steering.
+    texts_at_steering_take: ?usize = null,
+    /// Set as the turn next reads its runtime context, as a cancel that
+    /// comes while fx inspects the workspace does.
+    cancel_on_runtime_context: ?*std.atomic.Value(bool) = null,
+    immediate_steering_messages: []const []const u8 = &.{},
+    /// The steering that a second cancel brings, as a person who steers
+    /// again does; none by default, so a second cancel interrupts.
+    second_immediate_steering_messages: []const []const u8 = &.{},
+    immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
+    immediate_steering_take_count: usize = 0,
+    /// A real worker wired as the app wires it: the turn takes its steering
+    /// from it and publishes its events and tool lifecycle to it. Its queue,
+    /// events, and taken steering use `alloc`.
+    steering_worker: ?*worker_runtime.WorkerRuntime = null,
+    /// A host whose main loop holds mail for the turn in a hand-off until it
+    /// posts it: what the fake does when an empty reply asks it to wait. Null
+    /// leaves the hook unset, as in a host with no hand-off.
+    handoff_wait: ?HandoffWait = null,
+    handoff_wait_calls: usize = 0,
+    handoff_wait_bound_ms: i64 = 0,
+
+    pub const HandoffWait = struct {
+        /// Mail the main loop posts to `steering_worker` while the turn waits.
+        /// The worker owns it from then on.
+        mail: ?worker_runtime.QueuedPrompt = null,
+        answer: AgentRuntimeDeps.HandoffMailWait,
+    };
 
     pub fn init(alloc: Allocator) FakeAgentRuntimeDeps {
         return .{ .alloc = alloc };
     }
 
     pub fn deinit(self: *FakeAgentRuntimeDeps) void {
+        self.recorded_usages.deinit(self.alloc);
+        freeStringList(self.alloc, &self.capture_log);
         freeStringList(self.alloc, &self.log);
         freeStringList(self.alloc, &self.texts);
-        freeStringList(self.alloc, &self.thoughts);
+        freeStringList(self.alloc, &self.assistant_sources);
+        self.answer_break_at.deinit(self.alloc);
         freeStringList(self.alloc, &self.system_notices);
+        freeStringList(self.alloc, &self.session_notices);
+        freeStringList(self.alloc, &self.session_notice_topics);
+        freeStringList(self.alloc, &self.restored_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
+        self.settled_launch_efforts.deinit(self.alloc);
+        for (self.model_calls.items) |call| types.freeModelCallRecordStrings(self.alloc, call);
+        self.model_calls.deinit(self.alloc);
         freeStringList(self.alloc, &self.context_notices);
         self.route_recovery_statuses.deinit(self.alloc);
+        self.saved_route_recovery_statuses.deinit(self.alloc);
         freeStringList(self.alloc, &self.permission_names);
         freeStringList(self.alloc, &self.permission_call_ids);
         freeStringList(self.alloc, &self.permission_user_intent_contexts);
@@ -677,6 +949,9 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.executed_names);
         freeStringList(self.alloc, &self.executed_call_ids);
         freeStringList(self.alloc, &self.rejected_names);
+        freeStringList(self.alloc, &self.failed_names);
+        freeStringList(self.alloc, &self.rejected_shown);
+        freeStringList(self.alloc, &self.failed_shown);
         freeStringList(self.alloc, &self.inner_usage_names);
         self.inner_usages.deinit(self.alloc);
         freeStringList(self.alloc, &self.validated_names);
@@ -685,6 +960,8 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.last_validated_arguments) |value| self.alloc.free(value);
         if (self.last_permission_arguments) |value| self.alloc.free(value);
         if (self.last_executed_arguments) |value| self.alloc.free(value);
+        if (self.last_permission_credential) |value| self.alloc.free(value);
+        if (self.last_execute_credential) |value| self.alloc.free(value);
         if (self.last_execute_root_user_intent_context) |value| self.alloc.free(value);
         freeStringList(self.alloc, &self.last_execute_root_user_messages);
         freeGrantList(self.alloc, &self.propagated_grants);
@@ -693,15 +970,20 @@ pub const FakeAgentRuntimeDeps = struct {
         freeGrantList(self.alloc, &self.last_frozen_file_grants);
         self.execute_timeout_started_ms.deinit(self.alloc);
         if (self.finish_assistant_text) |value| self.alloc.free(value);
+        if (self.finish_presentation_text) |value| self.alloc.free(value);
+        freeStringList(self.alloc, &self.terminal_lease_cleanup_ids);
         if (self.history_assistant_text) |value| self.alloc.free(value);
         if (self.background_history_log_path) |value| self.alloc.free(value);
         if (self.background_event_log_path) |value| self.alloc.free(value);
         for (self.history_turns.items) |turn| types.freeHistoryTurn(self.alloc, turn);
         self.history_turns.deinit(self.alloc);
+        for (self.compaction_prefixes.items) |prefix| if (prefix) |turn| types.freeHistoryTurn(self.alloc, turn);
+        self.compaction_prefixes.deinit(self.alloc);
         if (self.interrupted_tool_name) |value| self.alloc.free(value);
         if (self.http_detail) |value| self.alloc.free(value);
         if (self.diff_preview) |value| self.alloc.free(value);
         self.token_updates.deinit(self.alloc);
+        self.turn_phases.deinit(self.alloc);
         for (self.lifecycle_events.items) |event| {
             worker_runtime.freeToolLifecycleEvent(self.alloc, event);
         }
@@ -709,6 +991,9 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.capability_queries);
         self.credential_refresh_sources.deinit(self.alloc);
         self.credential_refresh_modes.deinit(self.alloc);
+        for (self.credential_refresh_rejected.items) |token| if (token) |value| self.alloc.free(value);
+        self.credential_refresh_rejected.deinit(self.alloc);
+        if (self.last_credential_refresh_expected_account) |value| self.alloc.free(value);
         for (self.recovery_checkpoints.items) |*checkpoint| checkpoint.deinit(self.alloc);
         self.recovery_checkpoints.deinit(self.alloc);
     }
@@ -717,21 +1002,25 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{
             .ctx = self,
             .agent_stream_provider = self.agent_stream_provider,
+            .cooperative_transport_pulse = self.cooperative_transport_pulse,
             .tool_registry = self.tool_registry,
             .live_tool_authority = self.live_tool_authority,
             .tool_activity_recorder = self.tool_activity_recorder,
             .context_registry = self.context_registry,
             .context_enabled = self.context_enabled,
+            .image_folder_rules = self.image_folder_rules,
             .snapshot_root_permission_mode = if (self.root_permission_mode != null)
                 snapshotRootPermissionMode
             else
                 null,
             .finalize_turn = finalizeTurn,
-            .prepare_parent_turn_context = prepareParentTurnContext,
-            .acknowledge_parent_turn_context = acknowledgeParentTurnContext,
+            .release_agent_terminal_lease = releaseAgentTerminalLease,
+            .turn_ends_by_explicit_cancel = if (self.steering_detached_explicit_cancel != null) turnEndsByExplicitCancel else null,
+            .cancel_question = if (self.cancel_question != null) cancelQuestion else null,
+            .stop_steering_detached_commands = if (self.steering_detached_explicit_cancel != null) stopSteeringDetachedCommands else null,
             .append_runtime_context = appendRuntimeContext,
             .append_static_context = appendStaticContext,
-            .validate_tool_call = validateToolCall,
+            .validate_tool_call_texts = self.validate_tool_call_texts_override orelse &validateToolCallTexts,
             .check_tool_availability = checkToolAvailability,
             .request_tool_permission = requestPermission,
             .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
@@ -740,32 +1029,94 @@ pub const FakeAgentRuntimeDeps = struct {
             .describe_tool_action_denied = describeDenied,
             .permission_target_for_call = permissionTarget,
             .execute_tool_call = execute,
+            .start_workspace_capture = if (self.record_workspace_capture) startWorkspaceCapture else null,
             .publish_committed_file_handoff = publishCommittedFileHandoff,
             .propagate_history_turn = propagateHistory,
+            .commit_context_compaction = .{ .commit = commitCompaction },
             .recovery_checkpoint = if (self.enable_recovery_checkpoint) .{
                 .set = setRecoveryCheckpoint,
+                .clear = clearRecoveryCheckpoint,
             } else null,
+            .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
+            .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .push_event = pushEvent,
             .push_text = pushText,
             .push_tool_lifecycle = pushToolLifecycle,
             .push_diff_block = pushDiff,
             .push_system_notice = systemNotice,
+            .push_session_notice = sessionNotice,
             .push_interactive_notice = if (self.enable_interactive_notices) interactiveNotice else null,
             .push_context_notice = contextNotice,
             .push_route_recovery_status = routeRecoveryStatus,
+            .save_route_recovery_status = savedRouteRecoveryStatus,
             .push_command_output_complete = commandOutputComplete,
             .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
-            .request_route_recovery = if (self.enable_route_recovery) requestRouteRecovery else null,
+            .ask_out_of_credits = askOutOfCredits,
+            .continue_selection = if (self.continue_model != null) continueSelection else null,
+            .ask_daily_limit = askDailyLimit,
+            .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
+            .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
+            .session_log_turns = self.enable_session_log,
+            .save_prompt_images = if (self.enable_prompt_image_save) savePromptImages else null,
+            .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
+            .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
             .available_model_capabilities = availableModelCapabilities,
             .resolve_model_capabilities = resolveModelCapabilities,
+            .read_capabilities_for_launch_effort = if (self.launch_effort_catalog_read != null) readCapabilitiesForLaunchEffort else null,
+            .settle_launch_effort = settleLaunchEffort,
+            .model_catalog_failure = catalogFailure,
+            .take_steering_boundary = if (self.steering_worker != null)
+                takeWorkerSteeringBoundary
+            else if (self.steering_messages.len > 0 or
+                self.immediate_steering_messages.len > 0)
+                takeSteeringBoundary
+            else
+                null,
+            .wait_for_handoff_mail = if (self.handoff_wait != null) waitForHandoffMail else null,
             .format_tool_execution_error = formatError,
             .record_tool_call_rejected = recordRejected,
+            .record_tool_call_failed = recordFailed,
             .report_inner_tool_usage = reportCapturedInnerToolUsage,
-            .usage = self.usage,
-            .usage_allocator = self.alloc,
+            .cache_warmer = self.cache_warmer,
+            .record_usage = if (self.record_usages) recordUsage else null,
         };
+    }
+
+    fn waitForHandoffMail(raw: *anyopaque, _: u64, bound_ms: i64) AgentRuntimeDeps.HandoffMailWait {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const wait = self.handoff_wait.?;
+        self.handoff_wait_calls += 1;
+        self.handoff_wait_bound_ms = bound_ms;
+        if (wait.mail) |mail| {
+            self.steering_worker.?.postMail(self.alloc, mail) catch {
+                worker_runtime.freeQueuedPrompt(self.alloc, mail);
+                return .none;
+            };
+            self.handoff_wait.?.mail = null;
+        }
+        return wait.answer;
+    }
+
+    fn confirmSessionWriter(raw: *anyopaque) anyerror!void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.session_writer_checks += 1;
+        if (self.session_writer_error) |err| return err;
+    }
+
+    fn clearRecoveryCheckpoint(raw: *anyopaque) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.recovery_checkpoint_clears += 1;
+    }
+
+    fn restoreFailedPrompt(raw: *anyopaque, prompt: []const u8) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.record_restored_prompt) try self.record("restore_failed_prompt:{s}", .{prompt});
+        if (!self.capture_restored_prompts) return;
+        const owned = try self.alloc.dupe(u8, prompt);
+        errdefer self.alloc.free(owned);
+        try self.restored_prompts.append(self.alloc, owned);
     }
 
     fn setRecoveryCheckpoint(
@@ -789,6 +1140,10 @@ pub const FakeAgentRuntimeDeps = struct {
             if (self.cancel_on_recovery_reservation) |cancel_flag| {
                 cancel_flag.store(true, .seq_cst);
             }
+        } else {
+            if (self.cancel_on_settled_checkpoint) |cancel_flag| {
+                cancel_flag.store(true, .seq_cst);
+            }
         }
     }
 
@@ -797,9 +1152,19 @@ pub const FakeAgentRuntimeDeps = struct {
         return self.root_permission_mode.?;
     }
 
+    fn catalogFailure(raw: *anyopaque) ?model_catalog.FailureCategory {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return self.catalog_failure;
+    }
+
     fn resolveModelCapabilities(raw: *anyopaque, _: Allocator, model: []const u8) !model_capabilities.Capabilities {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.capability_queries.append(self.alloc, try self.alloc.dupe(u8, model));
+        if (self.cancel_first_capability_resolution) |cancel_flag| {
+            self.cancel_first_capability_resolution = null;
+            cancel_flag.store(true, .seq_cst);
+            return error.Cancelled;
+        }
         if (self.cancel_on_capability_resolution) |cancel_flag| {
             cancel_flag.store(true, .seq_cst);
             return error.Cancelled;
@@ -816,6 +1181,19 @@ pub const FakeAgentRuntimeDeps = struct {
         return capabilities;
     }
 
+    fn readCapabilitiesForLaunchEffort(raw: *anyopaque, model: []const u8) !model_capabilities.CatalogRead {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return .{
+            .capabilities = try resolveModelCapabilities(raw, self.alloc, model),
+            .catalog_read = self.launch_effort_catalog_read.?,
+        };
+    }
+
+    fn settleLaunchEffort(raw: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.settled_launch_efforts.append(self.alloc, settled) catch @panic("out of memory in a test");
+    }
+
     fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         for (self.available_capability_overrides) |override| {
@@ -824,39 +1202,198 @@ pub const FakeAgentRuntimeDeps = struct {
         return self.default_model_capabilities;
     }
 
-    fn refreshGatewayCredential(raw: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: runtime_deps.CredentialRefreshMode, expected_account_id: ?[]const u8) !?[]u8 {
+    fn refreshGatewayCredential(raw: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: runtime_deps.CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) !?runtime_deps.RefreshedGatewayCredential {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (mode == .stored) {
+            self.credential_stored_reads += 1;
+            const stored = self.credential_stored_token orelse return null;
+            if (rejected_token) |rejected| if (std.mem.eql(u8, stored, rejected)) return null;
+            return .{ .token = try alloc.dupe(u8, stored) };
+        }
         try self.credential_refresh_sources.append(self.alloc, source);
         try self.credential_refresh_modes.append(self.alloc, mode);
-        self.last_credential_refresh_expected_account = expected_account_id;
+        try self.credential_refresh_rejected.ensureUnusedCapacity(self.alloc, 1);
+        self.credential_refresh_rejected.appendAssumeCapacity(if (rejected_token) |token| try self.alloc.dupe(u8, token) else null);
+        if (self.last_credential_refresh_expected_account) |value| self.alloc.free(value);
+        self.last_credential_refresh_expected_account = if (expected_account_id) |account_id|
+            try self.alloc.dupe(u8, account_id)
+        else
+            null;
         if (self.credential_refresh_error) |err| return err;
+        if (self.credential_refresh_fail_force and mode == .force) return null;
+        if (mode == .force) if (self.credential_refresh_force_successes) |limit| {
+            if (self.credential_refresh_force_count >= limit) return null;
+            self.credential_refresh_force_count += 1;
+        };
         if (self.credential_refresh_index >= self.credential_refresh_tokens.len) return null;
-        const refresh_index = self.credential_refresh_index;
-        const token = self.credential_refresh_tokens[refresh_index];
+        const index = self.credential_refresh_index;
+        const token = self.credential_refresh_tokens[index];
         self.credential_refresh_index += 1;
-        if (expected_account_id) |expected| {
-            const actual = if (refresh_index < self.credential_refresh_account_ids.len)
-                self.credential_refresh_account_ids[refresh_index]
-            else
-                null;
-            if (actual == null or !std.mem.eql(u8, expected, actual.?)) {
-                return error.ChatGptAccountChanged;
-            }
-        }
-        return try alloc.dupe(u8, token);
+        const team: ?[]const u8 = if (index < self.credential_refresh_teams.len) self.credential_refresh_teams[index] else null;
+        const token_copy = try alloc.dupe(u8, token);
+        errdefer alloc.free(token_copy);
+        const team_copy = if (team) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (team_copy) |value| alloc.free(value);
+        return .{
+            .token = token_copy,
+            .gateway_team = team_copy,
+            .gateway_team_label = if (team) |value| try alloc.dupe(u8, value) else null,
+        };
     }
 
-    fn requestRouteRecovery(raw: *anyopaque, _: Allocator, request: runtime_deps.RouteRecoveryRequest) !runtime_deps.RouteRecoveryDecision {
+    fn takeSteeringBoundary(
+        raw: *anyopaque,
+        arena: Allocator,
+        _: u64,
+        kind: worker_runtime.SteeringBoundaryKind,
+    ) !worker_runtime.SteeringBoundaryResult {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        self.route_recovery_count += 1;
-        self.last_route_recovery_replay_safe = request.replay_safe;
-        self.last_route_recovery_fast_mode = request.fast_mode;
-        self.last_route_recovery_finish_reason = request.finish_reason;
-        self.last_route_recovery_unsafe_reason = request.unsafe_no_retry_reason;
-        if (self.route_recovery_index < self.route_recovery_decisions.len) {
-            const decision = self.route_recovery_decisions[self.route_recovery_index];
-            self.route_recovery_index += 1;
-            return decision;
+        const source = switch (kind) {
+            .model, .finalizing => blk: {
+                self.steering_take_count += 1;
+                if (self.steering_take_count != self.steering_take_at) return .none;
+                if (self.steering_handoff) return .handoff;
+                break :blk self.steering_messages;
+            },
+            .cancelled => blk: {
+                self.immediate_steering_take_count += 1;
+                const messages = switch (self.immediate_steering_take_count) {
+                    1 => self.immediate_steering_messages,
+                    2 => self.second_immediate_steering_messages,
+                    else => return .interrupt,
+                };
+                if (messages.len == 0) return .interrupt;
+                if (self.immediate_steering_cancel_flag) |flag| flag.store(false, .seq_cst);
+                break :blk messages;
+            },
+        };
+        if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
+        self.texts_at_steering_take = self.texts.items.len;
+        const messages = try arena.alloc(worker_runtime.SteeringMessage, source.len);
+        for (source, messages) |text, *copy| copy.* = .{ .text = try arena.dupe(u8, text), .author = self.steering_author };
+        return .{ .continue_turn = messages };
+    }
+
+    /// Takes steering from `steering_worker` and copies it into the turn's
+    /// arena, as the app's callback does.
+    fn takeWorkerSteeringBoundary(
+        raw: *anyopaque,
+        arena: Allocator,
+        turn_id: u64,
+        kind: worker_runtime.SteeringBoundaryKind,
+    ) !worker_runtime.SteeringBoundaryResult {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const result = try self.steering_worker.?.takeSteeringBoundary(self.alloc, turn_id, kind);
+        return switch (result) {
+            .continue_turn => |owned| blk: {
+                defer worker_runtime.freeSteeringMessages(self.alloc, owned);
+                const messages = try arena.alloc(worker_runtime.SteeringMessage, owned.len);
+                for (owned, messages) |message, *copy| copy.* = .{ .text = try arena.dupe(u8, message.text), .author = message.author, .input_id = message.input_id };
+                break :blk .{ .continue_turn = messages };
+            },
+            .none => .none,
+            .handoff => .handoff,
+            .interrupt => .interrupt,
+        };
+    }
+
+    fn appendSessionLogPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.session_log_pieces += 1;
+        if (progress.recovery_record == .save) {
+            self.session_log_record_saves += 1;
+            self.noteRecordSave('P');
+        }
+        switch (progress.recovery_record) {
+            .save => |saved| if (saved.own_resend) |resend| try self.record("turn_piece:own_resend_try={d}", .{resend.try_number}),
+            .keep, .clear => {},
+        }
+    }
+
+    fn noteRecordSave(self: *FakeAgentRuntimeDeps, kind: u8) void {
+        if (self.record_save_count == self.record_saves.len) return;
+        self.record_saves[self.record_save_count] = kind;
+        self.record_save_count += 1;
+    }
+
+    fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.prompt_image_saves += 1;
+        if (self.prompt_image_save_error) |err| return err;
+    }
+
+    fn saveRecoveryRecord(raw: *anyopaque, write: types.RecoveryRecordWrite) !bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (!self.recovery_turn_written) return false;
+        switch (write) {
+            .keep => return false,
+            .save => |saved| {
+                if (self.recovery_record_save_failures > 0) {
+                    self.recovery_record_save_failures -= 1;
+                    return error.WriteFailed;
+                }
+                self.recovery_record = saved.record;
+                self.recovery_own_resend = saved.own_resend;
+                self.recovery_record_writes += 1;
+                self.noteRecordSave('S');
+            },
+            .clear => {
+                self.recovery_record = null;
+                self.recovery_record_clears += 1;
+            },
+        }
+        return true;
+    }
+
+    fn markTurnYielded(raw: *anyopaque) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.turn_yield_mark_error) |err| return err;
+        self.turn_yielded_marks += 1;
+        var settles: usize = 0;
+        for (self.capture_log.items) |line| {
+            if (std.mem.eql(u8, line, "capture:settle")) settles += 1;
+        }
+        self.settles_when_marked = settles;
+    }
+
+    fn holdForRestart(raw: *anyopaque) AgentRuntimeDeps.RestartHoldEnd {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.restart_holds += 1;
+        self.recovery_record_writes_at_hold = self.recovery_record_writes;
+        self.record_saves_at_hold = self.record_save_count;
+        self.checkpoints_at_hold = self.recovery_checkpoints.items.len;
+        const end = self.restart_hold_end.?;
+        if (end != .stop) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
+        return end;
+    }
+
+    fn continueSelection(raw: *anyopaque, alloc: Allocator) !?runtime_deps.CurrentSelection {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const model = self.continue_model orelse return null;
+        self.continue_model = null;
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
+    }
+
+    fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.out_of_credits_count += 1;
+        if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
+        if (self.out_of_credits_index < self.out_of_credits_choices.len) {
+            const choice = self.out_of_credits_choices[self.out_of_credits_index];
+            self.out_of_credits_index += 1;
+            return choice;
+        }
+        return .cancel;
+    }
+
+    fn askDailyLimit(raw: *anyopaque, _: []const u8, offer_api_key: bool) !runtime_deps.DailyLimitChoice {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.daily_limit_count += 1;
+        self.daily_limit_last_offer_api_key = offer_api_key;
+        if (self.daily_limit_index < self.daily_limit_choices.len) {
+            const choice = self.daily_limit_choices[self.daily_limit_index];
+            self.daily_limit_index += 1;
+            return choice;
         }
         return .cancel;
     }
@@ -871,6 +1408,36 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.finalization_error) |err| return err;
     }
 
+    fn cancelQuestion(raw: *anyopaque, _: u64) types.CancelQuestion {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return self.cancel_question.?;
+    }
+
+    fn turnEndsByExplicitCancel(raw: *anyopaque, _: u64) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.record("hook:explicit_cancel", .{}) catch {};
+        return self.steering_detached_explicit_cancel.?;
+    }
+
+    fn stopSteeringDetachedCommands(raw: *anyopaque, turn_id: u64) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try std.testing.expectEqual(self.finalized_turn_id, turn_id);
+        try self.record("hook:stop_steering_detached", .{});
+    }
+
+    fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.terminal_lease_cleanup_ids.append(
+            self.alloc,
+            try self.alloc.dupe(u8, session_id),
+        );
+        const index = self.terminal_lease_cleanup_index;
+        self.terminal_lease_cleanup_index += 1;
+        if (index < self.terminal_lease_cleanup_errors.len) {
+            if (self.terminal_lease_cleanup_errors[index]) |err| return err;
+        }
+    }
+
     fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         if (self.static_context_text) |text| {
@@ -878,58 +1445,30 @@ pub const FakeAgentRuntimeDeps = struct {
         }
     }
 
+    fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: AgentRuntimeDeps.WorkspaceCaptureStep) void {
+        _ = fresh;
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.recordCaptureLog("capture:{s}", .{@tagName(step)});
+    }
+
+    fn recordCaptureLog(self: *FakeAgentRuntimeDeps, comptime fmt: []const u8, args: anytype) void {
+        self.execute_mutex.lockUncancelable(io_mod.getIo());
+        defer self.execute_mutex.unlock(io_mod.getIo());
+        // A line lost to a failed allocation fails the test's length check.
+        const line = self.alloc.print(fmt, args) catch return;
+        self.capture_log.append(self.alloc, line) catch return self.alloc.free(line);
+    }
+
     fn record(self: *FakeAgentRuntimeDeps, comptime fmt: []const u8, args: anytype) !void {
         try self.log.append(self.alloc, try self.alloc.print(fmt, args));
     }
 
-    fn prepareParentTurnContext(raw: *anyopaque, arena: Allocator) !?runtime_deps.PreparedParentTurnContext {
+    fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, _: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        self.parent_turn_prepare_count += 1;
-        const text = if (self.parent_turn_context_texts.len > 0) blk: {
-            const index = @min(self.parent_turn_context_index, self.parent_turn_context_texts.len - 1);
-            self.parent_turn_context_index += 1;
-            break :blk self.parent_turn_context_texts[index];
-        } else self.parent_turn_context_text orelse return null;
-        const acknowledgements = try arena.alloc(runtime_deps.ParentTurnDeliveryAck, 1);
-        acknowledgements[0] = .{
-            .child_id = try arena.dupe(u8, "child"),
-            .target_session_id = try arena.dupe(u8, "parent"),
-            .through_sequence = self.parent_turn_context_sequence orelse
-                @as(u64, @intCast(self.parent_turn_prepare_count)),
-            .delivery_id = try arena.dupe(u8, "delivery"),
-            .start_offset = 0,
-            .end_offset = 0,
-            .total_bytes = 0,
-        };
-        return .{
-            .content = try arena.dupe(u8, text),
-            .acknowledgements = acknowledgements,
-        };
-    }
-
-    fn acknowledgeParentTurnContext(
-        raw: *anyopaque,
-        _: Allocator,
-        acknowledgements: []const runtime_deps.ParentTurnDeliveryAck,
-    ) void {
-        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        self.parent_turn_ack_count += acknowledgements.len;
-        self.parent_turn_ack_contract_valid = self.parent_turn_ack_contract_valid and
-            self.parent_turn_prepare_count == self.parent_turn_last_ack_prepare_count + 1;
-        self.parent_turn_last_ack_prepare_count = self.parent_turn_prepare_count;
-        for (acknowledgements) |ack| {
-            self.parent_turn_ack_contract_valid = self.parent_turn_ack_contract_valid and
-                std.mem.eql(u8, ack.child_id, "child") and
-                std.mem.eql(u8, ack.target_session_id, "parent") and
-                std.mem.eql(u8, ack.delivery_id, "delivery");
+        if (self.cancel_on_runtime_context) |flag| {
+            self.cancel_on_runtime_context = null;
+            flag.store(true, .seq_cst);
         }
-        if (acknowledgements.len != 0) {
-            self.parent_turn_last_ack_sequence = acknowledgements[acknowledgements.len - 1].through_sequence;
-        }
-    }
-
-    fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) !void {
-        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         if (self.runtime_context_error) |err| return err;
         if (self.runtime_context_texts.len > 0) {
             const index = @min(self.runtime_context_index, self.runtime_context_texts.len - 1);
@@ -941,7 +1480,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
     }
 
-    fn validateToolCall(raw: *anyopaque, arena: Allocator, call: ToolCall) !ToolCallValidationResult {
+    fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.validated_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         if (self.validation_error) |err| return err;
@@ -952,18 +1491,18 @@ pub const FakeAgentRuntimeDeps = struct {
             const result = self.validation_results[self.validation_result_index];
             self.validation_result_index += 1;
             if (result) |failure| {
-                return .{ .failure = try arena.dupe(u8, failure) };
+                return .{ .result = .{ .failure = try arena.dupe(u8, failure) } };
             }
         }
         for (self.validation_not_registered_names) |name| {
-            if (std.mem.eql(u8, name, call.name)) return .not_registered;
+            if (std.mem.eql(u8, name, call.name)) return .{ .result = .not_registered };
         }
         for (self.validation_failure_names) |name| {
             if (std.mem.eql(u8, name, call.name)) {
-                return .{ .failure = try arena.print("{s} arguments failed registered-tool validation", .{call.name}) };
+                return .{ .result = .{ .failure = try arena.print("{s} arguments failed registered-tool validation", .{call.name}) } };
             }
         }
-        return .{ .valid = .{} };
+        return .{ .result = .{ .valid = .{} } };
     }
 
     fn checkToolAvailability(raw: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -1001,6 +1540,7 @@ pub const FakeAgentRuntimeDeps = struct {
         local_grants: []const PermissionGrant,
         live_authority: ?runtime_tool_contracts.LiveToolAuthority,
         revalidation: ?runtime_tool_contracts.LivePermissionRevalidation,
+        advertised_dynamic_tool_names: []const []const u8,
     ) !command_admission.PermissionOutcome {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         if (self.permission_request_override) |override| {
@@ -1013,9 +1553,13 @@ pub const FakeAgentRuntimeDeps = struct {
                 local_grants,
                 live_authority,
                 revalidation,
+                advertised_dynamic_tool_names,
             );
         }
-        try self.permission_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
+        // The name the rules decide: a toolbox open or search is decided as
+        // the tool it replaced.
+        const permission_name = if (call.toolbox_lookup) |lookup| lookup.permission else call.name;
+        try self.permission_names.append(self.alloc, try self.alloc.dupe(u8, permission_name));
         try self.permission_call_ids.append(self.alloc, try self.alloc.dupe(u8, call.id));
         try self.permission_user_intent_contexts.append(
             self.alloc,
@@ -1032,7 +1576,7 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.permission_review_origins.append(self.alloc, review_turn.origin);
         try self.permission_review_root_authority_counts.append(
             self.alloc,
-            @intFromBool(review_turn.current_root_request.len > 0),
+            @intFromBool(review_turn.trusted_root_context.len > 0),
         );
         try self.permission_review_feedback_counts.append(
             self.alloc,
@@ -1041,6 +1585,11 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.permission_review_pending_call_counts.append(
             self.alloc,
             review_turn.pending_assistant.tool_calls.len,
+        );
+        if (self.last_permission_credential) |value| self.alloc.free(value);
+        self.last_permission_credential = try self.alloc.dupe(
+            u8,
+            review_turn.credential.secret() orelse "",
         );
         if (self.last_permission_arguments) |value| self.alloc.free(value);
         self.last_permission_arguments = try self.alloc.dupe(u8, call.arguments_json);
@@ -1120,11 +1669,11 @@ pub const FakeAgentRuntimeDeps = struct {
             .human_approval = if (permission_index < self.permission_human_approvals.len)
                 self.permission_human_approvals[permission_index]
             else if (decision == .once)
-                .once
+                .{ .kind = .once, .shell_epoch = shell_snapshot.processOwner().approvalEpoch() }
             else if (decision == .always)
-                .always
+                .{ .kind = .always, .shell_epoch = shell_snapshot.processOwner().approvalEpoch() }
             else
-                .none,
+                command_admission.no_human_approval,
             .denial_reason = denial_reason,
             .feedback = if (feedback.len == 0) null else try arena.dupe(u8, feedback),
             .auto_review_result = auto_review_result,
@@ -1262,26 +1811,34 @@ pub const FakeAgentRuntimeDeps = struct {
         return try arena.dupe(u8, value);
     }
 
-    fn describeAction(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8) ![]const u8 {
+    fn describeAction(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
         return if (display_target) |target|
             arena.print("start {s} {s}", .{ call.name, target })
         else
             arena.print("start {s}", .{call.name});
     }
 
-    fn describeCompleted(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8) ![]const u8 {
+    fn describeCompleted(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
         return if (display_target) |target|
             arena.print("done {s} {s}", .{ call.name, target })
         else
             arena.print("done {s}", .{call.name});
     }
 
-    fn describeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8) ![]const u8 {
+    fn describeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
         return arena.print("{s} {s}", .{ label, call.name });
     }
 
-    fn permissionTarget(raw: *anyopaque, arena: Allocator, call: ToolCall) ![]const u8 {
+    fn refreshBeforeRecord(self: *FakeAgentRuntimeDeps) void {
+        if (!self.refresh_before_record or self.permission_index == 0) return;
+        self.refresh_before_record = false;
+        shell_snapshot.processOwner().markDirty(.user_reload);
+        self.refresh_count += 1;
+    }
+
+    fn permissionTarget(raw: *anyopaque, arena: Allocator, call: ToolCall, _: []const []const u8) ![]const u8 {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.refreshBeforeRecord();
         if (self.resolve_permission_target) {
             return permissions.permissionTargetForCall(
                 arena,
@@ -1303,11 +1860,14 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         const execute_delegate = self.execute_delegate;
         const call = request.call;
+        if (self.record_workspace_capture) self.recordCaptureLog("execute:{s}", .{call.name});
         var plan: FakeExecPlan = undefined;
         var should_cancel = false;
         var should_return_ordinary_cancel = false;
         var swap_link: ?[]const u8 = null;
         var swap_target: ?[]const u8 = null;
+        var create_file: ?[]const u8 = null;
+        var create_content: []const u8 = "";
         {
             self.execute_mutex.lockUncancelable(io_mod.getIo());
             defer self.execute_mutex.unlock(io_mod.getIo());
@@ -1324,6 +1884,8 @@ pub const FakeAgentRuntimeDeps = struct {
             );
             if (self.last_executed_arguments) |value| self.alloc.free(value);
             self.last_executed_arguments = try self.alloc.dupe(u8, call.arguments_json);
+            if (self.last_execute_credential) |value| self.alloc.free(value);
+            self.last_execute_credential = try self.alloc.dupe(u8, request.credential.secret() orelse "");
             if (self.last_execute_root_user_intent_context) |value| self.alloc.free(value);
             self.last_execute_root_user_intent_context = try self.alloc.dupe(
                 u8,
@@ -1349,6 +1911,7 @@ pub const FakeAgentRuntimeDeps = struct {
             self.last_execute_grants.clearRetainingCapacity();
             for (request.session_grants) |grant| {
                 try self.last_execute_grants.append(self.alloc, .{
+                    .shell_epoch = grant.shell_epoch,
                     .tool_name = try self.alloc.dupe(u8, grant.tool_name),
                     .target_path = try self.alloc.dupe(u8, grant.target_path),
                 });
@@ -1356,11 +1919,13 @@ pub const FakeAgentRuntimeDeps = struct {
             if (request.live_authority) |live| {
                 self.last_live_authority_generation = live.generation;
                 self.last_live_authority_tool_count = live.tools.len;
+                self.last_live_authority_integration_count = live.integrations.len;
                 self.last_live_authority_rule_count = live.rules.rules.len;
                 self.last_live_authority_grant_count = live.grants.len;
             } else {
                 self.last_live_authority_generation = null;
                 self.last_live_authority_tool_count = 0;
+                self.last_live_authority_integration_count = 0;
                 self.last_live_authority_rule_count = 0;
                 self.last_live_authority_grant_count = 0;
             }
@@ -1370,6 +1935,7 @@ pub const FakeAgentRuntimeDeps = struct {
             else
                 .{ .result = .{ .model_output = "ok" } };
             self.exec_index += 1;
+            if (self.set_on_exec) |flag| flag.store(true, .seq_cst);
             should_cancel = (self.cancel_on_execute_index == null or
                 self.cancel_on_execute_index.? == execution_index) and if (self.cancel_on_execute != null)
                 if (self.cancel_on_execute_name) |name|
@@ -1391,10 +1957,14 @@ pub const FakeAgentRuntimeDeps = struct {
                     self.swap_link_target_on_execute = null;
                 }
             }
-            if (self.parent_turn_context_after_execute) |text| {
-                self.parent_turn_context_text = text;
-                self.parent_turn_context_texts = &.{};
-                self.parent_turn_context_after_execute = null;
+            if (self.create_file_on_execute_name) |name| {
+                if (std.mem.eql(u8, name, call.name)) {
+                    create_file = self.create_file_on_execute_path;
+                    create_content = self.create_file_on_execute_content;
+                    self.create_file_on_execute_name = null;
+                    self.create_file_on_execute_path = null;
+                    self.create_file_on_execute_content = "";
+                }
             }
         }
 
@@ -1403,6 +1973,11 @@ pub const FakeAgentRuntimeDeps = struct {
             var cwd = std.Io.Dir.cwd();
             cwd.deleteFile(io_mod.getIo(), link) catch {};
             try cwd.symLink(io_mod.getIo(), target, link, .{ .is_directory = true });
+        }
+        if (create_file) |path| {
+            var file = try std.Io.Dir.cwd().createFile(io_mod.getIo(), path, .{});
+            defer file.close(io_mod.getIo());
+            try file.writeStreamingAll(io_mod.getIo(), create_content);
         }
         if (should_return_ordinary_cancel) return error.Cancelled;
         if (should_cancel) {
@@ -1477,10 +2052,32 @@ pub const FakeAgentRuntimeDeps = struct {
         self.inner_usages.append(self.alloc, usage) catch return;
     }
 
-    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, _: []const u8, _: ?[]const u8) !void {
+    fn recordUsage(ctx: *anyopaque, usage: types.Usage) anyerror!void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(ctx));
+        try self.recorded_usages.append(self.alloc, usage);
+    }
+
+    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.rejected_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
+        try self.rejected_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
         try self.record("rejected:{s}", .{call.name});
+    }
+
+    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.failed_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
+        try self.failed_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
+        try self.record("failed:{s}", .{call.name});
+    }
+
+    fn commitCompaction(raw: *anyopaque, summary: types.CompactedSummaryHistoryTurn, active_prefix: ?types.AssistantHistoryTurn, _: ?types.ContextHistoryCut) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const owned = if (active_prefix) |prefix| try types.dupeHistoryTurn(self.alloc, .{ .assistant = prefix }) else null;
+        errdefer if (owned) |turn| types.freeHistoryTurn(self.alloc, turn);
+        try self.compaction_prefixes.ensureUnusedCapacity(self.alloc, 1);
+        try propagateHistory(raw, .{ .compacted_summary = summary });
+        self.compaction_prefixes.appendAssumeCapacity(owned);
     }
 
     fn propagateHistory(raw: *anyopaque, turn: HistoryTurn) !void {
@@ -1496,11 +2093,6 @@ pub const FakeAgentRuntimeDeps = struct {
                 self.history_assistant_text = try self.alloc.dupe(u8, entry.assistant);
                 try self.record("history:assistant", .{});
             },
-            .background_command => |entry| {
-                if (self.background_history_log_path) |value| self.alloc.free(value);
-                self.background_history_log_path = try self.alloc.dupe(u8, entry.log_path);
-                try self.record("history:background", .{});
-            },
             .interrupted => |entry| {
                 self.interrupted_history_count += 1;
                 if (entry.tool_call) |tool_call| {
@@ -1513,11 +2105,12 @@ pub const FakeAgentRuntimeDeps = struct {
         }
     }
 
-    fn propagateGrant(raw: *anyopaque, tool_name: []const u8, target_path: []const u8) !void {
+    fn propagateGrant(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try appendGrant(self.alloc, &self.propagated_grants, .{
             .tool_name = @constCast(tool_name),
             .target_path = @constCast(target_path),
+            .shell_epoch = shell_epoch,
         });
         try self.record("propagate_grant:{s}:{s}", .{ tool_name, target_path });
     }
@@ -1525,7 +2118,17 @@ pub const FakeAgentRuntimeDeps = struct {
     fn pushEvent(raw: *anyopaque, event: WorkerEvent) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, event);
         switch (event) {
+            .model_call => |call| {
+                const owned = try types.dupeModelCallRecord(self.alloc, call.*);
+                errdefer types.freeModelCallRecordStrings(self.alloc, owned);
+                try self.model_calls.append(self.alloc, owned);
+                try self.record("model_call:{s}:{s}", .{ @tagName(call.outcome), call.model });
+            },
+            .turn_phase_update => |update| try self.turn_phases.append(self.alloc, update.phase),
+            .open_model_picker => try self.record("event:open_model_picker", .{}),
+            .open_google_api_key_picker => try self.record("event:open_google_api_key_picker", .{}),
             .clear_route_recovery_status => {
                 self.route_recovery_clear_count += 1;
                 try self.record("event:clear_route_recovery_status", .{});
@@ -1537,16 +2140,21 @@ pub const FakeAgentRuntimeDeps = struct {
                 self.finish_summary = finished.summary;
                 self.finish_projection = finished.terminal_projection;
                 self.finish_terminal_outcome = finished.terminal_outcome;
+                if (self.finish_presentation_text) |value| self.alloc.free(value);
+                self.finish_presentation_text = null;
+                if (finished.presentation_text) |value| {
+                    self.finish_presentation_text = try self.alloc.dupe(u8, value);
+                }
                 switch (finished.turn) {
                     .assistant => |entry| {
+                        self.finish_user_input_id = entry.user.input_id;
                         if (self.finish_assistant_text) |value| self.alloc.free(value);
                         self.finish_assistant_text = try self.alloc.dupe(u8, entry.assistant);
                     },
-                    .background_command => |entry| {
-                        if (self.background_event_log_path) |value| self.alloc.free(value);
-                        self.background_event_log_path = try self.alloc.dupe(u8, entry.log_path);
+                    .interrupted => |entry| {
+                        self.finish_user_input_id = entry.user.input_id;
+                        self.interrupted_event_count += 1;
                     },
-                    .interrupted => self.interrupted_event_count += 1,
                     .compacted_summary => {},
                 }
                 try self.record("event:finish_prompt", .{});
@@ -1577,14 +2185,19 @@ pub const FakeAgentRuntimeDeps = struct {
     fn pushText(raw: *anyopaque, emission: runtime_deps.TextEmission) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const text = switch (emission) {
-            .assistant_source => return,
-            .thought => |text| {
-                try self.thoughts.append(self.alloc, try self.alloc.dupe(u8, text));
-                try self.record("thought:{s}", .{text});
+            .assistant_started => return,
+            .answer_break => {
+                try self.record("text:answer_break", .{});
+                try self.answer_break_at.append(self.alloc, self.assistant_sources.items.len);
+                return;
+            },
+            .assistant_source => |text| {
+                try self.assistant_sources.append(self.alloc, try self.alloc.dupe(u8, text));
                 return;
             },
             .assistant_rendered => |text| text,
-            .operational => |text| text,
+            .assistant_restarted => |text| text,
+            .operational, .turn_failure, .saved_reply => |text| text,
         };
         try self.texts.append(self.alloc, try self.alloc.dupe(u8, text));
         if (self.cancel_on_text) |flag| {
@@ -1606,6 +2219,7 @@ pub const FakeAgentRuntimeDeps = struct {
         event: types.ToolLifecycleEvent,
     ) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = &event });
         switch (event) {
             .provisional, .authoritative_started => try self.record("status:started", .{}),
             .terminal => |terminal| {
@@ -1633,6 +2247,12 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.record("system_notice:{s}", .{text});
     }
 
+    fn sessionNotice(raw: *anyopaque, topic: []const u8, text: []const u8) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.session_notice_topics.append(self.alloc, try self.alloc.dupe(u8, topic));
+        try self.session_notices.append(self.alloc, try self.alloc.dupe(u8, text));
+    }
+
     fn interactiveNotice(raw: *anyopaque, notice: types.SemanticNotice) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const owned = try types.dupeSemanticNotice(self.alloc, notice);
@@ -1647,32 +2267,46 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.record("context_notice:{s}", .{text});
     }
 
+    fn savedRouteRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.saved_route_recovery_statuses.append(self.alloc, status);
+    }
+
     fn routeRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (status.kind == .auto_retry and
-            status.retry_deadline == null and
-            self.route_recovery_status_error_attempt == status.failed_attempt)
+        // Fails publishing the retrying status of one resend.
+        if (status.kind == .retrying and
+            self.route_recovery_status_error_attempt == status.attempt)
         {
             return error.TestRouteRecoveryPublicationFailed;
         }
         try self.route_recovery_statuses.append(self.alloc, status);
-        if (status.kind == .auto_retry and status.retry_deadline != null) {
+        if (status.kind == .retrying and self.compact_on_retrying) {
+            if (self.pending_compaction) |pending| pending.requestCompaction("fixture/model");
+        }
+        if (status.kind == .need_user) {
+            if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
+            if (self.cancel_on_need_user) |flag| {
+                const attempt_matches = self.cancel_on_need_user_attempt == null or self.cancel_on_need_user_attempt.? == status.attempt;
+                const text_matches = if (self.cancel_on_need_user_text) |text| std.mem.find(u8, status.text.slice(), text) != null else true;
+                if (attempt_matches and text_matches) flag.store(true, .seq_cst);
+            }
+            if (status.need) |need| if (need == .sign_in) {
+                if (self.sign_in_closed_on_sign_in_wait) |flag| flag.store(true, .seq_cst);
+            };
+        }
+        // Presses Esc while the request waits after the matching attempt.
+        if (status.kind == .waiting) {
             if (self.cancel_on_auto_retry_status) |flag| {
                 if (self.cancel_on_auto_retry_attempt == null or
-                    self.cancel_on_auto_retry_attempt.? == status.failed_attempt)
+                    self.cancel_on_auto_retry_attempt.? == status.attempt)
                 {
                     flag.store(true, .seq_cst);
                 }
             }
         }
-        if (self.pause_on_auto_retry_status and
-            status.kind == .auto_retry and
-            status.retry_deadline != null)
-        {
-            if (self.recovery_pause_flag) |flag| flag.store(true, .seq_cst);
-        }
         var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
-        try self.record("route_recovery_status:{s}", .{status.label(&label_buf)});
+        try self.record("route_recovery_status:{s}:{s}", .{ @tagName(status.kind), status.label(&label_buf) });
     }
 
     fn commandOutputComplete(raw: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) !void {
@@ -1705,17 +2339,21 @@ pub const PromptFixture = struct {
     grants: [0]PermissionGrant = .{},
     cancel_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []const u8 = "/tmp/workspace",
+    /// The turn settings each `job` carries.
+    settings: worker_runtime.AgentTurnSettings = .{},
 
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
+            .author = .user,
             .prompt = @constCast("user prompt"),
             .images = self.images[0..],
             .model = @constCast("anthropic/claude-opus-4.6"),
             .api_key = @constCast("key"),
-            .credential_source = .openai_api_key,
+            .credential_source = .ai_gateway_api_key,
             .permission_mode = .ask,
             .history = self.history[0..],
             .grants = self.grants[0..],
+            .agent_settings = self.settings,
         };
     }
 
@@ -1723,7 +2361,6 @@ pub const PromptFixture = struct {
         return .{
             .system_prompt = "system",
             .gateway_retry_count = 1,
-            .max_provider_attempts = model_response_recovery.default_max_provider_attempts,
             .gateway_chat_url = "https://example.invalid",
             .agent_step_limit = 8,
             .cancel_flag = &self.cancel_flag,
@@ -1898,12 +2535,19 @@ pub fn runFakePromptWithLifecycle(
     hooks.workspace_root = config.workspace_root;
     var deps = hooks.deps();
     deps.agent_stream_provider = gateway.provider();
+    if (hooks.observer) |observer| deps.observer = observer;
     if (hooks.execute_delegate) |delegate| {
         if (delegate.set_agent_stream_provider) |set_provider| {
             set_provider(delegate.ctx, deps.agent_stream_provider);
         }
     }
-    try runtime_orchestrator.processQueuedPrompt(
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(hooks.alloc);
+    try agent.restoreHistory(hooks.alloc, job.history);
+    hooks.pending_compaction = &agent;
+    defer hooks.pending_compaction = null;
+    try runtime_orchestrator.processAgentPrompt(
+        &agent,
         &deps,
         null,
         lifecycle,
@@ -1951,6 +2595,7 @@ fn freeStringList(alloc: Allocator, list: *std.ArrayList([]u8)) void {
 
 fn appendGrant(alloc: Allocator, list: *std.ArrayList(PermissionGrant), grant: PermissionGrant) !void {
     try list.append(alloc, .{
+        .shell_epoch = grant.shell_epoch,
         .tool_name = try alloc.dupe(u8, grant.tool_name),
         .target_path = try alloc.dupe(u8, grant.target_path),
     });
@@ -1983,6 +2628,34 @@ pub fn expectBodyContainsInOrder(gateway: *const FakeGateway, index: usize, need
     }
 }
 
+pub fn expectSingleTerminalOutcome(
+    events: []const types.ToolLifecycleEvent,
+    call_id: []const u8,
+    expected_kind: types.ToolOutcomeKind,
+) !void {
+    var matches: usize = 0;
+    for (events) |event| {
+        if (event != .terminal) continue;
+        const terminal = event.terminal;
+        if (!std.mem.eql(u8, terminal.id.call_id, call_id)) continue;
+        matches += 1;
+        try std.testing.expectEqual(expected_kind, terminal.outcome.kind);
+    }
+    try std.testing.expectEqual(@as(usize, 1), matches);
+}
+
+/// The text shown just before the first text that holds `needle` is a
+/// newline, which ends the text shown before it.
+pub fn expectNewlineBeforeText(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) !void {
+    for (hooks.texts.items, 0..) |text, index| {
+        if (std.mem.find(u8, text, needle) == null) continue;
+        try std.testing.expect(index > 0);
+        try std.testing.expectEqualStrings("\n", hooks.texts.items[index - 1]);
+        return;
+    }
+    return error.TestExpectedTextMissing;
+}
+
 fn countPromptContentText(value: std.json.Value, needle: []const u8) usize {
     return switch (value) {
         .string => |text| std.mem.count(u8, text, needle),
@@ -2009,11 +2682,8 @@ fn countPromptContentText(value: std.json.Value, needle: []const u8) usize {
 
 pub fn countPromptEntryText(entry: std.json.Value, needle: []const u8) usize {
     if (entry != .object) return 0;
-    var count: usize = 0;
-    if (entry.object.get("content")) |content| count += countPromptContentText(content, needle);
-    if (entry.object.get("output")) |output| count += countPromptContentText(output, needle);
-    if (entry.object.get("arguments")) |arguments| count += countPromptContentText(arguments, needle);
-    return count;
+    const content = entry.object.get("content") orelse return 0;
+    return countPromptContentText(content, needle);
 }
 pub fn expectGatewayPromptFinalUserText(gateway: *const FakeGateway, index: usize, expected_text: []const u8) !void {
     const alloc = std.testing.allocator;
@@ -2022,12 +2692,12 @@ pub fn expectGatewayPromptFinalUserText(gateway: *const FakeGateway, index: usiz
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[index], .{});
     defer parsed.deinit();
 
-    const input = parsed.value.object.get("input") orelse return error.TestExpectedPromptMessageMissing;
-    try std.testing.expect(input == .array and input.array.items.len > 0);
-    var i = input.array.items.len;
+    const prompt = parsed.value.object.get("prompt").?.array.items;
+    try std.testing.expect(prompt.len > 0);
+    var i = prompt.len;
     while (i > 0) {
         i -= 1;
-        const entry = input.array.items[i];
+        const entry = prompt[i];
         if (entry != .object) continue;
         const role = entry.object.get("role") orelse continue;
         if (role != .string or !std.mem.eql(u8, role.string, @tagName(types.ChatRole.user))) continue;
@@ -2035,6 +2705,29 @@ pub fn expectGatewayPromptFinalUserText(gateway: *const FakeGateway, index: usiz
         return;
     }
     return error.TestExpectedPromptMessageMissing;
+}
+
+/// Fails unless every message of `previous_body`'s prompt opens `next_body`'s
+/// prompt, byte for byte and in order: the next request extends the previous
+/// one, so the provider's prompt cache still covers all of it.
+pub fn expectPromptExtends(previous_body: []const u8, next_body: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var previous = try std.json.parseFromSlice(std.json.Value, alloc, previous_body, .{});
+    defer previous.deinit();
+    var next = try std.json.parseFromSlice(std.json.Value, alloc, next_body, .{});
+    defer next.deinit();
+    const previous_prompt = previous.value.object.get("prompt").?.array.items;
+    const next_prompt = next.value.object.get("prompt").?.array.items;
+    try std.testing.expect(next_prompt.len >= previous_prompt.len);
+    for (previous_prompt, next_prompt[0..previous_prompt.len]) |earlier, later| {
+        var earlier_bytes: std.Io.Writer.Allocating = .init(alloc);
+        defer earlier_bytes.deinit();
+        try text_utils.writeJsonCompact(earlier, &earlier_bytes.writer);
+        var later_bytes: std.Io.Writer.Allocating = .init(alloc);
+        defer later_bytes.deinit();
+        try text_utils.writeJsonCompact(later, &later_bytes.writer);
+        try std.testing.expectEqualStrings(earlier_bytes.written(), later_bytes.written());
+    }
 }
 
 pub fn countText(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) usize {
@@ -2064,6 +2757,15 @@ pub fn readTraceFile(alloc: Allocator, trace_path: []const u8, max_bytes: usize)
 pub fn textContains(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) bool {
     for (hooks.texts.items) |text| {
         if (std.mem.find(u8, text, needle) != null) return true;
+    }
+    return false;
+}
+
+/// Whether the host was told that later answer text starts a new answer
+/// between two pieces of answer text, not only after the last one.
+pub fn answerBreakBetweenTexts(hooks: *const FakeAgentRuntimeDeps) bool {
+    for (hooks.answer_break_at.items) |at| {
+        if (at > 0 and at < hooks.assistant_sources.items.len) return true;
     }
     return false;
 }

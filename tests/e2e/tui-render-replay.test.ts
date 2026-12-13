@@ -12,13 +12,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
 import {
   assertPaneContains,
   assertSingleFooter,
 } from "./tui-render-assertions";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 45_000;
@@ -67,7 +68,7 @@ async function launch(options: {
   );
 
   const s = await TmuxSession.create({
-    cmd: `env -u OPENAI_API_KEY FX_DISABLE_KEYCHAIN=1 FX_SKIP_ONBOARDING=1 ${FX_BIN}`,
+    cmd: `env -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN FX_DISABLE_KEYCHAIN=1 FX_TEST_SKIP_ONBOARDING=1 ${shellQuote(FX_BIN)}`,
     cwd: workDir,
     width: 88,
     height: 30,
@@ -114,7 +115,7 @@ async function launchAutomaticRecording(options: {
   const goldenPath = join(workDir, "grid.txt");
   const tracePath = join(workDir, "trace.log");
   const s = await TmuxSession.create({
-    cmd: `env -u OPENAI_API_KEY FX_DISABLE_KEYCHAIN=1 FX_SKIP_ONBOARDING=1 ${FX_BIN}`,
+    cmd: `env -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN FX_DISABLE_KEYCHAIN=1 FX_TEST_SKIP_ONBOARDING=1 ${shellQuote(FX_BIN)}`,
     cwd: workDir,
     width: 180,
     height: 36,
@@ -163,7 +164,7 @@ describe("tui: render record/replay", () => {
       const goldenPath = join(workDir, "grid.txt");
       const tracePath = join(workDir, "trace.log");
 
-      const replayJsonOutput = execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+      const replayJsonOutput = execFxSync(["replay", tapePath, "--json"], {
         encoding: "utf8",
       });
       const replay = parseReplayJson(replayJsonOutput);
@@ -171,12 +172,11 @@ describe("tui: render record/replay", () => {
       expect(replay.resize_count).toBe(0);
       expect(replay.stdout_bytes).toBeGreaterThan(0);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--golden", goldenPath], {
-        env: {
-          ...process.env,
+      execFxSync(["replay", tapePath, "--golden", goldenPath], {
+        env: fxChildEnv({
           FX_TRACE_LOG: tracePath,
           FX_TRACE_SCOPES: TRACE_SCOPES,
-        },
+        }),
       });
       const trace = readTrace(tracePath);
       expect(trace).not.toContain("viewport_validation_clamped");
@@ -202,7 +202,7 @@ describe("tui: render record/replay", () => {
         await session.waitForText(draft, 5_000);
       }
 
-      const frames = readTapeFrames(launched.tapePath);
+      const frames = await readWholeTape(launched.tapePath, TIMEOUT);
       let previous_input_index = -1;
       for (const byte of ["w", "h", "y"]) {
         const input_index = frames.findIndex(
@@ -235,7 +235,7 @@ describe("tui: render record/replay", () => {
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("why");
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       const grid = readFileSync(launched.goldenPath, "utf8");
       expect(grid).toContain("why");
 
@@ -257,16 +257,14 @@ describe("tui: render record/replay", () => {
       await session.waitForText("x", 5_000);
 
       const stdout = Buffer.concat(
-        readTapeFrames(launched.tapePath)
-          .filter((frame) => frame.kind === 1)
-          .map((frame) => frame.payload),
+        (await readWholeStdoutFrames(launched.tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString("binary");
       expect(stdout).not.toContain("\x1b[?2026h");
       expect(stdout).not.toContain("\x1b[?2026l");
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("x");
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       expect(readFileSync(launched.goldenPath, "utf8")).toContain("x");
 
       await session.sendKeys("C-u");
@@ -291,7 +289,7 @@ describe("tui: render record/replay", () => {
       const goldenPath = join(workDir, "grid.txt");
       const tracePath = join(workDir, "trace.log");
 
-      const replayJsonOutput = execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+      const replayJsonOutput = execFxSync(["replay", tapePath, "--json"], {
         encoding: "utf8",
       });
       const replay = parseReplayJson(replayJsonOutput);
@@ -299,12 +297,11 @@ describe("tui: render record/replay", () => {
       expect(replay.resize_count).toBe(0);
       expect(replay.stdout_bytes).toBeGreaterThan(0);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--golden", goldenPath], {
-        env: {
-          ...process.env,
+      execFxSync(["replay", tapePath, "--golden", goldenPath], {
+        env: fxChildEnv({
           FX_TRACE_LOG: tracePath,
           FX_TRACE_SCOPES: TRACE_SCOPES,
-        },
+        }),
       });
       const trace = readTrace(tracePath);
       expect(trace).not.toContain("InvalidActivityPlacement");
@@ -329,16 +326,17 @@ describe("tui: render record/replay", () => {
         { length: 33 },
         (_, index) => `captured input line ${index + 1}: ${"x".repeat(32)}`,
       ).join("\n");
-      const authNotice = "● Auth: Fx needs a model credential.";
+      const authNotice = "auth: fx needs access to Vercel AI Gateway. Run /login to sign in, /provider to use an API key, or set AI_GATEWAY_API_KEY.";
       const launched = await launch({ recordInput: true });
       session = launched.session;
 
       await session.pasteText(pasted);
       await session.waitForText("[Pasted text #1, 33 lines]", 5_000);
       await session.sendKeys("Enter");
-      await session.waitForText(authNotice, 5_000);
+      await session.waitForText("auth: fx needs access", 5_000);
+      expect((await session.captureFullScrollback()).replace(/\s+/g, " ")).toContain(authNotice);
 
-      const stdin = readTapeFrames(launched.tapePath)
+      const stdin = (await readWholeTape(launched.tapePath, TIMEOUT))
         .filter((frame) => frame.kind === 2)
         .map((frame) => frame.payload.toString("binary"))
         .join("");
@@ -347,7 +345,7 @@ describe("tui: render record/replay", () => {
       expect(pasteEnd).toBeGreaterThanOrEqual(recordedPaste.length);
       expect(stdin.slice(pasteEnd)).toMatch(/^(?:\x1b\[\?[\d;]*c)*\r/);
 
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       expect(
         readFileSync(launched.goldenPath, "utf8").replaceAll("|", " ").replace(/\s+/g, " "),
       ).toContain(authNotice);
@@ -370,18 +368,17 @@ describe("tui: render record/replay", () => {
       session = launched.session;
 
       await session.sendText(marker);
-      await session.waitForText("Fx needs a model credential", 5_000);
+      await session.waitForText("fx needs access to Vercel AI Gateway", 5_000);
       await session.sendKeys("C-u");
-      await session.sendText("/status");
-      await session.waitForText("permission_mode", 5_000);
+      await session.sendText("/allowlist");
+      await session.waitForText("* allowlist: effective", 5_000);
       await session.sendKeys("-l 'replay_input_tail_visible'");
       await session.waitForText(inputTail, 5_000);
       await session.resizeWindow(64, 24);
       await session.resizeWindow(116, 36);
       await session.resizeWindow(88, 30);
 
-      const replayJsonOutput = execFileSync(
-        FX_BIN,
+      const replayJsonOutput = execFxSync(
         ["replay", launched.tapePath, "--json"],
         { encoding: "utf8" },
       );
@@ -390,7 +387,7 @@ describe("tui: render record/replay", () => {
       if (replay.stdout_bytes <= 0) failures.push("replay reported no stdout bytes");
       if (replay.resize_count < 3) failures.push("replay reported too few resize frames");
 
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       const gridText = readFileSync(launched.goldenPath, "utf8");
       const grid = gridText.replace(/\n$/, "").split("\n");
       assertPaneContains(gridText, inputTail, failures, "replay grid");
@@ -398,8 +395,9 @@ describe("tui: render record/replay", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/quit");
-      const exited = await session.waitForSessionEnd(5_000);
-      if (!exited) failures.push("recorded session did not exit");
+      // The checks below read the tape, which is whole only once fx has
+      // exited; this throws when fx has not exited within 5 s.
+      await session.waitForSessionEnd(5_000);
       session = null;
 
       assertNoPostFrameScrollSplits(launched.tapePath, failures);
@@ -427,27 +425,25 @@ describe("tui: render record/replay", () => {
         "visual terminal capture:",
       );
       await session.sendText(marker);
-      await session.waitForText("Fx needs a model credential", 5_000);
+      await session.waitForText("fx needs access to Vercel AI Gateway", 5_000);
       await session.sendKeys(`-l '${inputTail}'`);
       await session.waitForText(inputTail, 5_000);
       await session.resizeWindow(120, 28);
 
-      const replayJsonOutput = execFileSync(
-        FX_BIN,
+      const replayJsonOutput = execFxSync(
         ["replay", launched.tapePath, "--json"],
         { encoding: "utf8" },
       );
       const replay = parseReplayJson(replayJsonOutput);
       if (replay.resize_count < 1) failures.push("replay reported no resize frame");
 
-      execFileSync(FX_BIN, ["replay", launched.tapePath, "--golden", launched.goldenPath]);
+      execFxSync(["replay", launched.tapePath, "--golden", launched.goldenPath]);
       const gridText = readFileSync(launched.goldenPath, "utf8");
       assertPaneContains(gridText, inputTail, failures, "automatic recording replay grid");
 
       await session.sendKeys("C-u");
       await session.sendText("/quit");
-      const exited = await session.waitForSessionEnd(5_000);
-      if (!exited) failures.push("recorded session did not exit");
+      await session.waitForSessionEnd(5_000);
       session = null;
 
       expect(failures).toEqual([]);
@@ -468,7 +464,7 @@ describe("tui: render record/replay", () => {
       expect(statSync(launched.tapePath).mode & 0o077).toBe(0);
 
       await session.sendKeys("C-o");
-      await session.waitForText("Full detail · ctrl o close", 5_000);
+      await session.waitForText("esc close · pgup/pgdn scroll", 5_000);
       await session.waitForText("visual terminal capture:", 5_000);
       await session.sendKeys("C-o");
       await session.waitForComposer(5_000);
@@ -477,8 +473,8 @@ describe("tui: render record/replay", () => {
       );
 
       await session.sendText(marker);
-      await session.waitForText("Fx needs a model credential", 5_000);
-      execFileSync(FX_BIN, [
+      await session.waitForText("fx needs access to Vercel AI Gateway", 5_000);
+      execFxSync([
         "replay",
         launched.tapePath,
         "--golden",
@@ -500,7 +496,7 @@ describe("tui: render record/replay", () => {
       const forbiddenPrompt = "trace_secret_prompt_token_6179";
       const forbiddenTokens = [
         forbiddenPrompt,
-        "Fx needs a model credential",
+        "fx needs access to Vercel AI Gateway",
         "footer row preview secret",
         "shimmer label secret",
         "command output secret",
@@ -511,11 +507,11 @@ describe("tui: render record/replay", () => {
       session = launched.session;
 
       await session.sendText(forbiddenPrompt);
-      await session.waitForText("Fx needs a model credential", 5_000);
+      await session.waitForText("fx needs access to Vercel AI Gateway", 5_000);
       await session.resizeWindow(72, 24);
       await session.sendKeys("C-u");
-      await session.sendText("/status");
-      await session.waitForText("permission_mode", 5_000);
+      await session.sendText("/allowlist");
+      await session.waitForText("* allowlist: effective", 5_000);
       const trace = await waitForTrace(
         launched.tracePath,
         (text) =>

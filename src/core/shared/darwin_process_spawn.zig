@@ -1,6 +1,7 @@
-const io_mod = @import("io.zig");
 const std = @import("std");
 const builtin = @import("builtin");
+const signal_disposition = @import("signal_disposition.zig");
+const environment_scope = @import("environment_scope.zig");
 
 var wrapped_vtable: std.Io.VTable = undefined;
 var wrapped_original_vtable: ?*const std.Io.VTable = null;
@@ -69,7 +70,9 @@ fn process_spawn_inheriting_fd(
     }
 
     const progress_fileno: std.posix.fd_t = 3;
-    const child_environment = if (options.environ_map) |environment|
+    // This adapter replaces the spawn under environment_scope.wrapIo, so a
+    // child of an embedded runtime takes that runtime's environment here.
+    const child_environment = if (options.environ_map orelse environment_scope.current()) |environment|
         try environment.createPosixBlock(arena, .{
             .zig_progress_fd = if (progress_pipe == null) -1 else progress_fileno,
         })
@@ -97,10 +100,15 @@ fn process_spawn_inheriting_fd(
     try check_spawn_call(std.c.posix_spawnattr_init(&attributes));
     defer _ = std.c.posix_spawnattr_destroy(&attributes);
 
+    // The child gets the close signals at their default, also those fx
+    // ignores (`signal_disposition.child_default_signals`).
     var flags: std.c.POSIX_SPAWN = .{
         .CLOEXEC_DEFAULT = true,
         .START_SUSPENDED = options.start_suspended,
+        .SETSIGDEF = true,
     };
+    const child_defaults = signal_disposition.childDefaultSignalSet();
+    try check_spawn_call(posix_spawnattr_setsigdefault(&attributes, &child_defaults));
     if (options.pgid) |process_group| {
         flags.SETPGROUP = true;
         try set_process_group(&attributes, process_group);
@@ -261,12 +269,17 @@ fn add_inherit_or_dup(
     }
 }
 
-fn inherited_fd_target(source: std.posix.fd_t) std.posix.fd_t {
+pub fn inherited_fd_target(source: std.posix.fd_t) std.posix.fd_t {
     return if (source == preferred_inherited_fd_target)
         preferred_inherited_fd_target + 1
     else
         preferred_inherited_fd_target;
 }
+
+extern "c" fn posix_spawnattr_setsigdefault(
+    attributes: *std.c.posix_spawnattr_t,
+    signals: *const std.posix.sigset_t,
+) c_int;
 
 extern "c" fn posix_spawnattr_setpgroup(
     attributes: *std.c.posix_spawnattr_t,
@@ -277,25 +290,36 @@ fn set_process_group(
     attributes: *std.c.posix_spawnattr_t,
     process_group: std.posix.pid_t,
 ) std.process.SpawnError!void {
-    const result = posix_spawnattr_setpgroup(attributes, process_group);
+    return check_process_group(posix_spawnattr_setpgroup(attributes, process_group));
+}
+
+fn check_process_group(result: c_int) std.process.SpawnError!void {
     if (result == 0) return;
-    const err: std.posix.E = @fromBackingInt(@intCast(result));
+    const err = errno_from_code(result) orelse return error.Unexpected;
     if (err == .INVAL) return error.InvalidProcessGroupId;
     return map_errno(err);
 }
 
 fn check_spawn_call(result: c_int) std.process.SpawnError!void {
     if (result == 0) return;
-    return map_errno(@fromBackingInt(@intCast(result)));
+    return map_errno(errno_from_code(result) orelse return error.Unexpected);
 }
 
 fn map_spawn_error(
     result: c_int,
     options: std.process.SpawnOptions,
 ) std.process.SpawnError {
-    const err: std.posix.E = @fromBackingInt(@intCast(result));
+    const err = errno_from_code(result) orelse return error.Unexpected;
     if (err == .INVAL and options.pgid != null) return error.InvalidProcessGroupId;
     return map_errno(err);
+}
+
+/// The errno for a libc result code, or null when the code does not fit the
+/// errno type. A libc code is an errno, so only a bad value gets here.
+fn errno_from_code(code: c_int) ?std.posix.E {
+    const Backing = @typeInfo(std.posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return null;
+    return @fromBackingInt(backing);
 }
 
 fn map_errno(err: std.posix.E) std.process.SpawnError {
@@ -446,7 +470,34 @@ fn close_new_fds(before: [max_tracked_fd]bool, after: [max_tracked_fd]bool) void
     }
 }
 
+test "Darwin spawn turns a result code outside the errno range into Unexpected" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const out_of_range = [_]c_int{ 70000, -1 };
+    for (out_of_range) |code| {
+        try std.testing.expectError(error.Unexpected, check_process_group(code));
+        try std.testing.expectError(error.Unexpected, check_spawn_call(code));
+        try std.testing.expectEqual(@as(std.process.SpawnError, error.Unexpected), map_spawn_error(code, .{ .argv = &.{"true"}, .pgid = 1 }));
+    }
+}
+
+test "Darwin spawn keeps the named errno for a result code in the errno range" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    try std.testing.expectError(error.InvalidProcessGroupId, check_process_group(@as(c_int, @backingInt(std.posix.E.INVAL))));
+    try std.testing.expectError(error.SystemResources, check_spawn_call(@as(c_int, @backingInt(std.posix.E.NOMEM))));
+}
+
+test "FXC-2431: errno_from_code names a code in the errno range and returns null outside it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(?std.posix.E, .SRCH), errno_from_code(@backingInt(std.posix.E.SRCH)));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(-1));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(std.math.minInt(c_int)));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(std.math.maxInt(c_int)));
+}
+
 test "Darwin spawn resolves argv through parent PATH and replaces the child environment" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const alloc = std.testing.allocator;
     var environment = std.process.Environ.Map.init(alloc);
@@ -467,6 +518,7 @@ test "Darwin spawn resolves argv through parent PATH and replaces the child envi
 }
 
 test "Darwin explicit inherited descriptor avoids low user descriptors" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     for ([_]std.posix.fd_t{
         0,
@@ -509,6 +561,7 @@ test "Darwin explicit inherited descriptor avoids low user descriptors" {
 }
 
 test "Darwin inherited descriptor survives Bash script execution" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const pipe = try create_pipe(false);
     defer close_pipe(pipe);
@@ -543,6 +596,7 @@ test "Darwin inherited descriptor survives Bash script execution" {
 }
 
 test "Darwin spawn accepts path and directory working directories" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -571,6 +625,7 @@ test "Darwin spawn accepts path and directory working directories" {
 }
 
 test "Darwin spawn preserves pipe stdio in every direction" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const alloc = std.testing.allocator;
     var child = try std.process.spawn(io, .{
@@ -595,6 +650,7 @@ test "Darwin spawn preserves pipe stdio in every direction" {
 }
 
 test "Darwin spawn preserves inherit ignore file and close stdio modes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
 
     var inherited = try std.process.spawn(io, .{
@@ -638,6 +694,7 @@ test "Darwin spawn preserves inherit ignore file and close stdio modes" {
 }
 
 test "Darwin spawn reports launch errors and preserves wait and kill" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const missing_before = try child_pid_snapshot();
     try std.testing.expectError(error.FileNotFound, std.process.spawn(io, .{
@@ -677,6 +734,7 @@ test "Darwin spawn reports launch errors and preserves wait and kill" {
 extern "c" fn getpgid(pid: std.posix.pid_t) std.posix.pid_t;
 
 test "Darwin spawn creates and joins a pipeline process group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const alloc = std.testing.allocator;
     var producer = try std.process.spawn(io, .{
@@ -742,6 +800,7 @@ const ParallelSpawn = struct {
 };
 
 test "parallel Darwin spawns isolate descriptors and each output reaches EOF" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     var start: std.Io.Semaphore = .{ .permits = 0 };
     var workers = [_]ParallelSpawn{
@@ -755,21 +814,24 @@ test "parallel Darwin spawns isolate descriptors and each output reaches EOF" {
         .{ .io = io, .start = &start, .token = "seven" },
     };
     var threads: [workers.len]std.Thread = undefined;
-    var started: usize = 0;
-    errdefer {
-        for (0..started) |_| start.post(io);
-        for (threads[0..started]) |thread| thread.join();
+    {
+        // The started threads go together once every spawn is done, and each
+        // is joined once, on every way out of this block.
+        var started: usize = 0;
+        defer {
+            for (0..started) |_| start.post(io);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&threads, &workers) |*thread, *worker| {
+            thread.* = try std.Thread.spawn(.{}, ParallelSpawn.run, .{worker});
+            started += 1;
+        }
     }
-    for (&threads, &workers) |*thread, *worker| {
-        thread.* = try io_mod.spawn(.{}, ParallelSpawn.run, .{worker});
-        started += 1;
-    }
-    for (threads) |_| start.post(io);
-    for (threads) |thread| thread.join();
     for (workers) |worker| try std.testing.expect(worker.passed);
 }
 
 test "Darwin spawn partial setup failure closes every parent descriptor" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const before = open_fd_snapshot();
     const children_before = try child_pid_snapshot();
@@ -788,6 +850,7 @@ test "Darwin spawn partial setup failure closes every parent descriptor" {
 }
 
 test "Darwin spawn partial setup failure leaves no child behind" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const before = try child_pid_snapshot();
     try std.testing.expectError(error.FileNotFound, std.process.spawn(io, .{

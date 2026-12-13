@@ -1,7 +1,7 @@
 const std = @import("std");
+const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const approval_decision = @import("../permissions/approval_decision.zig");
-const subagent_input = @import("../subagent/input_action.zig");
 
 /// Describes a mouse-wheel direction after terminal input has been decoded by UI.
 pub const MouseWheel = enum {
@@ -54,7 +54,6 @@ pub const ShortcutAction = union(enum) {
     cut_selection,
     undo,
     redo,
-    history_previous,
     history_next,
     delete_backward,
     delete_forward,
@@ -70,8 +69,6 @@ pub const ShortcutAction = union(enum) {
 
 /// Typed result of UI-owned terminal escape decoding.
 pub const Action = union(enum) {
-    history_up,
-    history_down,
     cursor_up,
     cursor_down,
     cursor_left,
@@ -89,10 +86,16 @@ pub const Action = union(enum) {
     delete_word_right,
     delete_to_line_start,
     delete_to_line_end,
-    clear_line,
     toggle_full_transcript,
     toggle_permission_mode,
     open_all_sessions,
+    open_model_catalog,
+    /// Ctrl+T: moves the current model to its next reasoning effort: from
+    /// `default` through each level it lists, then back to `default`.
+    cycle_effort,
+    /// Ctrl+X: opens the agent list whatever the composer holds, or goes
+    /// back from it while it is open.
+    open_agent_list,
     insert_newline,
     paste_start,
     paste_end,
@@ -110,7 +113,6 @@ pub const RawTerminalInput = struct {
     composer_shortcut: ?ShortcutAction = null,
     approval_action: ?approval_decision.Action = null,
     question_action: ?question_prompt.Action = null,
-    subagent_action: ?subagent_input.Action = null,
 };
 
 /// A decoded terminal action plus the state captured when its leading Escape
@@ -120,7 +122,6 @@ pub const DecodedTerminalAction = struct {
     composer_shortcut: ?ShortcutAction = null,
     approval_focused_edit: ?approval_decision.DraftAction = null,
     question_action: ?question_prompt.Action = null,
-    subagent_action: ?subagent_input.Action = null,
     cancel_pending: bool = false,
 };
 
@@ -136,7 +137,6 @@ pub const TerminalDecodeContext = struct {
     now_ms: i64,
     paste_active: bool,
     cancel_pending: bool,
-    child_route_active: bool,
     question_freeform_selected: bool = false,
 };
 
@@ -145,6 +145,9 @@ pub const TerminalDecodeContext = struct {
 /// admission and cancellation context are captured at the original boundary.
 pub const TerminalInputIngress = struct {
     event: ?TerminalInputEvent = null,
+    /// The chord this report names, set only with the event it came with. The
+    /// event itself is unchanged, so an unassigned chord behaves as before.
+    chord: ?shortcut_rules.Chord = null,
     interrupts_pending_text: bool = false,
     replay_byte_after_routing: ?u8 = null,
 

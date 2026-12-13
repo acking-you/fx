@@ -1,6 +1,7 @@
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const std = @import("std");
-const change_tracker = @import("change_tracker.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
 const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("workspace_access.zig");
@@ -50,6 +51,21 @@ pub fn applicableTargetsForImages(
     return targets;
 }
 
+/// What a host's attachments bring to a turn's project context: the files the
+/// user named by absolute path, and the sources the host could not use as
+/// files, such as a remote URI. The runtime delivers them as a note on the
+/// turn's own message, not in the instructions, so the instructions stay as
+/// the provider cached them. The turn borrows the storage; the host owns it.
+pub const AttachedFiles = struct {
+    targets: []const ApplicableTarget = &.{},
+    omissions: []const ContextOmissionInput = &.{},
+    omission_summary: ?ContextOmissionSummary = null,
+
+    pub fn isEmpty(self: AttachedFiles) bool {
+        return self.targets.len == 0 and self.omissions.len == 0 and self.omission_summary == null;
+    }
+};
+
 pub const OmissionReason = enum {
     home_unavailable,
     home_outside_workspace,
@@ -59,6 +75,10 @@ pub const OmissionReason = enum {
     non_regular,
     symlink,
     selection_cap,
+    host_unreadable,
+    /// The caller's instruction filter left the file out. Last, so the backing
+    /// integers of the earlier reasons stay as they are.
+    hook_denied,
 
     pub fn label(self: OmissionReason) []const u8 {
         return switch (self) {
@@ -70,7 +90,87 @@ pub const OmissionReason = enum {
             .non_regular => "non-regular rule file",
             .symlink => "symlinked rule file",
             .selection_cap => "selection cap",
+            .host_unreadable => "host cannot read instruction files",
+            .hook_denied => "a hook left it out",
         };
+    }
+};
+
+/// One project instruction file read through a host. `bytes` is owned by the
+/// allocator passed to `InstructionFileReader.read` and holds the first
+/// `@min(total_bytes, max_bytes)` bytes.
+pub const InstructionFile = struct {
+    bytes: []u8,
+    total_bytes: u64,
+};
+
+pub const InstructionFileError = Allocator.Error || error{
+    /// The host has no instruction file access.
+    HostUnreadable,
+    /// The host failed, timed out, or returned malformed or non-UTF-8 content.
+    Unreadable,
+    /// The path is outside what the host allows fx to read.
+    UnsafePath,
+};
+
+/// Reads project instruction files (AGENTS.md) through an embedding host.
+pub const InstructionFileReader = struct {
+    read_fn: *const fn (Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile,
+    /// Largest prefix one read copies; callers never request more.
+    max_read_bytes: usize,
+
+    /// Returns null when the file does not exist. The read may block on the host.
+    pub fn read(self: InstructionFileReader, alloc: Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile {
+        return self.read_fn(alloc, path, max_bytes);
+    }
+};
+
+/// Where the default provider finds project instruction files.
+pub const InstructionFiles = union(enum) {
+    /// The local filesystem, with HOME taken from the environment.
+    filesystem,
+    /// A host workspace. `home` is an absolute host path borrowed from the
+    /// composing host for the lifetime of the registry that carries it.
+    host: struct {
+        home: []const u8,
+        reader: InstructionFileReader,
+    },
+    /// A host workspace exists but cannot read instruction files. The provider
+    /// reports the omission instead of silently skipping AGENTS.md.
+    host_unreadable,
+    /// No workspace exists, so there are no instruction files to read.
+    none,
+
+    /// A stamp of the instruction file at `path` as this source reads it, so
+    /// a later turn can tell whether the file changed since a context note
+    /// delivered it (D93). A local file is stamped by the metadata of the file
+    /// the rules come from, through a symlink too, as the indexer stamps its
+    /// sources: inode, size, and modification and change times. A host file
+    /// has no metadata here, so it is stamped by the bytes the host returns.
+    /// Never 0; returns 0 when the file cannot be read.
+    pub fn sourceStamp(self: InstructionFiles, alloc: Allocator, path: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        switch (self) {
+            .filesystem => {
+                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch return 0;
+                const fields = [_]u64{
+                    stat.size,
+                    @bitCast(@as(i64, @truncate(stat.mtime.nanoseconds))),
+                    @bitCast(@as(i64, @truncate(stat.ctime.nanoseconds))),
+                    @intCast(stat.inode),
+                };
+                hasher.update(std.mem.sliceAsBytes(&fields));
+            },
+            .host => |host_files| {
+                const file = (host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch return 0) orelse return 0;
+                defer alloc.free(file.bytes);
+                hasher.update(std.mem.asBytes(&file.total_bytes));
+                hasher.update(file.bytes);
+            },
+            .host_unreadable, .none => return 0,
+        }
+        // 53 bits stay exact for any JSON reader of the saved session.
+        return (hasher.final() & ((@as(u64, 1) << 53) - 1)) | 1;
     }
 };
 
@@ -126,13 +226,41 @@ fn hashUsize(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
     hasher.update(&bytes);
 }
 
+/// Why fx is about to load an instruction file, as hooks name it.
+pub const InstructionLoadReason = enum {
+    /// The profile, project, or launch-ancestor file, loaded when the context gathers.
+    session_start,
+    /// A folder file that a tool call's target or an attachment reaches.
+    nested_traversal,
+};
+
+/// Asks whether an instruction file may load. fx leaves the file out, and records a
+/// `hook_denied` omission, when `allow` returns false. `stamp` is the file's `sourceStamp`.
+pub const InstructionFilter = struct {
+    context: *anyopaque,
+    allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
+};
+
+/// Asks whether the permission policy lets fx read an instruction file
+/// outside the workspace, as it would judge a `read_file` of it with no
+/// prompt and no review. Without one, no file outside the workspace loads.
+pub const InstructionReadPolicy = struct {
+    context: *anyopaque,
+    allows: *const fn (context: *anyopaque, path: []const u8) bool,
+};
+
+/// The context of a session's instructions. It names no file a turn attaches,
+/// since those would change the instructions the provider cached: a turn's
+/// attachments reach the model as a note, through `LaterContextInput`
+/// (`AttachedFiles`).
 pub const InitialContextInput = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
-    targets: []const ApplicableTarget = &.{},
-    omissions: []const ContextOmissionInput = &.{},
-    omission_summary: ?ContextOmissionSummary = null,
     context_limits: context_limits.Values = .{},
+    /// Assigned by `Registry` from its composition when routed through it.
+    instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each instruction file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
 };
 
 pub const LaterContextInput = struct {
@@ -141,7 +269,20 @@ pub const LaterContextInput = struct {
     targets: []const ApplicableTarget,
     delivered_sources: []const []const u8,
     evaluated_endpoints: []const []const u8,
+    /// Delivered sources that may get a reminder when a target reaches them:
+    /// rules an earlier turn's note delivered and this turn has not reminded.
+    remind_sources: []const []const u8 = &.{},
+    /// Attachments the host could not use as files, which the selection
+    /// reports with the rules it delivers.
+    omissions: []const ContextOmissionInput = &.{},
+    omission_summary: ?ContextOmissionSummary = null,
     context_limits: context_limits.Values = .{},
+    /// Assigned by `Registry` from its composition when routed through it.
+    instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each instruction file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
+    /// Asked before each instruction file outside the workspace loads.
+    outside_read_policy: ?InstructionReadPolicy = null,
 };
 
 /// Owns provider-produced context bytes and delivery-state additions. The
@@ -151,14 +292,22 @@ pub const ProviderContext = struct {
     delivered_sources: [][]u8 = &.{},
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
+    /// One reminder line per `reminded_sources` entry: the targets reached
+    /// rules from `LaterContextInput.remind_sources` again.
+    reminders: ?[]u8 = null,
+    reminded_sources: [][]u8 = &.{},
 
     pub fn deinit(self: *ProviderContext, alloc: Allocator) void {
         if (self.content) |content| {
             if (content.len > 0) alloc.free(content);
         }
+        if (self.reminders) |reminders| {
+            if (reminders.len > 0) alloc.free(reminders);
+        }
         freeOwnedStrings(alloc, self.delivered_sources);
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
+        freeOwnedStrings(alloc, self.reminded_sources);
         self.* = .{};
     }
 
@@ -245,13 +394,30 @@ pub const HostWorkspaceContext = struct {
     home: []const u8,
 };
 
+/// How this turn's requests run, beside the model that the turn context already
+/// names. Names and switches only: a provider's name, never its binding,
+/// endpoint, or credential.
+pub const TurnSelectionNames = struct {
+    provider: []const u8,
+    effort: []const u8,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+};
+
 pub const TransientContextInput = struct {
     workspace_root: []const u8,
     host_workspace: ?HostWorkspaceContext = null,
     access_scope: ?workspace_access.AccessScope = null,
     interactive: bool,
     permission_mode: types.PermissionMode,
-    tracker: ?*change_tracker.ChangeTracker,
+    model: []const u8 = "",
+    /// The agent's subagents as one runtime note, written by its subagent
+    /// host (`Runtime.teamNote` in src/core/subagent/tool_host.zig); null
+    /// when it has none.
+    subagents: ?[]const u8 = null,
+    /// Provider, effort, and speed for the turn context's `model:` line. Null
+    /// when the host does not track them, and then only the model is written.
+    turn_selection: ?TurnSelectionNames = null,
 };
 
 pub const Provider = struct {
@@ -278,12 +444,31 @@ pub const Provider = struct {
     }
 };
 
+fn gather_empty_context(_: Allocator, _: InitialContextInput) ProviderError!ProviderContext {
+    return .{};
+}
+
+fn append_no_context(_: StaticContextInput, _: Allocator, _: *std.ArrayList(types.ChatMessage)) ProviderError!void {}
+
+fn append_no_transient_context(_: TransientContextInput, _: Allocator, _: *std.ArrayList(types.ChatMessage)) ProviderError!void {}
+
+pub const empty_provider = Provider{
+    .id = "core.empty_context",
+    .gather_project_context_fn = gather_empty_context,
+    .select_applicable_project_context_fn = selectNoApplicableProjectContext,
+    .append_static_fn = append_no_context,
+    .append_transient_fn = append_no_transient_context,
+};
+
 pub fn selectNoApplicableProjectContext(_: Allocator, _: LaterContextInput) ProviderError!ProviderContext {
     return .{};
 }
 
 pub const Registry = struct {
     default_provider: Provider,
+    /// Every gather and selection routed through this registry reads project
+    /// instruction files from this source, so later context matches startup.
+    instruction_files: InstructionFiles = .filesystem,
 
     pub fn defaultProvider(self: Registry) Provider {
         return self.default_provider;
@@ -291,7 +476,9 @@ pub const Registry = struct {
 
     pub fn gatherDefaultSnapshot(self: Registry, alloc: Allocator, input: InitialContextInput) ProviderError!GatheredContextSnapshot {
         const provider = self.defaultProvider();
-        var gathered = try provider.gatherProjectContext(alloc, input);
+        var routed = input;
+        routed.instruction_files = self.instruction_files;
+        var gathered = try provider.gatherProjectContext(alloc, routed);
         errdefer gathered.deinit(alloc);
 
         var snapshot: GatheredContextSnapshot = .{
@@ -321,7 +508,9 @@ pub const Registry = struct {
     }
 
     pub fn selectDefaultApplicableContext(self: Registry, alloc: Allocator, input: LaterContextInput) ProviderError!ProviderContext {
-        return self.defaultProvider().selectApplicableProjectContext(alloc, input);
+        var routed = input;
+        routed.instruction_files = self.instruction_files;
+        return self.defaultProvider().selectApplicableProjectContext(alloc, routed);
     }
 
     pub fn appendDefaultStatic(self: Registry, input: StaticContextInput, alloc: Allocator, messages: *std.ArrayList(types.ChatMessage)) ProviderError!void {
@@ -397,7 +586,7 @@ pub const Fragment = enum {
             .scoped_instructions => "bounded global, workspace, and nested scoped rules plus the bounded visible skill catalog",
             .available_tools => "gateway-advertised tool schemas after permission and entrypoint filtering",
             .permission_mode => "captured ask, auto, or yolo baseline for the active turn without rule or grant contents",
-            .environment_metadata => "OS, shell, date, and home directory",
+            .environment_metadata => "OS, shell, date, home directory, and live/non-live background runtime hints",
             .session_metadata => "model, step budget, max tool-result bytes, conversation history, grants, loaded skills, and persisted session id when present",
         };
     }
@@ -458,7 +647,7 @@ const current_inventory = [_]EntrypointInventory{
         .entrypoint = .interactive,
         .assembly_path = "main.App.enqueuePrompt -> app_agent_runtime.processQueuedPrompt -> agent_runtime dependencies",
         .static_context = "builtins/context captures one global/root/ancestor/applicable AGENTS.md snapshot before enqueue, then adds scoped deltas from effective structured tool targets",
-        .transient_context = "tool_runtime transient context each model step: env_context and captured permission mode",
+        .transient_context = "tool_runtime transient context each model step: env_context, captured permission mode, background runtime, non-live background history",
         .tools = "App.snapshotModelToolProjection pairs full tool advertisement with included custom-provider guidance after permission",
         .permission = "PermissionEngine mode, persistent rules, and session grants are enforced by interactive permission prompts",
         .session = "live SessionRuntime history plus persisted session/log/artifact stores when enabled",
@@ -494,7 +683,7 @@ const current_inventory = [_]EntrypointInventory{
         .transient_context = "tool_runtime transient context each model step over the child SessionRuntime with noninteractive output callbacks and no live user question path",
         .tools = "identical to the launching surface's own gateway tool advertisement: permission-filtered builtins and the subagent tool for nested children",
         .permission = "per-child ask/auto/yolo mode (new children default to yolo) resolves live host authority per action for tools, roots, integrations, rules, and grants, revalidating the retained action identity whenever the authority generation advances before the effect",
-        .session = "ordinary child session resumed for write from the shared session store for one-off and persistent children, canonical child history restored from and committed back to that session, and per-child model and effort from the stored child configuration",
+        .session = "internal child session resumed for write by its saved parent, canonical child history restored from and committed back to that session, and persistent agent instructions plus model and effort from the parent's immutable profile snapshot",
         .drift_status = .intentional,
         .drift = "separate child session and history, noninteractive child callbacks, approvals projected to the parent and human surfaces, and bounded parent/child delivery instead of transcript merging",
     },
@@ -509,31 +698,31 @@ pub fn inventory() []const EntrypointInventory {
 }
 
 pub fn writeMinimumContractSnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("required_fragments:\n");
     for (requiredFragments()) |fragment| {
-        try writer.print("- {s}: {s}\n", .{ fragment.label(), fragment.contractText() });
+        try fmt_rt.print(writer, "- {s}: {s}\n", .{ fragment.label(), fragment.contractText() });
     }
 }
 
 pub fn writeEntrypointInventorySnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("entrypoints:\n");
     for (inventory()) |item| {
-        try writer.print("- entrypoint: {s}\n", .{item.entrypoint.label()});
-        try writer.print("  assembly_path: {s}\n", .{item.assembly_path});
-        try writer.print("  static_context: {s}\n", .{item.static_context});
-        try writer.print("  transient_context: {s}\n", .{item.transient_context});
-        try writer.print("  tools: {s}\n", .{item.tools});
-        try writer.print("  permission: {s}\n", .{item.permission});
-        try writer.print("  session: {s}\n", .{item.session});
-        try writer.print("  drift_status: {s}\n", .{item.drift_status.label()});
-        try writer.print("  drift: {s}\n", .{item.drift});
+        try fmt_rt.print(writer, "- entrypoint: {s}\n", .{item.entrypoint.label()});
+        try fmt_rt.print(writer, "  assembly_path: {s}\n", .{item.assembly_path});
+        try fmt_rt.print(writer, "  static_context: {s}\n", .{item.static_context});
+        try fmt_rt.print(writer, "  transient_context: {s}\n", .{item.transient_context});
+        try fmt_rt.print(writer, "  tools: {s}\n", .{item.tools});
+        try fmt_rt.print(writer, "  permission: {s}\n", .{item.permission});
+        try fmt_rt.print(writer, "  session: {s}\n", .{item.session});
+        try fmt_rt.print(writer, "  drift_status: {s}\n", .{item.drift_status.label()});
+        try fmt_rt.print(writer, "  drift: {s}\n", .{item.drift});
     }
 }
 
 pub fn writeEntrypointLayoutSnapshot(writer: *std.Io.Writer) !void {
-    try writer.print("contract: {s}\n", .{contract_name});
+    try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll(
         \\model_visible_layout:
         \\- entrypoint: interactive
@@ -618,6 +807,16 @@ test "image attachments project to borrowed file context targets" {
     );
 }
 
+test "the instructions' context cannot name a file a turn attaches" {
+    // A file named there would change the instructions the provider cached;
+    // attachments reach the model as a note through LaterContextInput.
+    try std.testing.expect(!@hasField(InitialContextInput, "targets"));
+    try std.testing.expect(!@hasField(InitialContextInput, "omissions"));
+    try std.testing.expect(!@hasField(InitialContextInput, "omission_summary"));
+    try std.testing.expect(@hasField(LaterContextInput, "targets"));
+    try std.testing.expect(@hasField(LaterContextInput, "omissions"));
+}
+
 test "minimum shared model context contract snapshot" {
     const snapshot = try snapshotMinimumContract(std.testing.allocator);
     defer std.testing.allocator.free(snapshot);
@@ -630,7 +829,7 @@ test "minimum shared model context contract snapshot" {
         \\- scoped_instructions: bounded global, workspace, and nested scoped rules plus the bounded visible skill catalog
         \\- available_tools: gateway-advertised tool schemas after permission and entrypoint filtering
         \\- permission_mode: captured ask, auto, or yolo baseline for the active turn without rule or grant contents
-        \\- environment_metadata: OS, shell, date, and home directory
+        \\- environment_metadata: OS, shell, date, home directory, and live/non-live background runtime hints
         \\- session_metadata: model, step budget, max tool-result bytes, conversation history, grants, loaded skills, and persisted session id when present
         \\
     ,
@@ -648,7 +847,7 @@ test "entrypoint context inventory snapshot documents current deltas" {
         \\- entrypoint: interactive
         \\  assembly_path: main.App.enqueuePrompt -> app_agent_runtime.processQueuedPrompt -> agent_runtime dependencies
         \\  static_context: builtins/context captures one global/root/ancestor/applicable AGENTS.md snapshot before enqueue, then adds scoped deltas from effective structured tool targets
-        \\  transient_context: tool_runtime transient context each model step: env_context and captured permission mode
+        \\  transient_context: tool_runtime transient context each model step: env_context, captured permission mode, background runtime, non-live background history
         \\  tools: App.snapshotModelToolProjection pairs full tool advertisement with included custom-provider guidance after permission
         \\  permission: PermissionEngine mode, persistent rules, and session grants are enforced by interactive permission prompts
         \\  session: live SessionRuntime history plus persisted session/log/artifact stores when enabled
@@ -678,7 +877,7 @@ test "entrypoint context inventory snapshot documents current deltas" {
         \\  transient_context: tool_runtime transient context each model step over the child SessionRuntime with noninteractive output callbacks and no live user question path
         \\  tools: identical to the launching surface's own gateway tool advertisement: permission-filtered builtins and the subagent tool for nested children
         \\  permission: per-child ask/auto/yolo mode (new children default to yolo) resolves live host authority per action for tools, roots, integrations, rules, and grants, revalidating the retained action identity whenever the authority generation advances before the effect
-        \\  session: ordinary child session resumed for write from the shared session store for one-off and persistent children, canonical child history restored from and committed back to that session, and per-child model and effort from the stored child configuration
+        \\  session: internal child session resumed for write by its saved parent, canonical child history restored from and committed back to that session, and persistent agent instructions plus model and effort from the parent's immutable profile snapshot
         \\  drift_status: intentional
         \\  drift: separate child session and history, noninteractive child callbacks, approvals projected to the parent and human surfaces, and bounded parent/child delivery instead of transcript merging
         \\
@@ -757,8 +956,6 @@ test "context registry routes the default provider" {
     defer snapshot.deinit(alloc);
     const contribution = snapshot.contribution orelse return error.TestExpectedEqual;
 
-    var tracker: change_tracker.ChangeTracker = .{};
-    defer tracker.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -770,13 +967,57 @@ test "context registry routes the default provider" {
         .workspace_root = "/workspace",
         .interactive = true,
         .permission_mode = .ask,
-        .tracker = &tracker,
     }, arena, &messages);
 
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
     try std.testing.expectEqualStrings("test.default_context", contribution.provider_id);
     try std.testing.expectEqualStrings("project:/workspace", messages.items[0].content.?);
     try std.testing.expectEqualStrings("runtime:/workspace", messages.items[1].content.?);
+}
+
+test "registry routes its instruction file source to gathers and later selections" {
+    const Fixture = struct {
+        var gathered: ?std.meta.Tag(InstructionFiles) = null;
+        var selected: ?std.meta.Tag(InstructionFiles) = null;
+
+        fn gather(_: Allocator, input: InitialContextInput) ProviderError!ProviderContext {
+            gathered = std.meta.activeTag(input.instruction_files);
+            return .{};
+        }
+
+        fn select(_: Allocator, input: LaterContextInput) ProviderError!ProviderContext {
+            selected = std.meta.activeTag(input.instruction_files);
+            return .{};
+        }
+
+        fn appendStatic(_: StaticContextInput, _: Allocator, _: *std.ArrayList(types.ChatMessage)) ProviderError!void {}
+
+        fn appendTransient(_: TransientContextInput, _: Allocator, _: *std.ArrayList(types.ChatMessage)) ProviderError!void {}
+    };
+
+    const registry = Registry{
+        .default_provider = .{
+            .id = "test.instruction_files",
+            .gather_project_context_fn = Fixture.gather,
+            .select_applicable_project_context_fn = Fixture.select,
+            .append_static_fn = Fixture.appendStatic,
+            .append_transient_fn = Fixture.appendTransient,
+        },
+        .instruction_files = .host_unreadable,
+    };
+    const alloc = std.testing.allocator;
+    var snapshot = try registry.gatherDefaultSnapshot(alloc, .{ .workspace_root = "/workspace", .instruction_files = .filesystem });
+    defer snapshot.deinit(alloc);
+    var later = try registry.selectDefaultApplicableContext(alloc, .{
+        .workspace_root = "/workspace",
+        .targets = &.{},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+    });
+    defer later.deinit(alloc);
+
+    try std.testing.expectEqual(@as(?std.meta.Tag(InstructionFiles), .host_unreadable), Fixture.gathered);
+    try std.testing.expectEqual(@as(?std.meta.Tag(InstructionFiles), .host_unreadable), Fixture.selected);
 }
 
 test "gathered context snapshot duplicates provenance and content ownership" {
@@ -925,4 +1166,52 @@ test "gathered context snapshot cleans partial allocation failures" {
         try std.testing.expect(failing.has_induced_failure);
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
+}
+
+test "an instruction file's stamp follows a symlink to its rules and reads a host's bytes (D93)" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CLAUDE.md", .data = "V1" });
+    tmp.dir.symLink(std.testing.io, "CLAUDE.md", "AGENTS.md", .{ .is_directory = false }) catch |err| {
+        if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
+        return err;
+    };
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const link = try std.Io.Dir.path.join(alloc, &.{ root, "AGENTS.md" });
+    defer alloc.free(link);
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "AGENTS.md" });
+    defer alloc.free(missing);
+
+    const local: InstructionFiles = .filesystem;
+    const first = local.sourceStamp(alloc, link);
+    try std.testing.expect(first != 0);
+    try std.testing.expectEqual(first, local.sourceStamp(alloc, link));
+    // Editing the file the link names changes the stamp, though the link
+    // itself is untouched.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CLAUDE.md", .data = "V2 edited" });
+    try std.testing.expect(local.sourceStamp(alloc, link) != first);
+    try std.testing.expectEqual(@as(u64, 0), local.sourceStamp(alloc, missing));
+
+    // A host path need not exist on this disk: the host's bytes stamp it.
+    const Host = struct {
+        var text: []const u8 = "H1";
+        fn read(read_alloc: Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile {
+            if (!std.mem.eql(u8, path, "/host/work/AGENTS.md")) return null;
+            return .{ .bytes = try read_alloc.dupe(u8, text[0..@min(text.len, max_bytes)]), .total_bytes = text.len };
+        }
+    };
+    const host: InstructionFiles = .{ .host = .{
+        .home = "/host",
+        .reader = .{ .read_fn = Host.read, .max_read_bytes = 1024 },
+    } };
+    const host_first = host.sourceStamp(alloc, "/host/work/AGENTS.md");
+    try std.testing.expect(host_first != 0);
+    try std.testing.expectEqual(host_first, host.sourceStamp(alloc, "/host/work/AGENTS.md"));
+    Host.text = "H2";
+    try std.testing.expect(host.sourceStamp(alloc, "/host/work/AGENTS.md") != host_first);
+    try std.testing.expectEqual(@as(u64, 0), host.sourceStamp(alloc, "/host/work/sub/AGENTS.md"));
+    try std.testing.expectEqual(@as(u64, 0), (InstructionFiles{ .host_unreadable = {} }).sourceStamp(alloc, link));
 }

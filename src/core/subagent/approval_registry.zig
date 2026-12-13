@@ -1,154 +1,145 @@
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const std = @import("std");
-const worker_runtime = @import("../agent/worker_runtime.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
+const permission_request = @import("../permissions/permission_request.zig");
 const types = @import("../shared/types.zig");
-const communication = @import("communication.zig");
-const domain = @import("domain.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 
 const Allocator = std.mem.Allocator;
+pub const max_pending: usize = 64;
 
 pub const Error = error{
     OutOfMemory,
+    CapacityExceeded,
+    CommitFailed,
     RegistryClosed,
     RequestConflict,
     RequestNotFound,
-    WrongChild,
     StaleRequest,
-    CommitFailed,
-    CapacityExceeded,
+    WrongChild,
 };
 
-pub const ResolveResult = enum {
-    accepted,
-    rejected,
-    relationship_ready,
-};
+pub const ResolveResult = enum { accepted, rejected };
 
-pub const RelationshipCompletion = enum {
-    succeeded,
-    retryable_failure,
-    terminal_failure,
-};
+pub const WorkerRoute = struct {
+    context: *anyopaque,
+    submit_fn: *const fn (
+        *anyopaque,
+        u64,
+        permission_request.OwnedPermissionResponse,
+        ?worker_runtime.WorkerRuntime.PermissionCommit,
+    ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult,
+    cancel_fn: *const fn (*anyopaque) void,
+    pin_fn: *const fn (*anyopaque) bool,
+    release_fn: *const fn (*anyopaque) void,
 
-pub const PersistenceError = error{
-    OutOfMemory,
-    CommitFailed,
-    CapacityExceeded,
-};
-
-/// Durable shell supplied by the manager. `commit_response_fn` must revalidate
-/// attachment/lifecycle state and, for Always, commit root grants and authority
-/// generation before returning.
-pub const Persistence = struct {
-    context: ?*anyopaque = null,
-    register_fn: *const fn (
-        ?*anyopaque,
-        communication.ApprovalInput,
-    ) PersistenceError!void,
-    commit_response_fn: *const fn (
-        ?*anyopaque,
-        communication.ApprovalResponse,
-        [32]u8,
-    ) PersistenceError!void,
-    invalidate_fn: *const fn (
-        ?*anyopaque,
-        []const u8,
-        []const u8,
-        communication.ApprovalStatus,
-        i64,
-    ) PersistenceError!void,
-
-    fn register(self: Persistence, input: communication.ApprovalInput) PersistenceError!void {
-        return self.register_fn(self.context, input);
+    fn eql(self: WorkerRoute, other: WorkerRoute) bool {
+        return self.context == other.context and
+            self.submit_fn == other.submit_fn and
+            self.cancel_fn == other.cancel_fn and
+            self.pin_fn == other.pin_fn and
+            self.release_fn == other.release_fn;
     }
 
-    fn commitResponse(
-        self: Persistence,
-        response: communication.ApprovalResponse,
-        identity_fingerprint: [32]u8,
-    ) PersistenceError!void {
-        return self.commit_response_fn(
-            self.context,
-            response,
-            identity_fingerprint,
-        );
+    fn submit(
+        self: WorkerRoute,
+        request_id: u64,
+        response: permission_request.OwnedPermissionResponse,
+        commit: ?worker_runtime.WorkerRuntime.PermissionCommit,
+    ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+        return self.submit_fn(self.context, request_id, response, commit);
     }
 
-    fn invalidate(
-        self: Persistence,
-        request_id: []const u8,
-        child_id: []const u8,
-        status: communication.ApprovalStatus,
-        timestamp_ms: i64,
-    ) PersistenceError!void {
-        return self.invalidate_fn(
-            self.context,
-            request_id,
-            child_id,
-            status,
-            timestamp_ms,
-        );
+    fn cancel(self: WorkerRoute) void {
+        self.cancel_fn(self.context);
+    }
+
+    fn pin(self: WorkerRoute) bool {
+        return self.pin_fn(self.context);
+    }
+
+    fn release(self: WorkerRoute) void {
+        self.release_fn(self.context);
     }
 };
 
 const Binding = struct {
     request_id: []u8,
     child_id: []u8,
-    tool_arguments_preview: ?[]u8 = null,
-    prepared_fingerprint: [32]u8,
-    identity_fingerprint: [32]u8 = @as([32]u8, @splat(0)),
-    worker: ?*worker_runtime.WorkerRuntime,
-    worker_request_id: ?u64,
-    worker_route_detached: bool = false,
-    relationship_resolution_in_flight: bool = false,
+    root_id: []u8,
+    work_id: []u8,
+    request: permission_request.OwnedPermissionRequest,
+    /// The exact call the subagent's approval is for, owned like the request.
+    call: types.ToolCall,
+    /// Whether the request's note to its parent was posted (`markNoted`).
+    noted: bool = false,
+    worker: WorkerRoute,
+    worker_request_id: u64,
 
     fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.request_id);
         alloc.free(self.child_id);
-        if (self.tool_arguments_preview) |value| alloc.free(value);
+        alloc.free(self.root_id);
+        alloc.free(self.work_id);
+        self.request.deinit(alloc);
+        freeCall(alloc, &self.call);
         self.* = undefined;
     }
 };
 
-pub const PendingRoute = struct {
+pub const PendingRequest = struct {
     request_id: []u8,
     child_id: []u8,
-    tool_arguments_preview: ?[]u8 = null,
+    request: permission_request.OwnedPermissionRequest,
+    /// The exact call the request waits on, owned by the caller with it.
+    call: types.ToolCall,
 
-    pub fn deinit(self: *PendingRoute, alloc: Allocator) void {
+    pub fn deinit(self: *PendingRequest, alloc: Allocator) void {
         alloc.free(self.request_id);
         alloc.free(self.child_id);
-        if (self.tool_arguments_preview) |value| alloc.free(value);
+        self.request.deinit(alloc);
+        freeCall(alloc, &self.call);
         self.* = undefined;
     }
 };
 
-pub const PendingRouteSnapshot = struct {
-    revision: u64,
-    total: usize,
-    offset: usize,
-    previous_offset: ?usize,
-    next_offset: ?usize,
-    routes: []PendingRoute,
+/// The exact call, with its three strings owned by `alloc` and the fields
+/// that borrow from the turn cleared: only the call itself outlives it.
+fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
+    const id = try alloc.dupe(u8, call.id);
+    errdefer alloc.free(id);
+    const name = try alloc.dupe(u8, call.name);
+    errdefer alloc.free(name);
+    const arguments_json = try alloc.dupe(u8, call.arguments_json);
+    errdefer alloc.free(arguments_json);
+    return .{
+        .id = id,
+        .name = name,
+        .arguments_json = arguments_json,
+        .argument_integrity = call.argument_integrity,
+        .argument_diagnostic = call.argument_diagnostic,
+        .final_identity = call.final_identity,
+        .provenance = call.provenance,
+    };
+}
 
-    pub fn deinit(self: *PendingRouteSnapshot, alloc: Allocator) void {
-        for (self.routes) |*route| route.deinit(alloc);
-        alloc.free(self.routes);
-        self.* = undefined;
-    }
-};
+fn freeCall(alloc: Allocator, call: *types.ToolCall) void {
+    alloc.free(call.id);
+    alloc.free(call.name);
+    alloc.free(call.arguments_json);
+    call.* = undefined;
+}
 
 pub const Registry = struct {
     alloc: Allocator,
-    persistence: Persistence,
     mutex: std.Io.Mutex = .init,
     bindings: std.ArrayList(Binding) = .empty,
-    closed: bool = false,
-    worker_routes_closed: bool = false,
+    /// Counts each change of the pending requests, under `mutex`.
     pending_revision: u64 = 0,
+    /// Signaled under `mutex` with each move of `pending_revision`.
+    pending_changed: std.Io.Condition = .init,
+    closed: bool = false,
 
     pub fn pendingRevision(self: *Registry) u64 {
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -156,63 +147,129 @@ pub const Registry = struct {
         return self.pending_revision;
     }
 
-    /// Returns a bounded, allocator-owned routing projection. Durable approval
-    /// content remains owned by the communication ledger.
-    pub fn snapshotPendingRoutes(
+    /// Waits until the pending requests change after `seen`, a
+    /// `pendingRevision` read before the caller looked at them, or until
+    /// `timeout` passes. A duration counts from this call, not from each
+    /// wake.
+    pub fn waitForPendingChange(self: *Registry, seen: u64, timeout: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+        const io = io_mod.getIo();
+        const deadline = timeout.toDeadline(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const Changed = struct {
+            registry: *const Registry,
+            seen: u64,
+            pub fn done(changed: @This()) bool {
+                return changed.registry.pending_revision != changed.seen;
+            }
+        };
+        if (!try cond_wait.waitUntil(io, &self.pending_changed, &self.mutex, deadline, Changed{ .registry = self, .seen = seen })) return error.Timeout;
+    }
+
+    fn notePendingChangeLocked(self: *Registry) void {
+        self.pending_revision +|= 1;
+        self.pending_changed.broadcast(io_mod.getIo());
+    }
+
+    pub fn firstPendingRequest(
         self: *Registry,
         alloc: Allocator,
-        offset: usize,
-        limit: usize,
-    ) Error!PendingRouteSnapshot {
+        root_id: []const u8,
+    ) Error!?PendingRequest {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.closed) return error.RegistryClosed;
+        for (self.bindings.items) |*binding| {
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            return try dupePendingRequestLocked(alloc, binding);
+        }
+        return null;
+    }
 
-        const total = self.bindings.items.len;
-        const page_offset = pendingRoutePageOffset(total, offset, limit);
-        const count = @min(limit, total - page_offset);
-        const routes = try alloc.alloc(PendingRoute, count);
-        var built: usize = 0;
+    /// Snapshots the request ids of every currently noted request waiting on
+    /// `root_id`, so a caller can ask only approvals left unanswered by the
+    /// ended turn without stealing newly posted requests (`AskClient`).
+    pub fn notedRequestIds(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+    ) Error![][]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        var ids: std.ArrayList([]u8) = .empty;
         errdefer {
-            for (routes[0..built]) |*route| route.deinit(alloc);
-            alloc.free(routes);
+            for (ids.items) |id| alloc.free(id);
+            ids.deinit(alloc);
         }
-        for (self.bindings.items[page_offset..][0..count]) |binding| {
-            const request_id = try alloc.dupe(u8, binding.request_id);
-            errdefer alloc.free(request_id);
-            const child_id = try alloc.dupe(u8, binding.child_id);
-            errdefer alloc.free(child_id);
-            const tool_arguments_preview = if (binding.tool_arguments_preview) |value|
-                try alloc.dupe(u8, value)
-            else
-                null;
-            errdefer if (tool_arguments_preview) |value| alloc.free(value);
-            routes[built] = .{
-                .request_id = request_id,
-                .child_id = child_id,
-                .tool_arguments_preview = tool_arguments_preview,
-            };
-            built += 1;
+        for (self.bindings.items) |*binding| {
+            if (!binding.noted) continue;
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            try ids.append(alloc, try alloc.dupe(u8, binding.request_id));
         }
+        return try ids.toOwnedSlice(alloc);
+    }
+
+    /// Returns a copy of the noted request `request_id` if it is still waiting
+    /// on `root_id`. The caller frees it.
+    pub fn pendingNotedById(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+        request_id: []const u8,
+    ) Error!?PendingRequest {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        const index = self.find(request_id) orelse return null;
+        const binding = &self.bindings.items[index];
+        if (!binding.noted or !std.mem.eql(u8, binding.root_id, root_id)) return null;
+        return try dupePendingRequestLocked(alloc, binding);
+    }
+
+    /// The first request waiting on `child_id`, as `firstPendingRequest`
+    /// takes a caller's first by `root_id`. The caller frees it.
+    pub fn firstPendingForChild(
+        self: *Registry,
+        alloc: Allocator,
+        child_id: []const u8,
+    ) Error!?PendingRequest {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        for (self.bindings.items) |*binding| {
+            if (!std.mem.eql(u8, binding.child_id, child_id)) continue;
+            return try dupePendingRequestLocked(alloc, binding);
+        }
+        return null;
+    }
+
+    fn dupePendingRequestLocked(alloc: Allocator, binding: *const Binding) Error!PendingRequest {
+        const request_id = try alloc.dupe(u8, binding.request_id);
+        errdefer alloc.free(request_id);
+        const child_id = try alloc.dupe(u8, binding.child_id);
+        errdefer alloc.free(child_id);
+        const request = permission_request.OwnedPermissionRequest.dupe(
+            alloc,
+            binding.request.view(),
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CommitFailed,
+        };
+        errdefer {
+            var owned = request;
+            owned.deinit(alloc);
+        }
+        var call = try dupeCall(alloc, binding.call);
+        errdefer freeCall(alloc, &call);
         return .{
-            .revision = self.pending_revision,
-            .total = total,
-            .offset = page_offset,
-            .previous_offset = if (page_offset == 0 or limit == 0)
-                null
-            else
-                page_offset - @min(page_offset, limit),
-            .next_offset = if (limit > 0 and page_offset + count < total)
-                page_offset + count
-            else
-                null,
-            .routes = routes,
+            .request_id = request_id,
+            .child_id = child_id,
+            .request = request,
+            .call = call,
         };
     }
 
-    /// Registers the exact canonical prepared request currently owned by the
-    /// worker waiter. The registry stores only routing identity; persistence
-    /// owns the bounded projection and prepared fingerprint.
     pub fn registerTool(
         self: *Registry,
         stable_request_id: []const u8,
@@ -220,79 +277,63 @@ pub const Registry = struct {
         root_id: []const u8,
         work_id: []const u8,
         request: permission_request.PermissionRequest,
-        grants: []const types.PermissionGrant,
-        worker: *worker_runtime.WorkerRuntime,
-        timestamp_ms: i64,
+        call: types.ToolCall,
+        _: []const types.PermissionGrant,
+        worker: WorkerRoute,
+        _: i64,
     ) Error!void {
-        const fingerprint = communication.preparedRequestFingerprint(request);
-        try self.persistAndAdd(.{
-            .id = stable_request_id,
-            .kind = .tool,
-            .child_id = child_id,
-            .root_id = root_id,
-            .work_id = work_id,
-            .prepared_fingerprint = fingerprint,
-            .label = request.label,
-            .explanation = request.explanation,
-            .command = request.command,
-            .file = request.file,
-            .grants = grants,
-            .created_at_ms = timestamp_ms,
-        }, .{
-            .request_id = @constCast(stable_request_id),
-            .child_id = @constCast(child_id),
-            .tool_arguments_preview = if (request.tool_arguments_preview) |value|
-                @constCast(value)
-            else
-                null,
-            .prepared_fingerprint = fingerprint,
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        if (self.find(stable_request_id)) |index| {
+            const existing = self.bindings.items[index];
+            if (!std.mem.eql(u8, existing.child_id, child_id) or
+                !std.mem.eql(u8, existing.work_id, work_id) or
+                !existing.worker.eql(worker) or
+                existing.worker_request_id != request.id)
+            {
+                return error.RequestConflict;
+            }
+            return;
+        }
+        if (self.bindings.items.len >= max_pending) return error.CapacityExceeded;
+        var projected = request;
+        projected.origin = .{ .subagent = child_id };
+        const owned_request = permission_request.OwnedPermissionRequest.dupe(
+            self.alloc,
+            projected,
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CommitFailed,
+        };
+        errdefer {
+            var value = owned_request;
+            value.deinit(self.alloc);
+        }
+        const owned_request_id = try self.alloc.dupe(u8, stable_request_id);
+        errdefer self.alloc.free(owned_request_id);
+        const owned_child_id = try self.alloc.dupe(u8, child_id);
+        errdefer self.alloc.free(owned_child_id);
+        const owned_root_id = try self.alloc.dupe(u8, root_id);
+        errdefer self.alloc.free(owned_root_id);
+        const owned_work_id = try self.alloc.dupe(u8, work_id);
+        errdefer self.alloc.free(owned_work_id);
+        const owned_call = try dupeCall(self.alloc, call);
+        errdefer {
+            var value = owned_call;
+            freeCall(self.alloc, &value);
+        }
+        try self.bindings.append(self.alloc, .{
+            .request_id = owned_request_id,
+            .child_id = owned_child_id,
+            .root_id = owned_root_id,
+            .work_id = owned_work_id,
+            .request = owned_request,
+            .call = owned_call,
             .worker = worker,
             .worker_request_id = request.id,
         });
-    }
-
-    pub fn registerRelationship(
-        self: *Registry,
-        stable_request_id: []const u8,
-        child_id: []const u8,
-        root_id: []const u8,
-        action: domain.RelationshipAction,
-        prospective_parent_id: []const u8,
-        operation_id: []const u8,
-        label: []const u8,
-        operation_identity_admitted: bool,
-        timestamp_ms: i64,
-    ) Error!void {
-        const prepared_fingerprint = communication.relationshipPreparedFingerprint(
-            action,
-            child_id,
-            prospective_parent_id,
-            operation_id,
-        );
-        try self.persistAndAdd(.{
-            .id = stable_request_id,
-            .kind = .relationship,
-            .child_id = child_id,
-            .root_id = root_id,
-            .work_id = null,
-            .relationship = .{
-                .action = action,
-                .prospective_parent_id = prospective_parent_id,
-                .operation_id = operation_id,
-            },
-            .prepared_fingerprint = prepared_fingerprint,
-            .label = label,
-            .explanation = null,
-            .grants = &.{},
-            .created_at_ms = timestamp_ms,
-            .operation_identity_admitted = operation_identity_admitted,
-        }, .{
-            .request_id = @constCast(stable_request_id),
-            .child_id = @constCast(child_id),
-            .prepared_fingerprint = prepared_fingerprint,
-            .worker = null,
-            .worker_request_id = null,
-        });
+        self.notePendingChangeLocked();
     }
 
     pub fn resolve(
@@ -301,1034 +342,616 @@ pub const Registry = struct {
         child_id: []const u8,
         decision: types.ToolPermissionDecision,
         feedback: ?[]const u8,
-        timestamp_ms: i64,
+        _: i64,
     ) Error!ResolveResult {
+        const owned_feedback = if (feedback) |value|
+            try self.alloc.dupe(u8, value)
+        else
+            null;
+        var feedback_owned = owned_feedback != null;
+        errdefer if (feedback_owned) self.alloc.free(owned_feedback.?);
+
         self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
         if (self.closed) {
-            debug_trace.logf("subagent", "approval rejected request_id={s} child_id={s} outcome=registry_closed", .{ traceId(request_id), traceId(child_id) });
+            self.mutex.unlock(io_mod.getIo());
             return error.RegistryClosed;
         }
-        const index = self.findBinding(request_id) orelse {
-            debug_trace.logf("subagent", "approval rejected request_id={s} child_id={s} outcome=request_not_found", .{ traceId(request_id), traceId(child_id) });
+        const index = self.find(request_id) orelse {
+            self.mutex.unlock(io_mod.getIo());
             return error.RequestNotFound;
         };
         const binding = &self.bindings.items[index];
         if (!std.mem.eql(u8, binding.child_id, child_id)) {
-            debug_trace.logf("subagent", "approval rejected request_id={s} child_id={s} outcome=wrong_child", .{ traceId(request_id), traceId(child_id) });
+            self.mutex.unlock(io_mod.getIo());
             return error.WrongChild;
         }
-        const response: communication.ApprovalResponse = .{
-            .request_id = request_id,
-            .child_id = child_id,
-            .decision = decision,
-            .timestamp_ms = timestamp_ms,
-        };
-        if (binding.worker_route_detached) {
-            debug_trace.logf("subagent", "approval rejected request_id={s} child_id={s} outcome=stale_waiter", .{ traceId(request_id), traceId(child_id) });
-            return error.StaleRequest;
-        }
-        if (binding.worker == null and binding.relationship_resolution_in_flight) {
-            debug_trace.logf("subagent", "approval rejected request_id={s} child_id={s} outcome=relationship_resolution_in_flight", .{ traceId(request_id), traceId(child_id) });
+        return self.resolveIndexLocked(index, decision, owned_feedback, &feedback_owned);
+    }
+
+    /// Removes binding `index` and submits `decision` to its worker. The
+    /// registry mutex is held on entry and released here, before the worker is
+    /// called, so an answer never waits on a worker holding this lock.
+    fn resolveIndexLocked(
+        self: *Registry,
+        index: usize,
+        decision: types.ToolPermissionDecision,
+        owned_feedback: ?[]u8,
+        feedback_owned: *bool,
+    ) Error!ResolveResult {
+        const binding = &self.bindings.items[index];
+        if (!binding.worker.pin()) {
+            var removed = self.bindings.orderedRemove(index);
+            self.notePendingChangeLocked();
+            self.mutex.unlock(io_mod.getIo());
+            defer removed.deinit(self.alloc);
+            if (feedback_owned.*) {
+                self.alloc.free(owned_feedback.?);
+                feedback_owned.* = false;
+            }
             return .rejected;
         }
-        if (binding.worker) |worker| {
-            const worker_request_id = binding.worker_request_id orelse {
-                debug_trace.logf("subagent", "approval rejected request_id={s} child_id={s} outcome=stale_waiter", .{ traceId(request_id), traceId(child_id) });
-                return error.StaleRequest;
-            };
-            const owned_feedback = if (feedback) |value|
-                try self.alloc.dupe(u8, value)
-            else
-                null;
-            var commit_context = CommitContext{
-                .persistence = self.persistence,
-                .response = response,
-                .identity_fingerprint = binding.identity_fingerprint,
-            };
-            const submission = worker.submitPermissionResponseAfterCommit(
-                worker_request_id,
-                permission_request.OwnedPermissionResponse.init(
-                    self.alloc,
-                    decision,
-                    owned_feedback,
-                ),
-                .{
-                    .context = &commit_context,
-                    .commit_fn = CommitContext.run,
-                },
-            ) catch |err| return switch (err) {
+        var removed = self.bindings.orderedRemove(index);
+        self.notePendingChangeLocked();
+        self.mutex.unlock(io_mod.getIo());
+        defer removed.deinit(self.alloc);
+        defer removed.worker.release();
+
+        const submission = removed.worker.submit(
+            removed.worker_request_id,
+            permission_request.OwnedPermissionResponse.init(
+                self.alloc,
+                decision,
+                owned_feedback,
+            ),
+            .{ .context = self, .commit_fn = commitNoop },
+        ) catch |err| {
+            feedback_owned.* = false;
+            removed.worker.cancel();
+            return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.PermissionCapacityExceeded => error.CapacityExceeded,
                 error.PermissionCommitFailed => error.CommitFailed,
             };
-            if (submission != .accepted) {
-                debug_trace.logf("subagent", "approval rejected request_id={s} child_id={s} outcome=stale_waiter", .{ traceId(request_id), traceId(child_id) });
-                return .rejected;
-            }
-        } else {
-            self.persistence.commitResponse(
-                response,
-                binding.identity_fingerprint,
-            ) catch |err| {
-                debug_trace.logf("subagent", "approval response commit failed request_id={s} child_id={s} outcome={s}", .{ traceId(request_id), traceId(child_id), @errorName(err) });
-                return err;
-            };
-            if (decision == .once) {
-                binding.relationship_resolution_in_flight = true;
-                debug_trace.logf("subagent", "relationship approval authorized request_id={s} child_id={s} outcome=ready", .{ traceId(request_id), traceId(child_id) });
-                return .relationship_ready;
-            }
-        }
-        self.removeBinding(index);
-        self.advancePendingRevision();
-        debug_trace.logf("subagent", "approval resolved request_id={s} child_id={s} outcome={s}", .{ traceId(request_id), traceId(child_id), @tagName(decision) });
+        };
+        feedback_owned.* = false;
+        if (submission != .accepted) return .rejected;
         return .accepted;
     }
 
-    pub fn completeRelationship(
-        self: *Registry,
-        request_id: []const u8,
-        child_id: []const u8,
-        completion: RelationshipCompletion,
-        timestamp_ms: i64,
-    ) Error!void {
+    /// Marks the request's note as posted: only a noted request may be
+    /// refused by fx ask's fallback (`tests/tla/subagent/ParentApproval.tla`
+    /// `Note`). A missing id does nothing, since a note can outlive its
+    /// request.
+    pub fn markNoted(self: *Registry, request_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (self.closed) return error.RegistryClosed;
-        const index = self.findBinding(request_id) orelse
-            return error.RequestNotFound;
-        const binding = &self.bindings.items[index];
-        if (!std.mem.eql(u8, binding.child_id, child_id)) return error.WrongChild;
-        if (binding.worker != null or !binding.relationship_resolution_in_flight) {
-            return error.StaleRequest;
-        }
-        switch (completion) {
-            .retryable_failure => {
-                binding.relationship_resolution_in_flight = false;
-                debug_trace.logf("subagent", "relationship approval continuation released request_id={s} child_id={s} outcome=retryable", .{ traceId(request_id), traceId(child_id) });
-                return;
-            },
-            .terminal_failure => self.persistence.invalidate(
-                request_id,
-                child_id,
-                .stale,
-                timestamp_ms,
-            ) catch |err| {
-                binding.relationship_resolution_in_flight = false;
-                debug_trace.logf("subagent", "relationship approval terminalization failed request_id={s} child_id={s} outcome={s}", .{ traceId(request_id), traceId(child_id), @errorName(err) });
-                return err;
-            },
-            .succeeded => {},
-        }
-        self.removeBinding(index);
-        self.advancePendingRevision();
-        debug_trace.logf("subagent", "relationship approval continuation completed request_id={s} child_id={s} outcome={s}", .{ traceId(request_id), traceId(child_id), @tagName(completion) });
+        const index = self.find(request_id) orelse return;
+        self.bindings.items[index].noted = true;
     }
 
-    /// Retires persisted routes while the registry lock still pins every
-    /// stack-owned worker. Failed persistence leaves only a detached, stale
-    /// route for a later invalidation retry; every waiter is still denied.
+    /// Drops the request without answering its worker. The caller is the
+    /// request's own observer, whose error path clears the worker's pending
+    /// request before it waits, so nothing there is left waiting.
+    pub fn withdraw(self: *Registry, request_id: []const u8) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        const index = self.find(request_id) orelse {
+            self.mutex.unlock(io_mod.getIo());
+            return;
+        };
+        var removed = self.bindings.orderedRemove(index);
+        self.notePendingChangeLocked();
+        self.mutex.unlock(io_mod.getIo());
+        removed.deinit(self.alloc);
+    }
+
+    /// Whether this root has at least one request waiting and every one of
+    /// its requests has had its note posted. False for a request still being
+    /// noted, so the fallback never counts one main was not told of.
+    pub fn allPendingNoted(self: *Registry, root_id: []const u8) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        var found = false;
+        for (self.bindings.items) |binding| {
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            if (!binding.noted) return false;
+            found = true;
+        }
+        return found;
+    }
+
+    /// What `refuseNoted` dropped: the requests whose worker took the refusal,
+    /// and those no longer waiting, whose worker was gone or already had its
+    /// answer (RULES.md R3.8: the trace must not undercount what was dropped).
+    pub const RefusedCounts = struct { accepted: usize = 0, gone: usize = 0 };
+
+    /// Refuses every noted request of `root_id`, as `resolve` refuses one.
+    /// Only noted requests are touched: one whose note never went out is not
+    /// main's to refuse.
+    pub fn refuseNoted(self: *Registry, root_id: []const u8, feedback: []const u8) RefusedCounts {
+        var counts: RefusedCounts = .{};
+        while (true) {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            if (self.closed) {
+                self.mutex.unlock(io_mod.getIo());
+                break;
+            }
+            const index = self.firstNotedIndexLocked(root_id) orelse {
+                self.mutex.unlock(io_mod.getIo());
+                break;
+            };
+            const remaining = self.bindings.items.len;
+            const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
+                self.mutex.unlock(io_mod.getIo());
+                // R3.8: say what was left unrefused and why, never the request's text.
+                debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} left={d} err={s}", .{ root_id, counts.accepted, counts.gone, remaining, @errorName(err) });
+                break;
+            };
+            var feedback_owned = true;
+            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+                // R3.8: the refusal stopped after `counts`; name the rest.
+                debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={s}", .{ root_id, counts.accepted, counts.gone, @errorName(err) });
+                break;
+            };
+            switch (outcome) {
+                .accepted => counts.accepted += 1,
+                .rejected => counts.gone += 1,
+            }
+        }
+        return counts;
+    }
+
+    /// Refuses every pending request of `child_id` with `feedback`: what a stop
+    /// or a close of that subagent does once it has cancelled the turn, so
+    /// nothing runs and the call is saved as cancelled
+    /// (`tests/tla/subagent/ParentApproval.tla` StopEnd).
+    /// Takes only the registry's mutex, and releases it before answering a
+    /// worker (`resolveIndexLocked`), so a caller that holds no other lock
+    /// cannot deadlock with a stopper (admission, then owner, then worker).
+    /// The note path holds no worker lock (`WorkerRuntime.requestPermissionWhen`).
+    /// Logs the ids and counts, never the content (RULES.md R3.8).
+    pub fn refuseChild(self: *Registry, child_id: []const u8, feedback: []const u8) RefusedCounts {
+        var counts: RefusedCounts = .{};
+        var ids: [192]u8 = undefined;
+        var ids_len: usize = 0;
+        while (true) {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            if (self.closed) {
+                self.mutex.unlock(io_mod.getIo());
+                break;
+            }
+            const index = self.firstIndexForChildLocked(child_id) orelse {
+                self.mutex.unlock(io_mod.getIo());
+                break;
+            };
+            const id = self.bindings.items[index].request_id;
+            if (ids_len + 1 + id.len <= ids.len) {
+                if (ids_len > 0) {
+                    ids[ids_len] = ',';
+                    ids_len += 1;
+                }
+                @memcpy(ids[ids_len..][0..id.len], id);
+                ids_len += id.len;
+            }
+            const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
+                self.mutex.unlock(io_mod.getIo());
+                debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={s}", .{ child_id, counts.accepted, counts.gone, @errorName(err) });
+                break;
+            };
+            var feedback_owned = true;
+            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+                debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={s}", .{ child_id, counts.accepted, counts.gone, @errorName(err) });
+                break;
+            };
+            switch (outcome) {
+                .accepted => counts.accepted += 1,
+                .rejected => counts.gone += 1,
+            }
+        }
+        if (counts.accepted > 0 or counts.gone > 0) {
+            debug_trace.logf("subagent", "approval requests refused child={s} refused={d} gone={d} ids={s}", .{ child_id, counts.accepted, counts.gone, ids[0..ids_len] });
+        }
+        return counts;
+    }
+
+    fn firstIndexForChildLocked(self: *Registry, child_id: []const u8) ?usize {
+        for (self.bindings.items, 0..) |binding, index| {
+            if (std.mem.eql(u8, binding.child_id, child_id)) return index;
+        }
+        return null;
+    }
+
+    fn firstNotedIndexLocked(self: *Registry, root_id: []const u8) ?usize {
+        for (self.bindings.items, 0..) |binding, index| {
+            if (!binding.noted) continue;
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            return index;
+        }
+        return null;
+    }
+
+    /// Drops every binding of `child_id` without answering its worker: the
+    /// person already answered it on the child's own screen, so the worker has
+    /// its decision and the binding must not outlive it. Main's later answer
+    /// then finds nothing and says the request is no longer waiting. Takes the
+    /// registry's mutex and no other lock, so a listener's worker never waits
+    /// behind it.
+    pub fn withdrawChild(self: *Registry, child_id: []const u8) usize {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        var removed: usize = 0;
+        var index = self.bindings.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!std.mem.eql(u8, self.bindings.items[index].child_id, child_id)) continue;
+            var binding = self.bindings.items[index];
+            _ = self.bindings.orderedRemove(index);
+            binding.deinit(self.alloc);
+            removed += 1;
+        }
+        if (removed > 0) {
+            self.notePendingChangeLocked();
+            debug_trace.logf("subagent", "approval requests withdrawn child={s} count={d} reason=answered_on_screen", .{ child_id, removed });
+        }
+        self.mutex.unlock(io_mod.getIo());
+        return removed;
+    }
+
     pub fn invalidateChild(
         self: *Registry,
         child_id: []const u8,
-        status: communication.ApprovalStatus,
-        timestamp_ms: i64,
     ) Error!usize {
-        if (status != .cancelled and status != .stale) return error.CommitFailed;
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        var first_error: ?PersistenceError = null;
+        // The workers are cancelled after the mutex is released: `cancel` takes
+        // the owner's mutex, and a stop holds that while it waits for a child's
+        // worker, so cancelling under this mutex would close the same cycle the
+        // lock-free `pin` opens (worker -> registry -> owner -> worker).
+        var cancelled: [max_pending]WorkerRoute = undefined;
+        var cancelled_len: usize = 0;
         var changed: usize = 0;
-        var index: usize = self.bindings.items.len;
-        while (index > 0) {
-            index -= 1;
-            const binding = &self.bindings.items[index];
-            if (!std.mem.eql(u8, binding.child_id, child_id)) continue;
-            var persisted = true;
-            self.persistence.invalidate(
-                binding.request_id,
-                child_id,
-                status,
-                timestamp_ms,
-            ) catch |err| {
-                persisted = false;
-                debug_trace.logf("subagent", "approval invalidation failed request_id={s} child_id={s} outcome={s}", .{ traceId(binding.request_id), traceId(child_id), @errorName(err) });
-                if (first_error == null) first_error = err;
-            };
-            const worker = binding.worker;
-            if (persisted) {
-                debug_trace.logf("subagent", "approval invalidated request_id={s} child_id={s} outcome={s}", .{ traceId(binding.request_id), traceId(child_id), @tagName(status) });
-            } else {
-                debug_trace.logf("subagent", "approval worker detached request_id={s} child_id={s} reason=persistence_failed", .{ traceId(binding.request_id), traceId(child_id) });
-                binding.worker = null;
-                binding.worker_request_id = null;
-                binding.worker_route_detached = true;
-                if (worker) |value| value.cancelApprovalTurn();
-                continue;
+        {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            var index = self.bindings.items.len;
+            while (index > 0) {
+                index -= 1;
+                if (!std.mem.eql(u8, self.bindings.items[index].child_id, child_id)) continue;
+                var removed = self.bindings.orderedRemove(index);
+                cancelled[cancelled_len] = removed.worker;
+                cancelled_len += 1;
+                removed.deinit(self.alloc);
+                changed += 1;
             }
-            self.removeBinding(index);
-            self.advancePendingRevision();
-            if (worker) |value| value.cancelApprovalTurn();
-            changed += 1;
+            if (changed > 0) self.notePendingChangeLocked();
         }
-        if (first_error) |err| return err;
+        if (changed > 0) {
+            // R3.8: the requests this call dropped, never their content.
+            debug_trace.logf("subagent", "approval requests dropped child={s} count={d} reason=child_invalidated", .{ child_id, changed });
+        }
+        // Outside the registry's mutex: `cancel` takes the owner's, and a stop
+        // holds that while it waits for the child's worker.
+        for (cancelled[0..cancelled_len]) |route| route.cancel();
         return changed;
-    }
-
-    /// Retires every in-memory worker route before its stack-owned worker can
-    /// exit. Durable pending approvals are reconciled by host-exit recovery.
-    pub fn detachWorkerRoutes(self: *Registry) void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        self.worker_routes_closed = true;
-
-        var index: usize = self.bindings.items.len;
-        while (index > 0) {
-            index -= 1;
-            if (self.bindings.items[index].worker == null) continue;
-            debug_trace.logf("subagent", "approval route retired request_id={s} child_id={s} reason=owner_shutdown", .{
-                traceId(self.bindings.items[index].request_id),
-                traceId(self.bindings.items[index].child_id),
-            });
-            self.removeBinding(index);
-            self.advancePendingRevision();
-        }
     }
 
     pub fn deinit(self: *Registry) void {
         self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
         self.closed = true;
-        for (self.bindings.items) |*binding| binding.deinit(self.alloc);
+        for (self.bindings.items) |*binding| {
+            binding.worker.cancel();
+            binding.deinit(self.alloc);
+        }
         self.bindings.deinit(self.alloc);
+        self.mutex.unlock(io_mod.getIo());
+        self.* = undefined;
     }
 
-    fn persistAndAdd(
-        self: *Registry,
-        approval: communication.ApprovalInput,
-        input: Binding,
-    ) Error!void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        if (self.closed) {
-            debug_trace.logf("subagent", "approval registration failed request_id={s} child_id={s} outcome=registry_closed", .{ traceId(input.request_id), traceId(input.child_id) });
-            return error.RegistryClosed;
-        }
-        if (input.worker != null and self.worker_routes_closed) {
-            debug_trace.logf("subagent", "approval registration failed request_id={s} child_id={s} outcome=worker_routes_closed", .{ traceId(input.request_id), traceId(input.child_id) });
-            return error.RegistryClosed;
-        }
-        const identity_fingerprint = communication.approvalIdentityFingerprint(approval);
-        if (self.findBinding(input.request_id)) |index| {
-            const existing = self.bindings.items[index];
-            if (!std.mem.eql(u8, existing.child_id, input.child_id) or
-                !std.mem.eql(
-                    u8,
-                    &existing.identity_fingerprint,
-                    &identity_fingerprint,
-                ) or existing.worker != input.worker or
-                existing.worker_request_id != input.worker_request_id)
-            {
-                debug_trace.logf("subagent", "approval rejected request_id={s} child_id={s} outcome=request_conflict", .{ traceId(input.request_id), traceId(input.child_id) });
-                return error.RequestConflict;
-            }
-            return;
-        }
-        var request_id: ?[]u8 = try self.alloc.dupe(u8, input.request_id);
-        errdefer if (request_id) |value| self.alloc.free(value);
-        var child_id: ?[]u8 = try self.alloc.dupe(u8, input.child_id);
-        errdefer if (child_id) |value| self.alloc.free(value);
-        var tool_arguments_preview: ?[]u8 = if (input.tool_arguments_preview) |value|
-            try self.alloc.dupe(u8, value)
-        else
-            null;
-        errdefer if (tool_arguments_preview) |value| self.alloc.free(value);
-        try self.bindings.append(self.alloc, .{
-            .request_id = request_id.?,
-            .child_id = child_id.?,
-            .tool_arguments_preview = tool_arguments_preview,
-            .prepared_fingerprint = input.prepared_fingerprint,
-            .identity_fingerprint = identity_fingerprint,
-            .worker = input.worker,
-            .worker_request_id = input.worker_request_id,
-        });
-        request_id = null;
-        child_id = null;
-        tool_arguments_preview = null;
-        errdefer {
-            var removed = self.bindings.pop().?;
-            removed.deinit(self.alloc);
-        }
-        self.persistence.register(approval) catch |err| {
-            debug_trace.logf("subagent", "approval registration failed request_id={s} child_id={s} outcome={s}", .{ traceId(input.request_id), traceId(input.child_id), @errorName(err) });
-            return err;
-        };
-        self.advancePendingRevision();
-        debug_trace.logf("subagent", "approval registered request_id={s} child_id={s} outcome=pending", .{ traceId(input.request_id), traceId(input.child_id) });
-    }
-
-    fn findBinding(self: *Registry, request_id: []const u8) ?usize {
+    fn find(self: *Registry, request_id: []const u8) ?usize {
         for (self.bindings.items, 0..) |binding, index| {
             if (std.mem.eql(u8, binding.request_id, request_id)) return index;
         }
         return null;
     }
 
-    fn removeBinding(self: *Registry, index: usize) void {
-        var removed = self.bindings.orderedRemove(index);
-        removed.deinit(self.alloc);
-    }
-
-    fn advancePendingRevision(self: *Registry) void {
-        self.pending_revision = self.pending_revision +| 1;
-    }
+    fn commitNoop(_: *anyopaque) error{
+        OutOfMemory,
+        PermissionCapacityExceeded,
+        PermissionCommitFailed,
+    }!void {}
 };
 
-fn traceId(value: []const u8) []const u8 {
-    return value[0..@min(value.len, 64)];
+pub fn preparedRequestFingerprint(
+    request: permission_request.PermissionRequest,
+) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("fx.subagent.approval.v1\x00");
+    hashString(&hash, request.label);
+    hashOptional(&hash, request.explanation);
+    hashOptional(&hash, request.tool_arguments_preview);
+    hashOptional(&hash, request.command);
+    var result: [32]u8 = undefined;
+    hash.final(&result);
+    return result;
 }
 
-fn pendingRoutePageOffset(total: usize, requested: usize, limit: usize) usize {
-    if (total == 0 or limit == 0) return 0;
-    const last_page = ((total - 1) / limit) * limit;
-    return @min(requested - (requested % limit), last_page);
+pub fn stableApprovalId(
+    child_id: []const u8,
+    work_id: []const u8,
+    prepared: [32]u8,
+) [64]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("fx.subagent.approval-id.v1\x00");
+    hashString(&hash, child_id);
+    hashString(&hash, work_id);
+    hash.update(&prepared);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
-fn checkPendingRouteSnapshotAllocation(
-    alloc: Allocator,
-    registry: *Registry,
-) !void {
-    var snapshot = try registry.snapshotPendingRoutes(alloc, 0, 8);
-    defer snapshot.deinit(alloc);
-    try std.testing.expectEqual(@as(u64, 1), snapshot.revision);
-    try std.testing.expectEqual(@as(usize, 1), snapshot.routes.len);
-    try std.testing.expectEqualStrings("approval-race", snapshot.routes[0].request_id);
-    try std.testing.expectEqualStrings("child", snapshot.routes[0].child_id);
+fn hashString(hash: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, value.len, .little);
+    hash.update(&length);
+    hash.update(value);
 }
 
-fn checkLivePreviewRegistryAllocation(alloc: Allocator) !void {
-    const FakePersistence = struct {
-        fn register(
-            _: ?*anyopaque,
-            _: communication.ApprovalInput,
-        ) PersistenceError!void {}
-
-        fn commit(
-            _: ?*anyopaque,
-            _: communication.ApprovalResponse,
-            _: [32]u8,
-        ) PersistenceError!void {}
-
-        fn invalidate(
-            _: ?*anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: communication.ApprovalStatus,
-            _: i64,
-        ) PersistenceError!void {}
-    };
-
-    var worker: worker_runtime.WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var registry = Registry{
-        .alloc = alloc,
-        .persistence = .{
-            .register_fn = FakePersistence.register,
-            .commit_response_fn = FakePersistence.commit,
-            .invalidate_fn = FakePersistence.invalidate,
-        },
-    };
-    defer registry.deinit();
-    try registry.registerTool(
-        "preview-approval",
-        "child",
-        "root",
-        "work",
-        .{
-            .id = 17,
-            .label = "fixture_tool",
-            .tool_arguments_preview = "{\"text\":\"sentinel\"}",
-        },
-        &.{},
-        &worker,
-        1,
-    );
-    var snapshot = try registry.snapshotPendingRoutes(alloc, 0, 8);
-    defer snapshot.deinit(alloc);
-    try std.testing.expectEqualStrings(
-        "{\"text\":\"sentinel\"}",
-        snapshot.routes[0].tool_arguments_preview.?,
-    );
+fn hashOptional(hash: *std.crypto.hash.sha2.Sha256, value: ?[]const u8) void {
+    if (value) |text| hashString(hash, text) else hash.update("none\x00");
 }
 
-test "child approval registry owns live preview without widening durable input" {
-    try std.testing.expect(!@hasField(
-        communication.ApprovalInput,
-        "tool_arguments_preview",
-    ));
-    for (0..1_000) |_| {
-        try checkLivePreviewRegistryAllocation(std.testing.allocator);
-    }
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        checkLivePreviewRegistryAllocation,
-        .{},
-    );
-}
-
-const CommitContext = struct {
-    persistence: Persistence,
-    response: communication.ApprovalResponse,
-    identity_fingerprint: [32]u8,
-
-    fn run(raw: *anyopaque) worker_runtime.WorkerRuntime.PermissionCommitError!void {
-        const self: *CommitContext = @ptrCast(@alignCast(raw));
-        self.persistence.commitResponse(
-            self.response,
-            self.identity_fingerprint,
-        ) catch |err| {
-            debug_trace.logf("subagent", "approval response commit failed request_id={s} child_id={s} outcome={s}", .{ traceId(self.response.request_id), traceId(self.response.child_id), @errorName(err) });
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.CommitFailed => error.PermissionCommitFailed,
-                error.CapacityExceeded => error.PermissionCapacityExceeded,
-            };
-        };
-    }
-};
-
-test "simultaneous approval surfaces resolve one durable request exactly once" {
-    const FakePersistence = struct {
-        commits: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        invalidations: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-
-        fn register(
-            _: ?*anyopaque,
-            _: communication.ApprovalInput,
-        ) PersistenceError!void {}
-
-        fn commit(
-            raw: ?*anyopaque,
-            _: communication.ApprovalResponse,
-            _: [32]u8,
-        ) PersistenceError!void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            _ = self.commits.fetchAdd(1, .seq_cst);
-        }
-
-        fn invalidate(
-            raw: ?*anyopaque,
-            _: []const u8,
-            _: []const u8,
-            status: communication.ApprovalStatus,
-            _: i64,
-        ) PersistenceError!void {
-            if (status != .stale) return error.CommitFailed;
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            _ = self.invalidations.fetchAdd(1, .seq_cst);
-        }
-    };
-    const Surface = struct {
-        registry: *Registry,
-        ready: *std.atomic.Value(usize),
-        release: *std.atomic.Value(bool),
-        outcome: *std.atomic.Value(u8),
-
-        fn run(self: *@This()) void {
-            _ = self.ready.fetchAdd(1, .seq_cst);
-            while (!self.release.load(.seq_cst)) {
-                std.Thread.yield() catch std.atomic.spinLoopHint();
-            }
-            const resolved = self.registry.resolve(
-                "approval-race",
-                "child",
-                .once,
-                null,
-                2,
-            ) catch |err| {
-                self.outcome.store(
-                    if (err == error.RequestNotFound) 2 else 3,
-                    .seq_cst,
-                );
-                return;
-            };
-            self.outcome.store(switch (resolved) {
-                .relationship_ready => 1,
-                .rejected => 2,
-                .accepted => 3,
-            }, .seq_cst);
-        }
-    };
-
-    var persisted = FakePersistence{};
-    var registry = Registry{
-        .alloc = std.testing.allocator,
-        .persistence = .{
-            .context = &persisted,
-            .register_fn = FakePersistence.register,
-            .commit_response_fn = FakePersistence.commit,
-            .invalidate_fn = FakePersistence.invalidate,
-        },
-    };
-    defer registry.deinit();
-    try registry.registerRelationship(
-        "approval-race",
-        "child",
-        "root",
-        .attach,
-        "root",
-        "attach-operation",
-        "attach child",
-        false,
-        1,
-    );
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        checkPendingRouteSnapshotAllocation,
-        .{&registry},
-    );
-
-    var ready = std.atomic.Value(usize).init(0);
-    var release = std.atomic.Value(bool).init(false);
-    var first_outcome = std.atomic.Value(u8).init(0);
-    var second_outcome = std.atomic.Value(u8).init(0);
-    var first = Surface{
-        .registry = &registry,
-        .ready = &ready,
-        .release = &release,
-        .outcome = &first_outcome,
-    };
-    var second = Surface{
-        .registry = &registry,
-        .ready = &ready,
-        .release = &release,
-        .outcome = &second_outcome,
-    };
-    const first_thread = try io_mod.spawn(.{}, Surface.run, .{&first});
-    const second_thread = try io_mod.spawn(.{}, Surface.run, .{&second});
-    while (ready.load(.seq_cst) != 2) {
-        std.Thread.yield() catch std.atomic.spinLoopHint();
-    }
-    release.store(true, .seq_cst);
-    first_thread.join();
-    second_thread.join();
-
-    const outcomes = [_]u8{
-        first_outcome.load(.seq_cst),
-        second_outcome.load(.seq_cst),
-    };
-    try std.testing.expect((outcomes[0] == 1 and outcomes[1] == 2) or
-        (outcomes[0] == 2 and outcomes[1] == 1));
-    try std.testing.expectEqual(@as(usize, 1), persisted.commits.load(.seq_cst));
-    var refreshed = try registry.snapshotPendingRoutes(std.testing.allocator, 0, 8);
-    defer refreshed.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 1), refreshed.revision);
-    try std.testing.expectEqual(@as(usize, 1), refreshed.routes.len);
-    try registry.completeRelationship(
-        "approval-race",
-        "child",
-        .succeeded,
-        3,
-    );
-    var completed = try registry.snapshotPendingRoutes(std.testing.allocator, 0, 8);
-    defer completed.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u64, 2), completed.revision);
-    try std.testing.expectEqual(@as(usize, 0), completed.routes.len);
-    try registry.registerRelationship(
-        "relationship-retry",
-        "child",
-        "root",
-        .reparent,
-        "parent",
-        "relationship-retry",
-        "reparent child",
-        true,
-        1,
-    );
+test "approval identity is deterministic" {
+    const request = permission_request.PermissionRequest{ .label = "shell.run" };
+    const prepared = preparedRequestFingerprint(request);
     try std.testing.expectEqual(
-        ResolveResult.relationship_ready,
-        try registry.resolve(
-            "relationship-retry",
-            "child",
-            .once,
-            null,
-            2,
-        ),
-    );
-    try registry.completeRelationship(
-        "relationship-retry",
-        "child",
-        .retryable_failure,
-        3,
-    );
-    try std.testing.expectEqual(
-        ResolveResult.relationship_ready,
-        try registry.resolve(
-            "relationship-retry",
-            "child",
-            .once,
-            null,
-            4,
-        ),
-    );
-    try registry.completeRelationship(
-        "relationship-retry",
-        "child",
-        .terminal_failure,
-        5,
-    );
-    try std.testing.expectEqual(
-        @as(usize, 3),
-        persisted.commits.load(.seq_cst),
-    );
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        persisted.invalidations.load(.seq_cst),
-    );
-    try std.testing.expectError(
-        error.RequestNotFound,
-        registry.resolve(
-            "relationship-retry",
-            "child",
-            .once,
-            null,
-            6,
-        ),
+        stableApprovalId("child", "work", prepared),
+        stableApprovalId("child", "work", prepared),
     );
 }
 
-test "child invalidation retires a worker route before a racing response" {
-    const BlockingPersistence = struct {
-        invalidation_entered: std.atomic.Value(bool) =
-            std.atomic.Value(bool).init(false),
-        release_invalidation: std.atomic.Value(bool) =
-            std.atomic.Value(bool).init(false),
-
-        fn register(
-            _: ?*anyopaque,
-            _: communication.ApprovalInput,
-        ) PersistenceError!void {}
-
-        fn commit(
-            _: ?*anyopaque,
-            _: communication.ApprovalResponse,
-            _: [32]u8,
-        ) PersistenceError!void {}
-
-        fn invalidate(
-            raw: ?*anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: communication.ApprovalStatus,
-            _: i64,
-        ) PersistenceError!void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.invalidation_entered.store(true, .seq_cst);
-            while (!self.release_invalidation.load(.seq_cst)) {
-                std.Thread.yield() catch std.atomic.spinLoopHint();
-            }
-        }
-    };
-    const Invalidation = struct {
-        registry: *Registry,
-        outcome: *std.atomic.Value(u8),
-
-        fn run(self: *@This()) void {
-            const changed = self.registry.invalidateChild(
-                "child",
-                .cancelled,
-                2,
-            ) catch {
-                self.outcome.store(2, .seq_cst);
-                return;
-            };
-            self.outcome.store(if (changed == 1) 1 else 2, .seq_cst);
-        }
-    };
-    const Resolution = struct {
-        registry: *Registry,
-        started: *std.atomic.Value(bool),
-        outcome: *std.atomic.Value(u8),
-
-        fn run(self: *@This()) void {
-            self.started.store(true, .seq_cst);
-            _ = self.registry.resolve(
-                "approval-cancel-race",
-                "child",
-                .once,
-                null,
-                3,
-            ) catch |err| {
-                self.outcome.store(
-                    if (err == error.RequestNotFound) 1 else 2,
-                    .seq_cst,
-                );
-                return;
-            };
-            self.outcome.store(2, .seq_cst);
-        }
-    };
-
+test "firstPendingForChild finds only that child's waiting request" {
     const alloc = std.testing.allocator;
-    var persisted = BlockingPersistence{};
-    var registry = Registry{
-        .alloc = alloc,
-        .persistence = .{
-            .context = &persisted,
-            .register_fn = BlockingPersistence.register,
-            .commit_response_fn = BlockingPersistence.commit,
-            .invalidate_fn = BlockingPersistence.invalidate,
-        },
-    };
+    var registry = Registry{ .alloc = alloc };
     defer registry.deinit();
-    var worker = worker_runtime.WorkerRuntime{};
-    defer worker.deinit(alloc);
-    worker.worker_processing = true;
-    worker.pending_permission_waiting = true;
-    worker.pending_permission_request_shared =
-        try permission_request.OwnedPermissionRequest.dupe(
-            alloc,
-            .{
-                .id = 7,
-                .label = "blocked action",
-                .tool_arguments_preview = "{\"text\":\"race sentinel\"}",
-            },
-        );
-    try registry.registerTool(
-        "approval-cancel-race",
-        "child",
-        "root",
-        "work",
-        .{
-            .id = 7,
-            .label = "blocked action",
-            .tool_arguments_preview = "{\"text\":\"race sentinel\"}",
-        },
-        &.{},
-        &worker,
-        1,
-    );
-    var pending = try registry.snapshotPendingRoutes(alloc, 0, 8);
+    const Worker = struct {
+        fn submit(
+            _: *anyopaque,
+            _: u64,
+            _: permission_request.OwnedPermissionResponse,
+            _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            return .accepted;
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+    };
+    var context: u8 = 0;
+    const route = WorkerRoute{
+        .context = &context,
+        .submit_fn = Worker.submit,
+        .cancel_fn = Worker.cancel,
+        .pin_fn = Worker.pin,
+        .release_fn = Worker.release,
+    };
+    try registry.registerTool("request-a", "child-a", "root", "work", .{ .id = 1, .label = "run a" }, .{ .id = "call-a", .name = "shell", .arguments_json = "{\"command\":\"ls a\"}" }, &.{}, route, 1);
+    try registry.registerTool("request-b", "child-b", "root", "work", .{ .id = 2, .label = "run b" }, .{ .id = "call-b", .name = "shell", .arguments_json = "{\"command\":\"ls b\"}" }, &.{}, route, 2);
+
+    var pending = (try registry.firstPendingForChild(alloc, "child-b")) orelse return error.TestUnexpectedResult;
     defer pending.deinit(alloc);
-    try std.testing.expectEqualStrings(
-        "{\"text\":\"race sentinel\"}",
-        pending.routes[0].tool_arguments_preview.?,
-    );
-
-    var invalidation_outcome = std.atomic.Value(u8).init(0);
-    var invalidation = Invalidation{
-        .registry = &registry,
-        .outcome = &invalidation_outcome,
-    };
-    const invalidation_thread = try io_mod.spawn(
-        .{},
-        Invalidation.run,
-        .{&invalidation},
-    );
-    var invalidation_joined = false;
-    defer if (!invalidation_joined) {
-        persisted.release_invalidation.store(true, .seq_cst);
-        invalidation_thread.join();
-    };
-    while (!persisted.invalidation_entered.load(.seq_cst)) {
-        std.Thread.yield() catch std.atomic.spinLoopHint();
-    }
-
-    var resolution_started = std.atomic.Value(bool).init(false);
-    var resolution_outcome = std.atomic.Value(u8).init(0);
-    var resolution = Resolution{
-        .registry = &registry,
-        .started = &resolution_started,
-        .outcome = &resolution_outcome,
-    };
-    const resolution_thread = try io_mod.spawn(
-        .{},
-        Resolution.run,
-        .{&resolution},
-    );
-    var resolution_joined = false;
-    defer if (!resolution_joined) resolution_thread.join();
-    while (!resolution_started.load(.seq_cst)) {
-        std.Thread.yield() catch std.atomic.spinLoopHint();
-    }
-    persisted.release_invalidation.store(true, .seq_cst);
-    invalidation_thread.join();
-    invalidation_joined = true;
-    resolution_thread.join();
-    resolution_joined = true;
-
-    try std.testing.expectEqual(@as(u8, 1), invalidation_outcome.load(.seq_cst));
-    try std.testing.expectEqual(@as(u8, 1), resolution_outcome.load(.seq_cst));
-    try std.testing.expectEqual(@as(usize, 0), registry.bindings.items.len);
-    try std.testing.expect(worker.pending_permission_response != null);
-    try std.testing.expectEqual(
-        types.ToolPermissionDecision.deny,
-        worker.pending_permission_response.?.decision,
-    );
-    try std.testing.expectEqualStrings(
-        "{\"text\":\"race sentinel\"}",
-        pending.routes[0].tool_arguments_preview.?,
-    );
+    try std.testing.expectEqualStrings("request-b", pending.request_id);
+    try std.testing.expectEqualStrings("child-b", pending.child_id);
+    try std.testing.expectEqualStrings("run b", pending.request.view().label);
+    // The parent's answer checks the exact call that was registered.
+    try std.testing.expectEqualStrings("call-b", pending.call.id);
+    try std.testing.expectEqualStrings("shell", pending.call.name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls b\"}", pending.call.arguments_json);
+    try std.testing.expect((try registry.firstPendingForChild(alloc, "child-c")) == null);
 }
 
-test "child invalidation failure detaches and wakes the worker route until retry" {
-    const FailingPersistence = struct {
-        invalidations: std.atomic.Value(usize) =
-            std.atomic.Value(usize).init(0),
+test "a request counts as noted only after its note, and the fallback refuses only noted ones" {
+    const alloc = std.testing.allocator;
+    var registry = Registry{ .alloc = alloc };
+    defer registry.deinit();
+    const Recorder = struct {
+        decision: ?types.ToolPermissionDecision = null,
+        feedback_buf: [256]u8 = undefined,
+        feedback_len: usize = 0,
 
-        fn register(
-            _: ?*anyopaque,
-            _: communication.ApprovalInput,
-        ) PersistenceError!void {}
-
-        fn commit(
-            _: ?*anyopaque,
-            _: communication.ApprovalResponse,
-            _: [32]u8,
-        ) PersistenceError!void {
-            return error.CommitFailed;
-        }
-
-        fn invalidate(
-            raw: ?*anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: communication.ApprovalStatus,
-            _: i64,
-        ) PersistenceError!void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (self.invalidations.fetchAdd(1, .seq_cst) == 0) {
-                return error.CommitFailed;
+        fn submit(
+            raw: *anyopaque,
+            _: u64,
+            response: permission_request.OwnedPermissionResponse,
+            _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var owned = response;
+            defer owned.deinit();
+            self.decision = owned.decision;
+            self.feedback_len = 0;
+            if (owned.feedback) |feedback| {
+                const length = @min(feedback.len, self.feedback_buf.len);
+                @memcpy(self.feedback_buf[0..length], feedback[0..length]);
+                self.feedback_len = length;
             }
-        }
-    };
-
-    const alloc = std.testing.allocator;
-    var persisted = FailingPersistence{};
-    var registry = Registry{
-        .alloc = alloc,
-        .persistence = .{
-            .context = &persisted,
-            .register_fn = FailingPersistence.register,
-            .commit_response_fn = FailingPersistence.commit,
-            .invalidate_fn = FailingPersistence.invalidate,
-        },
-    };
-    defer registry.deinit();
-    var worker = worker_runtime.WorkerRuntime{};
-    defer worker.deinit(alloc);
-    worker.worker_processing = true;
-    worker.pending_permission_waiting = true;
-    worker.pending_permission_request_shared =
-        try permission_request.OwnedPermissionRequest.dupe(
-            alloc,
-            .{ .id = 8, .label = "blocked action" },
-        );
-    try registry.registerTool(
-        "approval-cancel-failure",
-        "child",
-        "root",
-        "work",
-        .{ .id = 8, .label = "blocked action" },
-        &.{},
-        &worker,
-        1,
-    );
-
-    try std.testing.expectError(
-        error.CommitFailed,
-        registry.invalidateChild("child", .cancelled, 2),
-    );
-    try std.testing.expectEqual(@as(usize, 1), registry.bindings.items.len);
-    try std.testing.expect(registry.bindings.items[0].worker == null);
-    try std.testing.expect(registry.bindings.items[0].worker_route_detached);
-    try std.testing.expect(worker.pending_permission_response != null);
-    try std.testing.expectEqual(
-        types.ToolPermissionDecision.deny,
-        worker.pending_permission_response.?.decision,
-    );
-    try std.testing.expectError(
-        error.StaleRequest,
-        registry.resolve(
-            "approval-cancel-failure",
-            "child",
-            .once,
-            null,
-            3,
-        ),
-    );
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        try registry.invalidateChild("child", .cancelled, 4),
-    );
-    try std.testing.expectEqual(@as(usize, 0), registry.bindings.items.len);
-}
-
-test "capacity rejection publishes no pending approval route" {
-    const RejectingPersistence = struct {
-        fn register(
-            _: ?*anyopaque,
-            _: communication.ApprovalInput,
-        ) PersistenceError!void {
-            return error.CapacityExceeded;
+            return .accepted;
         }
 
-        fn commit(
-            _: ?*anyopaque,
-            _: communication.ApprovalResponse,
-            _: [32]u8,
-        ) PersistenceError!void {}
+        fn cancel(_: *anyopaque) void {}
 
-        fn invalidate(
-            _: ?*anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: communication.ApprovalStatus,
-            _: i64,
-        ) PersistenceError!void {}
-    };
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
 
-    const alloc = std.testing.allocator;
-    var registry = Registry{
-        .alloc = alloc,
-        .persistence = .{
-            .register_fn = RejectingPersistence.register,
-            .commit_response_fn = RejectingPersistence.commit,
-            .invalidate_fn = RejectingPersistence.invalidate,
-        },
+        fn release(_: *anyopaque) void {}
+
+        fn route(self: *@This()) WorkerRoute {
+            return .{
+                .context = self,
+                .submit_fn = submit,
+                .cancel_fn = cancel,
+                .pin_fn = pin,
+                .release_fn = release,
+            };
+        }
+
+        fn feedbackText(self: *const @This()) []const u8 {
+            return self.feedback_buf[0..self.feedback_len];
+        }
     };
-    defer registry.deinit();
-    try std.testing.expectError(
-        error.CapacityExceeded,
-        registry.registerRelationship(
-            "capacity-approval",
-            "child",
-            "root",
-            .attach,
-            "root",
-            "capacity-operation",
-            "attach child",
-            false,
-            1,
-        ),
-    );
-    try std.testing.expectEqual(@as(usize, 0), registry.bindings.items.len);
-    try std.testing.expectEqual(@as(u64, 0), registry.pendingRevision());
-    var snapshot = try registry.snapshotPendingRoutes(alloc, 0, 8);
-    defer snapshot.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.total);
-    try std.testing.expectEqual(@as(usize, 0), snapshot.routes.len);
+    var first: Recorder = .{};
+    var second: Recorder = .{};
+    try registry.registerTool("request-a", "child-a", "root", "work", .{ .id = 1, .label = "run a" }, .{ .id = "call-a", .name = "shell", .arguments_json = "{}" }, &.{}, first.route(), 1);
+    try registry.registerTool("request-b", "child-b", "root", "work", .{ .id = 2, .label = "run b" }, .{ .id = "call-b", .name = "shell", .arguments_json = "{}" }, &.{}, second.route(), 2);
+
+    // A registered request whose note has not gone out is not the fallback's
+    // (the model's `early_stall`): main was never told of it.
+    try std.testing.expect(!registry.allPendingNoted("root"));
+    registry.markNoted("request-a");
+    try std.testing.expect(!registry.allPendingNoted("root"));
+    // Another root's requests never count.
+    try std.testing.expect(!registry.allPendingNoted("other"));
+    // A missing id does nothing.
+    registry.markNoted("request-missing");
+
+    // Only noted requests are refused.
+    const first_refused = registry.refuseNoted("root", "main did not answer");
+    try std.testing.expectEqual(@as(usize, 1), first_refused.accepted);
+    try std.testing.expectEqual(@as(usize, 0), first_refused.gone);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), first.decision);
+    try std.testing.expectEqualStrings("main did not answer", first.feedbackText());
+    try std.testing.expect(second.decision == null);
+    var pending = (try registry.firstPendingForChild(alloc, "child-b")) orelse return error.TestUnexpectedResult;
+    pending.deinit(alloc);
+
+    // Once its note goes out, the second request is the fallback's too.
+    registry.markNoted("request-b");
+    try std.testing.expect(registry.allPendingNoted("root"));
+    const second_refused = registry.refuseNoted("root", "again");
+    try std.testing.expectEqual(@as(usize, 1), second_refused.accepted);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), second.decision);
+    try std.testing.expectEqualStrings("again", second.feedbackText());
+    try std.testing.expect(!registry.allPendingNoted("root"));
 }
 
-test "bounded pending route pages reach every request beyond eight and clamp after resolution" {
-    const FakePersistence = struct {
-        fn register(
-            _: ?*anyopaque,
-            _: communication.ApprovalInput,
-        ) PersistenceError!void {}
+/// How long a test here waits for another thread to reach a state.
+const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
 
-        fn commit(
-            _: ?*anyopaque,
-            _: communication.ApprovalResponse,
-            _: [32]u8,
-        ) PersistenceError!void {}
+/// A worker for the tests of `waitForPendingChange`: it takes every answer,
+/// and its `pin` gives `pinned`.
+const TestWorker = struct {
+    pinned: bool = true,
 
-        fn invalidate(
-            _: ?*anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: communication.ApprovalStatus,
-            _: i64,
-        ) PersistenceError!void {}
-    };
-
-    const alloc = testing_allocator.no_resize;
-    var registry = Registry{
-        .alloc = alloc,
-        .persistence = .{
-            .register_fn = FakePersistence.register,
-            .commit_response_fn = FakePersistence.commit,
-            .invalidate_fn = FakePersistence.invalidate,
-        },
-    };
-    defer registry.deinit();
-
-    for (0..10) |index| {
-        var request_buf: [32]u8 = undefined;
-        const request_id = try std.mem.print(&request_buf, "approval-{d:0>2}", .{index});
-        var child_buf: [32]u8 = undefined;
-        const child_id = try std.mem.print(&child_buf, "child-{d:0>2}", .{index});
-        try registry.registerRelationship(
-            request_id,
-            child_id,
-            "root",
-            .attach,
-            "root",
-            request_id,
-            "attach child",
-            false,
-            @intCast(index),
-        );
+    fn submit(
+        _: *anyopaque,
+        _: u64,
+        response: permission_request.OwnedPermissionResponse,
+        _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+    ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+        var owned = response;
+        owned.deinit();
+        return .accepted;
     }
 
-    try std.testing.checkAllAllocationFailures(
-        alloc,
-        checkPendingRoutePageAllocation,
-        .{&registry},
-    );
+    fn cancel(_: *anyopaque) void {}
 
-    var first = try registry.snapshotPendingRoutes(alloc, 0, 8);
-    defer first.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 10), first.total);
-    try std.testing.expectEqual(@as(usize, 0), first.offset);
-    try std.testing.expect(first.previous_offset == null);
-    try std.testing.expectEqual(@as(?usize, 8), first.next_offset);
-    try std.testing.expectEqual(@as(usize, 8), first.routes.len);
-    try std.testing.expectEqualStrings("approval-00", first.routes[0].request_id);
-    try std.testing.expectEqualStrings("approval-07", first.routes[7].request_id);
+    fn pin(raw: *anyopaque) bool {
+        const self: *TestWorker = @ptrCast(@alignCast(raw));
+        return self.pinned;
+    }
 
-    var second = try registry.snapshotPendingRoutes(alloc, first.next_offset.?, 8);
-    defer second.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 10), second.total);
-    try std.testing.expectEqual(@as(usize, 8), second.offset);
-    try std.testing.expectEqual(@as(?usize, 0), second.previous_offset);
-    try std.testing.expect(second.next_offset == null);
-    try std.testing.expectEqual(@as(usize, 2), second.routes.len);
-    try std.testing.expectEqualStrings("approval-08", second.routes[0].request_id);
-    try std.testing.expectEqualStrings("approval-09", second.routes[1].request_id);
+    fn release(_: *anyopaque) void {}
 
-    try std.testing.expectEqual(
-        ResolveResult.accepted,
-        try registry.resolve("approval-08", "child-08", .deny, null, 11),
-    );
-    var shortened = try registry.snapshotPendingRoutes(alloc, 8, 8);
-    defer shortened.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 9), shortened.total);
-    try std.testing.expectEqual(@as(usize, 8), shortened.offset);
-    try std.testing.expectEqual(@as(usize, 1), shortened.routes.len);
-    try std.testing.expectEqualStrings("approval-09", shortened.routes[0].request_id);
+    fn route(self: *TestWorker) WorkerRoute {
+        return .{ .context = self, .submit_fn = submit, .cancel_fn = cancel, .pin_fn = pin, .release_fn = release };
+    }
 
-    try std.testing.expectEqual(
-        ResolveResult.accepted,
-        try registry.resolve("approval-09", "child-09", .deny, null, 12),
-    );
-    var clamped = try registry.snapshotPendingRoutes(alloc, 8, 8);
-    defer clamped.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 8), clamped.total);
-    try std.testing.expectEqual(@as(usize, 0), clamped.offset);
-    try std.testing.expect(clamped.previous_offset == null);
-    try std.testing.expect(clamped.next_offset == null);
-    try std.testing.expectEqualStrings("approval-00", clamped.routes[0].request_id);
+    fn register(self: *TestWorker, registry: *Registry) !void {
+        try registry.registerTool("request", "child", "root", "work", .{ .id = 1, .label = "run" }, .{ .id = "call", .name = "shell", .arguments_json = "{}" }, &.{}, self.route(), 1);
+    }
+};
+
+/// Each call that changes the pending requests.
+const PendingChange = enum { register, resolve, resolve_unpinned, withdraw, withdraw_child, invalidate_child };
+
+/// Makes `change` once a wait on another thread waits for it, and checks
+/// that the change ends that wait, with one move of the revision.
+fn expectChangeEndsWait(registry: *Registry, change: PendingChange, worker: *TestWorker) !void {
+    const Waiter = struct {
+        registry: *Registry,
+        seen: u64,
+        ran_out: bool = false,
+
+        fn run(self: *@This()) void {
+            self.registry.waitForPendingChange(self.seen, test_wait_limit) catch {
+                self.ran_out = true;
+            };
+        }
+    };
+    var waiter = Waiter{ .registry = registry, .seen = registry.pendingRevision() };
+    var seen_wait: cond_wait.TestWaker = .{ .condition = &registry.pending_changed, .mutex = &registry.mutex };
+    seen_wait.watch();
+    defer seen_wait.unwatch();
+    const thread = try io_mod.spawn(.{}, Waiter.run, .{&waiter});
+    var joined = false;
+    // A check that fails leaves the wait to its own limit.
+    defer if (!joined) thread.join();
+    // The wait holds the registry's lock until it waits, so the change,
+    // which takes that lock, finds it waiting.
+    try seen_wait.waiting.waitTimeout(io_mod.getIo(), test_wait_limit);
+    switch (change) {
+        .register => try worker.register(registry),
+        .resolve, .resolve_unpinned => _ = try registry.resolve("request", "child", .deny, null, 0),
+        .withdraw => registry.withdraw("request"),
+        .withdraw_child => try std.testing.expectEqual(@as(usize, 1), registry.withdrawChild("child")),
+        .invalidate_child => try std.testing.expectEqual(@as(usize, 1), try registry.invalidateChild("child")),
+    }
+    thread.join();
+    joined = true;
+    try std.testing.expect(!waiter.ran_out);
+    try std.testing.expectEqual(waiter.seen + 1, registry.pendingRevision());
 }
 
-fn checkPendingRoutePageAllocation(alloc: Allocator, registry: *Registry) !void {
-    var first = try registry.snapshotPendingRoutes(alloc, 0, 8);
-    defer first.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 10), first.total);
-    try std.testing.expectEqual(@as(?usize, 8), first.next_offset);
+test "a wait for a pending change ends on each call that changes the pending requests" {
+    for (std.enums.values(PendingChange)) |change| {
+        var registry = Registry{ .alloc = std.testing.allocator };
+        defer registry.deinit();
+        var worker = TestWorker{ .pinned = change != .resolve_unpinned };
+        if (change != .register) try worker.register(&registry);
+        try expectChangeEndsWait(&registry, change, &worker);
+        var pending = try registry.firstPendingForChild(std.testing.allocator, "child");
+        defer if (pending) |*request| request.deinit(std.testing.allocator);
+        try std.testing.expectEqual(change == .register, pending != null);
+    }
+}
 
-    var second = try registry.snapshotPendingRoutes(alloc, first.next_offset.?, 8);
-    defer second.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), second.routes.len);
+test "a wait for a pending change returns at once when the requests changed after what it saw" {
+    var registry = Registry{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    var worker = TestWorker{};
+    const seen = registry.pendingRevision();
+    try worker.register(&registry);
+    // A limit already spent: a wait that waited would run out.
+    try registry.waitForPendingChange(seen, .{ .duration = .{ .clock = .awake, .raw = .zero } });
+}
+
+test "a wait for a pending change runs out at its limit when nothing changes" {
+    var registry = Registry{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    try std.testing.expectError(error.Timeout, registry.waitForPendingChange(registry.pendingRevision(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } }));
+}
+
+test "a wait for a pending change counts its limit from the call, not from each wake" {
+    // Wakes that change nothing come one after another, each once the wait
+    // waits again. A limit counted from each wake would not run out while
+    // they come, so the wait would last until the waker gives up.
+    var registry = Registry{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    var waker: cond_wait.TestWaker = .{ .condition = &registry.pending_changed, .mutex = &registry.mutex };
+    try waker.start();
+    defer waker.finish();
+    try std.testing.expectError(error.Timeout, registry.waitForPendingChange(registry.pendingRevision(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } }));
+    // The waker was still waking the wait when its limit ran out.
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
+    try std.testing.expect(!waker.gave_up.load(.seq_cst));
 }

@@ -1,16 +1,28 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
-const select_watch = @import("../../core/shared/select_watch.zig");
-const socket_poll = @import("../../core/shared/socket_poll.zig");
-const web_url = @import("url.zig");
+const close_latch = @import("../../core/shared/close_latch.zig");
+const open_job = @import("../../core/shared/open_job.zig");
+const tls_roots = @import("../../core/shared/tls_roots.zig");
+const http_decompress = @import("../../core/shared/http_decompress.zig");
+const test_markers = @import("../../core/shared/test_markers.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const url_policy = @import("url_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
 const posix = std.posix;
-const PollFd = socket_poll.PollFd;
-const poll_events = socket_poll.Events;
+const select_watch = @import("../../core/shared/select_watch.zig");
+
+/// Windows sockets come from `std.Io` (AFD handles), which neither poll(2)
+/// nor Winsock's WSAPoll can wait on. There a fetch connects through
+/// `std.Io` raced against its cancel flag and deadline, and reads and writes
+/// through `std.Io` operations bounded by the same one-second chunks the
+/// POSIX poll uses (`windowsSocketOperation`).
+const is_windows = builtin.target.os.tag == .windows;
 
 pub const max_body_bytes: usize = 10 * 1024 * 1024;
 const max_redirect_hops: usize = 10;
@@ -71,8 +83,8 @@ pub fn defaultTransport() Transport {
 }
 
 pub const PinnedTarget = struct {
-    url: web_url.ParsedUrl,
-    resolved_addresses: []const IpAddress,
+    url: url_policy.ValidatedUrl,
+    admitted_addresses: []const IpAddress,
     tls_server_name: []const u8,
     host_header: []const u8,
 };
@@ -139,7 +151,7 @@ pub const Result = union(enum) {
     }
 };
 
-pub fn fetch(alloc: Allocator, initial: web_url.ParsedUrl, options: FetchOptions, transport: Transport) anyerror!Result {
+pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchOptions, transport: Transport) anyerror!Result {
     var current = try cloneUrl(alloc, initial);
     defer current.deinit(alloc);
 
@@ -149,13 +161,16 @@ pub fn fetch(alloc: Allocator, initial: web_url.ParsedUrl, options: FetchOptions
         const addresses = try resolveAddresses(alloc, current, hop_options, transport.resolver);
         defer alloc.free(addresses);
 
+        // Every answer is dialed as resolved: private, local and metadata
+        // addresses are fetched like public ones.
         if (addresses.len == 0) return error.NoAddressReturned;
+
         const host_header = try hostHeader(alloc, current);
         defer alloc.free(host_header);
 
         const pinned: PinnedTarget = .{
             .url = current,
-            .resolved_addresses = addresses,
+            .admitted_addresses = addresses,
             .tls_server_name = current.canonical_host,
             .host_header = host_header,
         };
@@ -165,10 +180,10 @@ pub fn fetch(alloc: Allocator, initial: web_url.ParsedUrl, options: FetchOptions
 
         if (isRedirectStatus(response.status)) {
             const location = response.location orelse return error.MissingRedirectLocation;
-            var redirect = try web_url.redirectTarget(alloc, current, location);
-            defer redirect.deinit(alloc);
+            // Any host, protocol or port is followed.
+            const redirect = try url_policy.redirectTarget(alloc, current, location);
             current.deinit(alloc);
-            current = try cloneUrl(alloc, redirect);
+            current = redirect;
             continue;
         }
 
@@ -193,7 +208,6 @@ pub fn fetch(alloc: Allocator, initial: web_url.ParsedUrl, options: FetchOptions
             const final_url = try alloc.dupe(u8, current.retrieval_url);
             errdefer alloc.free(final_url);
             const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
-            errdefer if (content_type) |mime| alloc.free(mime);
             return .{ .success = .{
                 .final_url = final_url,
                 .status = response.status,
@@ -210,11 +224,16 @@ pub fn fetch(alloc: Allocator, initial: web_url.ParsedUrl, options: FetchOptions
             } };
         }
 
+        const final_url = try alloc.dupe(u8, current.retrieval_url);
+        errdefer alloc.free(final_url);
+        const body = try alloc.dupe(u8, response.body);
+        errdefer alloc.free(body);
+        const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
         return .{ .success = .{
-            .final_url = try alloc.dupe(u8, current.retrieval_url),
+            .final_url = final_url,
             .status = response.status,
-            .body = try alloc.dupe(u8, response.body),
-            .content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null,
+            .body = body,
+            .content_type = content_type,
         } };
     }
 
@@ -245,15 +264,15 @@ fn decodeContentEncoding(
 ) ![]u8 {
     const scratch_len: usize = switch (content_encoding) {
         .gzip, .deflate => std.compress.flate.max_window_len,
-        .zstd => std.compress.zstd.default_window_len + std.compress.zstd.block_size_max,
+        .zstd => http_decompress.zstd_decompress_buffer_bytes,
         .identity, .compress => unreachable,
     };
     const scratch = try alloc.alloc(u8, scratch_len);
     defer alloc.free(scratch);
 
     var encoded_reader: std.Io.Reader = .fixed(encoded);
-    var decompressor: std.http.Decompress = undefined;
-    const decoded_reader = std.http.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
+    var decompressor: http_decompress.Decompress = undefined;
+    const decoded_reader = http_decompress.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
     var decoded: std.ArrayList(u8) = .empty;
     errdefer decoded.deinit(alloc);
     const overflow_limit = std.math.add(usize, cap, 1) catch return error.BodyTooLarge;
@@ -281,7 +300,7 @@ fn normalizedOptions(options: FetchOptions) FetchOptions {
     };
 }
 
-fn resolveAddresses(alloc: Allocator, target: web_url.ParsedUrl, options: FetchOptions, resolver: Resolver) ![]IpAddress {
+fn resolveAddresses(alloc: Allocator, target: url_policy.ValidatedUrl, options: FetchOptions, resolver: Resolver) ![]IpAddress {
     if (target.literal_address) |literal| {
         var address = literal;
         address.setPort(target.port);
@@ -292,13 +311,11 @@ fn resolveAddresses(alloc: Allocator, target: web_url.ParsedUrl, options: FetchO
     return resolver.resolve(resolver.ctx, alloc, target.canonical_host, target.port, normalizedOptions(options));
 }
 
-fn cloneUrl(alloc: Allocator, source: web_url.ParsedUrl) !web_url.ParsedUrl {
+fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.ValidatedUrl {
     const canonical_host = try alloc.dupe(u8, source.canonical_host);
     errdefer alloc.free(canonical_host);
     const path_query = try alloc.dupe(u8, source.path_query);
     errdefer alloc.free(path_query);
-    const retrieval_url = try alloc.dupe(u8, source.retrieval_url);
-    errdefer alloc.free(retrieval_url);
     const basic_credentials = if (source.basic_credentials) |value| try alloc.dupe(u8, value) else null;
     errdefer if (basic_credentials) |value| alloc.free(value);
     return .{
@@ -307,13 +324,13 @@ fn cloneUrl(alloc: Allocator, source: web_url.ParsedUrl) !web_url.ParsedUrl {
         .port = source.port,
         .explicit_port = source.explicit_port,
         .path_query = path_query,
-        .retrieval_url = retrieval_url,
+        .retrieval_url = try alloc.dupe(u8, source.retrieval_url),
         .basic_credentials = basic_credentials,
         .literal_address = source.literal_address,
     };
 }
 
-fn hostHeader(alloc: Allocator, target: web_url.ParsedUrl) ![]u8 {
+fn hostHeader(alloc: Allocator, target: url_policy.ValidatedUrl) ![]u8 {
     const host = try hostForHeader(alloc, target.canonical_host);
     defer alloc.free(host);
     if (target.explicit_port) |port| return alloc.print("{s}:{d}", .{ host, port });
@@ -336,65 +353,213 @@ fn isRedirectStatus(status: std.http.Status) bool {
 fn resolveDefault(_: *anyopaque, alloc: Allocator, host: []const u8, port: u16, options: FetchOptions) anyerror![]IpAddress {
     try checkControl(options);
     const host_name = try std.Io.net.HostName.init(host);
-    if (options.deadline) |deadline| return resolveWithDeadline(alloc, host_name, port, deadline, options);
+    if (options.deadline != null or options.cancel_flag != null) {
+        return resolveWithDeadline(alloc, host_name, port, options.deadline, options);
+    }
     return collectLookup(alloc, host_name, port, options);
 }
 
-const ResolveSelect = union(enum) {
-    lookup: anyerror![]IpAddress,
-    watch: std.Io.Cancelable!select_watch.Outcome,
-};
+/// How often a lookup's waiter checks cancel, its hop deadline, and walk-away
+/// while the lookup runs. A finished lookup wakes the wait at once.
+const resolve_poll_ms: i64 = 2;
+var test_resolve_poll_ms: ?i64 = null;
+/// Waits `resolveWithDeadlineUsing` began while its lookup still ran.
+var test_resolve_waits_while_running: std.atomic.Value(u32) = .init(0);
+/// Taken by new lookup jobs in place of `std.heap.c_allocator`, so a test's
+/// allocator checks that a job frees itself and its result.
+var test_resolve_job_allocator: ?Allocator = null;
+/// How long a test waits for a lookup job's waiter, or for a walked-away job
+/// to free itself, before it fails.
+const test_resolve_wait_limit_ms: i64 = 3_000;
+const test_resolve_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_resolve_wait_limit_ms), .clock = .awake } };
 
-/// Ends a DNS lookup's watch when the hop deadline passes. Cancellation is
-/// checked by the lookup itself. See `select_watch` for why the resolver stops
-/// the watch instead of cancelling it.
-const ResolveCondition = struct {
-    deadline: Deadline,
+/// Yields until `job` published its result, for at most
+/// `test_resolve_wait_limit_ms`. Returns whether it did.
+fn resolveJobPublishedForTest(job: *ResolveJob) bool {
+    const give_up_ms = monotonicMillis() + test_resolve_wait_limit_ms;
+    while (job.handoff.poll() != .take) {
+        if (monotonicMillis() >= give_up_ms) return false;
+        // A failed yield only polls once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
 
-    pub fn cancelled(_: ResolveCondition) bool {
-        return false;
+/// Yields until `resolveWithDeadlineUsing` began a wait, for at most
+/// `test_resolve_wait_limit_ms`. Returns whether it began one.
+fn resolveWaitBeganForTest() bool {
+    const give_up_ms = monotonicMillis() + test_resolve_wait_limit_ms;
+    while (test_resolve_waits_while_running.load(.monotonic) == 0) {
+        if (monotonicMillis() >= give_up_ms) return false;
+        // A failed yield only checks the count once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
+
+fn resolveJobAllocator() Allocator {
+    if (builtin.is_test) {
+        if (test_resolve_job_allocator) |alloc| return alloc;
+    }
+    return std.heap.c_allocator;
+}
+
+fn resolvePollMs() i64 {
+    if (builtin.is_test) {
+        if (test_resolve_poll_ms) |ms| return ms;
+    }
+    return resolve_poll_ms;
+}
+
+const LookupFn = *const fn (?*anyopaque, Allocator, std.Io.net.HostName, u16) anyerror![]IpAddress;
+
+const ResolveJob = struct {
+    handoff: open_job.Handoff = .{},
+    host_copy: []u8,
+    port: u16,
+    lookup_fn: LookupFn,
+    lookup_ctx: ?*anyopaque,
+    on_destroy: ?*std.Io.Event = null,
+    /// Owns the job, its host copy, and its result.
+    alloc: Allocator,
+    /// Set by `publishOrFree` before its publish, to wake `resolveWithDeadlineUsing`.
+    finished: std.Io.Event = .unset,
+    result: anyerror![]IpAddress = error.Timeout,
+
+    fn start(
+        host_name: std.Io.net.HostName,
+        port: u16,
+        lookup_fn: LookupFn,
+        lookup_ctx: ?*anyopaque,
+        on_destroy: ?*std.Io.Event,
+    ) !*ResolveJob {
+        const gpa = resolveJobAllocator();
+        const job = try gpa.create(ResolveJob);
+        errdefer gpa.destroy(job);
+        const host_copy = try gpa.dupe(u8, host_name.bytes);
+        errdefer gpa.free(host_copy);
+        job.* = .{
+            .host_copy = host_copy,
+            .port = port,
+            .lookup_fn = lookup_fn,
+            .lookup_ctx = lookup_ctx,
+            .on_destroy = on_destroy,
+            .alloc = gpa,
+        };
+        // Detached thread: std.Io cannot cancel an uninterruptible or
+        // EINTR-retrying getaddrinfo, so the caller must walk away without
+        // joining (`tests/tla/web_fetch_dns/WebFetchDns.tla` CancelIsPrompt).
+        const thread = try io_mod.spawn(.{}, run, .{job});
+        thread.detach();
+        return job;
     }
 
-    pub fn expired(condition: ResolveCondition, _: std.Io) bool {
-        return monotonicMillis() >= condition.deadline.deadline_ms;
+    fn run(self: *ResolveJob) void {
+        const host_name = std.Io.net.HostName.init(self.host_copy) catch |err| {
+            self.result = err;
+            self.publishOrFree();
+            return;
+        };
+        self.result = self.lookup_fn(self.lookup_ctx, self.alloc, host_name, self.port);
+        self.publishOrFree();
+    }
+
+    fn publishOrFree(self: *ResolveJob) void {
+        // After `.hand_over`, the caller may free `self` at any moment, so the
+        // job sets `finished` first and does not touch `self` again.
+        self.finished.set(io_mod.getIo());
+        switch (self.handoff.publish()) {
+            .hand_over => {},
+            .close_late => self.destroy(),
+        }
+    }
+
+    fn destroy(self: *ResolveJob) void {
+        const done_signal = self.on_destroy;
+        const alloc = self.alloc;
+        if (self.result) |addrs| alloc.free(addrs) else |_| {}
+        alloc.free(self.host_copy);
+        alloc.destroy(self);
+        if (done_signal) |ev| ev.set(io_mod.getIo());
     }
 };
 
-const ResolveWatch = select_watch.Watch(ResolveCondition);
+fn defaultLookupJob(_: ?*anyopaque, alloc: Allocator, host_name: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+    // Detached from the caller's turn: read no caller-owned cancel_flag or
+    // deadline (`tests/tla/web_fetch_dns/WebFetchDns.tla` NoUseAfterReturn).
+    return collectLookup(alloc, host_name, port, .{});
+}
 
-fn resolveWithDeadline(alloc: Allocator, host_name: std.Io.net.HostName, port: u16, deadline: Deadline, options: FetchOptions) anyerror![]IpAddress {
+fn resolveWithDeadline(alloc: Allocator, host_name: std.Io.net.HostName, port: u16, deadline: ?Deadline, options: FetchOptions) anyerror![]IpAddress {
+    return resolveWithDeadlineUsing(alloc, host_name, port, deadline, options, defaultLookupJob, null, null);
+}
+
+fn resolveWithDeadlineUsing(
+    alloc: Allocator,
+    host_name: std.Io.net.HostName,
+    port: u16,
+    deadline: ?Deadline,
+    options: FetchOptions,
+    lookup_fn: LookupFn,
+    lookup_ctx: ?*anyopaque,
+    on_destroy: ?*std.Io.Event,
+) anyerror![]IpAddress {
+    try checkControl(options);
+    if (deadline) |limit| if (monotonicMillis() >= limit.deadline_ms) return error.Timeout;
     const zio = io_mod.getIo();
-    var watch: ResolveWatch = .{};
-    var select_buffer: [2]ResolveSelect = undefined;
-    var select: std.Io.Select(ResolveSelect) = .init(zio, &select_buffer);
-
-    try select.concurrent(.watch, ResolveWatch.run, .{ &watch, zio, ResolveCondition{ .deadline = deadline } });
-    select.concurrent(.lookup, collectLookup, .{ alloc, host_name, port, options }) catch |err| {
-        watch.finish(&select);
-        return err;
-    };
-
-    const result = select.await() catch |err| {
-        watch.stop(zio);
-        cancelResolveSelect(alloc, &select);
-        return err;
-    };
-    switch (result) {
-        .lookup => |lookup_result| {
-            watch.finish(&select);
-            return lookup_result;
-        },
-        // getaddrinfo cannot be stopped any other way, so the lookup is cancelled.
-        .watch => |watch_result| {
-            cancelResolveSelect(alloc, &select);
-            _ = try watch_result;
-            return error.Timeout;
-        },
+    const job = try ResolveJob.start(host_name, port, lookup_fn, lookup_ctx, on_destroy);
+    var task_cancelled = false;
+    while (true) {
+        if (task_cancelled) return walkAwayResolve(job, error.Canceled);
+        if (options.cancel_flag) |flag| if (flag.load(.seq_cst)) {
+            return walkAwayResolve(job, error.Canceled);
+        };
+        if (deadline) |limit| if (monotonicMillis() >= limit.deadline_ms) {
+            return walkAwayResolve(job, error.Timeout);
+        };
+        switch (job.handoff.poll()) {
+            .take => {
+                defer job.destroy();
+                const addrs = try job.result;
+                return try alloc.dupe(IpAddress, addrs);
+            },
+            .wait => {
+                if (builtin.is_test and !job.finished.isSet()) _ = test_resolve_waits_while_running.fetchAdd(1, .monotonic);
+                // Once `publishOrFree` set the event, this wait returns at once
+                // until publish lands: a short spin.
+                job.finished.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(resolvePollMs()), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => task_cancelled = true,
+                };
+            },
+        }
     }
+}
+
+fn walkAwayResolve(job: *ResolveJob, err: anyerror) anyerror {
+    switch (job.handoff.stop()) {
+        .walk_away => {},
+        .close_handed => job.destroy(),
+    }
+    return err;
+}
+
+fn dnsTestHold() void {
+    if (comptime build_options.libfx) return;
+    const ready_path = io_mod.getenvAbsolutePath("FX_TEST_WEB_FETCH_DNS_READY") orelse return;
+    const release_path = io_mod.getenvAbsolutePath("FX_TEST_WEB_FETCH_DNS_RELEASE") orelse return;
+    test_markers.pauseUntilRelease(ready_path, "dns_ready", release_path);
 }
 
 fn collectLookup(alloc: Allocator, host_name: std.Io.net.HostName, port: u16, options: FetchOptions) anyerror![]IpAddress {
     try checkControl(options);
+    dnsTestHold();
+    // web_fetch resolves and connects on its own, past `net_proxy.open`, so
+    // that it can pin the addresses it checked. Its lookup and its connect
+    // hold the same way once a close saved the turns: no query or
+    // connection leaves fx after the save
+    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+    close_latch.holdWhileClosing("web_fetch_lookup");
     const zio = io_mod.getIo();
     var lookup_buffer: [64]std.Io.net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buffer);
@@ -416,16 +581,6 @@ fn collectLookup(alloc: Allocator, host_name: std.Io.net.HostName, port: u16, op
     return addresses.toOwnedSlice(alloc);
 }
 
-fn cancelResolveSelect(alloc: Allocator, select: *std.Io.Select(ResolveSelect)) void {
-    while (select.cancel()) |item| switch (item) {
-        .lookup => |lookup_result| {
-            const addresses = lookup_result catch continue;
-            alloc.free(addresses);
-        },
-        .watch => {},
-    };
-}
-
 const Dialer = struct {
     ctx: *anyopaque,
     connect_fn: *const fn (*anyopaque, IpAddress, FetchOptions) anyerror!posix.fd_t,
@@ -435,7 +590,7 @@ fn connectDefaultDialer(_: *anyopaque, address: IpAddress, options: FetchOptions
     return connectPinned(address, options);
 }
 
-fn connectResolved(addresses: []const IpAddress, options: FetchOptions, dialer: Dialer) anyerror!posix.fd_t {
+fn connectAdmitted(addresses: []const IpAddress, options: FetchOptions, dialer: Dialer) anyerror!posix.fd_t {
     if (addresses.len == 0) return error.NoAddressReturned;
 
     for (addresses, 0..) |address, index| {
@@ -472,7 +627,7 @@ fn connectDefault(_: *anyopaque, alloc: Allocator, target: PinnedTarget, options
         .ctx = @ptrCast(&default_connector_ctx),
         .connect_fn = connectDefaultDialer,
     };
-    const fd = connectResolved(target.resolved_addresses, effective, dialer) catch |err| {
+    const fd = connectAdmitted(target.admitted_addresses, effective, dialer) catch |err| {
         traceFailure(.connect, err);
         return err;
     };
@@ -515,7 +670,7 @@ fn fetchTls(alloc: Allocator, fd: posix.fd_t, target: PinnedTarget, options: Fet
     defer ca_bundle.deinit(alloc);
     var ca_lock: std.Io.RwLock = .init;
     const now = std.Io.Clock.real.now(zio);
-    ca_bundle.rescan(alloc, zio, now) catch |err| {
+    tls_roots.load(alloc, zio, now, &ca_bundle) catch |err| {
         traceFailure(.tls_handshake, err);
         return err;
     };
@@ -588,7 +743,7 @@ fn writeRequest(writer: *std.Io.Writer, target: PinnedTarget, options: FetchOpti
     try writer.print(
         "GET {s} HTTP/1.1\r\n" ++
             "Host: {s}\r\n" ++
-            "User-Agent: fx (web_fetch; +https://github.com/acking-you/fx)\r\n" ++
+            "User-Agent: fx (web_fetch; +https://github.com/vercel-labs/fx)\r\n" ++
             "Accept: text/markdown, text/html, */*\r\n" ++
             "Accept-Encoding: gzip, deflate, zstd\r\n" ++
             "Connection: close\r\n",
@@ -670,9 +825,9 @@ fn readResponse(
     errdefer body.deinit(alloc);
     const pending_body = received.items[final_head_end..];
     switch (framing) {
-        .no_body => {
-            if (pending_body.len > 0) return error.UnexpectedBodyForBodylessResponse;
-        },
+        // A 204 or 304 ends at its head (RFC 9112 section 6.3). Like bytes after a framed
+        // body, later bytes belong to no response, since each connection carries one request.
+        .no_body => {},
         .chunked => {
             var chunk_reader = BodyReader.init(reader, pending_body, options);
             try readChunkedBody(&chunk_reader, &body, alloc, cap);
@@ -866,13 +1021,13 @@ fn applyHeadField(
     field: FieldLine,
 ) !void {
     if (std.ascii.eqlIgnoreCase(field.name, "Location")) {
-        try replaceOwned(alloc, &parsed.location, field.value);
+        try text_utils.replaceOwned(alloc, &parsed.location, field.value);
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Encoding")) {
         if (parsed.content_encoding == null)
-            try replaceOwned(alloc, &parsed.content_encoding, field.value);
+            try text_utils.replaceOwned(alloc, &parsed.content_encoding, field.value);
         parsed.content_encoding_count += 1;
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Type")) {
-        try replaceOwned(alloc, &parsed.content_type, field.value);
+        try text_utils.replaceOwned(alloc, &parsed.content_type, field.value);
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Length")) {
         framing.content_length_present = true;
         try parseContentLengthValue(field.value, &framing.content_length);
@@ -880,6 +1035,17 @@ fn applyHeadField(
         framing.transfer_coding.present = true;
         try parseTransferEncodingValue(field.value, &framing.transfer_coding);
     }
+}
+
+fn parseRepeatedFieldsForAllocationFailures(alloc: Allocator) !void {
+    var parsed = try parseHead(alloc, "HTTP/1.1 301 Moved Permanently\r\nLocation: /a\r\nContent-Type: text/plain\r\nLocation: /b\r\nContent-Type: text/html");
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqualStrings("/b", parsed.location.?);
+    try std.testing.expectEqualStrings("text/html", parsed.content_type.?);
+}
+
+test "a response head with a repeated field frees each value once when a copy fails" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, parseRepeatedFieldsForAllocationFailures, .{});
 }
 
 fn responseBodyFraming(status: StatusLine, framing: ResponseFramingState) !BodyFraming {
@@ -1245,13 +1411,9 @@ fn readChunkedTrailers(reader: *BodyReader, alloc: Allocator) !void {
 
 fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
     try checkControl(options);
-    if (comptime builtin.target.os.tag == .windows) {
-        var operation = WindowsConnectOperation{ .address = address };
-        return connectWindowsControlled(options, .{
-            .ctx = @ptrCast(&operation),
-            .run_fn = WindowsConnectOperation.run,
-        });
-    }
+    // As the lookup does (`collectLookup`).
+    close_latch.holdWhileClosing("web_fetch_connect");
+    if (comptime is_windows) return connectWindows(address, options);
     const family: posix.sa_family_t = switch (address) {
         .ip4 => posix.AF.INET,
         .ip6 => posix.AF.INET6,
@@ -1268,7 +1430,7 @@ fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
             continue;
         },
         .INPROGRESS, .AGAIN, .ALREADY => {
-            try pollFd(fd, poll_events.out, options);
+            try pollFd(fd, posix.POLL.OUT, options);
             try checkSocketError(fd);
             return fd;
         },
@@ -1276,83 +1438,12 @@ fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
     };
 }
 
-const ControlledConnect = struct {
-    ctx: *anyopaque,
-    run_fn: *const fn (*anyopaque) anyerror!posix.fd_t,
-};
-
-fn runControlledConnect(operation: ControlledConnect) anyerror!posix.fd_t {
-    return operation.run_fn(operation.ctx);
-}
-
-const WindowsConnectOperation = struct {
-    address: IpAddress,
-
-    fn run(raw: *anyopaque) anyerror!posix.fd_t {
-        const self: *WindowsConnectOperation = @ptrCast(@alignCast(raw));
-        const stream = try self.address.connect(io_mod.getIo(), .{ .mode = .stream });
-        return stream.socket.handle;
-    }
-};
-
-const ConnectControlEvent = union(enum) {
-    connection: anyerror!posix.fd_t,
-    watch: std.Io.Cancelable!select_watch.Outcome,
-};
-const ConnectWatch = select_watch.Watch(select_watch.CancellationDeadline);
-
-fn connectWindowsControlled(options: FetchOptions, operation: ControlledConnect) !posix.fd_t {
-    if (options.cancel_flag == null and options.deadline == null)
-        return operation.run_fn(operation.ctx);
-    try checkControl(options);
-    const zio = io_mod.getIo();
-    var watch: ConnectWatch = .{};
-    var buffer: [2]ConnectControlEvent = undefined;
-    var select: std.Io.Select(ConnectControlEvent) = .init(zio, &buffer);
-    const condition: select_watch.CancellationDeadline = .{
-        .cancel_flag = options.cancel_flag,
-        .deadline = if (options.deadline) |deadline| .{
-            .clock = .awake,
-            .raw = std.Io.Timestamp.fromNanoseconds(@as(i96, deadline.deadline_ms) * std.time.ns_per_ms),
-        } else null,
-    };
-    try select.concurrent(.watch, ConnectWatch.run, .{ &watch, zio, condition });
-    select.concurrent(.connection, runControlledConnect, .{operation}) catch |err| {
-        watch.finish(&select);
-        return err;
-    };
-    const event = select.await() catch |err| {
-        watch.stop(zio);
-        cancelConnectControl(&select);
-        return err;
-    };
-    switch (event) {
-        .connection => |connection| {
-            watch.finish(&select);
-            const fd = try connection;
-            checkControl(options) catch |err| {
-                closeFd(fd);
-                return err;
-            };
-            return fd;
-        },
-        .watch => |result| {
-            cancelConnectControl(&select);
-            const outcome = try result;
-            if (outcome == .cancelled or condition.cancelled()) return error.Canceled;
-            return error.Timeout;
-        },
-    }
-}
-
-fn cancelConnectControl(select: *std.Io.Select(ConnectControlEvent)) void {
-    while (select.cancel()) |item| switch (item) {
-        .connection => |connection| {
-            const fd = connection catch continue;
-            closeFd(fd);
-        },
-        .watch => {},
-    };
+/// The errno for a socket error code, or null when the code does not fit the
+/// errno type. A socket error is an errno, so only a bad value gets here.
+fn errnoFromCode(code: c_int) ?posix.E {
+    const Backing = @typeInfo(posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return null;
+    return @fromBackingInt(backing);
 }
 
 fn classifyConnectErrno(err: posix.E) anyerror {
@@ -1398,9 +1489,13 @@ fn addressToPosix(address: IpAddress, storage: *PosixAddress) posix.socklen_t {
     };
 }
 
+/// A socket for one fetch, close-on-exec and non-blocking from the moment it
+/// exists where `socket` takes those flags, as std's own sockets are. macOS
+/// takes neither, so there `fcntl` sets both right after it opens.
 fn openSocket(family: posix.sa_family_t) !posix.fd_t {
+    const flags: u32 = posix.SOCK.STREAM | if (std.Io.Threaded.socket_flags_unsupported) 0 else posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK;
     const fd = while (true) {
-        const rc = posix.system.socket(family, posix.SOCK.STREAM, 0);
+        const rc = posix.system.socket(family, flags, 0);
         switch (posix.errno(rc)) {
             .SUCCESS => break @as(posix.fd_t, @intCast(rc)),
             .INTR => continue,
@@ -1412,8 +1507,10 @@ fn openSocket(family: posix.sa_family_t) !posix.fd_t {
         }
     };
     errdefer closeFd(fd);
-    try setCloexec(fd);
-    try setNonblocking(fd);
+    if (std.Io.Threaded.socket_flags_unsupported) {
+        try setCloexec(fd);
+        try setNonblocking(fd);
+    }
     return fd;
 }
 
@@ -1449,22 +1546,25 @@ fn checkSocketError(fd: posix.fd_t) !void {
     var len: std.c.socklen_t = @sizeOf(c_int);
     if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &value, &len) != 0) return error.ConnectionFailed;
     if (value == 0) return;
-    const socket_error: posix.E = @fromBackingInt(@intCast(value));
+    return connectErrorFromCode(value);
+}
+
+fn connectErrorFromCode(code: c_int) anyerror {
+    const socket_error = errnoFromCode(code) orelse return error.ConnectionFailed;
     return classifyConnectErrno(socket_error);
 }
 
 fn closeFd(fd: posix.fd_t) void {
-    if (comptime builtin.target.os.tag == .windows) {
-        const zio = io_mod.getIo();
+    if (comptime is_windows) {
         const socket: std.Io.net.Socket = .{ .handle = fd, .address = undefined };
-        socket.close(zio);
-    } else {
-        while (true) switch (posix.errno(posix.system.close(fd))) {
-            .SUCCESS => return,
-            .INTR => continue,
-            else => return,
-        };
+        socket.close(io_mod.getIo());
+        return;
     }
+    while (true) switch (posix.errno(posix.system.close(fd))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return,
+    };
 }
 
 fn traceFailure(stage: FailureStage, err: anyerror) void {
@@ -1603,15 +1703,25 @@ fn DeadlineWriter(comptime buffer_len: usize) type {
     };
 }
 
-const PollError = socket_poll.PollError;
+const PollError = posix.PollError || error{Interrupted};
 
 const Poller = struct {
     ctx: ?*anyopaque,
-    poll_fn: *const fn (?*anyopaque, []PollFd, i32) PollError!usize,
+    poll_fn: *const fn (?*anyopaque, []posix.pollfd, i32) PollError!usize,
 };
 
-fn pollDefault(_: ?*anyopaque, fds: []PollFd, timeout_ms: i32) PollError!usize {
-    return socket_poll.poll(fds, timeout_ms);
+fn pollDefault(_: ?*anyopaque, fds: []posix.pollfd, timeout_ms: i32) PollError!usize {
+    const fds_count = std.math.cast(posix.nfds_t, fds.len) orelse
+        return error.SystemResources;
+    const rc = posix.system.poll(fds.ptr, fds_count, timeout_ms);
+    return switch (posix.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .INTR => error.Interrupted,
+        .NOMEM => error.SystemResources,
+        .NETDOWN => error.NetworkDown,
+        .FAULT, .INVAL => unreachable,
+        else => |err| posix.unexpectedErrno(err),
+    };
 }
 
 const default_poller: Poller = .{
@@ -1635,21 +1745,6 @@ const ReadSyscall = struct {
 };
 
 fn readDefault(_: ?*anyopaque, fd: posix.fd_t, buf: []u8) RawSyscallResult {
-    if (comptime builtin.target.os.tag == .windows) {
-        const zio = io_mod.getIo();
-        var buffers = [_][]u8{buf};
-        const result = zio.operate(.{ .net_read = .{ .socket_handle = fd, .data = &buffers } }) catch return .{ .failure = .IO };
-        const read = result.net_read catch |err| return .{
-            .failure = switch (err) {
-                error.ConnectionResetByPeer => .CONNRESET,
-                error.SocketUnconnected => .NOTCONN,
-                error.NetworkDown => .NETDOWN,
-                error.SystemResources => .NOBUFS,
-                else => .IO,
-            },
-        };
-        return .{ .count = read.data_len };
-    }
     const rc = posix.system.read(fd, buf.ptr, buf.len);
     return switch (posix.errno(rc)) {
         .SUCCESS => .{ .count = @intCast(rc) },
@@ -1695,6 +1790,7 @@ fn classifyWriteErrno(err: posix.E) SyscallErrorAction {
 }
 
 fn rawRead(fd: posix.fd_t, buf: []u8, options: FetchOptions) !usize {
+    if (comptime is_windows) return rawReadWindows(fd, buf, options);
     return rawReadWith(fd, buf, options, default_poller, default_read_syscall);
 }
 
@@ -1706,7 +1802,7 @@ fn rawReadWith(
     syscall: ReadSyscall,
 ) !usize {
     while (true) {
-        try pollFdWith(fd, poll_events.in, options, poller);
+        try pollFdWith(fd, posix.POLL.IN, options, poller);
         switch (syscall.read_fn(syscall.ctx, fd, buf)) {
             .count => |count| return count,
             .failure => |err| switch (classifyReadErrno(err)) {
@@ -1721,28 +1817,20 @@ fn rawReadWith(
 }
 
 fn rawWriteAll(fd: posix.fd_t, bytes: []const u8, options: FetchOptions) !void {
+    if (comptime is_windows) return rawWriteAllWindows(fd, bytes, options);
     return rawWriteAllWith(fd, bytes, options, default_poller);
 }
 
 fn rawWriteAllWith(fd: posix.fd_t, bytes: []const u8, options: FetchOptions, poller: Poller) !void {
     var written: usize = 0;
     while (written < bytes.len) {
-        try pollFdWith(fd, poll_events.out, options, poller);
-        if (comptime builtin.target.os.tag == .windows) {
-            const zio = io_mod.getIo();
-            const result = zio.operate(.{ .net_write = .{ .socket_handle = fd, .data = &.{bytes[written..]} } }) catch return error.WriteFailed;
-            const n = result.net_write catch |err| switch (err) {
-                error.ConnectionResetByPeer => return error.ConnectionResetByPeer,
-                error.SocketUnconnected => return error.SocketUnconnected,
-                error.NetworkDown => return error.NetworkDown,
-                error.SystemResources => return error.SystemResources,
-                else => return error.WriteFailed,
-            };
-            if (n == 0) return error.UnexpectedClose;
-            written += n;
-            continue;
-        }
-        const rc = std.c.send(fd, bytes[written..].ptr, bytes.len - written, @intCast(posix.MSG.NOSIGNAL));
+        try pollFdWith(fd, posix.POLL.OUT, options, poller);
+        const rc = std.c.send(
+            fd,
+            bytes[written..].ptr,
+            bytes.len - written,
+            @intCast(posix.MSG.NOSIGNAL),
+        );
         const errno = posix.errno(rc);
         if (errno != .SUCCESS) switch (classifyWriteErrno(errno)) {
             .retry => {
@@ -1763,7 +1851,7 @@ fn pollFd(fd: posix.fd_t, events: i16, options: FetchOptions) !void {
 
 fn pollFdWith(fd: posix.fd_t, events: i16, options: FetchOptions, poller: Poller) !void {
     while (true) {
-        var fds = [_]PollFd{.{
+        var fds = [_]posix.pollfd{.{
             .fd = fd,
             .events = events,
             .revents = 0,
@@ -1785,11 +1873,11 @@ fn pollFdWith(fd: posix.fd_t, events: i16, options: FetchOptions, poller: Poller
 }
 
 fn classifyPollEvents(fd: posix.fd_t, events: i16, revents: i16) !void {
-    if ((revents & poll_events.nval) != 0) return error.InvalidDescriptor;
+    if ((revents & posix.POLL.NVAL) != 0) return error.InvalidDescriptor;
     if ((revents & events) != 0) return;
-    if (events == poll_events.in and (revents & poll_events.hup) != 0) return;
-    if ((revents & poll_events.err) != 0) return pollSocketError(fd);
-    if ((revents & poll_events.hup) != 0) return error.UnexpectedClose;
+    if (events == posix.POLL.IN and (revents & posix.POLL.HUP) != 0) return;
+    if ((revents & posix.POLL.ERR) != 0) return pollSocketError(fd);
+    if ((revents & posix.POLL.HUP) != 0) return error.UnexpectedClose;
     return error.UnexpectedClose;
 }
 
@@ -1799,7 +1887,11 @@ fn pollSocketError(fd: posix.fd_t) !void {
     if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &value, &len) != 0)
         return error.UnexpectedClose;
     if (value == 0) return error.UnexpectedClose;
-    const socket_error: posix.E = @fromBackingInt(@intCast(value));
+    return pollErrorFromCode(value);
+}
+
+fn pollErrorFromCode(code: c_int) anyerror {
+    const socket_error = errnoFromCode(code) orelse return error.UnexpectedClose;
     return switch (socket_error) {
         .CONNREFUSED => error.ConnectionRefused,
         .CONNRESET => error.ConnectionResetByPeer,
@@ -1837,9 +1929,185 @@ fn checkControl(options: FetchOptions) !void {
     }
 }
 
+const WindowsConnectEvent = union(enum) {
+    connection: anyerror!posix.fd_t,
+    watch: std.Io.Cancelable!select_watch.Outcome,
+};
+
+/// A fetch's cancel flag and deadline, as the connect's watch reads them.
+const FetchCondition = struct {
+    options: FetchOptions,
+
+    pub fn cancelled(condition: FetchCondition) bool {
+        const flag = condition.options.cancel_flag orelse return false;
+        return flag.load(.acquire);
+    }
+
+    pub fn expired(condition: FetchCondition, _: std.Io) bool {
+        const deadline = condition.options.deadline orelse return false;
+        return monotonicMillis() >= deadline.deadline_ms;
+    }
+};
+
+const WindowsConnectWatch = select_watch.Watch(FetchCondition);
+
+fn connectWindowsStream(address: IpAddress) anyerror!posix.fd_t {
+    const stream = try address.connect(io_mod.getIo(), .{ .mode = .stream });
+    return stream.socket.handle;
+}
+
+/// Connects through `std.Io`, which on Windows takes no connect timeout, so
+/// the connect races a watch over the fetch's cancel flag and deadline.
+fn connectWindows(address: IpAddress, options: FetchOptions) !posix.fd_t {
+    if (options.cancel_flag == null and options.deadline == null) return connectWindowsStream(address);
+    const zio = io_mod.getIo();
+    var watch: WindowsConnectWatch = .{};
+    var buffer: [2]WindowsConnectEvent = undefined;
+    var select: std.Io.Select(WindowsConnectEvent) = .init(zio, &buffer);
+    const condition: FetchCondition = .{ .options = options };
+    try select.concurrent(.watch, WindowsConnectWatch.run, .{ &watch, zio, condition });
+    select.concurrent(.connection, connectWindowsStream, .{address}) catch |err| {
+        watch.finish(&select);
+        return err;
+    };
+    const event = select.await() catch |err| {
+        watch.stop(zio);
+        cancelWindowsConnect(&select);
+        return err;
+    };
+    switch (event) {
+        .connection => |connection| {
+            watch.finish(&select);
+            const fd = try connection;
+            checkControl(options) catch |err| {
+                closeFd(fd);
+                return err;
+            };
+            return fd;
+        },
+        .watch => |result| {
+            cancelWindowsConnect(&select);
+            const outcome = try result;
+            if (outcome == .cancelled or condition.cancelled()) return error.Canceled;
+            return error.Timeout;
+        },
+    }
+}
+
+fn cancelWindowsConnect(select: *std.Io.Select(WindowsConnectEvent)) void {
+    while (select.cancel()) |item| switch (item) {
+        .connection => |connection| {
+            const fd = connection catch continue;
+            closeFd(fd);
+        },
+        .watch => {},
+    };
+}
+
+/// Runs one socket operation in chunks of at most a second, checking the
+/// fetch's cancel flag and deadline between chunks as the POSIX poll does. A
+/// chunk that times out cancels the operation; one that completed anyway is
+/// taken.
+fn windowsSocketOperation(operation: std.Io.Operation, options: FetchOptions) !std.Io.Operation.Result {
+    const zio = io_mod.getIo();
+    while (true) {
+        const timeout_ms = try pollTimeoutMs(options);
+        var storage: [1]std.Io.Operation.Storage = undefined;
+        var batch: std.Io.Batch = .init(&storage);
+        batch.addAt(0, operation);
+        batch.awaitConcurrent(zio, .{ .duration = .{
+            .raw = .fromMilliseconds(timeout_ms),
+            .clock = .awake,
+        } }) catch |err| {
+            batch.cancel(zio);
+            if (batch.next()) |completion| return completion.result;
+            switch (err) {
+                error.Timeout => continue,
+                else => |e| return e,
+            }
+        };
+        return batch.next().?.result;
+    }
+}
+
+fn rawReadWindows(fd: posix.fd_t, buf: []u8, options: FetchOptions) !usize {
+    var buffers = [_][]u8{buf};
+    const result = try windowsSocketOperation(.{ .net_read = .{ .socket_handle = fd, .data = &buffers } }, options);
+    const read = result.net_read catch |err| return switch (err) {
+        error.ConnectionResetByPeer => error.ConnectionResetByPeer,
+        error.SocketUnconnected => error.SocketUnconnected,
+        error.NetworkDown => error.NetworkDown,
+        error.SystemResources => error.SystemResources,
+        error.ConnectionTimedOut => error.Timeout,
+        else => error.ReadFailed,
+    };
+    return read.data_len;
+}
+
+fn rawWriteAllWindows(fd: posix.fd_t, bytes: []const u8, options: FetchOptions) !void {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const data = [_][]const u8{bytes[written..]};
+        const result = try windowsSocketOperation(.{ .net_write = .{ .socket_handle = fd, .data = &data } }, options);
+        const n = result.net_write catch |err| return switch (err) {
+            error.ConnectionResetByPeer => error.ConnectionResetByPeer,
+            error.SocketUnconnected => error.SocketUnconnected,
+            error.NetworkDown => error.NetworkDown,
+            error.SystemResources => error.SystemResources,
+            else => error.WriteFailed,
+        };
+        if (n == 0) return error.UnexpectedClose;
+        written += n;
+    }
+}
+
 fn monotonicMillis() i64 {
     const ts = std.Io.Clock.awake.now(io_mod.getIo());
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
+}
+
+test "once a close saved, web_fetch's own connect holds before it connects, and connects only when the hold ends" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const PinnedDial = struct {
+        address: IpAddress,
+        fd: ?posix.fd_t = null,
+        failure: ?anyerror = null,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.fd = connectPinned(self.address, .{}) catch |err| blk: {
+                self.failure = err;
+                break :blk null;
+            };
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var dialer = PinnedDial{ .address = server.socket.address };
+    close_latch.close();
+    const thread = try io_mod.spawn(.{}, PinnedDial.run, .{&dialer});
+    while (close_latch.heldForTest() == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    // No connection waits at the server while the connect holds.
+    var fds = [_]posix.pollfd{.{ .fd = server.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+    const pending_while_held = posix.system.poll(&fds, fds.len, 100);
+    const returned_while_held = dialer.returned.load(.seq_cst);
+    close_latch.resetForTest();
+    thread.join();
+    defer if (dialer.fd) |fd| closeFd(fd);
+    try std.testing.expectEqual(@as(@TypeOf(pending_while_held), 0), pending_while_held);
+    try std.testing.expect(!returned_while_held);
+    try std.testing.expectEqual(@as(?anyerror, null), dialer.failure);
+    const stream = try server.accept(io);
+    stream.close(io);
 }
 
 test "web_fetch response parser decodes chunked transfer encoding" {
@@ -2018,7 +2286,7 @@ test "web_fetch transfer encoding parser validates ordered coding members" {
     );
 }
 
-test "web_fetch bodyless response framing ignores fields and rejects pending body" {
+test "web_fetch bodyless response framing ignores fields" {
     try expectResponseBody(
         "HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip\r\nContent-Length: 99\r\n\r\n",
         204,
@@ -2029,10 +2297,26 @@ test "web_fetch bodyless response framing ignores fields and rejects pending bod
         304,
         "",
     );
-    try expectResponseError(
-        error.UnexpectedBodyForBodylessResponse,
-        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\nunexpected",
-    );
+}
+
+test "web_fetch bodyless response ends at its head however the bytes after it are split" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { head: []const u8, status: u16 }{
+        .{ .head = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", .status = 204 },
+        .{ .head = "HTTP/1.1 304 Not Modified\r\n\r\n", .status = 304 },
+    };
+    for (cases) |case| {
+        const wire = try alloc.print("{s}unexpected", .{case.head});
+        defer alloc.free(wire);
+        const whole = [_]usize{wire.len};
+        const at_head = [_]usize{ case.head.len, wire.len };
+        for ([_][]const usize{ &whole, &at_head }) |splits| {
+            var response = try readFuzzResponse(alloc, wire, splits, max_body_bytes);
+            defer response.deinit(alloc);
+            try std.testing.expectEqual(case.status, @backingInt(response.status));
+            try std.testing.expectEqualStrings("", response.body);
+        }
+    }
 }
 
 test "web_fetch response parser consumes informational heads before final response" {
@@ -2630,6 +2914,8 @@ fn pipeBackedTlsBoundaryReader(
     transport_reader: *PlainDeadlineReader,
     boundary_reader: *ScriptedTlsBoundaryReader,
 ) !posix.fd_t {
+    // Windows: no pipe(2) for the scripted transport.
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     errdefer closeFd(fds[0]);
@@ -2770,6 +3056,7 @@ test "web_fetch response parser ignores pending bytes beyond content length" {
 }
 
 test "web_fetch TLS encrypted transport buffers satisfy stdlib minimums" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var reader: TlsDeadlineReader = undefined;
     reader.init(-1, .{});
     try std.testing.expect(reader.interface.buffer.len >= std.crypto.tls.Client.min_buffer_len);
@@ -2780,6 +3067,7 @@ test "web_fetch TLS encrypted transport buffers satisfy stdlib minimums" {
 }
 
 test "web_fetch TLS deadline reader fills internal buffer for zero length readVec" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     defer closeFd(fds[0]);
@@ -2841,15 +3129,15 @@ const FakeConnector = struct {
     responses: []const ResponseSpec = &.{},
     err: ?anyerror = null,
     calls: usize = 0,
-    last_resolved_len: ?usize = null,
+    last_admitted_len: ?usize = null,
     last_canonical_host: ?[]u8 = null,
     last_tls_server_name: ?[]u8 = null,
     last_host_header: ?[]u8 = null,
     last_path_query: ?[]u8 = null,
-    last_first_resolved_address: ?IpAddress = null,
+    last_first_admitted_address: ?IpAddress = null,
     last_max_body_bytes: ?usize = null,
     last_deadline_ms: ?i64 = null,
-    deadlines: [fake_recorded_calls]?i64 = @as([fake_recorded_calls]?i64, @splat(null)),
+    deadlines: [fake_recorded_calls]?i64 = @splat(null),
     sleep_after_first_call_ms: u64 = 0,
 
     fn connector(self: *@This()) Connector {
@@ -2868,9 +3156,9 @@ const FakeConnector = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         const call_index = self.calls;
         self.calls += 1;
-        self.last_resolved_len = target.resolved_addresses.len;
-        self.last_first_resolved_address = if (target.resolved_addresses.len > 0)
-            target.resolved_addresses[0]
+        self.last_admitted_len = target.admitted_addresses.len;
+        self.last_first_admitted_address = if (target.admitted_addresses.len > 0)
+            target.admitted_addresses[0]
         else
             null;
         self.last_max_body_bytes = options.max_body_bytes;
@@ -2878,10 +3166,10 @@ const FakeConnector = struct {
             self.last_deadline_ms = deadline.deadline_ms;
             if (call_index < self.deadlines.len) self.deadlines[call_index] = deadline.deadline_ms;
         }
-        try replaceOwned(alloc, &self.last_canonical_host, target.url.canonical_host);
-        try replaceOwned(alloc, &self.last_tls_server_name, target.tls_server_name);
-        try replaceOwned(alloc, &self.last_host_header, target.host_header);
-        try replaceOwned(alloc, &self.last_path_query, target.url.path_query);
+        try text_utils.replaceOwned(alloc, &self.last_canonical_host, target.url.canonical_host);
+        try text_utils.replaceOwned(alloc, &self.last_tls_server_name, target.tls_server_name);
+        try text_utils.replaceOwned(alloc, &self.last_host_header, target.host_header);
+        try text_utils.replaceOwned(alloc, &self.last_path_query, target.url.path_query);
         if (self.err) |err| return err;
         if (call_index == 0 and self.sleep_after_first_call_ms > 0) {
             io_mod.sleep(self.sleep_after_first_call_ms * std.time.ns_per_ms);
@@ -2924,14 +3212,14 @@ fn compressFlateForTest(alloc: Allocator, plain: []const u8, container: std.comp
 
 test "web_fetch advertises supported content codings" {
     const alloc = std.testing.allocator;
-    var url = try web_url.parse(alloc, "https://example.com/docs?q=1");
+    var url = try url_policy.normalize(alloc, "https://example.com/docs?q=1");
     defer url.deinit(alloc);
 
     var request: std.Io.Writer.Allocating = .init(alloc);
     defer request.deinit();
     try writeRequest(&request.writer, .{
         .url = url,
-        .resolved_addresses = &.{},
+        .admitted_addresses = &.{},
         .tls_server_name = "example.com",
         .host_header = "example.com",
     }, .{});
@@ -2939,7 +3227,7 @@ test "web_fetch advertises supported content codings" {
     try std.testing.expectEqualStrings(
         "GET /docs?q=1 HTTP/1.1\r\n" ++
             "Host: example.com\r\n" ++
-            "User-Agent: fx (web_fetch; +https://github.com/acking-you/fx)\r\n" ++
+            "User-Agent: fx (web_fetch; +https://github.com/vercel-labs/fx)\r\n" ++
             "Accept: text/markdown, text/html, */*\r\n" ++
             "Accept-Encoding: gzip, deflate, zstd\r\n" ++
             "Connection: close\r\n" ++
@@ -2950,14 +3238,14 @@ test "web_fetch advertises supported content codings" {
 
 test "web_fetch sends credential URL userinfo as basic authorization" {
     const alloc = std.testing.allocator;
-    var url = try web_url.parse(alloc, "http://user:pass@127.0.0.1/private");
+    var url = try url_policy.normalize(alloc, "http://user:pass@127.0.0.1/private");
     defer url.deinit(alloc);
 
     var request: std.Io.Writer.Allocating = .init(alloc);
     defer request.deinit();
     try writeRequest(&request.writer, .{
         .url = url,
-        .resolved_addresses = &.{},
+        .admitted_addresses = &.{},
         .tls_server_name = "127.0.0.1",
         .host_header = "127.0.0.1",
     }, .{});
@@ -2965,6 +3253,7 @@ test "web_fetch sends credential URL userinfo as basic authorization" {
     try std.testing.expect(std.mem.find(u8, request.written(), "Authorization: Basic dXNlcjpwYXNz\r\n") != null);
     try std.testing.expect(std.mem.find(u8, request.written(), "Host: 127.0.0.1\r\n") != null);
     try std.testing.expect(std.mem.find(u8, request.written(), "user:pass@") == null);
+    try std.testing.expect(std.mem.endsWith(u8, request.written(), "\r\n\r\n"));
 }
 
 test "web_fetch decodes each supported content coding" {
@@ -2980,7 +3269,7 @@ test "web_fetch decodes each supported content coding" {
         defer resolver.deinit(alloc);
         var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = case.body, .content_encoding = case.encoding }} };
         defer connector.deinit(alloc);
-        var target = try web_url.parse(alloc, "https://example.com/compressed");
+        var target = try url_policy.normalize(alloc, "https://example.com/compressed");
         defer target.deinit(alloc);
 
         var result = try fetch(alloc, target, .{}, .{
@@ -3013,7 +3302,7 @@ test "web_fetch rejects repeated or chained content encodings" {
         var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
         defer resolver.deinit(alloc);
         var connector = RawResponseConnector{ .payload = payload };
-        var target = try web_url.parse(alloc, "https://example.com/chained");
+        var target = try url_policy.normalize(alloc, "https://example.com/chained");
         defer target.deinit(alloc);
 
         var result = try fetch(alloc, target, .{}, .{
@@ -3029,7 +3318,7 @@ test "web_fetch rejects repeated or chained content encodings" {
 
 test "web_fetch decoded body cap is inclusive" {
     const alloc = std.testing.allocator;
-    var target = try web_url.parse(alloc, "https://example.com/capped");
+    var target = try url_policy.normalize(alloc, "https://example.com/capped");
     defer target.deinit(alloc);
 
     for ([_]usize{ max_body_bytes, max_body_bytes + 1 }) |plain_len| {
@@ -3063,7 +3352,7 @@ test "web_fetch decoded body cap is inclusive" {
 
 test "web_fetch leaves redirects ahead of content encoding and rejects encoded error statuses" {
     const alloc = std.testing.allocator;
-    var target = try web_url.parse(alloc, "https://example.com/start");
+    var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);
 
     {
@@ -3100,11 +3389,6 @@ test "web_fetch leaves redirects ahead of content encoding and rejects encoded e
     }
 }
 
-fn replaceOwned(alloc: Allocator, slot: *?[]u8, value: []const u8) !void {
-    if (slot.*) |old| alloc.free(old);
-    slot.* = try alloc.dupe(u8, value);
-}
-
 fn ip(text: []const u8, port: u16) !IpAddress {
     return std.Io.net.IpAddress.parse(text, port);
 }
@@ -3120,7 +3404,7 @@ test "web_fetch forwards every resolved address without network classification" 
     var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://example.com/docs");
+    var target = try url_policy.normalize(alloc, "https://example.com/docs");
     defer target.deinit(alloc);
 
     var result = try fetch(alloc, target, .{}, .{
@@ -3131,7 +3415,92 @@ test "web_fetch forwards every resolved address without network classification" 
     try std.testing.expect(result == .success);
     try std.testing.expectEqual(@as(usize, 1), resolver.calls);
     try std.testing.expectEqual(@as(usize, 1), connector.calls);
-    try std.testing.expectEqual(@as(usize, 2), connector.last_resolved_len.?);
+    try std.testing.expectEqual(@as(usize, 2), connector.last_admitted_len.?);
+}
+
+test "web_fetch nat64 dns64 answers for a public host are admitted and pinned" {
+    const alloc = std.testing.allocator;
+
+    // What an IPv6-only network with DNS64 answers for fx.sh.
+    var resolver = FakeResolver{ .addresses = &.{
+        try ip("64:ff9b::40ef:6d41", 443),
+        try ip("64:ff9b::40ef:7b41", 443),
+        try ip("64.239.123.65", 443),
+        try ip("64.239.109.65", 443),
+    } };
+    defer resolver.deinit(alloc);
+    var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
+    defer connector.deinit(alloc);
+
+    var target = try url_policy.normalize(alloc, "https://fx.sh/llms.txt");
+    defer target.deinit(alloc);
+
+    var result = try fetch(alloc, target, .{}, .{
+        .resolver = resolver.resolver(),
+        .connector = connector.connector(),
+    });
+    defer result.deinit(alloc);
+
+    try std.testing.expect(result == .success);
+    try std.testing.expectEqual(@as(usize, 1), connector.calls);
+    try std.testing.expectEqual(@as(usize, 4), connector.last_admitted_len.?);
+    try std.testing.expect(connector.last_first_admitted_address.?.eql(&(try ip("64:ff9b::40ef:6d41", 443))));
+}
+
+test "web_fetch dials private dns answers and refuses an empty answer before any dial" {
+    const alloc = std.testing.allocator;
+
+    var target = try url_policy.normalize(alloc, "https://fx.sh/llms.txt");
+    defer target.deinit(alloc);
+
+    const private = [_][]const u8{
+        "64:ff9b::7f00:1",
+        "64:ff9b::a9fe:a9fe",
+        "10.0.0.1",
+        "::1",
+    };
+    for (private) |text| {
+        var resolver = FakeResolver{ .addresses = &.{try ip(text, 443)} };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
+        defer connector.deinit(alloc);
+
+        var result = try fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        });
+        defer result.deinit(alloc);
+        try std.testing.expect(result == .success);
+        try std.testing.expectEqual(@as(usize, 1), connector.calls);
+    }
+
+    {
+        var resolver = FakeResolver{ .addresses = &.{} };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{};
+        defer connector.deinit(alloc);
+
+        try std.testing.expectError(error.NoAddressReturned, fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        }));
+        try std.testing.expectEqual(@as(usize, 0), connector.calls);
+    }
+
+    // An admitted NAT64 answer reaches the dial, and the dial's failure comes back.
+    {
+        var resolver = FakeResolver{ .addresses = &.{try ip("64:ff9b::40ef:7b41", 443)} };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{ .err = error.ConnectionRefused };
+        defer connector.deinit(alloc);
+
+        try std.testing.expectError(error.ConnectionRefused, fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        }));
+        try std.testing.expectEqual(@as(usize, 1), connector.calls);
+        try std.testing.expectEqual(@as(usize, 1), connector.last_admitted_len.?);
+    }
 }
 
 test "web_fetch pinned connector never performs a second hostname lookup" {
@@ -3142,7 +3511,7 @@ test "web_fetch pinned connector never performs a second hostname lookup" {
     var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://example.com/docs");
+    var target = try url_policy.normalize(alloc, "https://example.com/docs");
     defer target.deinit(alloc);
 
     var result = try fetch(alloc, target, .{}, .{
@@ -3154,7 +3523,7 @@ test "web_fetch pinned connector never performs a second hostname lookup" {
     try std.testing.expect(result == .success);
     try std.testing.expectEqual(@as(usize, 1), resolver.calls);
     try std.testing.expectEqual(@as(usize, 1), connector.calls);
-    try std.testing.expectEqual(@as(usize, 1), connector.last_resolved_len.?);
+    try std.testing.expectEqual(@as(usize, 1), connector.last_admitted_len.?);
 }
 
 test "web_fetch default call shares one hop deadline across resolver and connector" {
@@ -3165,7 +3534,7 @@ test "web_fetch default call shares one hop deadline across resolver and connect
     var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://example.com/docs");
+    var target = try url_policy.normalize(alloc, "https://example.com/docs");
     defer target.deinit(alloc);
 
     var result = try fetch(alloc, target, .{}, .{
@@ -3194,7 +3563,7 @@ test "web_fetch followed redirects get fresh hop deadline while sharing deadline
     };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://example.com/start");
+    var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);
 
     var result = try fetch(alloc, target, .{}, .{
@@ -3216,7 +3585,7 @@ test "web_fetch followed redirects get fresh hop deadline while sharing deadline
     try std.testing.expect(second_resolver_deadline > first_resolver_deadline);
 }
 
-test "web_fetch preserves canonical tls and host identity while dialing resolved address" {
+test "web_fetch preserves canonical tls and host identity while dialing admitted address" {
     const alloc = std.testing.allocator;
 
     var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
@@ -3224,7 +3593,7 @@ test "web_fetch preserves canonical tls and host identity while dialing resolved
     var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://Example.COM.:443/a#frag");
+    var target = try url_policy.normalize(alloc, "https://Example.COM.:443/a#frag");
     defer target.deinit(alloc);
 
     var result = try fetch(alloc, target, .{}, .{
@@ -3238,10 +3607,10 @@ test "web_fetch preserves canonical tls and host identity while dialing resolved
     try std.testing.expectEqualStrings("example.com", connector.last_tls_server_name.?);
     try std.testing.expectEqualStrings("example.com", connector.last_host_header.?);
     try std.testing.expectEqualStrings("/a", connector.last_path_query.?);
-    try std.testing.expect(connector.last_first_resolved_address.?.eql(&resolver.addresses[0]));
+    try std.testing.expect(connector.last_first_admitted_address.?.eql(&resolver.addresses[0]));
 }
 
-test "web_fetch resolves and connects each redirect hop" {
+test "web_fetch safe redirect repeats hostname policy dns admission and pinned dialing" {
     const alloc = std.testing.allocator;
 
     var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
@@ -3252,7 +3621,7 @@ test "web_fetch resolves and connects each redirect hop" {
     } };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://example.com/start");
+    var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);
 
     var result = try fetch(alloc, target, .{}, .{
@@ -3279,7 +3648,7 @@ test "web_fetch follows HTTP 303 See Other redirects" {
     } };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://example.com/start");
+    var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);
 
     var result = try fetch(alloc, target, .{}, .{
@@ -3302,12 +3671,12 @@ test "web_fetch follows cross host redirects directly" {
     var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
     defer resolver.deinit(alloc);
     var connector = FakeConnector{ .responses = &.{
-        .{ .status = .found, .body = "", .location = "https://example.org/next" },
+        .{ .status = .found, .body = "", .location = "http://example.org:8080/next" },
         .{ .status = .ok, .body = "next" },
     } };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://example.com/start");
+    var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);
 
     var result = try fetch(alloc, target, .{}, .{
@@ -3319,7 +3688,8 @@ test "web_fetch follows cross host redirects directly" {
     try std.testing.expect(result == .success);
     try std.testing.expectEqual(@as(usize, 2), resolver.calls);
     try std.testing.expectEqual(@as(usize, 2), connector.calls);
-    try std.testing.expectEqualStrings("https://example.org/next", result.success.final_url);
+    try std.testing.expectEqualStrings("example.org", connector.last_canonical_host.?);
+    try std.testing.expectEqualStrings("http://example.org:8080/next", result.success.final_url);
     try std.testing.expectEqualStrings("next", result.success.body);
 }
 
@@ -3330,7 +3700,7 @@ test "web_fetch ordinary non success and unexpected content encoding never conve
     defer resolver.deinit(alloc);
     var non_success_connector = FakeConnector{ .responses = &.{.{ .status = .not_found, .body = "nope" }} };
     defer non_success_connector.deinit(alloc);
-    var target = try web_url.parse(alloc, "https://example.com/missing");
+    var target = try url_policy.normalize(alloc, "https://example.com/missing");
     defer target.deinit(alloc);
 
     var non_success = try fetch(alloc, target, .{}, .{
@@ -3360,7 +3730,7 @@ test "web_fetch body timeout cancellation and ten mebibyte cap are bounded" {
     var connector = FakeConnector{ .err = error.Canceled };
     defer connector.deinit(alloc);
 
-    var target = try web_url.parse(alloc, "https://example.com/slow");
+    var target = try url_policy.normalize(alloc, "https://example.com/slow");
     defer target.deinit(alloc);
 
     try std.testing.expectError(error.Canceled, fetch(alloc, target, .{
@@ -3389,28 +3759,6 @@ test "web_fetch deadline helpers fail before io when expired or canceled" {
     try std.testing.expectError(error.Canceled, pollTimeoutMs(.{
         .cancel_flag = &cancel_flag,
     }));
-}
-
-test "web_fetch Windows connect control does not truncate a later deadline to one second" {
-    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
-
-    const DelayedConnect = struct {
-        fn run(_: *anyopaque) anyerror!posix.fd_t {
-            io_mod.sleep(1_100 * std.time.ns_per_ms);
-            return error.TestConnectFinished;
-        }
-    };
-    var context: u8 = 0;
-    const started_ms = monotonicMillis();
-    try std.testing.expectError(error.TestConnectFinished, connectWindowsControlled(.{
-        .deadline = .{ .deadline_ms = started_ms + 3_000 },
-    }, .{
-        .ctx = @ptrCast(&context),
-        .run_fn = DelayedConnect.run,
-    }));
-    const elapsed_ms = monotonicMillis() - started_ms;
-    try std.testing.expect(elapsed_ms >= 1_000);
-    try std.testing.expect(elapsed_ms < 2_500);
 }
 
 test "web_fetch wrapper failures preserve the most specific matching cause" {
@@ -3544,6 +3892,7 @@ fn expectAndTraceTlsTruncation(
 }
 
 test "web_fetch transport traces stable stages and redact sensitive values" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3588,7 +3937,7 @@ test "web_fetch transport traces stable stages and redact sensitive values" {
         .errors = &.{ error.ConnectionRefused, error.NetworkUnreachable },
         .returned_fds = &.{ -1, -1 },
     };
-    try std.testing.expectError(error.NetworkUnreachable, connectResolved(
+    try std.testing.expectError(error.NetworkUnreachable, connectAdmitted(
         &addresses,
         .{},
         scripted.dialer(),
@@ -3654,7 +4003,8 @@ const ScriptedDialer = struct {
     }
 };
 
-test "web_fetch resolved-address dialing preserves order and one shared deadline" {
+test "web_fetch admitted dialing preserves order and one shared deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     defer closeFd(fds[1]);
@@ -3669,7 +4019,7 @@ test "web_fetch resolved-address dialing preserves order and one shared deadline
         .returned_fds = &.{ -1, fds[0] },
     };
 
-    const fd = try connectResolved(&addresses, .{
+    const fd = try connectAdmitted(&addresses, .{
         .deadline = .{ .deadline_ms = deadline_ms },
     }, scripted.dialer());
     defer closeFd(fd);
@@ -3681,7 +4031,8 @@ test "web_fetch resolved-address dialing preserves order and one shared deadline
     try std.testing.expectEqual(deadline_ms, scripted.deadlines[1].?);
 }
 
-test "web_fetch resolved-address dialing stops on control and local resource failures" {
+test "web_fetch admitted dialing stops on control and local resource failures" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const addresses = [_]IpAddress{
         try ip("93.184.216.34", 443),
         try ip("93.184.216.35", 443),
@@ -3694,7 +4045,7 @@ test "web_fetch resolved-address dialing stops on control and local resource fai
         .cancel_after_call = 1,
         .cancel_flag = &cancel_flag,
     };
-    try std.testing.expectError(error.Canceled, connectResolved(&addresses, .{
+    try std.testing.expectError(error.Canceled, connectAdmitted(&addresses, .{
         .cancel_flag = &cancel_flag,
     }, canceled.dialer()));
     try std.testing.expectEqual(@as(usize, 1), canceled.calls);
@@ -3703,7 +4054,7 @@ test "web_fetch resolved-address dialing stops on control and local resource fai
         .errors = &.{ error.SystemResources, null },
         .returned_fds = &.{ -1, -1 },
     };
-    try std.testing.expectError(error.SystemResources, connectResolved(
+    try std.testing.expectError(error.SystemResources, connectAdmitted(
         &addresses,
         .{},
         resources.dialer(),
@@ -3714,7 +4065,7 @@ test "web_fetch resolved-address dialing stops on control and local resource fai
         .errors = &.{null},
         .returned_fds = &.{-1},
     };
-    try std.testing.expectError(error.Timeout, connectResolved(&addresses, .{
+    try std.testing.expectError(error.Timeout, connectAdmitted(&addresses, .{
         .deadline = .{ .deadline_ms = monotonicMillis() - 1 },
     }, expired.dialer()));
     try std.testing.expectEqual(@as(usize, 0), expired.calls);
@@ -3723,14 +4074,14 @@ test "web_fetch resolved-address dialing stops on control and local resource fai
         .errors = &.{ error.ConnectionRefused, error.HostUnreachable },
         .returned_fds = &.{ -1, -1 },
     };
-    try std.testing.expectError(error.HostUnreachable, connectResolved(
+    try std.testing.expectError(error.HostUnreachable, connectAdmitted(
         &addresses,
         .{},
         exhausted.dialer(),
     ));
     try std.testing.expectEqual(@as(usize, 2), exhausted.calls);
 
-    try std.testing.expectError(error.NoAddressReturned, connectResolved(
+    try std.testing.expectError(error.NoAddressReturned, connectAdmitted(
         &.{},
         .{},
         exhausted.dialer(),
@@ -3774,7 +4125,7 @@ const ScriptedPoller = struct {
         return .{ .ctx = @ptrCast(self), .poll_fn = poll };
     }
 
-    fn poll(raw: ?*anyopaque, fds: []PollFd, timeout_ms: i32) PollError!usize {
+    fn poll(raw: ?*anyopaque, fds: []posix.pollfd, timeout_ms: i32) PollError!usize {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
         self.calls += 1;
         self.observed_events = fds[0].events;
@@ -3797,6 +4148,7 @@ const ScriptedPoller = struct {
 };
 
 test "web_fetch poll events preserve requested readiness and hangup semantics" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try classifyPollEvents(-1, posix.POLL.IN, posix.POLL.IN | posix.POLL.HUP);
     try classifyPollEvents(-1, posix.POLL.IN, posix.POLL.IN | posix.POLL.ERR);
     try classifyPollEvents(-1, posix.POLL.OUT, posix.POLL.OUT | posix.POLL.HUP);
@@ -3822,6 +4174,7 @@ test "web_fetch poll events preserve requested readiness and hangup semantics" {
 }
 
 test "web_fetch injected poll failures and arguments remain exact" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var interrupted = ScriptedPoller{
         .result = .interrupted_once,
         .revents = posix.POLL.IN,
@@ -3873,6 +4226,7 @@ const PollSignalStorm = struct {
 };
 
 test "web_fetch poll deadline is not extended by interrupted syscalls" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const action: posix.Sigaction = .{
         .handler = .{ .handler = noOpSignalHandler },
         .mask = posix.sigemptyset(),
@@ -3949,6 +4303,15 @@ test "web_fetch socket errno classifiers preserve named causes" {
     try std.testing.expectEqual(SyscallErrorAction.retry, classifyWriteErrno(.INTR));
 }
 
+test "web_fetch socket error outside the errno range keeps each caller's unknown-cause error" {
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionFailed), connectErrorFromCode(70000));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionFailed), connectErrorFromCode(-1));
+    try std.testing.expectEqual(@as(anyerror, error.UnexpectedClose), pollErrorFromCode(70000));
+    try std.testing.expectEqual(@as(anyerror, error.UnexpectedClose), pollErrorFromCode(-1));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionRefused), connectErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionRefused), pollErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
+}
+
 const InterruptingRead = struct {
     cancel_flag: *std.atomic.Value(bool),
     calls: usize = 0,
@@ -3966,6 +4329,7 @@ const InterruptingRead = struct {
 };
 
 test "web_fetch interrupted socket read rechecks cancellation before retry" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var cancel_flag: std.atomic.Value(bool) = .init(false);
     var poller = ScriptedPoller{ .revents = posix.POLL.IN };
     var read = InterruptingRead{ .cancel_flag = &cancel_flag };
@@ -3983,6 +4347,7 @@ test "web_fetch interrupted socket read rechecks cancellation before retry" {
 }
 
 test "web_fetch deadline reader drains bytes after hangup and then returns eof" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     defer closeFd(fds[0]);
@@ -4008,6 +4373,7 @@ test "web_fetch deadline reader drains bytes after hangup and then returns eof" 
 }
 
 test "web_fetch deadline adapters retain invalid descriptor causes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     closeFd(fds[0]);
@@ -4033,7 +4399,26 @@ test "web_fetch deadline adapters retain invalid descriptor causes" {
     try std.testing.expectEqual(error.InvalidDescriptor, writer.err.?);
 }
 
+test "web_fetch sockets are close-on-exec and non-blocking from the start" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    for ([_]posix.sa_family_t{ posix.AF.INET, posix.AF.INET6 }) |family| {
+        const fd = openSocket(family) catch |err| switch (err) {
+            error.AddressFamilyUnsupported => continue,
+            else => return err,
+        };
+        defer closeFd(fd);
+        const fd_flags = posix.system.fcntl(fd, posix.F.GETFD, @as(usize, 0));
+        try std.testing.expect(fd_flags >= 0);
+        try std.testing.expect(@as(usize, @intCast(fd_flags)) & posix.FD_CLOEXEC != 0);
+        const status = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+        try std.testing.expect(status >= 0);
+        const nonblock: usize = @as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
+        try std.testing.expect(@as(usize, @intCast(status)) & nonblock != 0);
+    }
+}
+
 test "web_fetch closed peer write returns a cause without terminating process" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var sockets: [2]std.c.fd_t = undefined;
     if (std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &sockets) != 0)
         return error.SocketPairFailed;
@@ -4053,4 +4438,425 @@ test "web_fetch closed peer write returns a cause without terminating process" {
         return;
     };
     return error.TestExpectedError;
+}
+
+test "web_fetch response parser reads a response the same however it is split" {
+    try std.testing.fuzz({}, fuzzResponseParser, .{
+        .corpus = &(.{""} ++ @import("fuzz_corpus").http_response.*),
+    });
+}
+
+const fuzz_response_pieces = [_][]const u8{
+    "HTTP/1.1 ",        "HTTP/1.0 ",                  "200",          "301",           "100", " OK", "\r\n", "\r\n\r\n",
+    "Content-Length:",  "Transfer-Encoding: chunked", "Location: /a", "Content-Type:", " ",   "0",   "5",    "a",
+    "ffffffffffffffff", ";x=1",                       ";q=\"v\"",     "hello",         "\n",  ":",   "gzip", ",",
+};
+
+const fuzz_statuses = [_]struct { code: u16, text: []const u8 }{
+    .{ .code = 200, .text = "OK" },    .{ .code = 201, .text = "Created" },   .{ .code = 301, .text = "Moved Permanently" },
+    .{ .code = 302, .text = "Found" }, .{ .code = 404, .text = "Not Found" }, .{ .code = 500, .text = "" },
+};
+
+/// Appends a well-formed response and returns its body.
+fn appendFuzzResponse(alloc: Allocator, smith: *std.testing.Smith, wire: *std.ArrayList(u8), body: *std.ArrayList(u8)) !u16 {
+    for (0..smith.valueRangeAtMost(u8, 0, 2)) |_| try wire.appendSlice(alloc, "HTTP/1.1 100 Continue\r\n\r\n");
+    const status = fuzz_statuses[smith.index(fuzz_statuses.len)];
+    try wire.print(alloc, "HTTP/1.1 {d} {s}\r\n", .{ status.code, status.text });
+    if (smith.value(bool)) try wire.appendSlice(alloc, "Content-Type: text/plain; charset=utf-8\r\n");
+    if (status.code == 301 or status.code == 302) try wire.appendSlice(alloc, "Location: /next?q=1\r\n");
+    if (smith.value(bool)) try wire.appendSlice(alloc, "X-Extra:  value with spaces \r\n");
+
+    for (0..smith.valueRangeAtMost(u16, 0, 320)) |_| try body.append(alloc, smith.value(u8));
+    switch (smith.valueRangeAtMost(u8, 0, 2)) {
+        0 => {
+            const name = if (smith.value(bool)) "Content-Length" else "content-length";
+            try wire.print(alloc, "{s}: {d}\r\n\r\n", .{ name, body.items.len });
+            try wire.appendSlice(alloc, body.items);
+        },
+        1 => {
+            try wire.appendSlice(alloc, "Transfer-Encoding: chunked\r\n\r\n");
+            var sent: usize = 0;
+            while (sent < body.items.len) {
+                const size = @min(body.items.len - sent, @as(usize, smith.valueRangeAtMost(u16, 1, 80)));
+                if (smith.value(bool)) try wire.print(alloc, "{X}", .{size}) else try wire.print(alloc, "{x}", .{size});
+                if (smith.valueRangeAtMost(u8, 0, 3) == 0) try wire.appendSlice(alloc, ";ext=\"a b\"");
+                try wire.appendSlice(alloc, "\r\n");
+                try wire.appendSlice(alloc, body.items[sent .. sent + size]);
+                try wire.appendSlice(alloc, "\r\n");
+                sent += size;
+            }
+            try wire.appendSlice(alloc, "0\r\n");
+            if (smith.value(bool)) try wire.appendSlice(alloc, "X-Trailer: ignored\r\n");
+            try wire.appendSlice(alloc, "\r\n");
+        },
+        else => {
+            // Without a length the body runs to the end of the connection.
+            try wire.appendSlice(alloc, "Connection: close\r\n\r\n");
+            try wire.appendSlice(alloc, body.items);
+        },
+    }
+    return status.code;
+}
+
+fn fuzzResponseParser(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(alloc);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    const well_formed = smith.valueRangeAtMost(u8, 0, 3) != 0;
+    var status: u16 = 0;
+    if (well_formed) {
+        status = try appendFuzzResponse(alloc, smith, &wire, &body);
+    } else {
+        for (0..smith.valueRangeAtMost(u8, 0, 24)) |_| {
+            if (smith.valueRangeAtMost(u8, 0, 5) == 0) {
+                try wire.append(alloc, smith.value(u8));
+            } else {
+                try wire.appendSlice(alloc, fuzz_response_pieces[smith.index(fuzz_response_pieces.len)]);
+            }
+        }
+    }
+    const cap = @as(usize, smith.valueRangeAtMost(u16, 0, 400));
+
+    var splits: std.ArrayList(usize) = .empty;
+    defer splits.deinit(alloc);
+    var at: usize = 0;
+    while (at < wire.items.len) {
+        at = @min(wire.items.len, at + @as(usize, smith.valueRangeAtMost(u16, 1, 64)));
+        try splits.append(alloc, at);
+    }
+
+    const whole_splits = [_]usize{wire.items.len};
+    var whole = readFuzzResponse(alloc, wire.items, &whole_splits, cap);
+    defer if (whole) |*response| response.deinit(alloc) else |_| {};
+    var pieces = readFuzzResponse(alloc, wire.items, splits.items, cap);
+    defer if (pieces) |*response| response.deinit(alloc) else |_| {};
+
+    if (whole) |response| {
+        const other = try pieces;
+        try std.testing.expectEqual(response.status, other.status);
+        try std.testing.expectEqualStrings(response.body, other.body);
+        try expectEqualOptionalStrings(response.location, other.location);
+        try expectEqualOptionalStrings(response.content_type, other.content_type);
+        try expectEqualOptionalStrings(response.content_encoding, other.content_encoding);
+        try std.testing.expect(response.body.len <= cap);
+        if (well_formed) {
+            try std.testing.expectEqual(status, @backingInt(response.status));
+            try std.testing.expectEqualStrings(body.items, response.body);
+        }
+    } else |err| {
+        try std.testing.expectError(err, pieces);
+        if (well_formed) {
+            try std.testing.expect(body.items.len > cap);
+            try std.testing.expectEqual(error.BodyTooLarge, err);
+        }
+    }
+}
+
+fn readFuzzResponse(alloc: Allocator, wire: []const u8, splits: []const usize, cap: usize) anyerror!ConnectorResponse {
+    const calls = try alloc.alloc(std.testing.Reader.Call, splits.len);
+    defer alloc.free(calls);
+    var start: usize = 0;
+    for (splits, calls) |end, *call| {
+        call.* = .{ .buffer = wire[start..end] };
+        start = end;
+    }
+    var buffer: [64]u8 = undefined;
+    var reader: std.testing.Reader = .init(&buffer, calls);
+    var failure_stage: FailureStage = .response_head;
+    return readResponse(alloc, &reader.interface, cap, .{}, &failure_stage);
+}
+
+fn expectEqualOptionalStrings(expected: ?[]const u8, actual: ?[]const u8) !void {
+    if (expected) |value| return std.testing.expectEqualStrings(value, actual orelse return error.TestExpectedEqual);
+    try std.testing.expect(actual == null);
+}
+
+test "web_fetch resolveDefault resolves localhost without cancel" {
+    const alloc = std.testing.allocator;
+    var cancel_flag: std.atomic.Value(bool) = .init(false);
+    var ctx: u8 = 0;
+    const addresses = try resolveDefault(&ctx, alloc, "localhost", 443, .{
+        .deadline = .{ .deadline_ms = monotonicMillis() + 5_000 },
+        .cancel_flag = &cancel_flag,
+    });
+    defer alloc.free(addresses);
+    try std.testing.expect(addresses.len > 0);
+}
+
+test "web_fetch resolveWithDeadline ends with Timeout when deadline expires without cancel" {
+    const alloc = std.testing.allocator;
+    var cancel_flag: std.atomic.Value(bool) = .init(false);
+    const host_name = try std.Io.net.HostName.init("localhost");
+    try std.testing.expectError(error.Timeout, resolveWithDeadline(alloc, host_name, 443, .{
+        .deadline_ms = monotonicMillis() - 1,
+    }, .{
+        .cancel_flag = &cancel_flag,
+    }));
+}
+
+test "web_fetch ResolveJob walks away on cancel and late lookup frees its own result" {
+    const FakeLookup = struct {
+        started: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.started.set(io_mod.getIo());
+            self.release.waitUncancelable(io_mod.getIo());
+            const out = try alloc.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .loopback(port) };
+            return out;
+        }
+    };
+    var fake = FakeLookup{};
+    var cancel_flag: std.atomic.Value(bool) = .init(false);
+    var destroyed: std.Io.Event = .unset;
+    const host_name = try std.Io.net.HostName.init("example.com");
+
+    const CancelStarter = struct {
+        fn run(f: *FakeLookup, flag: *std.atomic.Value(bool)) void {
+            // Cancels even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            f.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+            flag.store(true, .seq_cst);
+        }
+    };
+    const trigger = try io_mod.spawn(.{}, CancelStarter.run, .{ &fake, &cancel_flag });
+    defer trigger.join();
+
+    var caller_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    try std.testing.expectError(error.Canceled, resolveWithDeadlineUsing(
+        caller_arena.allocator(),
+        host_name,
+        443,
+        .{ .deadline_ms = monotonicMillis() + 30_000 },
+        .{ .cancel_flag = &cancel_flag },
+        FakeLookup.run,
+        &fake,
+        &destroyed,
+    ));
+    try std.testing.expect(fake.started.isSet());
+    // Caller frees its arena before the lookup thread finishes.
+    caller_arena.deinit();
+
+    fake.release.set(io_mod.getIo());
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
+}
+
+test "web_fetch resolve returns when the lookup ends, not at the next poll" {
+    const HeldLookup = struct {
+        started: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.started.set(io_mod.getIo());
+            self.release.waitUncancelable(io_mod.getIo());
+            const out = try alloc.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .loopback(port) };
+            return out;
+        }
+    };
+    const Releaser = struct {
+        fn run(held: *HeldLookup) void {
+            // Releases even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            held.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+            // Holds the lookup 50 ms. A loop that sleeps the old fixed 2 ms wakes
+            // about 25 times in it; a wait the finished lookup wakes begins once.
+            io_mod.sleep(50 * std.time.ns_per_ms);
+            held.release.set(io_mod.getIo());
+        }
+    };
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    test_resolve_poll_ms = 60_000;
+    defer test_resolve_poll_ms = null;
+    test_resolve_waits_while_running.store(0, .monotonic);
+    var held = HeldLookup{};
+    const releaser = try io_mod.spawn(.{}, Releaser.run, .{&held});
+    defer releaser.join();
+
+    const host_name = try std.Io.net.HostName.init("example.com");
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    const addresses = try resolveWithDeadlineUsing(alloc, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, HeldLookup.run, &held, null);
+    defer alloc.free(addresses);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(held.started.isSet());
+    // Fails a wait that sleeps out the whole 60 s poll.
+    try std.testing.expect(elapsed_ms < 5_000);
+    // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
+    try std.testing.expect(test_resolve_waits_while_running.load(.monotonic) <= 3);
+    try std.testing.expectEqual(@as(usize, 1), addresses.len);
+}
+
+test "web_fetch resolve in a cancelled task walks away at once, and the lookup frees its job later" {
+    const HeldLookup = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.release.waitUncancelable(io_mod.getIo());
+            const out = try alloc.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .loopback(port) };
+            return out;
+        }
+    };
+    const Guard = struct {
+        fn run(lookup: *HeldLookup, cancel_returned: *std.Io.Event) void {
+            // Holds the lookup until the cancel returned. A plain thread is never
+            // cancelled, and a cancel that waits for the job times out here and
+            // still releases it, so the elapsed check fails instead of hanging.
+            cancel_returned.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+            lookup.release.set(io_mod.getIo());
+        }
+    };
+    const poll_ms = 500;
+    // Ends the wait of code that ignores the cancel, with `Timeout`, so the
+    // test fails instead of hanging.
+    const deadline_ms = 2_000;
+    const Task = struct {
+        fn run(lookup: *HeldLookup, destroyed: *std.Io.Event) anyerror![]IpAddress {
+            const host_name = try std.Io.net.HostName.init("example.com");
+            return resolveWithDeadlineUsing(std.testing.allocator, host_name, 443, .{ .deadline_ms = monotonicMillis() + deadline_ms }, .{}, HeldLookup.run, lookup, destroyed);
+        }
+    };
+    const zio = io_mod.getIo();
+    test_resolve_poll_ms = poll_ms;
+    defer test_resolve_poll_ms = null;
+    test_resolve_job_allocator = std.testing.allocator;
+    defer test_resolve_job_allocator = null;
+    test_resolve_waits_while_running.store(0, .monotonic);
+    var held = HeldLookup{};
+    var destroyed: std.Io.Event = .unset;
+    var cancel_returned: std.Io.Event = .unset;
+    const guard = try io_mod.spawn(.{}, Guard.run, .{ &held, &cancel_returned });
+    defer {
+        cancel_returned.set(zio);
+        guard.join();
+        // Keeps `held` and `destroyed` alive while the lookup thread may still
+        // use them; a missed free only times out here, and its check failed.
+        destroyed.waitTimeout(zio, test_resolve_wait_limit) catch {};
+    }
+
+    var task = try zio.concurrent(Task.run, .{ &held, &destroyed });
+    const wait_began = resolveWaitBeganForTest();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    // Awaited before any check, so a failed check leaves no task running.
+    const result = task.cancel(zio);
+    defer if (result) |addresses| std.testing.allocator.free(addresses) else |_| {};
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(wait_began);
+    try std.testing.expectError(error.Canceled, result);
+    // The cancel ends the wait itself, not the next poll.
+    try std.testing.expect(elapsed_ms < poll_ms);
+    try std.testing.expect(!destroyed.isSet());
+
+    // The lookup thread owns the job after the walk-away and frees it once
+    // released; the testing allocator checks the job and its result.
+    cancel_returned.set(zio);
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(zio, test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
+}
+
+test "web_fetch resolve wakes at once when the lookup fails" {
+    const FailingLookup = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, _: Allocator, _: std.Io.net.HostName, _: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.release.waitUncancelable(io_mod.getIo());
+            return error.UnknownHostName;
+        }
+    };
+    const Releaser = struct {
+        fn run(lookup: *FailingLookup) void {
+            // Releases even when no wait began, so the join below ends; the
+            // count check then fails.
+            _ = resolveWaitBeganForTest();
+            lookup.release.set(io_mod.getIo());
+        }
+    };
+    const poll_ms = 10_000;
+    const zio = io_mod.getIo();
+    test_resolve_poll_ms = poll_ms;
+    defer test_resolve_poll_ms = null;
+    test_resolve_waits_while_running.store(0, .monotonic);
+    var failing = FailingLookup{};
+    const releaser = try io_mod.spawn(.{}, Releaser.run, .{&failing});
+    defer releaser.join();
+
+    const host_name = try std.Io.net.HostName.init("example.com");
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    try std.testing.expectError(error.UnknownHostName, resolveWithDeadlineUsing(std.testing.allocator, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, FailingLookup.run, &failing, null));
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    // Fails a job that wakes its waiter only for a lookup that succeeded: the
+    // wait then runs out the 10 s poll.
+    try std.testing.expect(elapsed_ms < poll_ms / 2);
+    const waits = test_resolve_waits_while_running.load(.monotonic);
+    try std.testing.expect(waits >= 1);
+    try std.testing.expect(waits <= 3);
+}
+
+test "web_fetch ResolveJob frees result when lookup finishes just as cancel arrives" {
+    const InstantLookup = struct {
+        fn run(_: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+            const out = try alloc.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .loopback(port) };
+            return out;
+        }
+    };
+    const host_name = try std.Io.net.HostName.init("example.com");
+    test_resolve_job_allocator = std.testing.allocator;
+    defer test_resolve_job_allocator = null;
+    const job = try ResolveJob.start(host_name, 443, InstantLookup.run, null, null);
+    const published = resolveJobPublishedForTest(job);
+    // Walks away either way, so a failed check leaves no job to the test.
+    try std.testing.expectEqual(error.Canceled, walkAwayResolve(job, error.Canceled));
+    try std.testing.expect(published);
+}
+
+test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault routes cancel_flag with null deadline" {
+    const SlowLookup = struct {
+        release: std.Io.Event = .unset,
+
+        fn run(raw: ?*anyopaque, alloc: Allocator, _: std.Io.net.HostName, port: u16) anyerror![]IpAddress {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.release.waitUncancelable(io_mod.getIo());
+            const out = try alloc.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .loopback(port) };
+            return out;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const host_name = try std.Io.net.HostName.init("example.com");
+    var slow = SlowLookup{};
+    var destroyed: std.Io.Event = .unset;
+    var cancel_flag: std.atomic.Value(bool) = .init(false);
+    try std.testing.expectError(error.Timeout, resolveWithDeadlineUsing(
+        alloc,
+        host_name,
+        443,
+        .{ .deadline_ms = monotonicMillis() + 10 },
+        .{ .cancel_flag = &cancel_flag },
+        SlowLookup.run,
+        &slow,
+        &destroyed,
+    ));
+    slow.release.set(io_mod.getIo());
+    // A timeout leaves the check below to fail.
+    destroyed.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
+    try std.testing.expect(destroyed.isSet());
+
+    var ctx: u8 = 0;
+    cancel_flag.store(true, .seq_cst);
+    try std.testing.expectError(error.Canceled, resolveDefault(&ctx, alloc, "example.com", 443, .{
+        .deadline = null,
+        .cancel_flag = &cancel_flag,
+    }));
 }

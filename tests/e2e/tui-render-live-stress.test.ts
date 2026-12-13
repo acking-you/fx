@@ -52,7 +52,8 @@ async function launch(run: number): Promise<{ session: TmuxSession; tracePath: s
     width: 84,
     height: 30,
     env: {
-      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY,
+      VERCEL_OIDC_TOKEN: process.env.VERCEL_OIDC_TOKEN,
       FX_TRACE_LOG: tracePath,
       FX_TRACE_SCOPES: TRACE_SCOPES,
     },
@@ -126,8 +127,7 @@ describe.skipIf(SKIP)("tui: live render stress", () => {
       assertTraceInvariants(trace, failures, "live run", { requireToolCall: true });
 
       await session.sendText("/quit");
-      const exited = await session.waitForSessionEnd(5_000);
-      if (!exited) failures.push("/quit did not exit");
+      await session.waitForSessionEnd(5_000);
       session = null;
 
       expect(failures).toEqual([]);

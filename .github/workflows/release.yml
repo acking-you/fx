@@ -1,5 +1,10 @@
 name: Release
 
+# byok's release: a push to byok whose src/version.zig names a version with no
+# tag yet builds fx for each platform and libfx for each infx target
+# (native-libraries.yml), tags the commit and publishes a GitHub Release. It
+# never runs from any other branch; docs/fork-port/ci.md.
+
 on:
   push:
     branches: [byok]
@@ -27,9 +32,9 @@ jobs:
       - name: Check if release needed
         id: check
         run: |
-          VERSION=$(grep 'pub const version' src/main.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          VERSION=$(grep 'pub const version' src/version.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
           if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::src/main.zig version is not strict SemVer"
+            echo "::error::src/version.zig version is not strict SemVer"
             exit 1
           fi
           TAG="v${VERSION}"
@@ -61,7 +66,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.17.0"
+          version: "0.17.1"
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
@@ -94,7 +99,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.17.0"
+          version: "0.17.1"
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
@@ -136,7 +141,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.17.0"
+          version: "0.17.1"
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-macos
@@ -177,7 +182,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: "0.17.0"
+          version: "0.17.1"
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-windows

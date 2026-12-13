@@ -1,20 +1,27 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
+const debug_trace = @import("../core/shared/debug_trace.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const grok_session = @import("../core/auth/grok_session.zig");
 const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_listener = @import("../core/shared/testing_listener.zig");
 const types = @import("../core/shared/types.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const gateway_client = @import("client.zig");
+const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const responses_protocol = @import("responses_protocol.zig");
+const tool_call_ids = @import("tool_call_ids.zig");
+const sse_stream = @import("sse.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
-const web_search_projection = @import("../core/gateway/web_search_projection.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const endpoint = "https://cli-chat-proxy.grok.com/v1/responses";
 // The proxy gates this as Grok wire compatibility; fx identifies itself separately below.
-const proxy_compatibility_version = "1.0.6";
-const e2e_endpoint_env = "FX_E2E_XAI_GROK_RESPONSES_URL";
+const versions = @import("../core/gateway/provider_versions.zig");
+const e2e_endpoint_env = "FX_TEST_XAI_GROK_RESPONSES_URL";
 const max_error_body_bytes: usize = 256 * 1024;
 const max_sse_line_bytes: usize = 1024 * 1024;
 const max_sse_aggregate_bytes: usize = 64 * 1024 * 1024;
@@ -28,30 +35,61 @@ const connect_timeout_ms: i64 = 30_000;
 
 pub const agent_stream_provider = stream_provider.Provider{
     .stream_fn = streamCompletion,
+    .build_request_fn = buildRequestForProvider,
+    .project_replay_fn = responses_protocol.selectReplayParts,
+    // Grok's own replies bind nothing, but a session can keep Claude's or
+    // GPT's from before a switch, and fx's own summary here keeps none of them.
+    .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+    .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
 };
 
-fn validateModel(model: []const u8) !void {
-    if (model.len == 0 or model.len > 256) return error.InvalidXaiGrokModel;
+test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
+    // A session can hold replies other routes wrote before a switch to Grok.
+    for ([_][]const u8{ "grok-4.20", "grok-4.5", "xai/grok-4", "gemini-4-hydrogen", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
+    }
+    for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(agent_stream_provider.bindsReasoning(model));
+    }
+    try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
+}
+
+/// Rejects a model id that could not travel in a request header.
+pub fn validateModel(model: []const u8) !void {
+    if (model.len == 0 or model.len > durable_model.max_bytes) return error.InvalidXaiGrokModel;
     for (model) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidXaiGrokModel;
     }
+}
+
+test "validateModel accepts a model id up to the durable model bound and refuses a longer one" {
+    const accepted: [1024]u8 = @splat('m');
+    try validateModel(&accepted);
+    const refused: [1025]u8 = @splat('m');
+    try std.testing.expectError(error.InvalidXaiGrokModel, validateModel(&refused));
 }
 
 pub fn buildRequest(
     alloc: Allocator,
     request: stream_provider.RequestData,
 ) ![]u8 {
+    try request.validatePrompt();
     try validateModel(request.model);
-    if (request.budget) |budget| {
-        if (budget.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
-        _ = budget.deadline;
-    }
+    const budget: image_attachments.CaptureBudget = if (request.budget) |value|
+        .{ .deadline = value.deadline, .cancel_flag = value.cancel_flag }
+    else
+        .{};
+    try budget.check();
+    const projected = try types.projectProviderReplay(alloc, request.messages, .{ .provider = .grok, .model = request.model });
+    defer if (projected) |messages| alloc.free(messages);
+    if (projected != null) debug_trace.logf("gateway", "provider_replay_omitted provider=grok reason=source_mismatch", .{});
 
     var instructions: std.Io.Writer.Allocating = .init(alloc);
     defer instructions.deinit();
-    for (request.messages) |message| {
-        if (message.role != .system) continue;
-        const text = message.content orelse continue;
+    for (request.instructions) |instruction| {
+        const text = instruction.content.?;
         if (text.len == 0) continue;
         if (instructions.written().len > 0) try instructions.writer.writeAll("\n\n");
         try instructions.writer.writeAll(text);
@@ -62,51 +100,56 @@ pub fn buildRequest(
     errdefer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("{\"model\":");
-    try std.json.Stringify.value(request.model, .{}, writer);
+    try text_utils.writeJsonCompact(request.model, writer);
     try writer.writeAll(",\"store\":false,\"stream\":true,\"instructions\":");
-    try std.json.Stringify.value(instructions.written(), .{}, writer);
+    try text_utils.writeJsonCompact(instructions.written(), writer);
     try writer.writeAll(",\"input\":[");
-    try writeResponsesInput(writer, alloc, request.messages, request.verified_images);
+    try writeResponsesInput(writer, std.heap.c_allocator, projected orelse request.messages, request.verified_images, budget);
     try writer.writeByte(']');
 
-    const serialized_tools = try responses_protocol.toolsJsonAlloc(alloc, request.tools);
-    defer alloc.free(serialized_tools.json);
-    const projected_tools = try web_search_projection.projectToolsAlloc(
-        alloc,
-        serialized_tools.json,
-        .{
-            .kind = if (request.provider_options.native_web_search) .hosted else .function,
-        },
-    );
-    defer alloc.free(projected_tools);
-    if (!std.mem.eql(u8, projected_tools, "[]")) {
-        try writer.writeAll(",\"tools\":");
-        try writer.writeAll(projected_tools);
+    // fork(byok): xAI runs `web_search` itself for a model that supports
+    // it; otherwise fx runs the function through the configured search.
+    const tool_count = try responses_protocol.writeTools(writer, alloc, request.tools, .{
+        .web_search = if (request.provider_options.native_web_search) .hosted else .function,
+    });
+    if (tool_count > 0) {
+        try writer.writeAll(",\"tool_choice\":");
+        try text_utils.writeJsonCompact(request.tool_choice.label(), writer);
+        try writer.writeAll(",\"parallel_tool_calls\":true");
     }
-    try writer.writeAll(",\"tool_choice\":");
-    try std.json.Stringify.value(request.tool_choice.label(), .{}, writer);
-    try writer.writeAll(",\"parallel_tool_calls\":true,\"include\":[\"reasoning.encrypted_content\"]");
+    try writer.writeAll(",\"include\":[\"reasoning.encrypted_content\"]");
     try writer.writeAll(",\"text\":{\"verbosity\":\"low\"");
     if (request.response_format) |format| {
         if (format.schema != .object) return error.InvalidStructuredResponseSchema;
         try writer.writeAll(",\"format\":{\"type\":\"json_schema\",\"name\":");
-        try std.json.Stringify.value(format.name, .{}, writer);
+        try text_utils.writeJsonCompact(format.name, writer);
         try writer.writeAll(",\"description\":");
-        try std.json.Stringify.value(format.description, .{}, writer);
+        try text_utils.writeJsonCompact(format.description, writer);
         try writer.writeAll(",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll(",\"strict\":true}");
     }
     try writer.writeByte('}');
 
     if (request.provider_options.reasoning) |effort| {
         try writer.writeAll(",\"reasoning\":{\"effort\":");
-        try std.json.Stringify.value(effort.label(), .{}, writer);
+        try text_utils.writeJsonCompact(effort.label(), writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
     }
+    // xAI exposes Fast mode as its priority service tier; the subscription
+    // proxy accepts the parameter endpoint-wide, independent of the model.
+    if (request.provider_options.fast) try writer.writeAll(",\"service_tier\":\"priority\"");
     if (request.max_output_tokens) |limit| try writer.print(",\"max_output_tokens\":{d}", .{limit});
     try writer.writeByte('}');
     return out.toOwnedSlice();
+}
+
+fn buildRequestForProvider(
+    _: ?*anyopaque,
+    alloc: Allocator,
+    request: stream_provider.RequestData,
+) anyerror![]u8 {
+    return buildRequest(alloc, request);
 }
 
 fn writeResponsesInput(
@@ -114,13 +157,14 @@ fn writeResponsesInput(
     alloc: Allocator,
     messages: []const types.ChatMessage,
     images: ?[]const image_attachments.VerifiedSnapshot,
+    budget: image_attachments.CaptureBudget,
 ) !void {
     return responses_protocol.writeInput(writer, alloc, messages, images, .{
         .tool_calls = max_tool_calls,
         .tool_identity_bytes = max_tool_identity_bytes,
         .tool_arguments_bytes = max_tool_arguments_bytes,
         .provider_state_bytes = max_provider_state_bytes,
-    }) catch |err| switch (err) {
+    }, budget) catch |err| switch (err) {
         error.ProviderStateTooLarge => error.XaiGrokProviderStateTooLarge,
         error.InvalidProviderState => error.InvalidXaiGrokProviderState,
         error.ToolCallLimitExceeded => error.XaiGrokToolCallLimitExceeded,
@@ -135,17 +179,20 @@ fn streamCompletion(
     request: stream_provider.ModelRequest,
 ) !stream_provider.Result {
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
-    if (request.credential.source != .grok_subscription) {
+    if (!acceptsCredential(request.credential)) {
         return stream_provider.failResult(error.GrokSubscriptionCredentialRequired);
     }
-    const account_id = request.credential.account_id orelse
-        return stream_provider.failResult(error.GrokSubscriptionAccountRequired);
-    if (!grok_session.validAccountId(account_id)) {
-        return stream_provider.failResult(error.InvalidGrokSubscriptionAccount);
+    if (request.credential.credentialSource() != .host_managed) {
+        const account_id = request.credential.accountId() orelse
+            return stream_provider.failResult(error.GrokSubscriptionAccountRequired);
+        if (!grok_session.validAccountId(account_id)) {
+            return stream_provider.failResult(error.InvalidGrokSubscriptionAccount);
+        }
     }
     try validateModel(request.model);
-    const payload = try buildRequest(alloc, request.data());
-    defer alloc.free(payload);
+    const payload = request.prepared_request_body orelse
+        try buildRequest(alloc, request.data());
+    defer if (request.prepared_request_body == null) alloc.free(payload);
     var result = streamPrepared(alloc, request, payload) catch |err| {
         if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
         if (requestDeadlineExpired(request)) return stream_provider.failResult(error.Timeout);
@@ -165,41 +212,85 @@ fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
     return !std.Io.Clock.Timestamp.compare(now, .lt, deadline);
 }
 
-const OpenedRequest = struct {
-    request: ?std.http.Client.Request,
+/// True for the credentials a Grok request may use: a Grok subscription, or a
+/// host that authorizes the request itself.
+fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
+    const source = lease.credentialSource() orelse return false;
+    return source == .grok_subscription or source == .host_managed;
+}
 
-    pub fn deinit(self: *OpenedRequest, _: Allocator) void {
-        if (self.request) |*request| request.deinit();
-        self.request = null;
+/// The Responses endpoint, or a loopback test endpoint from the environment.
+/// Borrowed; static or environment-owned.
+pub fn responsesEndpoint() error{InvalidE2EXaiGrokEndpoint}![]const u8 {
+    const override = io_mod.getenv(e2e_endpoint_env) orelse return endpoint;
+    if (!gateway_client.isLoopbackHttpUrl(override)) return error.InvalidE2EXaiGrokEndpoint;
+    return override;
+}
+
+pub const max_extra_headers = 8;
+
+pub const HeaderOptions = struct {
+    /// Sends the subscription proxy's token-auth headers.
+    subscription: bool,
+    client_version: ?[]const u8 = null,
+    /// Omitted when the host adds the account along with its credentials.
+    account_id: ?[]const u8 = null,
+    model: []const u8,
+    session_id: ?[]const u8 = null,
+};
+
+/// Writes the Grok headers other than authorization and content type into
+/// `buf` and returns the used prefix. Values are borrowed from `options`.
+pub fn extraHeaders(buf: *[max_extra_headers]std.http.Header, options: HeaderOptions) []std.http.Header {
+    var count: usize = 0;
+    buf[count] = .{ .name = "accept", .value = "text/event-stream" };
+    count += 1;
+    if (options.subscription) {
+        buf[count] = .{ .name = "X-XAI-Token-Auth", .value = "xai-grok-cli" };
+        count += 1;
+        buf[count] = .{ .name = "x-authenticateresponse", .value = "authenticate-response" };
+        count += 1;
     }
+    if (options.client_version) |version| {
+        buf[count] = .{ .name = "x-grok-client-version", .value = version };
+        count += 1;
+    }
+    buf[count] = .{ .name = "x-grok-client-identifier", .value = "fx" };
+    count += 1;
+    buf[count] = .{ .name = "x-grok-model-override", .value = options.model };
+    count += 1;
+    if (options.account_id) |account_id| {
+        buf[count] = .{ .name = "x-grok-user-id", .value = account_id };
+        count += 1;
+    }
+    if (options.session_id) |session_id| if (session_id.len > 0) {
+        buf[count] = .{ .name = "x-grok-conv-id", .value = session_id };
+        count += 1;
+    };
+    return buf[0..count];
+}
 
-    pub fn take(self: *OpenedRequest) std.http.Client.Request {
-        const request = self.request.?;
-        self.request = null;
-        return request;
+const RequestAuthHeaders = struct {
+    authorization: ?[]u8 = null,
+    account_id: ?[]const u8 = null,
+    include_subscription_headers: bool = false,
+
+    fn deinit(self: *RequestAuthHeaders, alloc: Allocator) void {
+        if (self.authorization) |value| secret.zeroAndFree(alloc, value);
+        self.* = .{};
     }
 };
 
-const OpenRequestOperation = struct {
-    client: *std.http.Client,
-    uri: std.Uri,
-    auth_header: []const u8,
-    extra_headers: []const std.http.Header,
-
-    pub fn run(self: *@This()) !OpenedRequest {
-        return .{ .request = try gateway_client.openHttpRequest(self.client, .POST, self.uri, .{
-            .headers = .{
-                .content_type = .{ .override = "application/json" },
-                .authorization = .{ .override = self.auth_header },
-                .accept_encoding = .omit,
-                .user_agent = .{ .override = gateway_client.user_agent },
-            },
-            .extra_headers = self.extra_headers,
-            .keep_alive = false,
-            .redirect_behavior = .unhandled,
-        }) };
-    }
-};
+fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLease) !RequestAuthHeaders {
+    return switch (auth) {
+        .host_managed => .{},
+        .direct => |direct| .{
+            .authorization = try secret.allocPrint(alloc, "Bearer {s}", .{direct.secret_bytes}),
+            .account_id = direct.account_id,
+            .include_subscription_headers = true,
+        },
+    };
+}
 
 pub fn streamPrepared(
     alloc: Allocator,
@@ -207,44 +298,20 @@ pub fn streamPrepared(
     payload: []const u8,
 ) !stream_provider.Result {
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
-    const account_id = request.credential.account_id.?;
-    const auth_header = try alloc.print("Bearer {s}", .{request.credential.secret});
-    defer secret.zeroAndFree(alloc, auth_header);
-    const request_endpoint = if (io_mod.getenv(e2e_endpoint_env)) |override| endpoint: {
-        if (!gateway_client.isLoopbackUrl(override)) return error.InvalidE2EXaiGrokEndpoint;
-        break :endpoint override;
-    } else endpoint;
+    var auth_headers = try requestAuthHeaders(alloc, request.credential);
+    defer auth_headers.deinit(alloc);
+    const request_endpoint = responsesEndpoint() catch |err| return stream_provider.failResult(err);
     const uri = try std.Uri.parse(request_endpoint);
 
-    var extra_headers_buf: [8]std.http.Header = undefined;
-    var extra_count: usize = 0;
-    extra_headers_buf[extra_count] = .{ .name = "accept", .value = "text/event-stream" };
-    extra_count += 1;
-    extra_headers_buf[extra_count] = .{ .name = "X-XAI-Token-Auth", .value = "xai-grok-cli" };
-    extra_count += 1;
-    extra_headers_buf[extra_count] = .{ .name = "x-authenticateresponse", .value = "authenticate-response" };
-    extra_count += 1;
-    extra_headers_buf[extra_count] = .{ .name = "x-grok-client-version", .value = proxy_compatibility_version };
-    extra_count += 1;
-    extra_headers_buf[extra_count] = .{ .name = "x-grok-client-identifier", .value = "fx" };
-    extra_count += 1;
-    extra_headers_buf[extra_count] = .{ .name = "x-grok-model-override", .value = request.model };
-    extra_count += 1;
-    extra_headers_buf[extra_count] = .{ .name = "x-grok-user-id", .value = account_id };
-    extra_count += 1;
-    if (request.session_id) |session_id| if (session_id.len > 0) {
-        extra_headers_buf[extra_count] = .{ .name = "x-grok-conv-id", .value = session_id };
-        extra_count += 1;
-    };
+    var extra_headers_buf: [max_extra_headers]std.http.Header = undefined;
+    const extra_headers = extraHeaders(&extra_headers_buf, .{
+        .subscription = auth_headers.include_subscription_headers,
+        .client_version = if (auth_headers.include_subscription_headers) versions.grok_client_version else null,
+        .account_id = auth_headers.account_id,
+        .model = request.model,
+        .session_id = request.session_id,
+    });
 
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
-    defer client.deinit();
-    var open_operation = OpenRequestOperation{
-        .client = &client,
-        .uri = uri,
-        .auth_header = auth_header,
-        .extra_headers = extra_headers_buf[0..extra_count],
-    };
     var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
         .raw = .fromMilliseconds(connect_timeout_ms),
@@ -255,36 +322,20 @@ pub fn streamPrepared(
         }
     }
     try request.admission.admit();
-    var opened = try gateway_client.runBoundedHttpOperation(
-        OpenedRequest,
-        alloc,
-        request.cancel_flag,
-        connect_deadline,
-        &open_operation,
-    );
-    var http_request = opened.take();
-    defer http_request.deinit();
-    var cancel_watch_done = std.atomic.Value(bool).init(false);
-    const cancel_watcher = if (http_request.connection) |connection|
-        if (request.deadline) |deadline|
-            try gateway_client.spawnHttpCancelWatcherBounded(
-                &cancel_watch_done,
-                request.cancel_flag,
-                deadline,
-                connection.stream_writer.stream,
-            )
-        else
-            try gateway_client.spawnHttpCancelWatcher(
-                &cancel_watch_done,
-                request.cancel_flag,
-                connection.stream_writer.stream,
-            )
-    else
-        null;
-    defer {
-        cancel_watch_done.store(true, .seq_cst);
-        if (cancel_watcher) |thread| thread.join();
-    }
+    var opened = try gateway_client.openBoundedPost(request.cancel_flag, connect_deadline, .{
+        .uri = uri,
+        .authorization = auth_headers.authorization,
+        .extra_headers = extra_headers,
+    });
+    defer opened.deinit();
+    const http_request = &opened.request;
+    var watch: gateway_client.ConnectionWatch = .init(.{
+        .patient = true,
+        .stall_timeout_ms = gateway_client.ConnectionWatch.bodyStallTimeoutMs(request.deadline),
+    });
+    defer watch.stop();
+    if (http_request.connection) |connection|
+        try watch.start(request.cancel_flag, request.deadline, connection.stream_writer.stream);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     http_request.transfer_encoding = .{ .content_length = payload.len };
@@ -296,40 +347,73 @@ pub fn streamPrepared(
     if (http_request.connection) |connection| try connection.flush();
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
-    var response = try http_request.receiveHead(&.{});
+    if (watch.armHead()) |err| return err;
+    var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
+    if (watch.commitHead()) |err| return err;
     if (response.head.status != .ok) {
+        // Read before the body, whose reads reuse the buffer the head's
+        // header bytes live in.
+        const retry_after = gateway_client.retryAfterSeconds(response.head);
         var transfer: [16 * 1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         const reader = response.reader(&transfer);
-        const bounded_body = reader.allocRemaining(alloc, .limited(max_error_body_bytes + 1)) catch |err| switch (err) {
+        const bounded_body = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes + 1)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "xAI Grok error response exceeded the local limit"),
             else => return err,
         };
         const body = if (bounded_body.len > max_error_body_bytes) body: {
-            alloc.free(bounded_body);
+            secret.zeroAndFree(alloc, bounded_body);
             break :body try alloc.dupe(u8, "xAI Grok error response exceeded the local limit");
         } else bounded_body;
-        return .{ .failed = .{
-            .kind = failureKind(response.head.status),
-            .detail = body,
-            .ownership = .owned,
-        } };
+        const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(response.head.status), body);
+        return .{
+            .failed = .{
+                .kind = kind,
+                .http_status = response.head.status,
+                // The body can quote the token this request sent, and the detail
+                // reaches the transcript and the trace.
+                .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
+                .retry_after_seconds = retry_after,
+                .ownership = .owned,
+            },
+        };
     }
 
+    // Its frames, an error event's too, can quote the token.
     var transfer_buffer: [transfer_buffer_bytes]u8 = undefined;
-    const reader = response.reader(&transfer_buffer);
+    defer std.crypto.secureZero(u8, &transfer_buffer);
+    var result = completeFromStream(alloc, request, response.reader(&transfer_buffer), watch.progress()) catch |err| return watch.failure(err);
+    if (watch.finish()) |err| {
+        result.deinit(alloc);
+        return err;
+    }
+    return result;
+}
+
+/// Parses one successful Grok event stream into a completion with its
+/// subscription usage. The result owns the completion.
+pub fn completeFromStream(
+    alloc: Allocator,
+    request: stream_provider.ModelRequest,
+    reader: *std.Io.Reader,
+    progress: ?sse_stream.Progress,
+) !stream_provider.Result {
     var events = request.events;
+    var key_slot: [1][]const u8 = undefined;
     var completion = try consumeSse(
         alloc,
         reader,
         &events,
-        EventBridge.content,
-        EventBridge.toolStart,
-        EventBridge.providerToolStart,
-        EventBridge.providerToolDone,
-        EventBridge.reasoning,
-        EventBridge.toolInput,
+        stream_provider.EventSink.onContentChunk,
+        stream_provider.EventSink.onToolStart,
+        stream_provider.EventSink.onReasoningChunk,
+        stream_provider.EventSink.onReasoningStart,
+        stream_provider.EventSink.onToolInputChunk,
         request.cancel_flag,
         request.content_capture_limit,
+        progress,
+        .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        chat_completions_protocol.secretList(&key_slot, request.credential.secret()),
     );
     errdefer {
         var owned = stream_provider.Result{ .completed = .{
@@ -338,181 +422,41 @@ pub fn streamPrepared(
         } };
         owned.deinit(alloc);
     }
-    const usage_outcome: stream_provider.UsageOutcome = usage: {
-        if (completion.generation_id == null) {
-            break :usage .{ .unavailable = .possibly_billed };
-        }
-        completion.billing = try responses_protocol.buildSubscriptionBilling(
-            alloc,
-            .grok,
-            request.model,
-            @max(io_mod.milliTimestamp(), 0),
-            completion.usage,
-        ) orelse break :usage .{ .unavailable = .possibly_billed };
-        break :usage .{ .exact = .grok };
-    };
+    // An error event can quote the token this request sent, as an error body can.
+    try chat_completions_protocol.redactCompletionFailureDetail(alloc, &completion, request.credential.secret());
     return .{ .completed = .{
         .completion = completion,
-        .usage = usage_outcome,
         .ownership = .owned,
     } };
 }
 
-const EventBridge = struct {
-    fn sink(raw: *anyopaque) *stream_provider.EventSink {
-        return @ptrCast(@alignCast(raw));
-    }
-
-    fn content(raw: *anyopaque, chunk: []const u8) void {
-        sink(raw).emit(.{ .content_delta = chunk });
-    }
-
-    fn reasoning(raw: *anyopaque, chunk: []const u8) void {
-        sink(raw).emit(.{ .reasoning_delta = chunk });
-    }
-
-    fn toolInput(raw: *anyopaque, chunk: []const u8) void {
-        sink(raw).emit(.{ .tool_input_delta = chunk });
-    }
-
-    fn toolStart(raw: *anyopaque, id: []const u8, name: []const u8, label: ?[]const u8) void {
-        sink(raw).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label } });
-    }
-
-    fn providerToolDone(raw: *anyopaque, id: []const u8, name: []const u8, label: ?[]const u8, succeeded: bool) void {
-        sink(raw).emit(.{ .provider_tool_completed = .{
-            .id = id,
-            .name = name,
-            .label = label,
-            .succeeded = succeeded,
-        } });
-    }
-
-    fn providerToolStart(raw: *anyopaque, id: []const u8, name: []const u8, label: ?[]const u8) void {
-        sink(raw).emit(.{ .provider_tool_started = .{ .id = id, .name = name, .label = label } });
-    }
-};
-
-fn failureKind(status: std.http.Status) stream_provider.FailureKind {
-    return switch (status) {
-        .bad_request => .invalid_request,
-        .unauthorized => .unauthorized,
-        .forbidden => .forbidden,
-        .payload_too_large => .request_too_large,
-        .too_many_requests => .rate_limited,
-        .internal_server_error => .server_error,
-        .bad_gateway => .bad_gateway,
-        .service_unavailable => .unavailable,
-        .gateway_timeout => .gateway_timeout,
-        else => .provider_error,
-    };
-}
-
-const SseReader = struct {
-    pending_line: std.ArrayList(u8) = .empty,
-    aggregate_bytes: usize = 0,
-
-    const Line = struct {
-        bytes: []const u8,
-        wire_bytes: usize,
-    };
-
-    fn deinit(self: *SseReader, alloc: Allocator) void {
-        self.pending_line.deinit(alloc);
-    }
-
-    fn release(self: *SseReader) void {
-        self.pending_line.clearRetainingCapacity();
-    }
-
-    fn next(self: *SseReader, alloc: Allocator, reader: anytype) !?[]const u8 {
-        while (true) {
-            const line = try self.readLine(alloc, reader) orelse return null;
-            self.aggregate_bytes = responses_protocol.checkedAccumulatedSize(
-                self.aggregate_bytes,
-                line.wire_bytes,
-                max_sse_aggregate_bytes,
-            ) catch return error.XaiGrokResourceLimitExceeded;
-            const trimmed = std.mem.trim(u8, line.bytes, " \t\r");
-            if (trimmed.len == 0 or trimmed[0] == ':') {
-                self.release();
-                continue;
-            }
-            if (!std.mem.startsWith(u8, trimmed, "data:")) {
-                self.release();
-                continue;
-            }
-            const data = std.mem.trim(u8, trimmed["data:".len..], " \t");
-            if (std.mem.eql(u8, data, "[DONE]")) return null;
-            return data;
-        }
-    }
-
-    fn readLine(self: *SseReader, alloc: Allocator, reader: anytype) !?Line {
-        while (true) {
-            const fragment = reader.takeDelimiter('\n') catch |err| switch (err) {
-                error.StreamTooLong => {
-                    const buffered = reader.buffered();
-                    if (buffered.len == 0) return error.XaiGrokSseReadStalled;
-                    if (buffered.len > max_sse_line_bytes - self.pending_line.items.len) {
-                        return error.XaiGrokSseEventTooLarge;
-                    }
-                    try self.pending_line.appendSlice(alloc, buffered);
-                    reader.tossBuffered();
-                    continue;
-                },
-                error.ReadFailed => return error.ReadFailed,
-            } orelse {
-                if (self.pending_line.items.len > 0) {
-                    return .{
-                        .bytes = self.pending_line.items,
-                        .wire_bytes = self.pending_line.items.len,
-                    };
-                }
-                return null;
-            };
-            if (fragment.len > max_sse_line_bytes - self.pending_line.items.len) {
-                return error.XaiGrokSseEventTooLarge;
-            }
-            if (self.pending_line.items.len == 0) {
-                return .{
-                    .bytes = fragment,
-                    .wire_bytes = fragment.len + 1,
-                };
-            }
-            try self.pending_line.appendSlice(alloc, fragment);
-            return .{
-                .bytes = self.pending_line.items,
-                .wire_bytes = self.pending_line.items.len + 1,
-            };
-        }
-    }
-};
-
 fn consumeSse(
     alloc: Allocator,
-    reader: anytype,
+    reader: *std.Io.Reader,
     callback_ctx: *anyopaque,
     on_content_chunk: stream_provider.StreamCallback,
     on_tool_start: ?stream_provider.ToolStartCallback,
-    on_provider_tool_start: ?stream_provider.ProviderToolStartCallback,
-    on_provider_tool_done: ?stream_provider.ProviderToolDoneCallback,
     on_reasoning_chunk: ?stream_provider.StreamCallback,
+    on_reasoning_start: ?stream_provider.ReasoningStartCallback,
     on_tool_input_chunk: ?stream_provider.StreamCallback,
     cancel_flag: *std.atomic.Value(bool),
     content_capture_limit: ?usize,
+    progress: ?sse_stream.Progress,
+    conversation: tool_call_ids.Conversation,
+    /// The token the request sent, which the failure detail masks.
+    secrets: []const []const u8,
 ) !types.ModelCompletion {
-    var reducer = responses_protocol.Reducer.init(alloc);
+    var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
-    var sse: SseReader = .{};
+    reducer.secrets = secrets;
+    var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .max_total_bytes = max_sse_aggregate_bytes, .progress = progress };
     defer sse.deinit(alloc);
     const callbacks = responses_protocol.StreamCallbacks{
         .context = callback_ctx,
         .on_content = on_content_chunk,
         .on_tool_start = on_tool_start,
-        .on_provider_tool_start = on_provider_tool_start,
-        .on_provider_tool_done = on_provider_tool_done,
         .on_reasoning = on_reasoning_chunk,
+        .on_reasoning_start = on_reasoning_start,
         .on_tool_input = on_tool_input_chunk,
     };
     const stream_limits = responses_protocol.StreamLimits{
@@ -524,8 +468,8 @@ fn consumeSse(
         .tool_arguments_bytes = max_tool_arguments_bytes,
         .provider_state_bytes = max_provider_state_bytes,
     };
-    while (try sse.next(alloc, reader)) |json_text| {
-        defer sse.release();
+    while (sse.next(alloc, reader, cancel_flag) catch |err| return mapReducerError(err)) |json_text| {
+        if (std.mem.eql(u8, json_text, "[DONE]")) break;
         if (reducer.applyJson(
             alloc,
             json_text,
@@ -541,8 +485,10 @@ fn consumeSse(
 
 fn mapReducerError(err: anyerror) anyerror {
     return switch (err) {
+        error.EventTooLarge => error.XaiGrokSseEventTooLarge,
+        error.StreamTooLarge => error.XaiGrokResourceLimitExceeded,
         error.InvalidEvent => error.InvalidXaiGrokSseEvent,
-        error.ResponseFailed => error.XaiGrokResponseFailed,
+        error.MalformedEvent => error.MalformedXaiGrokSseEvent,
         error.StreamIncomplete => error.XaiGrokStreamIncomplete,
         error.ToolCallLimitExceeded => error.XaiGrokToolCallLimitExceeded,
         error.ToolArgumentsTooLarge => error.XaiGrokToolArgumentsTooLarge,
@@ -557,18 +503,19 @@ test "xAI Grok request uses Responses input and converts AI SDK tool schemas" {
         .description = "Read",
         .input_schema = .{},
     };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
     const messages = [_]types.ChatMessage{
-        .{ .role = .system, .content = "Be concise." },
         .{ .role = .user, .content = "Read it." },
         .{
             .role = .assistant,
             .tool_calls = &.{.{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"README.md\"}" }},
-            .provider_state_json = "[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]",
+            .provider_replay = .{ .source = .{ .provider = .grok, .model = "grok-4.20" }, .parts_json = "[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]" },
         },
         .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "contents" },
     };
     const body = try buildRequest(std.testing.allocator, .{
         .model = "grok-4.20",
+        .instructions = &instructions,
         .messages = &messages,
         .tools = .{ .additional_functions = &.{read_file_schema} },
         .tool_choice = .auto,
@@ -583,31 +530,43 @@ test "xAI Grok request uses Responses input and converts AI SDK tool schemas" {
     try std.testing.expect(std.mem.find(u8, body, "\"encrypted_content\":\"opaque\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"parameters\":{\"type\":\"object\",\"properties\":{}}") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"high\"") != null);
-    try std.testing.expect(std.mem.find(u8, body, "\"service_tier\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\":4096") != null);
 }
 
-test "xAI Grok projects unified web_search to the hosted Responses tool" {
+test "fork(byok): xAI Grok projects unified web_search to the hosted Responses tool" {
     const schemas = [_]model_tool_schema.FunctionSchema{
         .{ .name = "web_search", .description = "Search", .input_schema = .{} },
         .{ .name = "read_file", .description = "Read", .input_schema = .{} },
     };
     const names = [_][]const u8{ "web_search", "read_file" };
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Find current Zig news." }};
+    inline for (.{ true, false }) |native| {
+        const body = try buildRequest(std.testing.allocator, .{
+            .model = "grok-4.20",
+            .messages = &messages,
+            .tools = .{ .advertised_names = &names, .advertised_functions = &schemas },
+            .tool_choice = .auto,
+            .provider_options = .{ .native_web_search = native },
+        });
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqual(native, std.mem.find(u8, body, "{\"type\":\"web_search\"}") != null);
+        try std.testing.expectEqual(!native, std.mem.find(u8, body, "\"name\":\"web_search\"") != null);
+        try std.testing.expect(std.mem.find(u8, body, "\"name\":\"read_file\"") != null);
+    }
+}
+
+test "xAI Grok fast requests use the priority service tier" {
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
     const body = try buildRequest(std.testing.allocator, .{
         .model = "grok-4.20",
-        .messages = &.{.{ .role = .user, .content = "Find current Zig news." }},
-        .tools = .{
-            .advertised_names = &names,
-            .advertised_functions = &schemas,
-        },
-        .tool_choice = .auto,
-        .provider_options = .{ .native_web_search = true },
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .fast = true },
     });
     defer std.testing.allocator.free(body);
 
-    try std.testing.expect(std.mem.find(u8, body, "\"type\":\"web_search\"") != null);
-    try std.testing.expect(std.mem.find(u8, body, "\"name\":\"web_search\"") == null);
-    try std.testing.expect(std.mem.find(u8, body, "\"name\":\"read_file\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
 }
 
 test "xAI Grok standard requests omit the priority service tier" {
@@ -621,6 +580,8 @@ test "xAI Grok standard requests omit the priority service tier" {
     defer std.testing.allocator.free(body);
 
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"tool_choice\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"parallel_tool_calls\"") == null);
 }
 
 test "xAI Grok serializes each verified image directly once" {
@@ -653,7 +614,7 @@ test "xAI Grok rejects wrong-origin and invalid-account credentials before netwo
         error.GrokSubscriptionCredentialRequired,
         agent_stream_provider.stream(std.testing.allocator, testModelRequest(
             "gateway-key",
-            .openai_api_key,
+            .ai_gateway_api_key,
             null,
             &delivery,
             &evidence,
@@ -699,11 +660,11 @@ fn testModelRequest(
     callback_context: *u8,
 ) stream_provider.ModelRequest {
     return .{
-        .credential = .{
-            .secret = secret_value,
+        .credential = .{ .direct = .{
+            .secret_bytes = secret_value,
             .source = source,
             .account_id = account_id,
-        },
+        } },
         .model = "grok-4.20",
         .retry_count = 1,
         .messages = &.{},
@@ -735,16 +696,22 @@ test "xAI Grok SSE maps text reasoning tools and usage" {
         content: std.ArrayList(u8) = .empty,
         reasoning: std.ArrayList(u8) = .empty,
         saw_read_file: bool = false,
+        /// A chunk that could not be kept; the test reports it.
+        append_error: ?std.mem.Allocator.Error = null,
 
         fn contentChunk(raw: *anyopaque, chunk: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.content.appendSlice(std.testing.allocator, chunk) catch unreachable;
+            self.content.appendSlice(std.testing.allocator, chunk) catch |err| {
+                self.append_error = err;
+            };
         }
         fn reasoningChunk(raw: *anyopaque, chunk: []const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.reasoning.appendSlice(std.testing.allocator, chunk) catch unreachable;
+            self.reasoning.appendSlice(std.testing.allocator, chunk) catch |err| {
+                self.append_error = err;
+            };
         }
-        fn toolStart(raw: *anyopaque, _: []const u8, name: []const u8, _: ?[]const u8) void {
+        fn toolStart(raw: *anyopaque, _: []const u8, name: []const u8, _: ?[]const u8, _: ?[]const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.saw_read_file = std.mem.eql(u8, name, "read_file");
         }
@@ -758,22 +725,21 @@ test "xAI Grok SSE maps text reasoning tools and usage" {
         &capture,
         Capture.contentChunk,
         Capture.toolStart,
-        null,
-        null,
         Capture.reasoningChunk,
+        null,
         null,
         &cancelled,
         null,
+        null,
+        .{},
+        &.{},
     );
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
         types.freeToolCallSlice(std.testing.allocator, @constCast(completion.tool_calls));
-        types.freeResponsesProviderOutputItems(
-            std.testing.allocator,
-            completion.responses_provider_output_items,
-        );
         if (completion.provider_state_json) |value| std.testing.allocator.free(@constCast(value));
     }
+    if (capture.append_error) |err| return err;
     try std.testing.expectEqualStrings("hello", capture.content.items);
     try std.testing.expectEqualStrings("thinking", capture.reasoning.items);
     try std.testing.expect(capture.saw_read_file);
@@ -784,61 +750,6 @@ test "xAI Grok SSE maps text reasoning tools and usage" {
     try std.testing.expect(completion.provider_state_json != null);
     try std.testing.expect(std.mem.find(u8, completion.provider_state_json.?, "\"encrypted_content\":\"opaque\"") != null);
     try std.testing.expectEqual(types.ProviderFinishReason.tool_calls, completion.finish_reason.?);
-}
-
-test "xAI Grok preserves and publishes hosted web search lifecycle" {
-    const sse_text =
-        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"in_progress\"}}\n\n" ++
-        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"Zig 0.16\"}}}\n\n" ++
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n";
-    var reader: std.Io.Reader = .fixed(sse_text);
-    var cancelled = std.atomic.Value(bool).init(false);
-    const Capture = struct {
-        started: bool = false,
-        completed: bool = false,
-        label: [64]u8 = undefined,
-        label_len: usize = 0,
-
-        fn chunk(_: *anyopaque, _: []const u8) void {}
-        fn start(raw: *anyopaque, id: []const u8, name: []const u8, _: ?[]const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.started = std.mem.eql(u8, id, "ws_1") and std.mem.eql(u8, name, "web_search");
-        }
-        fn done(raw: *anyopaque, id: []const u8, name: []const u8, label: ?[]const u8, succeeded: bool) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.completed = succeeded and std.mem.eql(u8, id, "ws_1") and std.mem.eql(u8, name, "web_search");
-            const value = label orelse return;
-            self.label_len = @min(value.len, self.label.len);
-            @memcpy(self.label[0..self.label_len], value[0..self.label_len]);
-        }
-    };
-    var capture: Capture = .{};
-    var completion = try consumeSse(
-        std.testing.allocator,
-        &reader,
-        &capture,
-        Capture.chunk,
-        null,
-        Capture.start,
-        Capture.done,
-        null,
-        null,
-        &cancelled,
-        null,
-    );
-    defer deinitTestCompletion(&completion);
-
-    try std.testing.expect(capture.started);
-    try std.testing.expect(capture.completed);
-    try std.testing.expectEqualStrings("Zig 0.16", capture.label[0..capture.label_len]);
-    try std.testing.expect(completion.provider_state_json != null);
-    try std.testing.expect(std.mem.find(u8, completion.provider_state_json.?, "web_search_call") != null);
-    try std.testing.expectEqual(@as(usize, 1), completion.responses_provider_output_items.len);
-    try std.testing.expect(std.mem.find(
-        u8,
-        completion.responses_provider_output_items[0].json,
-        "web_search_call",
-    ) != null);
 }
 
 const TestResponseMode = enum {
@@ -875,14 +786,11 @@ const TestResponseFixture = struct {
     fn deinit(self: *@This()) void {
         if (!self.server_open) return;
         self.stopping.store(true, .seq_cst);
-        const zio = self.io();
         if (self.thread) |thread| {
-            const listener = std.Io.net.Stream{ .socket = self.server.socket };
-            listener.shutdown(zio, .both) catch {};
             thread.join();
             self.thread = null;
         }
-        self.server.deinit(zio);
+        self.server.deinit(self.io());
         self.server_open = false;
     }
 
@@ -897,7 +805,7 @@ const TestResponseFixture = struct {
     fn run(self: *@This()) void {
         self.runFallible() catch |err| {
             if (self.stopping.load(.seq_cst) and
-                (err == error.SocketNotListening or err == error.BrokenPipe or err == error.ConnectionResetByPeer))
+                (err == error.BrokenPipe or err == error.ConnectionResetByPeer))
             {
                 return;
             }
@@ -907,7 +815,7 @@ const TestResponseFixture = struct {
 
     fn runFallible(self: *@This()) !void {
         const zio = self.io();
-        var stream = try self.server.accept(zio);
+        var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
         defer stream.close(zio);
         try readTestRequest(zio, stream);
         switch (self.mode) {
@@ -938,6 +846,57 @@ const TestResponseFixture = struct {
         }
     }
 };
+
+test "xAI Grok reasoning start: an encrypted reasoning item with no summary says so before the answer" {
+    const Kinds = struct {
+        names: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.names.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+                self.failed = true;
+            };
+        }
+    };
+    const sse_text =
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"opaque\"}}\n\n" ++
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\"}}\n\n" ++
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"hello\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n";
+    var reader: std.Io.Reader = .fixed(sse_text);
+    var kinds: Kinds = .{};
+    defer kinds.names.deinit(std.testing.allocator);
+    var cancel = std.atomic.Value(bool).init(false);
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var result = try completeFromStream(std.testing.allocator, .{
+        .credential = .{ .direct = .{ .source = .configured } },
+        .model = "fixture-model",
+        .retry_count = 0,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &kinds, .emit_fn = Kinds.emit },
+        .cancel_flag = &cancel,
+    }, &reader, null);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!kinds.failed);
+    try std.testing.expectEqualStrings("reasoning_started;content_delta;", kinds.names.items);
+}
+
+test "Grok response fixture cleanup joins without a client" {
+    var fixture = try TestResponseFixture.init(.slow_head);
+    defer fixture.deinit();
+    try fixture.start();
+    fixture.deinit();
+    try std.testing.expect(fixture.thread == null);
+    try std.testing.expect(fixture.failure == null);
+}
 
 fn readTestRequest(zio: std.Io, stream: std.Io.net.Stream) !void {
     var socket_buffer: [4096]u8 = undefined;
@@ -980,42 +939,7 @@ fn writeTestErrorResponse(zio: std.Io, stream: std.Io.net.Stream, body_bytes: us
     try writer.interface.flush();
 }
 
-var stable_xai_test_environ: ?*std.process.Environ.Map = null;
-
-fn stableXaiTestEnviron() !*const std.process.Environ.Map {
-    if (stable_xai_test_environ) |map| return map;
-    const alloc = std.heap.page_allocator;
-    const map = try alloc.create(std.process.Environ.Map);
-    map.* = std.process.Environ.Map.init(alloc);
-    stable_xai_test_environ = map;
-    return map;
-}
-
-const XaiTestEnvironment = struct {
-    alloc: Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(alloc: Allocator, responses_url: []const u8) !*@This() {
-        _ = try stableXaiTestEnviron();
-        const self = try alloc.create(@This());
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-        try self.map.put(e2e_endpoint_env, responses_url);
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *@This()) void {
-        if (stable_xai_test_environ) |map| io_mod.setEnvironMap(map);
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
+const raw_answer_testing = @import("raw_answer_testing.zig");
 
 fn runXaiTestStream(deadline: ?std.Io.Clock.Timestamp) !stream_provider.Result {
     var delivery = stream_provider.DeliveryCertainty.init();
@@ -1038,6 +962,7 @@ fn runXaiTestStream(deadline: ?std.Io.Clock.Timestamp) !stream_provider.Result {
 
 test "xAI Grok request deadline closes slow headers and stalled SSE" {
     inline for (.{ TestResponseMode.slow_head, TestResponseMode.stalled_sse }) |mode| {
+        errdefer std.debug.print("failed case: {t}\n", .{mode});
         var fixture = try TestResponseFixture.init(mode);
         defer fixture.deinit();
         try fixture.start();
@@ -1046,7 +971,7 @@ test "xAI Grok request deadline closes slow headers and stalled SSE" {
             .{fixture.port()},
         );
         defer std.testing.allocator.free(url);
-        const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+        const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
         defer environment.deinit();
 
         const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
@@ -1066,12 +991,63 @@ test "xAI Grok request deadline closes slow headers and stalled SSE" {
     }
 }
 
+test "xAI Grok agent stream closes a silent body as stalled so recovery restarts it" {
+    gateway_client.test_body_stall_timeout_ms = 80;
+    defer gateway_client.test_body_stall_timeout_ms = null;
+    var fixture = try TestResponseFixture.init(.stalled_sse);
+    defer fixture.deinit();
+    try fixture.start();
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/responses", .{fixture.port()});
+    defer std.testing.allocator.free(url);
+    const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
+    defer environment.deinit();
+
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var cancelled = std.atomic.Value(bool).init(false);
+    var callback_context: u8 = 0;
+    var request = testModelRequest("grok-test-token", .grok_subscription, "acct_grok_test", &delivery, &evidence, &cancelled, &callback_context);
+    request.content_capture_limit = 1024;
+    // An agent stream has no caller deadline.
+    request.deadline = null;
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const result = agent_stream_provider.stream(std.testing.allocator, request);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+    fixture.deinit();
+
+    try std.testing.expectError(error.StreamStalled, result);
+    if (fixture.failure) |err| return err;
+    try std.testing.expect(fixture.reached_stage.load(.seq_cst));
+    try std.testing.expect(elapsed_ms >= 70 and elapsed_ms < 2_000);
+    try std.testing.expectEqual(stream_provider.NetworkFailureCause.stream_stalled, evidence.network_failure.?.cause);
+}
+
 fn ignoreTestChunk(_: *anyopaque, _: []const u8) void {}
 fn ignoreTestEvent(_: *anyopaque, _: stream_provider.Event) void {}
 fn admitTestRequest(_: *anyopaque) !void {}
 
+test "Grok request auth gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var headers = try requestAuthHeaders(scan.allocator(), .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription, .account_id = "acct_grok_test" } });
+    const sent = std.mem.eql(u8, headers.authorization orelse "", "Bearer SECRET_MARK");
+    headers.deinit(scan.allocator());
+    try std.testing.expect(sent);
+    try scan.expectWiped();
+}
+
+test "host-managed Grok request auth omits bearer and subscription headers" {
+    var headers = try requestAuthHeaders(std.testing.allocator, .host_managed);
+    defer headers.deinit(std.testing.allocator);
+
+    try std.testing.expect(headers.authorization == null);
+    try std.testing.expect(headers.account_id == null);
+    try std.testing.expect(!headers.include_subscription_headers);
+}
+
 test "xAI Grok error-body reader accepts the exact bound and replaces one beyond" {
     inline for (.{ TestResponseMode.error_body_exact, TestResponseMode.error_body_excess }) |mode| {
+        errdefer std.debug.print("failed case: {t}\n", .{mode});
         var fixture = try TestResponseFixture.init(mode);
         defer fixture.deinit();
         try fixture.start();
@@ -1080,7 +1056,7 @@ test "xAI Grok error-body reader accepts the exact bound and replaces one beyond
             .{fixture.port()},
         );
         defer std.testing.allocator.free(url);
-        const environment = try XaiTestEnvironment.install(std.testing.allocator, url);
+        const environment = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ e2e_endpoint_env, url }});
         defer environment.deinit();
 
         var result = try runXaiTestStream(null);
@@ -1089,7 +1065,12 @@ test "xAI Grok error-body reader accepts the exact bound and replaces one beyond
         if (fixture.failure) |err| return err;
         try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, result.failed.kind);
         if (mode == .error_body_exact) {
-            try std.testing.expectEqual(max_error_body_bytes, result.failed.detail.?.len);
+            // The reader keeps a body at the bound; masking the request's
+            // token then replaces one that large with its own fixed message.
+            try std.testing.expectEqualStrings(
+                "Provider error details exceeded the local limit",
+                result.failed.detail.?,
+            );
         } else {
             try std.testing.expectEqualStrings(
                 "xAI Grok error response exceeded the local limit",
@@ -1099,14 +1080,114 @@ test "xAI Grok error-body reader accepts the exact bound and replaces one beyond
     }
 }
 
+test "xAI Grok wipes the error body it reads and parses, one past the bound and over the limit too" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const bare = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", 0);
+    const one_past_bound = max_error_body_bytes + 1 - bare.len;
+    alloc.free(bare);
+    for ([_]usize{ 16 * 1024, one_past_bound, max_error_body_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
+        // The mark stands for what a body can quote. It is not the token: the
+        // token's Bearer header is built elsewhere.
+        const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
+        defer alloc.free(body);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "429 Too Many Requests", body);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var cancelled = std.atomic.Value(bool).init(false);
+        var callback_context: u8 = 0;
+        const streamed = agent_stream_provider.stream(scan.allocator(), testModelRequest("grok-test-token", .grok_subscription, "acct_grok_test", &delivery, &evidence, &cancelled, &callback_context));
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, result.failed.kind);
+        // The detail is the caller's, past this adapter, so it goes back
+        // around the scan.
+        result.deinit(std.testing.allocator);
+        try scan.expectWiped();
+    }
+}
+
+test "xAI Grok masks the token that a reply's error event quotes" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    for (responses_protocol.test_quoting_failures) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
+        const wire = try alloc.print("data: {s}\n\n", .{event});
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        // The scan looks for the unmasked detail, not the bare token, whose
+        // Bearer header is built elsewhere.
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "refused SECRET_MARK" };
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var cancelled = std.atomic.Value(bool).init(false);
+        var callback_context: u8 = 0;
+        const streamed = agent_stream_provider.stream(scan.allocator(), testModelRequest("SECRET_MARK", .grok_subscription, "acct_grok_test", &delivery, &evidence, &cancelled, &callback_context));
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const completion = result.completed.completion;
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and std.mem.find(u8, detail, "SECRET_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
+        try scan.expectWiped();
+    }
+}
+
+test "xAI Grok shows none of the bytes of a token that the detail's cut splits" {
+    const alloc = std.testing.allocator;
+    const token = "SECRET_MARK_0123456789";
+    const stars: [token.len]u8 = @splat('*');
+    // The detail keeps its first 253 bytes and marks the cut with "...".
+    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, token.len - 1 }) |before_cut| {
+        const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var cancelled = std.atomic.Value(bool).init(false);
+        var callback_context: u8 = 0;
+        const streamed = agent_stream_provider.stream(alloc, testModelRequest(token, .grok_subscription, "acct_grok_test", &delivery, &evidence, &cancelled, &callback_context));
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        defer result.deinit(alloc);
+        const detail = result.completed.completion.provider_failure_detail.?;
+        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
+    };
+}
+
 fn deinitTestCompletion(completion: *types.ModelCompletion) void {
     if (completion.content) |value| std.testing.allocator.free(@constCast(value));
     if (completion.generation_id) |value| std.testing.allocator.free(@constCast(value));
     types.freeToolCallSlice(std.testing.allocator, @constCast(completion.tool_calls));
-    types.freeResponsesProviderOutputItems(
-        std.testing.allocator,
-        completion.responses_provider_output_items,
-    );
     if (completion.provider_state_json) |value| std.testing.allocator.free(@constCast(value));
     completion.* = .{};
 }
@@ -1124,9 +1205,11 @@ fn consumeTestSse(bytes: []const u8) !types.ModelCompletion {
         null,
         null,
         null,
-        null,
         &cancelled,
         null,
+        null,
+        .{},
+        &.{},
     );
 }
 
@@ -1152,7 +1235,7 @@ fn buildEventCountSse(alloc: Allocator, event_count: usize) ![]u8 {
 
 fn buildIgnoredAggregateSse(alloc: Allocator, wire_bytes: usize) ![]u8 {
     const mixed_ignored_and_data = ": keepalive\n\nretry: 1000\ndata: {}\n\n";
-    const terminal = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n";
+    const terminal = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
     if (wire_bytes < mixed_ignored_and_data.len + terminal.len) return error.NoSpaceLeft;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1197,23 +1280,22 @@ fn buildToolArgumentsSse(alloc: Allocator, argument_bytes: usize) ![]u8 {
 
 fn buildProviderStateSse(alloc: Allocator, provider_state_bytes: usize) ![]u8 {
     const item_count: usize = 8;
-    const event_prefix = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":";
-    const item_prefix = "{\"id\":\"rs\",\"type\":\"reasoning\",\"encrypted_content\":\"";
+    const item_prefix = "{\"id\":\"rs";
+    const item_middle = "\",\"type\":\"reasoning\",\"encrypted_content\":\"";
     const item_suffix = "\"}";
     const event_suffix = "}\n\n";
     const terminal = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
-    const framing_bytes = 2 + (item_count - 1) + item_count * (item_prefix.len + item_suffix.len);
+    const framing_bytes = 2 + (item_count - 1) + item_count * (item_prefix.len + 1 + item_middle.len + item_suffix.len);
     const content_bytes = provider_state_bytes - framing_bytes;
     const bytes_per_item = content_bytes / item_count;
     var remainder = content_bytes % item_count;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    for (0..item_count) |_| {
+    for (0..item_count) |index| {
         const extra: usize = if (remainder > 0) 1 else 0;
         remainder -|= extra;
-        try out.writer.writeAll(event_prefix);
-        try out.writer.writeAll(item_prefix);
+        try out.writer.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{s}{d}{s}", .{ index, item_prefix, index, item_middle });
         try out.writer.splatByteAll('a', bytes_per_item + extra);
         try out.writer.writeAll(item_suffix);
         try out.writer.writeAll(event_suffix);
@@ -1224,21 +1306,24 @@ fn buildProviderStateSse(alloc: Allocator, provider_state_bytes: usize) ![]u8 {
 
 test "xAI Grok SSE reader accepts the exact line bound and rejects one beyond" {
     inline for (.{ max_sse_line_bytes, max_sse_line_bytes + 1 }) |line_bytes| {
-        const bytes = try std.testing.allocator.alloc(u8, line_bytes + 1);
+        errdefer std.debug.print("failed case: {d}\n", .{line_bytes});
+        const bytes = try std.testing.allocator.alloc(u8, line_bytes + 2);
         defer std.testing.allocator.free(bytes);
         @memcpy(bytes[0.."data: ".len], "data: ");
         @memset(bytes["data: ".len..line_bytes], 'a');
         bytes[line_bytes] = '\n';
+        bytes[line_bytes + 1] = '\n';
         var reader: std.Io.Reader = .fixed(bytes);
-        var sse: SseReader = .{};
+        var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes };
         defer sse.deinit(std.testing.allocator);
+        const cancelled = std.atomic.Value(bool).init(false);
         if (line_bytes == max_sse_line_bytes) {
-            const value = (try sse.next(std.testing.allocator, &reader)).?;
+            const value = (try sse.next(std.testing.allocator, &reader, &cancelled)).?;
             try std.testing.expectEqual(max_sse_line_bytes - "data: ".len, value.len);
         } else {
             try std.testing.expectError(
-                error.XaiGrokSseEventTooLarge,
-                sse.next(std.testing.allocator, &reader),
+                error.EventTooLarge,
+                sse.next(std.testing.allocator, &reader, &cancelled),
             );
         }
     }
@@ -1287,4 +1372,43 @@ test "xAI Grok SSE reducer cleans up bounded tool arguments and provider state" 
     const excess_state = try buildProviderStateSse(std.testing.allocator, max_provider_state_bytes + 1);
     defer std.testing.allocator.free(excess_state);
     try expectTestSseError(error.XaiGrokResourceLimitExceeded, excess_state);
+}
+
+test "an xAI event that is not JSON resends, and a duplicate key still ends the turn" {
+    const partial = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial\"}\n\n";
+    try expectTestSseError(error.MalformedXaiGrokSseEvent, partial ++ "data: {not-json}\n\n");
+    try std.testing.expect(gateway_client.networkFailureEvidence(error.MalformedXaiGrokSseEvent, .possibly_sent) != null);
+    try expectTestSseError(error.InvalidXaiGrokSseEvent, partial ++ "data: {\"type\":\"a\",\"type\":\"b\"}\n\n");
+    try std.testing.expect(gateway_client.networkFailureEvidence(error.InvalidXaiGrokSseEvent, .possibly_sent) == null);
+}
+
+test "eb03: ChatMessage.input_id leaves Grok request body byte-identical" {
+    const alloc = std.testing.allocator;
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
+    const without_id = [_]types.ChatMessage{
+        .{ .role = .user, .content = "initial prompt" },
+        .{ .role = .assistant, .content = "working" },
+        .{ .role = .user, .content = "follow up steer", .restored_steering = true },
+    };
+    var with_id = without_id;
+    with_id[0].input_id = 42;
+    with_id[2].input_id = 43;
+
+    const body_without = try buildRequest(alloc, .{
+        .model = "grok-3",
+        .instructions = &instructions,
+        .messages = &without_id,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body_without);
+    const body_with = try buildRequest(alloc, .{
+        .model = "grok-3",
+        .instructions = &instructions,
+        .messages = &with_id,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body_with);
+    try std.testing.expectEqualStrings(body_without, body_with);
 }

@@ -24,12 +24,20 @@ pub const Name = enum {
     }
 
     pub fn parse(raw: []const u8) ?Name {
-        inline for (@typeInfo(Name).@"enum".field_names, @typeInfo(Name).@"enum".field_values) |field_name, field_value| {
+        const name_info = @typeInfo(Name).@"enum";
+        inline for (name_info.field_names, name_info.field_values) |field_name, field_value| {
             if (std.mem.eql(u8, raw, field_name)) return @fromBackingInt(@intCast(field_value));
         }
         return null;
     }
 };
+
+/// The skill catalog shows at most this many characters of each description
+/// while `skill_description_bytes` is not configured, so a profile with
+/// hundreds of skills does not fill every request. The toolbox menu's skill
+/// entries follow it. A configured value replaces it, and `toolbox` search
+/// results keep the 1 KiB default above.
+pub const catalog_skill_description_characters: usize = 200;
 
 pub const Source = enum {
     compiled_default,
@@ -93,7 +101,8 @@ pub const Values = struct {
     }
 
     pub fn apply(self: *Values, overrides: Overrides) void {
-        inline for (@typeInfo(Name).@"enum".field_names, @typeInfo(Name).@"enum".field_values) |field_name, field_value| {
+        const name_info = @typeInfo(Name).@"enum";
+        inline for (name_info.field_names, name_info.field_values) |field_name, field_value| {
             const name: Name = @fromBackingInt(@intCast(field_value));
             if (overrides.get(name)) |value| @field(self, field_name) = value;
         }
@@ -157,12 +166,30 @@ pub fn parseOverride(raw: []const u8) !Override {
     };
 }
 
+/// Limit names that earlier builds documented for features this fork no
+/// longer has. Settings files may still name them, so they load and are
+/// ignored instead of failing the whole file.
+const retired_names = [_][]const u8{
+    "mcp_description_bytes",
+    "mcp_search_result_bytes",
+    "mcp_server_instructions_bytes",
+    "mcp_selected_schema_bytes",
+};
+
+fn isRetiredName(raw: []const u8) bool {
+    for (retired_names) |retired| {
+        if (std.mem.eql(u8, raw, retired)) return true;
+    }
+    return false;
+}
+
 pub fn parseJsonObject(value: std.json.Value) !Overrides {
     if (value != .object) return error.InvalidContextLimitsType;
 
     var result = Overrides{};
     var iterator = value.object.iterator();
     while (iterator.next()) |entry| {
+        if (isRetiredName(entry.key_ptr.*)) continue;
         const name = Name.parse(entry.key_ptr.*) orelse return error.UnknownContextLimit;
         result.set(name, .{
             .value = try parseJsonValue(entry.value_ptr.*),
@@ -218,10 +245,15 @@ test "context limit overrides accept bytes and off" {
     const bytes = try parseOverride("skill_chunk_bytes=4096");
     try std.testing.expectEqual(Name.skill_chunk_bytes, bytes.name);
     try std.testing.expectEqual(@as(usize, 4096), bytes.value.bytes);
+
+    const off = try parseOverride("skill_file_bytes=off");
+    try std.testing.expectEqual(Name.skill_file_bytes, off.name);
+    try std.testing.expectEqual(emergency_ceiling_bytes, off.value.effectiveBytes());
 }
 
 test "context limit overrides reject unknown names and malformed values" {
     try std.testing.expectError(error.UnknownContextLimit, parseOverride("wat=1"));
+    try std.testing.expectError(error.UnknownContextLimit, parseOverride("mcp_description_bytes=1"));
     try std.testing.expectError(error.InvalidContextLimitValue, parseOverride("skill_chunk_bytes=-1"));
     try std.testing.expectError(error.InvalidContextLimitOverride, parseOverride("skill_chunk_bytes"));
 }

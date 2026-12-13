@@ -1,11 +1,10 @@
+//! fork(byok): the provider-neutral usage summary `fx/provider/usage`
+//! answers with. It holds only aggregates: counters and the share of each
+//! account limit window left, never a token. Limits come from upstream's
+//! usage snapshot (`usage/codex.zig` windows), mapped by `windowRemaining`.
 const std = @import("std");
-const model_provider = @import("../config/model_provider.zig");
-const session_usage = @import("session_usage.zig");
-const types = @import("../shared/types.zig");
+const codex_usage = @import("../../usage/codex.zig");
 
-/// A provider-neutral usage view shared by the TUI footer, ACP, and CLI
-/// integrations.  It deliberately contains only aggregates, so callers do
-/// not need to duplicate provider-specific wire formats or expose tokens.
 pub const WindowKind = enum {
     five_hour,
     weekly,
@@ -13,14 +12,14 @@ pub const WindowKind = enum {
     monthly,
     unknown,
 
-    pub fn label(self: WindowKind) []const u8 {
-        return switch (self) {
-            .five_hour => "5h",
-            .weekly => "week",
-            .daily => "day",
-            .monthly => "month",
-            .unknown => "limit",
-        };
+    /// The window a limit of `seconds` is: about five hours, a day, a week,
+    /// or four weeks and more. Anything else is `unknown`.
+    pub fn ofSeconds(seconds: i64) WindowKind {
+        if (seconds == 5 * 60 * 60) return .five_hour;
+        if (seconds == 24 * 60 * 60) return .daily;
+        if (seconds == 7 * 24 * 60 * 60) return .weekly;
+        if (seconds >= 28 * 24 * 60 * 60) return .monthly;
+        return .unknown;
     }
 };
 
@@ -29,97 +28,49 @@ pub const WindowRemaining = struct {
     remaining_percent: u8 = 0,
 };
 
+/// The share of `window` left: 100 minus its used percent, rounded and
+/// clamped to 0..100. Null for a window the provider reported malformed.
+pub fn windowRemaining(window: codex_usage.Window) ?WindowRemaining {
+    if (!std.math.isFinite(window.used_percent) or window.window_seconds < 0) return null;
+    const used = std.math.clamp(@round(window.used_percent), 0, 100);
+    return .{ .kind = WindowKind.ofSeconds(window.window_seconds), .remaining_percent = @intFromFloat(100 - used) };
+}
+
 pub const Summary = struct {
-    provider: model_provider.ProviderId = .gateway,
-    credential_source: ?types.CredentialSource = null,
+    /// The provider's wire id (`provider_control.providerToWire`).
+    provider: []const u8 = "gateway",
+    /// The credential source's wire name, or null.
+    credential_source: ?[]const u8 = null,
     account_id_present: bool = false,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
     total_tokens: u64 = 0,
     request_count: u64 = 0,
     context_used: u64 = 0,
-    context_total: ?u32 = null,
+    context_total: ?u64 = null,
     primary_limit: ?WindowRemaining = null,
     secondary_limit: ?WindowRemaining = null,
 
-    pub fn fromSession(
-        provider: model_provider.ProviderId,
-        credential_source: ?types.CredentialSource,
-        account_id: ?[]const u8,
-        usage: session_usage.Snapshot,
-        context_total: ?u32,
-    ) Summary {
-        return fromCounters(
-            provider,
-            credential_source,
-            account_id,
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.request_count orelse 0,
-            context_total,
-        );
+    pub fn setCounters(self: *Summary, input_tokens: u64, output_tokens: u64, request_count: u64) void {
+        self.input_tokens = input_tokens;
+        self.output_tokens = output_tokens;
+        self.total_tokens = input_tokens +| output_tokens;
+        self.request_count = request_count;
+        self.context_used = input_tokens;
     }
 
-    pub fn fromCounters(
-        provider: model_provider.ProviderId,
-        credential_source: ?types.CredentialSource,
-        account_id: ?[]const u8,
-        input_tokens: u64,
-        output_tokens: u64,
-        request_count: u64,
-        context_total: ?u32,
-    ) Summary {
-        return .{
-            .provider = provider,
-            .credential_source = credential_source,
-            .account_id_present = if (account_id) |value| value.len > 0 else false,
-            .input_tokens = input_tokens,
-            .output_tokens = output_tokens,
-            .total_tokens = input_tokens +| output_tokens,
-            .request_count = request_count,
-            .context_used = input_tokens,
-            .context_total = context_total,
-        };
-    }
-
-    pub fn fromAccountLimits(
-        provider: model_provider.ProviderId,
-        credential_source: ?types.CredentialSource,
-        account_id: ?[]const u8,
-        primary: ?WindowRemaining,
-        secondary: ?WindowRemaining,
-    ) Summary {
-        return .{
-            .provider = provider,
-            .credential_source = credential_source,
-            .account_id_present = if (account_id) |value| value.len > 0 else false,
-            .primary_limit = primary,
-            .secondary_limit = secondary,
-        };
-    }
-
-    pub fn overlayAccountLimits(self: *Summary, limits: Summary) void {
-        self.primary_limit = limits.primary_limit;
-        self.secondary_limit = limits.secondary_limit;
-        if (limits.account_id_present) self.account_id_present = true;
-        if (limits.credential_source) |source| self.credential_source = source;
-    }
-
-    pub fn statusline(self: Summary, out: []u8) []const u8 {
-        if (self.primary_limit != null or self.secondary_limit != null) {
-            return formatAccountLimits(self, out);
-        }
-        if (self.total_tokens == 0 and self.request_count == 0) return "Usage: 0";
-        const total_k = self.total_tokens / 1000;
-        return std.mem.print(out, "Usage: {d}k", .{total_k}) catch "Usage";
+    /// Overlays a Codex limit's windows.
+    pub fn overlayLimit(self: *Summary, limit: codex_usage.Limit) void {
+        self.primary_limit = if (limit.primary) |window| windowRemaining(window) else null;
+        self.secondary_limit = if (limit.secondary) |window| windowRemaining(window) else null;
     }
 
     pub fn writeJson(self: Summary, writer: *std.Io.Writer) !void {
-        try writer.writeAll("{\"provider\":");
-        try std.json.Stringify.value(@tagName(self.provider), .{}, writer);
+        try writer.writeAll("{\"kind\":\"provider_usage\",\"schemaVersion\":1,\"snapshot\":{\"provider\":");
+        try std.json.Stringify.value(self.provider, .{}, writer);
         try writer.writeAll(",\"credentialSource\":");
         if (self.credential_source) |source| {
-            try std.json.Stringify.value(@tagName(source), .{}, writer);
+            try std.json.Stringify.value(source, .{}, writer);
         } else try writer.writeAll("null");
         try writer.print(",\"accountIdPresent\":{s},\"inputTokens\":{d},\"outputTokens\":{d},\"totalTokens\":{d},\"requestCount\":{d},\"contextUsed\":{d},\"contextTotal\":", .{
             if (self.account_id_present) "true" else "false",
@@ -134,36 +85,9 @@ pub const Summary = struct {
         } else try writer.writeAll("null");
         try writeLimitJson(writer, "primaryLimit", self.primary_limit);
         try writeLimitJson(writer, "secondaryLimit", self.secondary_limit);
-        try writer.writeByte('}');
+        try writer.writeAll("}}");
     }
 };
-
-fn formatAccountLimits(summary: Summary, out: []u8) []const u8 {
-    var end: usize = 0;
-    if (summary.primary_limit) |window| {
-        appendWindow(out, &end, window);
-    }
-    if (summary.secondary_limit) |window| {
-        if (end > 0) appendBytes(out, &end, " · ");
-        appendWindow(out, &end, window);
-    }
-    return if (end == 0) "Usage" else out[0..end];
-}
-
-fn appendWindow(out: []u8, end: *usize, window: WindowRemaining) void {
-    const formatted = std.mem.print(
-        out[end.*..],
-        "{s} {d}%",
-        .{ window.kind.label(), window.remaining_percent },
-    ) catch return;
-    end.* += formatted.len;
-}
-
-fn appendBytes(out: []u8, end: *usize, bytes: []const u8) void {
-    if (end.* + bytes.len > out.len) return;
-    @memcpy(out[end.* .. end.* + bytes.len], bytes);
-    end.* += bytes.len;
-}
 
 fn writeLimitJson(writer: *std.Io.Writer, field: []const u8, window: ?WindowRemaining) !void {
     try writer.print(",\"{s}\":", .{field});
@@ -176,48 +100,28 @@ fn writeLimitJson(writer: *std.Io.Writer, field: []const u8, window: ?WindowRema
     }
 }
 
-test "provider usage summary is shared across counters and session snapshots" {
-    const summary = Summary.fromCounters(.grok, .grok_subscription, "acct", 1200, 800, 2, 16000);
-    try std.testing.expectEqual(@as(u64, 2000), summary.total_tokens);
-    try std.testing.expect(summary.account_id_present);
-    var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("Usage: 2k", summary.statusline(&buf));
+test "provider usage maps Codex windows to remaining shares" {
+    try std.testing.expectEqual(WindowKind.five_hour, WindowKind.ofSeconds(18000));
+    try std.testing.expectEqual(WindowKind.daily, WindowKind.ofSeconds(86400));
+    try std.testing.expectEqual(WindowKind.weekly, WindowKind.ofSeconds(604800));
+    try std.testing.expectEqual(WindowKind.monthly, WindowKind.ofSeconds(2419200));
+    try std.testing.expectEqual(WindowKind.unknown, WindowKind.ofSeconds(3600));
+    const remaining = windowRemaining(.{ .used_percent = 11.6, .window_seconds = 18000 }).?;
+    try std.testing.expectEqual(WindowKind.five_hour, remaining.kind);
+    try std.testing.expectEqual(@as(u8, 88), remaining.remaining_percent);
+    try std.testing.expectEqual(@as(u8, 0), windowRemaining(.{ .used_percent = 140, .window_seconds = 604800 }).?.remaining_percent);
+    try std.testing.expect(windowRemaining(.{ .used_percent = std.math.nan(f64), .window_seconds = 1 }) == null);
 }
 
-test "provider usage summary prefers remaining account windows" {
-    const summary = Summary.fromAccountLimits(
-        .codex,
-        .chatgpt_subscription,
-        "acct",
-        .{ .kind = .five_hour, .remaining_percent = 88 },
-        .{ .kind = .weekly, .remaining_percent = 65 },
+test "provider usage JSON holds aggregates only" {
+    var summary: Summary = .{ .provider = "codex", .credential_source = "chatgpt_subscription", .account_id_present = true, .context_total = 272000 };
+    summary.setCounters(1200, 800, 2);
+    summary.overlayLimit(.{ .name = "codex", .primary = .{ .used_percent = 12, .window_seconds = 18000 }, .secondary = .{ .used_percent = 35, .window_seconds = 604800 } });
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try summary.writeJson(&out.writer);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"provider_usage\",\"schemaVersion\":1,\"snapshot\":{\"provider\":\"codex\",\"credentialSource\":\"chatgpt_subscription\",\"accountIdPresent\":true,\"inputTokens\":1200,\"outputTokens\":800,\"totalTokens\":2000,\"requestCount\":2,\"contextUsed\":1200,\"contextTotal\":272000,\"primaryLimit\":{\"kind\":\"five_hour\",\"remainingPercent\":88},\"secondaryLimit\":{\"kind\":\"weekly\",\"remainingPercent\":65}}}",
+        out.written(),
     );
-    var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("5h 88% · week 65%", summary.statusline(&buf));
-}
-
-test "provider usage summary omits a missing 5h window" {
-    const summary = Summary.fromAccountLimits(
-        .codex,
-        .chatgpt_subscription,
-        "acct",
-        null,
-        .{ .kind = .weekly, .remaining_percent = 91 },
-    );
-    var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("week 91%", summary.statusline(&buf));
-}
-
-test "provider usage summary overlays cached account windows onto session counters" {
-    var summary = Summary.fromCounters(.codex, .chatgpt_subscription, "acct", 1200, 800, 1, null);
-    summary.overlayAccountLimits(Summary.fromAccountLimits(
-        .codex,
-        .chatgpt_subscription,
-        "acct",
-        .{ .kind = .five_hour, .remaining_percent = 88 },
-        .{ .kind = .weekly, .remaining_percent = 65 },
-    ));
-    try std.testing.expectEqual(@as(u64, 2000), summary.total_tokens);
-    var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("5h 88% · week 65%", summary.statusline(&buf));
 }

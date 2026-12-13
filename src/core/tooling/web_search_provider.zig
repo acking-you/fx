@@ -1,5 +1,4 @@
 const std = @import("std");
-const session_usage = @import("../session/session_usage.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const web_search_policy = @import("web_search_policy.zig");
 const types = @import("../shared/types.zig");
@@ -9,16 +8,19 @@ const Allocator = std.mem.Allocator;
 pub const Inputs = struct {
     api_key: []const u8,
     credential_source: ?types.CredentialSource = null,
+    gateway_team: ?[]const u8 = null,
+    /// fork(byok): the ChatGPT account a Codex search is bound to.
     account_id: ?[]const u8 = null,
     worker_model: []const u8,
     gateway_retry_count: usize,
     gateway_chat_url: []const u8,
-    usage: ?*session_usage.Usage = null,
-    usage_allocator: Allocator = std.heap.c_allocator,
 };
 
-pub const PreferredBackendsFn = *const fn (?*anyopaque) anyerror!?[]const web_search_contract.SearchBackendId;
+/// fork(byok): whether an executor can run now (for example, its
+/// environment configuration is present).
 pub const AvailableFn = *const fn (?*anyopaque) bool;
+
+pub const PreferredBackendsFn = *const fn (?*anyopaque) anyerror!?[]const web_search_contract.SearchBackendId;
 
 pub const ExecuteFn = *const fn (
     ?*anyopaque,

@@ -10,8 +10,8 @@
 //   flushRecordedCommandOutputSummaryAtomic,
 //   rebuildTranscriptCacheFromEntries,
 //   rebuildTranscriptCacheAfterStructuredRewrite,
-//   recomputeCursorFromTranscript, enforceStructuredRetention,
-//   enforceStructuredRetentionAndReport
+//   recomputeCursorFromTranscript, pruneOrphanedCommandState,
+//   pruneOrphanedCommandStateAndReport
 
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -21,6 +21,7 @@ const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const render_engine = @import("../render_engine.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+const derived = @import("derived/derived.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -58,9 +59,18 @@ fn commandBlockDirtyEntryId(block: CommandOutputBlock) ?u32 {
 }
 
 pub fn openCommandOutputDirtyEntryId(shell: anytype) ?u32 {
-    const index = shell.command_output_display.open_command_block orelse return null;
-    if (index >= shell.command_output_blocks.items.len) return null;
-    return commandBlockDirtyEntryId(shell.command_output_blocks.items[index]);
+    const index = shell.notebook.command_output_display.open_command_block orelse return null;
+    if (index >= shell.notebook.command_output_blocks.items.len) return null;
+    return commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[index]);
+}
+
+pub fn commandOutputDirtyEntryIdForLifecycle(
+    shell: anytype,
+    lifecycle_id: ?types.ToolLifecycleId,
+) ?u32 {
+    const index = commandOutputBlockIndexForLifecycle(shell, lifecycle_id) orelse
+        return null;
+    return commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[index]);
 }
 
 pub const CommandOutputLine = struct {
@@ -94,6 +104,7 @@ pub const CommandOutputBlock = struct {
     overflow_open_records: [2]bool = .{ false, false },
     overflow_record_visible: [2]bool = .{ false, false },
     retention_overflow: bool = false,
+    tail_trimmed: bool = false,
     /// First retained record whose text became incomplete at the structured
     /// cap. Records before this index are stable for active Ctrl-O projection.
     overflow_line_index: ?usize = null,
@@ -111,7 +122,8 @@ pub const CommandOutputBlock = struct {
     }
 
     pub fn canReconstructEntries(self: CommandOutputBlock) bool {
-        return self.pruned_ranges.items.len == 0 and
+        return !self.tail_trimmed and
+            self.pruned_ranges.items.len == 0 and
             self.lines.items.len >= self.live_entry_ids.items.len and
             self.lines.items.len >= self.source_entry_ids.items.len;
     }
@@ -274,39 +286,49 @@ pub fn commandArtifactHandleFromResult(result: []const u8) ?[]const u8 {
 }
 
 pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) void {
-    var block = shell.folded_command_blocks.orderedRemove(index);
+    var block = shell.notebook.folded_command_blocks.orderedRemove(index);
     block.deinit(alloc);
 
-    if (shell.command_output_display.open_block) |open| {
+    if (shell.notebook.command_output_display.open_block) |open| {
         if (open == index) {
-            shell.command_output_display.open_block = null;
+            shell.notebook.command_output_display.open_block = null;
         } else if (open > index) {
-            shell.command_output_display.open_block = open - 1;
+            shell.notebook.command_output_display.open_block = open - 1;
         }
     }
 }
 
+/// Notes that the block at `index` changes, and with it the entries it shows
+/// (`derived/derived.zig`).
+fn noteBlock(shell: anytype, index: usize) void {
+    const block = &shell.notebook.command_output_blocks.items[index];
+    if (block.entry_id) |id| derived.noteEntryId(&shell.notebook, id);
+    if (block.live_entry_ids.items.len > 0) derived.noteEntryId(&shell.notebook, block.live_entry_ids.items[0]);
+    if (block.source_entry_ids.items.len > 0) derived.noteEntryId(&shell.notebook, block.source_entry_ids.items[0]);
+}
+
 pub fn removeCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) void {
-    var block = shell.command_output_blocks.orderedRemove(index);
+    noteBlock(shell, index);
+    var block = shell.notebook.command_output_blocks.orderedRemove(index);
     block.deinit(alloc);
 
-    if (shell.command_output_display.open_command_block) |open| {
+    if (shell.notebook.command_output_display.open_command_block) |open| {
         if (open == index) {
-            shell.command_output_display.open_command_block = null;
+            shell.notebook.command_output_display.open_command_block = null;
         } else if (open > index) {
-            shell.command_output_display.open_command_block = open - 1;
+            shell.notebook.command_output_display.open_command_block = open - 1;
         }
     }
 }
 
 pub fn resetCommandOutputDisplay(shell: anytype, alloc: Allocator, reason: []const u8) void {
-    if (shell.command_output_display.open_command_block) |index| {
-        if (index < shell.command_output_blocks.items.len and shell.command_output_blocks.items[index].entry_id == null) {
-            debug_trace.logf("command_output", "dropping buffered command output lines={d} reason={s}", .{ shell.command_output_blocks.items[index].total_lines, reason });
+    if (shell.notebook.command_output_display.open_command_block) |index| {
+        if (index < shell.notebook.command_output_blocks.items.len and shell.notebook.command_output_blocks.items[index].entry_id == null) {
+            debug_trace.logf("command_output", "dropping buffered command output lines={d} reason={s}", .{ shell.notebook.command_output_blocks.items[index].total_lines, reason });
             removeCommandOutputBlock(shell, alloc, index);
         }
     }
-    shell.command_output_display = .{};
+    shell.notebook.command_output_display = .{};
 }
 
 pub fn setCommandOutputRenderPolicy(shell: anytype, styles: Styles) void {
@@ -373,12 +395,12 @@ pub fn prepareCommandOutputMutation(
     text: []const u8,
     record: bool,
 ) !PreparedCommandOutputMutation {
-    const block_index = shell.command_output_display.open_command_block orelse
+    const block_index = commandOutputBlockIndexForLifecycle(
+        shell,
+        lifecycle_id,
+    ) orelse
         return .decode;
-    const block = &shell.command_output_blocks.items[block_index];
-    if (!sameLifecycleId(block.lifecycle_id, lifecycle_id)) {
-        return error.CommandOutputLifecycleMismatch;
-    }
+    const block = &shell.notebook.command_output_blocks.items[block_index];
 
     const stream_index = commandStreamIndex(stream);
     if (record and
@@ -520,22 +542,24 @@ fn applyPreparedCommandOutputMutationAt(
             created_at_ms,
         ),
         .overflow_fragment => |block_index| blk: {
-            std.debug.assert(block_index < shell.command_output_blocks.items.len);
-            shell.command_output_blocks.items[block_index]
+            std.debug.assert(block_index < shell.notebook.command_output_blocks.items.len);
+            noteBlock(shell, block_index);
+            shell.notebook.command_output_blocks.items[block_index]
                 .overflow_record_visible[commandStreamIndex(stream)] = true;
             requestTranscriptPaint(
                 shell,
-                commandBlockDirtyEntryId(shell.command_output_blocks.items[block_index]),
+                commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[block_index]),
             );
             break :blk null;
         },
         .count_only => |prepared| blk: {
-            std.debug.assert(prepared.block_index < shell.command_output_blocks.items.len);
-            shell.command_output_blocks.items[prepared.block_index].total_lines +|=
+            std.debug.assert(prepared.block_index < shell.notebook.command_output_blocks.items.len);
+            noteBlock(shell, prepared.block_index);
+            shell.notebook.command_output_blocks.items[prepared.block_index].total_lines +|=
                 prepared.record_count;
             requestTranscriptPaint(
                 shell,
-                commandBlockDirtyEntryId(shell.command_output_blocks.items[prepared.block_index]),
+                commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[prepared.block_index]),
             );
             break :blk null;
         },
@@ -563,6 +587,7 @@ fn applyDecodedCommandOutputMutation(
     setCommandOutputRenderPolicy(shell, styles);
 
     const command_block_index = try ensureOpenCommandOutputBlock(shell, alloc, lifecycle_id);
+    noteBlock(shell, command_block_index);
     const Shell = @TypeOf(shell.*);
     var sink = CommandOutputRecordSink(Shell){
         .shell = shell,
@@ -578,7 +603,7 @@ fn applyDecodedCommandOutputMutation(
         .stderr => .stderr,
     };
     try sink.beginRecord();
-    try shell.command_output_blocks.items[command_block_index]
+    try shell.notebook.command_output_blocks.items[command_block_index]
         .decoders[streamIndex(content_stream)]
         .append(text, &sink);
     try sink.flushPending();
@@ -586,7 +611,7 @@ fn applyDecodedCommandOutputMutation(
     requestTranscriptPaint(
         shell,
         sink.first_entry_id orelse commandBlockDirtyEntryId(
-            shell.command_output_blocks.items[command_block_index],
+            shell.notebook.command_output_blocks.items[command_block_index],
         ),
     );
     return sink.first_entry_id;
@@ -600,20 +625,22 @@ fn applyCanonicalCommandOutputBatch(
     created_at_ms: ?i64,
 ) !?u32 {
     const retained_count = batch.records.items.len;
-    try shell.command_output_blocks.items[batch.block_index]
+    try shell.notebook.command_output_blocks.items[batch.block_index]
         .lines.ensureUnusedCapacity(alloc, retained_count);
-    try shell.command_output_blocks.items[batch.block_index]
+    try shell.notebook.command_output_blocks.items[batch.block_index]
         .live_entry_ids.ensureUnusedCapacity(alloc, retained_count);
-    try shell.entries.ensureUnusedCapacity(alloc, retained_count);
+    try shell.notebook.entries.ensureUnusedCapacity(alloc, retained_count);
 
     setCommandOutputRenderPolicy(shell, styles);
-    var block = &shell.command_output_blocks.items[batch.block_index];
+    noteBlock(shell, batch.block_index);
+    derived.noteAppend(&shell.notebook, .command_output);
+    var block = &shell.notebook.command_output_blocks.items[batch.block_index];
     var first_entry_id: ?u32 = null;
     const first_record_ordinal = block.total_lines;
     for (batch.records.items, 0..) |prepared_record, record_index| {
-        const entry_id = shell.next_entry_id;
-        shell.next_entry_id +%= 1;
-        shell.entries.appendAssumeCapacity(.{ .raw_bytes = .{
+        const entry_id = shell.notebook.next_entry_id;
+        shell.notebook.next_entry_id +%= 1;
+        shell.notebook.entries.appendAssumeCapacity(.{ .raw_bytes = .{
             .id = entry_id,
             .created_at_ms = created_at_ms orelse io_mod.milliTimestamp(),
             .bytes = prepared_record.placeholder,
@@ -804,7 +831,7 @@ pub fn flushCommandOutputSummaryForLifecycle(
 ) !void {
     const Runtime = @TypeOf(shell.*);
     if (record and comptime @hasDecl(Runtime, "flushRecordedCommandOutputSummaryAtomic")) {
-        if (hasMatchingOpenCommandOutputBlock(shell, lifecycle_id)) {
+        if (commandOutputBlockIndexForLifecycle(shell, lifecycle_id) != null) {
             return shell.flushRecordedCommandOutputSummaryAtomic(
                 alloc,
                 metrics,
@@ -824,23 +851,12 @@ pub fn flushCommandOutputSummaryForLifecycle(
     );
 }
 
-fn hasMatchingOpenCommandOutputBlock(
-    shell: anytype,
-    lifecycle_id: ?types.ToolLifecycleId,
-) bool {
-    const index = shell.command_output_display.open_command_block orelse return false;
-    return sameLifecycleId(
-        shell.command_output_blocks.items[index].lifecycle_id,
-        lifecycle_id,
-    );
-}
-
 pub fn openCommandOutputLifecycleId(
     shell: anytype,
 ) ?types.ToolLifecycleId {
-    const index = shell.command_output_display.open_command_block orelse return null;
-    if (index >= shell.command_output_blocks.items.len) return null;
-    return shell.command_output_blocks.items[index].lifecycle_id;
+    const index = shell.notebook.command_output_display.open_command_block orelse return null;
+    if (index >= shell.notebook.command_output_blocks.items.len) return null;
+    return shell.notebook.command_output_blocks.items[index].lifecycle_id;
 }
 
 pub fn flushCommandOutputSummaryUncommitted(
@@ -854,35 +870,34 @@ pub fn flushCommandOutputSummaryUncommitted(
     _ = metrics;
     setCommandOutputRenderPolicy(shell, styles);
 
+    const block_index = commandOutputBlockIndexForLifecycle(
+        shell,
+        lifecycle_id,
+    ) orelse return false;
+    const was_displayed = shell.notebook.command_output_display.open_command_block == block_index;
+    try finishCommandOutputBlock(
+        shell,
+        alloc,
+        block_index,
+        record,
+        null,
+    );
     var retention_changed = false;
-    if (shell.command_output_display.open_command_block) |block_index| {
-        const open_block = &shell.command_output_blocks.items[block_index];
-        if (!sameLifecycleId(open_block.lifecycle_id, lifecycle_id)) {
-            debug_trace.logf("command_output", "ignoring command output completion for mismatched lifecycle", .{});
-            return false;
+    if (record) {
+        // Completion makes the block pruneable; retention must not treat
+        // a terminal count-only block as still active.
+        if (was_displayed) {
+            shell.notebook.command_output_display.open_command_block = null;
         }
-        try finishCommandOutputBlock(
+        retention_changed = try consolidateCommandOutputBlock(
             shell,
             alloc,
             block_index,
-            record,
-            null,
         );
-        if (record) {
-            // Completion makes the block pruneable; retention must not treat
-            // a terminal count-only block as still active.
-            shell.command_output_display.open_command_block = null;
-            retention_changed = try consolidateCommandOutputBlock(
-                shell,
-                alloc,
-                block_index,
-            );
-        } else {
-            var block = shell.command_output_blocks.orderedRemove(block_index);
-            block.deinit(alloc);
-        }
+    } else {
+        removeCommandOutputBlock(shell, alloc, block_index);
     }
-    shell.command_output_display = .{};
+    if (was_displayed) shell.notebook.command_output_display = .{};
     return retention_changed;
 }
 
@@ -897,18 +912,15 @@ pub fn flushCommandOutputSummaryDetached(
     created_at_ms: i64,
 ) !void {
     setCommandOutputRenderPolicy(shell, styles);
-    const block_index = shell.command_output_display.open_command_block orelse {
-        shell.command_output_display = .{};
-        return;
-    };
-    const open_block = &shell.command_output_blocks.items[block_index];
-    if (!sameLifecycleId(open_block.lifecycle_id, lifecycle_id)) {
-        return error.CommandOutputLifecycleMismatch;
-    }
+    const block_index = commandOutputBlockIndexForLifecycle(
+        shell,
+        lifecycle_id,
+    ) orelse return;
+    const was_displayed = shell.notebook.command_output_display.open_command_block == block_index;
     try finishCommandOutputBlock(shell, alloc, block_index, true, created_at_ms);
-    shell.command_output_display.open_command_block = null;
+    if (was_displayed) shell.notebook.command_output_display.open_command_block = null;
     try sealCommandOutputBlock(shell, alloc, block_index);
-    shell.command_output_display = .{};
+    if (was_displayed) shell.notebook.command_output_display = .{};
 }
 
 fn finishCommandOutputBlock(
@@ -919,6 +931,7 @@ fn finishCommandOutputBlock(
     created_at_ms: ?i64,
 ) !void {
     const Shell = @TypeOf(shell.*);
+    noteBlock(shell, block_index);
     inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
         var sink = CommandOutputRecordSink(Shell){
             .shell = shell,
@@ -933,7 +946,7 @@ fn finishCommandOutputBlock(
             .stdout => .stdout,
             .stderr => .stderr,
         };
-        try shell.command_output_blocks.items[block_index]
+        try shell.notebook.command_output_blocks.items[block_index]
             .decoders[streamIndex(content_stream)]
             .finish(&sink);
         try sink.flushPending();
@@ -944,7 +957,8 @@ fn finishCommandOutputBlock(
             block_index,
             stream_index,
         );
-        var block = &shell.command_output_blocks.items[block_index];
+        noteBlock(shell, block_index);
+        var block = &shell.notebook.command_output_blocks.items[block_index];
         block.open_line_indices[stream_index] = null;
         if (block.overflow_open_records[stream_index] and
             !block.overflow_record_visible[stream_index])
@@ -962,7 +976,8 @@ fn discardEmptyProvisionalRecord(
     block_index: usize,
     stream_index: usize,
 ) !void {
-    var block = &shell.command_output_blocks.items[block_index];
+    noteBlock(shell, block_index);
+    var block = &shell.notebook.command_output_blocks.items[block_index];
     const line_index = block.open_line_indices[stream_index] orelse return;
     const line = block.lines.items[line_index];
     if (line.visible or line.terminated or line.text.len > 0) return;
@@ -1009,10 +1024,11 @@ pub fn trimRetainedCommandOutputLine(
     block_index: usize,
     line_index: usize,
 ) !bool {
-    var block = &shell.command_output_blocks.items[block_index];
+    var block = &shell.notebook.command_output_blocks.items[block_index];
     for (block.open_line_indices) |open_index| {
         if (open_index == line_index) return false;
     }
+    noteBlock(shell, block_index);
     const line = block.lines.items[line_index];
     const entry_id = line.entry_id;
     var empty_anchor_bytes: ?[]u8 = null;
@@ -1036,7 +1052,7 @@ pub fn trimRetainedCommandOutputLine(
         removeEntryId(&block.source_entry_ids, id);
         if (empty_anchor_bytes) |bytes| {
             const entry_index = rawEntryIndex(shell, id).?;
-            var raw = &shell.entries.items[entry_index].raw_bytes;
+            var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
             alloc.free(raw.bytes);
             raw.bytes = bytes;
             raw.class = .command_output;
@@ -1062,36 +1078,45 @@ fn ensureOpenCommandOutputBlock(
     alloc: Allocator,
     lifecycle_id: ?types.ToolLifecycleId,
 ) !usize {
-    if (shell.command_output_display.open_command_block) |index| {
-        const block = &shell.command_output_blocks.items[index];
-        if (!sameLifecycleId(block.lifecycle_id, lifecycle_id)) {
-            debug_trace.logf("command_output", "refusing multiplexed command output block", .{});
-            return error.CommandOutputLifecycleMismatch;
-        }
-        return index;
-    }
-    if (lifecycle_id != null) {
-        var index = shell.command_output_blocks.items.len;
-        while (index > 0) {
-            index -= 1;
-            const block = &shell.command_output_blocks.items[index];
-            if (block.entry_id == null or
-                !sameLifecycleId(block.lifecycle_id, lifecycle_id)) continue;
-            shell.command_output_display.open_command_block = index;
+    if (commandOutputBlockIndexForLifecycle(shell, lifecycle_id)) |index| {
+        if (shell.notebook.command_output_display.open_command_block != index) {
             debug_trace.logf(
                 "command_output",
-                "reopening completed command output block for late lifecycle output",
+                "switching command output display to matching lifecycle",
                 .{},
             );
-            return index;
         }
+        shell.notebook.command_output_display.open_command_block = index;
+        return index;
     }
     const owned_lifecycle_id = try dupeLifecycleId(alloc, lifecycle_id);
     errdefer if (owned_lifecycle_id) |id| alloc.free(@constCast(id.call_id));
-    try shell.command_output_blocks.append(alloc, .{ .lifecycle_id = owned_lifecycle_id });
-    const index = shell.command_output_blocks.items.len - 1;
-    shell.command_output_display.open_command_block = index;
+    try shell.notebook.command_output_blocks.append(alloc, .{ .lifecycle_id = owned_lifecycle_id });
+    const index = shell.notebook.command_output_blocks.items.len - 1;
+    shell.notebook.command_output_display.open_command_block = index;
     return index;
+}
+
+fn commandOutputBlockIndexForLifecycle(
+    shell: anytype,
+    lifecycle_id: ?types.ToolLifecycleId,
+) ?usize {
+    if (shell.notebook.command_output_display.open_command_block) |index| {
+        if (index < shell.notebook.command_output_blocks.items.len and sameLifecycleId(
+            shell.notebook.command_output_blocks.items[index].lifecycle_id,
+            lifecycle_id,
+        )) return index;
+    }
+    if (lifecycle_id == null) return null;
+    var index = shell.notebook.command_output_blocks.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (sameLifecycleId(
+            shell.notebook.command_output_blocks.items[index].lifecycle_id,
+            lifecycle_id,
+        )) return index;
+    }
+    return null;
 }
 
 fn CommandOutputRecordSink(comptime Shell: type) type {
@@ -1117,12 +1142,12 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             const target = try self.ensureOpenRecord();
             switch (target) {
                 .dropped => {
-                    self.shell.command_output_blocks.items[self.block_index]
+                    self.shell.notebook.command_output_blocks.items[self.block_index]
                         .overflow_record_visible[commandStreamIndex(self.stream)] = true;
                     return;
                 },
                 .retained => |line_index| {
-                    var block = &self.shell.command_output_blocks.items[self.block_index];
+                    var block = &self.shell.notebook.command_output_blocks.items[self.block_index];
                     const stream_index = commandStreamIndex(self.stream);
                     block.lines.items[line_index].visible = true;
                     if (block.overflow_open_records[stream_index]) return;
@@ -1159,17 +1184,17 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             try self.flushPending();
             switch (target) {
                 .retained => |line_index| {
-                    const line = &self.shell.command_output_blocks.items[self.block_index]
+                    const line = &self.shell.notebook.command_output_blocks.items[self.block_index]
                         .lines.items[line_index];
                     line.visible = true;
                     line.terminated = true;
                 },
                 .dropped => {
-                    self.shell.command_output_blocks.items[self.block_index]
+                    self.shell.notebook.command_output_blocks.items[self.block_index]
                         .overflow_record_visible[stream_index] = true;
                 },
             }
-            var block = &self.shell.command_output_blocks.items[self.block_index];
+            var block = &self.shell.notebook.command_output_blocks.items[self.block_index];
             block.open_line_indices[stream_index] = null;
             block.overflow_open_records[stream_index] = false;
             block.overflow_record_visible[stream_index] = false;
@@ -1177,7 +1202,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
 
         pub fn replaceLine(self: *Self) !void {
             const stream_index = commandStreamIndex(self.stream);
-            var block = &self.shell.command_output_blocks.items[self.block_index];
+            var block = &self.shell.notebook.command_output_blocks.items[self.block_index];
             const line_index = block.open_line_indices[stream_index] orelse {
                 // A descriptor-capped record has no retained line to clear,
                 // but it is still the same logical record after a bare CR.
@@ -1210,7 +1235,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
 
         fn ensureOpenRecord(self: *Self) !RecordTarget {
             const stream_index = commandStreamIndex(self.stream);
-            var block = &self.shell.command_output_blocks.items[self.block_index];
+            var block = &self.shell.notebook.command_output_blocks.items[self.block_index];
             if (block.open_line_indices[stream_index]) |line_index| {
                 return .{ .retained = line_index };
             }
@@ -1286,7 +1311,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                 self.pending_line_index = null;
             }
             if (self.pending_bytes.items.len == 0) return;
-            var block = &self.shell.command_output_blocks.items[self.block_index];
+            var block = &self.shell.notebook.command_output_blocks.items[self.block_index];
             const old_text = block.lines.items[line_index].text;
             const replacement = try self.alloc.alloc(
                 u8,
@@ -1322,41 +1347,47 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
     };
 }
 
+/// True when `Shell` keeps its transcript content in a `notebook` field that
+/// has `name`.
+fn hasNotebookField(comptime Shell: type, comptime name: []const u8) bool {
+    if (!@hasField(Shell, "notebook")) return false;
+    return @hasField(@FieldType(Shell, "notebook"), name);
+}
+
 fn commandOutputRetentionCap(shell: anytype) usize {
     const Shell = @TypeOf(shell.*);
-    return if (comptime @hasField(Shell, "max_retained_transcript_bytes"))
-        shell.max_retained_transcript_bytes
+    return if (comptime hasNotebookField(Shell, "command_output_block_cap"))
+        shell.notebook.command_output_block_cap
     else
         std.math.maxInt(usize);
 }
 
+/// What one command's output holds in memory. Each command is bounded on its
+/// own: the transcript window holds a whole compaction cycle, so the
+/// transcript's total is not the measure.
 fn retainedCommandOutputBytes(shell: anytype, block_index: usize) usize {
     if (commandOutputRetentionCap(shell) == std.math.maxInt(usize)) return 0;
-    const Shell = @TypeOf(shell.*);
-    return if (comptime @hasDecl(Shell, "retainedStructuredBytesForCommandOutput"))
-        shell.retainedStructuredBytesForCommandOutput()
-    else
-        commandOutputBlockRetainedBytes(shell.command_output_blocks.items[block_index]);
+    return commandOutputBlockRetainedBytes(shell.notebook.command_output_blocks.items[block_index]);
 }
 
-test "unbounded command output admission does not scan retained state" {
-    const CountingShell = struct {
-        max_retained_transcript_bytes: usize = std.math.maxInt(usize),
-        command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
-        retained_scan_count: usize = 0,
-
-        pub fn retainedStructuredBytesForCommandOutput(self: *@This()) usize {
-            self.retained_scan_count += 1;
-            return 123;
-        }
+test "command output admission measures only its own command" {
+    const Shell = struct {
+        notebook: struct {
+            command_output_block_cap: usize = 1000,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+        } = .{},
     };
+    var shell: Shell = .{};
+    defer shell.notebook.command_output_blocks.deinit(std.testing.allocator);
+    try shell.notebook.command_output_blocks.append(std.testing.allocator, .{ .retained_text_bytes = 100 });
+    try shell.notebook.command_output_blocks.append(std.testing.allocator, .{});
 
-    var shell: CountingShell = .{};
-    defer shell.command_output_blocks.deinit(std.testing.allocator);
-    try shell.command_output_blocks.append(std.testing.allocator, .{});
-
+    // An earlier command's output does not count against a new one.
+    try std.testing.expectEqual(@as(usize, 100), retainedCommandOutputBytes(&shell, 0));
+    try std.testing.expectEqual(@as(usize, 0), retainedCommandOutputBytes(&shell, 1));
+    // Unbounded, nothing is measured.
+    shell.notebook.command_output_block_cap = std.math.maxInt(usize);
     try std.testing.expectEqual(@as(usize, 0), retainedCommandOutputBytes(&shell, 0));
-    try std.testing.expectEqual(@as(usize, 0), shell.retained_scan_count);
 }
 
 fn commandStreamIndex(stream: command_output_content.Stream) usize {
@@ -1416,10 +1447,10 @@ fn consolidateCommandOutputBlock(
     }
     shell.recomputeCursorFromTranscript();
     requestTranscriptPaint(shell, null);
-    if (comptime @hasDecl(@TypeOf(shell.*), "enforceStructuredRetentionAndReport")) {
-        return shell.enforceStructuredRetentionAndReport(alloc, shell.command_output_blocks.items[index].entry_id);
+    if (comptime @hasDecl(@TypeOf(shell.*), "pruneOrphanedCommandStateAndReport")) {
+        return shell.pruneOrphanedCommandStateAndReport(alloc);
     }
-    try shell.enforceStructuredRetention(alloc, shell.command_output_blocks.items[index].entry_id);
+    try shell.pruneOrphanedCommandState(alloc);
     return false;
 }
 
@@ -1428,7 +1459,8 @@ fn sealCommandOutputBlock(
     alloc: Allocator,
     index: usize,
 ) !void {
-    var block = &shell.command_output_blocks.items[index];
+    noteBlock(shell, index);
+    var block = &shell.notebook.command_output_blocks.items[index];
     try block.source_entry_ids.appendSlice(alloc, block.live_entry_ids.items);
     block.live_entry_ids.clearRetainingCapacity();
     var entry_id: ?u32 = null;
@@ -1459,7 +1491,7 @@ fn sealCommandOutputBlock(
 }
 
 fn rawEntryIndex(shell: anytype, id: u32) ?usize {
-    for (shell.entries.items, 0..) |entry, index| {
+    for (shell.notebook.entries.items, 0..) |entry, index| {
         if (entry == .raw_bytes and entry.raw_bytes.id == id) return index;
     }
     return null;
@@ -1469,13 +1501,14 @@ fn removeRawEntriesByIds(shell: anytype, alloc: Allocator, ids: []const u32) voi
     if (ids.len == 0) return;
 
     var i: usize = 0;
-    while (i < shell.entries.items.len) {
-        const entry = shell.entries.items[i];
+    while (i < shell.notebook.entries.items.len) {
+        const entry = shell.notebook.entries.items[i];
         if (entry == .raw_bytes and containsEntryId(ids, entry.raw_bytes.id)) {
-            var removed = shell.entries.orderedRemove(i);
+            derived.noteMoved(&shell.notebook, i);
+            var removed = shell.notebook.entries.orderedRemove(i);
             removed.deinit(alloc);
-            shell.replaceable_last_line = false;
-            shell.replaceable_start = 0;
+            shell.notebook.replaceable_last_line = false;
+            shell.notebook.replaceable_start = 0;
             continue;
         }
         i += 1;
@@ -1521,7 +1554,7 @@ fn commandEntriesShareRun(
     const rhs_index = rawEntryIndex(shell, rhs_entry_id) orelse return false;
     const start = @min(lhs_index, rhs_index);
     const end = @max(lhs_index, rhs_index);
-    for (shell.entries.items[start + 1 .. end]) |entry| {
+    for (shell.notebook.entries.items[start + 1 .. end]) |entry| {
         if (!commandBlockOwnsSourcePosition(block, entry.id())) return false;
     }
     return true;
@@ -1533,12 +1566,14 @@ fn retargetCommandOutputEntryIdentity(
     removed_entry_id: u32,
     retained_entry_id: u32,
 ) void {
-    var block = &shell.command_output_blocks.items[block_index];
+    noteBlock(shell, block_index);
+    var block = &shell.notebook.command_output_blocks.items[block_index];
     if (block.entry_id == removed_entry_id) block.entry_id = retained_entry_id;
     const Shell = @TypeOf(shell.*);
-    if (comptime @hasField(Shell, "tool_details")) {
-        for (shell.tool_details.items) |*detail| {
+    if (comptime hasNotebookField(Shell, "tool_details")) {
+        for (shell.notebook.tool_details.items) |*detail| {
             if (detail.command_output_entry_id == removed_entry_id) {
+                derived.noteEntryId(&shell.notebook, detail.entry_id);
                 detail.command_output_entry_id = retained_entry_id;
             }
         }
@@ -1559,10 +1594,10 @@ pub fn coalesceCommandOutputPrunedRanges(
 ) bool {
     var changed = false;
     var left_index: usize = 0;
-    while (left_index < shell.command_output_blocks.items[block_index].pruned_ranges.items.len) {
+    while (left_index < shell.notebook.command_output_blocks.items[block_index].pruned_ranges.items.len) {
         var right_index = left_index + 1;
-        while (right_index < shell.command_output_blocks.items[block_index].pruned_ranges.items.len) {
-            const block = shell.command_output_blocks.items[block_index];
+        while (right_index < shell.notebook.command_output_blocks.items[block_index].pruned_ranges.items.len) {
+            const block = shell.notebook.command_output_blocks.items[block_index];
             const left = block.pruned_ranges.items[left_index];
             const right = block.pruned_ranges.items[right_index];
             const ordinal_adjacent = left.end_record == right.start_record or
@@ -1590,7 +1625,8 @@ pub fn coalesceCommandOutputPrunedRanges(
             const merged_start = @min(left.start_record, right.start_record);
             const merged_end = @max(left.end_record, right.end_record);
 
-            var mutable_block = &shell.command_output_blocks.items[block_index];
+            noteBlock(shell, block_index);
+            var mutable_block = &shell.notebook.command_output_blocks.items[block_index];
             mutable_block.pruned_ranges.items[left_index] = .{
                 .anchor_entry_id = retained_entry_id,
                 .start_record = merged_start,
@@ -1822,8 +1858,8 @@ pub fn processPresentationForBlock(
     block: CommandOutputBlock,
 ) ?types.CommandProcessPresentation {
     const Shell = @TypeOf(shell.*);
-    if (comptime !@hasField(Shell, "tool_details")) return null;
-    for (shell.tool_details.items) |detail| {
+    if (comptime !hasNotebookField(Shell, "tool_details")) return null;
+    for (shell.notebook.tool_details.items) |detail| {
         if (!detail.isCapturedCommand()) continue;
         if (detail.lifecycle_id != null and block.lifecycle_id != null and
             sameLifecycleId(detail.lifecycle_id, block.lifecycle_id))
@@ -1858,25 +1894,6 @@ fn appendDimmedCommandRows(
     styles: Styles,
     bytes: []const u8,
 ) !void {
-    return appendDimmedCommandRowsWithGutterStyle(out, alloc, styles, bytes, false);
-}
-
-fn appendDimmedCommandRowsWithPrimaryGutter(
-    out: *std.ArrayList(u8),
-    alloc: Allocator,
-    styles: Styles,
-    bytes: []const u8,
-) !void {
-    return appendDimmedCommandRowsWithGutterStyle(out, alloc, styles, bytes, true);
-}
-
-fn appendDimmedCommandRowsWithGutterStyle(
-    out: *std.ArrayList(u8),
-    alloc: Allocator,
-    styles: Styles,
-    bytes: []const u8,
-    primary_gutter: bool,
-) !void {
     if (bytes.len == 0) return;
 
     var row_start: usize = 0;
@@ -1884,15 +1901,8 @@ fn appendDimmedCommandRowsWithGutterStyle(
         const newline_offset = std.mem.findScalar(u8, bytes[row_start..], '\n');
         const row_end = if (newline_offset) |offset| row_start + offset else bytes.len;
         const row = bytes[row_start..row_end];
-        if (primary_gutter and std.mem.startsWith(u8, row, "│")) {
-            try out.appendSlice(alloc, styles.reset_style);
-            try out.appendSlice(alloc, "│");
-            try out.appendSlice(alloc, styles.dim_style);
-            try out.appendSlice(alloc, row["│".len..]);
-        } else {
-            try out.appendSlice(alloc, styles.dim_style);
-            try out.appendSlice(alloc, row);
-        }
+        try out.appendSlice(alloc, styles.dim_style);
+        try out.appendSlice(alloc, row);
         try out.appendSlice(alloc, styles.reset_style);
         if (newline_offset == null) break;
         try out.append(alloc, '\n');
@@ -1928,8 +1938,8 @@ test "dimmed command rows frame physical lines independently" {
 fn foldedHint(alloc: Allocator, hidden_records: usize, cols: u16) ![]u8 {
     const noun = if (hidden_records == 1) "line" else "lines";
     const candidates = [_][]u8{
-        try alloc.print("│ … {d} {s} more (ctrl o to view)", .{ hidden_records, noun }),
-        try alloc.print("│ … {d} more (ctrl o)", .{hidden_records}),
+        try alloc.print("│ … {d} {s} more (ctrl+o to view)", .{ hidden_records, noun }),
+        try alloc.print("│ … {d} more (ctrl+o)", .{hidden_records}),
         try alloc.print("│ … {d} more", .{hidden_records}),
     };
     defer for (candidates) |candidate| alloc.free(candidate);
@@ -1979,18 +1989,20 @@ pub fn renderFullCommandOutputRecord(
     return out.toOwnedSlice(alloc);
 }
 
-pub fn renderCommandOutputRecordWithPrimaryGutter(
+/// One retained command record as Ctrl+O shows it: every row dimmed under
+/// the blank tool detail indent, with no rail.
+pub fn renderFullDetailCommandOutputRecord(
     alloc: Allocator,
     styles: Styles,
     text: []const u8,
     cols: u16,
 ) ![]u8 {
-    const wrapped = try assistant_wrap.wrapLiteralCommandOutput(alloc, text, cols);
+    const wrapped = try assistant_wrap.wrapLiteralToolOutput(alloc, text, cols);
     defer alloc.free(wrapped);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try appendDimmedCommandRowsWithPrimaryGutter(&out, alloc, styles, wrapped);
+    try appendDimmedCommandRows(&out, alloc, styles, wrapped);
     try out.append(alloc, '\n');
     return out.toOwnedSlice(alloc);
 }
@@ -2030,19 +2042,16 @@ test "compact and full command output style every wrapped row" {
     defer alloc.free(full);
     try std.testing.expectEqualStrings(expected_rows ++ "\n", full);
 
-    const primary_gutter = try renderCommandOutputRecordWithPrimaryGutter(
-        alloc,
-        styles,
-        text,
-        16,
-    );
-    defer alloc.free(primary_gutter);
+    // Ctrl+O's rows have no rail, only the detail indent; the tab still
+    // stops at the eighth column.
+    const full_detail = try renderFullDetailCommandOutputRecord(alloc, styles, text, 16);
+    defer alloc.free(full_detail);
     try std.testing.expectEqualStrings(
-        "<reset>│<dim> paragraph<reset>\n" ++
-            "<reset>│<dim> words<reset>\n" ++
-            "<reset>│<dim> <reset>\n" ++
-            "<reset>│<dim>       value<reset>\n",
-        primary_gutter,
+        "<dim>    paragraph<reset>\n" ++
+            "<dim>    words<reset>\n" ++
+            "<dim>    <reset>\n" ++
+            "<dim>        value<reset>\n",
+        full_detail,
     );
 }
 
@@ -2078,7 +2087,7 @@ test "compact command output caps physical rows" {
     try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, compact.bytes.items, "\n") + 1);
     try std.testing.expect(std.mem.find(u8, compact.bytes.items, "│ line-5") != null);
     try std.testing.expect(std.mem.find(u8, compact.bytes.items, "│ line-6") == null);
-    try std.testing.expect(std.mem.find(u8, compact.bytes.items, "│ … 2 lines more (ctrl o to view)") != null);
+    try std.testing.expect(std.mem.find(u8, compact.bytes.items, "│ … 2 lines more (ctrl+o to view)") != null);
 }
 
 test "compact command output stays bounded at one and two columns" {
@@ -2170,6 +2179,35 @@ test "compact zero width prefix matches the first five full rows" {
     );
 }
 
+// From #5422's deep review (FXC-3814): at 1 and 3 columns the compact rows of
+// a wide character with a long run of marks showed `?` and then a line of
+// more output that was not there, and left out the text after the marks.
+test "compact command output draws the full rows of a ? that drops its marks" {
+    const alloc = std.testing.allocator;
+    const marks = @import("../../core/shared/text_utils.zig").repeat("\u{301}", 1024);
+    const styles = Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    for ([_][]const u8{ "\u{65e5}" ++ marks, "\u{65e5}" ++ marks ++ "abc" }) |text| for ([_]u16{ 1, 3 }) |cols| {
+        errdefer std.debug.print("{d} marks then {d} bytes at {d} columns\n", .{ 1024, text.len - "\u{65e5}".len - marks.len, cols });
+        var block: CommandOutputBlock = .{ .total_lines = 1 };
+        defer block.deinit(alloc);
+        try block.lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, text), .entry_id = 10 });
+        var compact = try renderCompactCommandOutput(alloc, block, .{ .styles = styles }, cols);
+        defer compact.deinit(alloc);
+        const full = try renderFullCommandOutputRecord(alloc, styles, text, cols);
+        defer alloc.free(full);
+        errdefer std.debug.print("compact {f}\nfull {f}\n", .{ std.zig.fmtString(compact.bytes.items), std.zig.fmtString(full) });
+        // Every row fits in the compact output, so it draws them all and
+        // says no more lines are hidden.
+        try std.testing.expectEqualStrings(std.mem.trimEnd(u8, full, "\n"), compact.bytes.items);
+    };
+}
+
 test "compact incomplete retained record shows one hidden line" {
     const alloc = std.testing.allocator;
     var block: CommandOutputBlock = .{
@@ -2196,7 +2234,7 @@ test "compact incomplete retained record shows one hidden line" {
     defer compact.deinit(alloc);
 
     try std.testing.expectEqualStrings(
-        "│ retained prefix\n│ … 1 line more (ctrl o to view)",
+        "│ retained prefix\n│ … 1 line more (ctrl+o to view)",
         compact.bytes.items,
     );
 }
@@ -2230,7 +2268,7 @@ test "compact hint stays at the final owned source entry" {
 
     const first = projection.bytesForEntry(10).?;
     const final = projection.bytesForEntry(30).?;
-    try std.testing.expect(std.mem.find(u8, first, "ctrl o") == null);
+    try std.testing.expect(std.mem.find(u8, first, "ctrl+o") == null);
     try std.testing.expect(std.mem.find(u8, final, "│ … 2 more") != null);
 }
 
@@ -2291,18 +2329,89 @@ test "compact process row names timeout and output capture causes" {
     }
 }
 
+pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) !bool {
+    if (index >= shell.notebook.command_output_blocks.items.len) return false;
+    noteBlock(shell, index);
+    var block = &shell.notebook.command_output_blocks.items[index];
+    var visible_seen: usize = 0;
+    var keep_end: usize = block.lines.items.len;
+    for (block.lines.items, 0..) |line, line_index| {
+        if (line.visible) {
+            visible_seen += 1;
+            if (visible_seen >= compact_output_row_limit) {
+                keep_end = line_index + 1;
+                break;
+            }
+        }
+    }
+    if (keep_end == 0 or keep_end >= block.lines.items.len) return false;
+
+    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    defer entry_indices.deinit(alloc);
+    for (shell.notebook.entries.items, 0..) |entry, entry_idx| {
+        if (entry != .raw_bytes) continue;
+        const res = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
+        if (!res.found_existing) res.value_ptr.* = entry_idx;
+    }
+
+    const tail_entry_ids = try alloc.alloc(?u32, block.lines.items.len - keep_end);
+    defer alloc.free(tail_entry_ids);
+    for (keep_end..block.lines.items.len, 0..) |line_index, offset| {
+        tail_entry_ids[offset] = commandOutputLineEntryId(block.*, line_index);
+    }
+
+    for (block.lines.items[keep_end..], tail_entry_ids) |line, entry_id| {
+        std.debug.assert(block.retained_text_bytes >= line.text.len);
+        block.retained_text_bytes -= line.text.len;
+        alloc.free(line.text);
+        if (entry_id) |id| {
+            if (entry_indices.get(id)) |entry_idx| {
+                var raw = &shell.notebook.entries.items[entry_idx].raw_bytes;
+                raw.tail_trimmed = true;
+                if (raw.bytes.len > 0) {
+                    alloc.free(raw.bytes);
+                    raw.bytes = &.{};
+                }
+            }
+            removeEntryId(&block.live_entry_ids, id);
+            removeEntryId(&block.source_entry_ids, id);
+        }
+    }
+    for (&block.open_line_indices) |*open_index| {
+        if (open_index.*) |open| {
+            if (open >= keep_end) open_index.* = null;
+        }
+    }
+    if (block.overflow_line_index) |overflow_index| {
+        if (overflow_index >= keep_end) block.overflow_line_index = null;
+    }
+    block.tail_trimmed = true;
+    block.lines.shrinkAndFree(alloc, keep_end);
+    block.live_entry_ids.shrinkAndFree(alloc, block.live_entry_ids.items.len);
+    block.source_entry_ids.shrinkAndFree(alloc, block.source_entry_ids.items.len);
+    _ = try syncCommandOutputBlockEntries(shell, alloc);
+    if (comptime @hasDecl(@TypeOf(shell.*), "rebuildTranscriptCacheAfterStructuredRewrite")) {
+        try shell.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "trim finished command output");
+    } else {
+        try shell.rebuildTranscriptCacheFromEntries(alloc, "trim finished command output");
+    }
+    shell.recomputeCursorFromTranscript();
+    requestTranscriptPaint(shell, commandBlockDirtyEntryId(block.*));
+    return true;
+}
+
 pub fn syncCommandOutputBlockEntries(shell: anytype, alloc: Allocator) !bool {
-    if (shell.command_output_blocks.items.len == 0) return false;
+    if (shell.notebook.command_output_blocks.items.len == 0) return false;
     var changed = false;
     const cols: u16 = if (shell.layout.cols > 0) shell.layout.cols else 80;
     var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
     defer entry_indices.deinit(alloc);
-    for (shell.entries.items, 0..) |entry, index| {
+    for (shell.notebook.entries.items, 0..) |entry, index| {
         if (entry != .raw_bytes) continue;
         const result = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
         if (!result.found_existing) result.value_ptr.* = index;
     }
-    for (shell.command_output_blocks.items) |block| {
+    for (shell.notebook.command_output_blocks.items) |block| {
         var projection = try renderCompactCommandOutputWithProcessPresentation(
             alloc,
             block,
@@ -2343,11 +2452,92 @@ fn syncCommandOutputEntry(
 ) !bool {
     const desired = projection.bytesForEntry(entry_id) orelse "";
     const entry_index = entry_indices.get(entry_id) orelse return false;
-    var raw = &shell.entries.items[entry_index].raw_bytes;
+    var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
+    if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
     raw.class = .command_output;
     if (std.mem.eql(u8, raw.bytes, desired)) return false;
+    derived.noteAt(&shell.notebook, entry_index);
     const replacement = try alloc.dupe(u8, desired);
     alloc.free(raw.bytes);
     raw.bytes = replacement;
     return true;
+}
+
+test "trimFinishedCommandOutputBlock trims all tail entries when line.entry_id is null" {
+    const alloc = std.testing.allocator;
+    const MockShell = struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+            dirty_from_entry_id: ?u32 = null,
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: CommandOutputRenderPolicy = .{ .styles = .{} },
+        transcript_band_dirty: bool = false,
+        rebuilt: usize = 0,
+        painted: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
+            self.notebook.entries.deinit(alloc);
+            for (self.notebook.command_output_blocks.items) |*b| b.deinit(alloc);
+            self.notebook.command_output_blocks.deinit(alloc);
+            self.notebook.folded_command_blocks.deinit(alloc);
+            self.notebook.tool_details.deinit(alloc);
+        }
+
+        pub fn rebuildTranscriptCacheFromEntries(self: *@This(), _: Allocator, _: []const u8) !void {
+            self.rebuilt += 1;
+        }
+
+        pub fn recomputeCursorFromTranscript(_: *@This()) void {}
+
+        pub fn requestTranscriptPaint(self: *@This(), _: ?u32) void {
+            self.painted += 1;
+        }
+    };
+
+    var shell = MockShell{};
+    defer shell.deinit();
+
+    var block: CommandOutputBlock = .{ .total_lines = 8 };
+    for (0..8) |i| {
+        const entry_id: u32 = @intCast(i + 1);
+        const text = try alloc.print("line-{d}\n", .{i});
+        block.retained_text_bytes += text.len;
+        try block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = text,
+            .record_ordinal = i,
+            .entry_id = null,
+            .terminated = true,
+            .visible = true,
+        });
+        try block.source_entry_ids.append(alloc, entry_id);
+        try block.live_entry_ids.append(alloc, entry_id);
+        try shell.notebook.entries.append(alloc, .{ .raw_bytes = .{
+            .id = entry_id,
+            .bytes = try alloc.dupe(u8, "hidden"),
+            .class = .command_output,
+        } });
+    }
+    try shell.notebook.command_output_blocks.append(alloc, block);
+
+    try std.testing.expect(try trimFinishedCommandOutputBlock(&shell, alloc, 0));
+    const trimmed = &shell.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.lines.items.len);
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.live_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, compact_output_row_limit), trimmed.source_entry_ids.items.len);
+
+    for (0..compact_output_row_limit) |i| {
+        try std.testing.expect(!shell.notebook.entries.items[i].raw_bytes.tail_trimmed);
+    }
+    for (compact_output_row_limit..8) |i| {
+        const raw = shell.notebook.entries.items[i].raw_bytes;
+        try std.testing.expect(raw.tail_trimmed);
+        try std.testing.expectEqual(@as(usize, 0), raw.bytes.len);
+    }
 }

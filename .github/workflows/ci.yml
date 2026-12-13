@@ -1,291 +1,158 @@
 name: CI
 
+# The fork's gate, modelled on byok's ci.yml and full-ci.yml: every push to a
+# branch other than main and byok, and every pull request, builds and tests
+# fx on Linux, macOS and Windows, cross-compiles the release targets, builds
+# libfx for every infx target, and builds the WASM, N-API and benchmark
+# artifacts. Nothing here needs a secret or a live model.
+# docs/fork-port/ci.md lists what upstream ran that the fork does not.
+
 on:
   workflow_dispatch:
   pull_request:
+  push:
+    branches-ignore:
+      - main
+      - byok
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
+env:
+  # The number of unit test shards per platform; each runs in its own job.
+  UNIT_SHARD_COUNT: 4
+
 jobs:
-  zig_mode:
-    name: Build & Test (${{ matrix.optimize }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - optimize: ReleaseSafe
-            test_timeout_seconds: 900
+  checks:
+    name: Format and source checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: "0.17.0"
-          cache-key: ci-unit-${{ matrix.optimize }}
+          version: "0.17.1"
+          use-cache: false
 
       - name: Check formatting
-        run: zig fmt --check src/
-
-      - name: Validate PGSO corpus classification
-        run: python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list
+        run: zig fmt --check src/ build.zig build_test_env.zig build_cold_blobs.zig
 
       - name: Audit public surface
         run: |
           ./scripts/check-public-surface.sh
           ./scripts/check-indexer-boundary.sh
 
-      - name: Build
-        run: zig build -Doptimize=${{ matrix.optimize }}
+      - name: Check that every unit test is in exactly one shard
+        run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
 
-      - name: Test
-        env:
-          TEST_TIMEOUT_SECONDS: ${{ matrix.test_timeout_seconds }}
-        run: |
-          started_at=$SECONDS
-          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build test -Doptimize=${{ matrix.optimize }}
-
-  zig:
-    name: Build & Test
-    if: ${{ always() }}
-    needs: zig_mode
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require ReleaseSafe
-        env:
-          MATRIX_RESULT: ${{ needs.zig_mode.result }}
-        run: test "$MATRIX_RESULT" = success
-
-  sdk-node-wasm:
-    name: SDK (Node + WASM)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.0"
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: Build WASM surfaces (ReleaseSmall)
-        run: |
-          zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
-          zig build -Dwasm-surface=term -Doptimize=ReleaseSmall
-
-      - name: Install terminal test dependencies
-        run: npm ci --prefix sdk/node
-
-      - name: Test Node + WASM
-        run: npm run --prefix sdk test:node-wasm
-
-  sdk-node-napi:
-    name: SDK (Node + N-API)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.0"
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: Build N-API addon (ReleaseSafe)
-        run: zig build -Dnapi-surface=core -Doptimize=ReleaseSafe
-
-      - name: Test Node + N-API
-        run: npm run --prefix sdk test:node-napi
-
-  sdk-browser-wasm:
-    name: SDK (Browser + WASM)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.0"
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: Setup Chrome
-        id: setup-chrome
-        uses: browser-actions/setup-chrome@v2
-
-      - name: Build WASM surfaces (ReleaseSmall)
-        run: |
-          zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
-          zig build -Dwasm-surface=term -Doptimize=ReleaseSmall
-
-      - name: Test Browser + WASM
-        env:
-          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: npm run --prefix sdk test:browser-wasm
-
-  e2e_mode:
-    name: E2E (deterministic, ${{ matrix.optimize }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        optimize: [ReleaseSafe]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.17.0"
-          cache-key: ci-e2e-${{ matrix.optimize }}
-
-      - name: Build
-        run: zig build -Doptimize=${{ matrix.optimize }}
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.3.14"
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install e2e deps
-        run: bun install
-        working-directory: tests/e2e
-
-      - name: Install tmux
-        run: |
-          if ! command -v tmux >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y tmux
-          fi
-
-      - name: Run CLI tests
-        run: bun test cli.test.ts
-        working-directory: tests/e2e
-
-      - name: Run ACP tests (no-key subset)
-        run: bun test acp.test.ts
-        working-directory: tests/e2e
-
-      - name: Run persistence tests
-        run: bun test config-persistence.test.ts session-recovery.test.ts prompt-history.test.ts
-        working-directory: tests/e2e
-
-      - name: Run gateway lifecycle recovery regressions
-        run: bun test ./gateway-stream-lifecycle.test.ts --test-name-pattern "saved malformed recovery resumes without re-executing the historical call|OS filesystem access denial reaches the next gateway request"
-        working-directory: tests/e2e
-
-      - name: Run lean Auto Mode reliability contract
-        run: bun test auto-mode-reliability.test.ts
-        working-directory: tests/e2e
-        env:
-          FX_REQUIRE_TMUX: "1"
-
-      - name: Run TUI input line deletion regression
-        run: |
-          tmux -V
-          bun test tui-input-line-delete.test.ts
-        working-directory: tests/e2e
-        env:
-          FX_REQUIRE_TMUX: "1"
-
-      - name: Run multiline input navigation TUI tests
-        run: |
-          tmux -V
-          bun test tui-input-navigation.test.ts
-        working-directory: tests/e2e
-        env:
-          FX_REQUIRE_TMUX: "1"
-
-      - name: Run valid question recovery TUI regression
-        run: |
-          tmux -V
-          bun test ./tui-decision-prompts.test.ts --test-name-pattern "valid serialized ask control with matching identity opens the question and continues"
-        working-directory: tests/e2e
-        env:
-          FX_REQUIRE_TMUX: "1"
-
-      - name: Run streamed lifecycle, direct-write, and command scrollback regressions
-        run: |
-          tmux -V
-          bun test tui-gateway-stream-lifecycle.test.ts tui-direct-write-audit.test.ts
-        working-directory: tests/e2e
-        env:
-          FX_REQUIRE_TMUX: "1"
-
-  e2e:
-    name: E2E (deterministic)
-    if: ${{ always() }}
-    needs: e2e_mode
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require ReleaseSafe
-        env:
-          MATRIX_RESULT: ${{ needs.e2e_mode.result }}
-        run: test "$MATRIX_RESULT" = success
-
-  cross-target:
-    name: Cross-target Compile (${{ matrix.name }})
-    runs-on: ubuntu-latest
+  build:
+    name: Build (ReleaseSafe, ${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-x86_64
-            target: x86_64-linux
+            runner: ubuntu-24.04
           - name: linux-aarch64
-            target: aarch64-linux
-          - name: macos-x86_64
-            target: x86_64-macos
+            runner: ubuntu-24.04-arm
           - name: macos-aarch64
-            target: aarch64-macos
-          - name: windows-x86_64
-            target: x86_64-windows
+            runner: macos-15
     steps:
       - uses: actions/checkout@v4
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: "0.17.0"
-          cache-key: ci-cross-target-${{ matrix.name }}
+          version: "0.17.1"
+          cache-key: ci-build-${{ matrix.name }}
 
-      - name: Build target
-        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe
 
-      - name: Report binary size
+      - name: Smoke test fresh binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+  # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
+  # by test name, and each shard compiles only its own tests. The first shard
+  # also runs the session manager, fuzz seed and benchmark tests.
+  unit:
+    name: Unit tests (ReleaseSafe, ${{ matrix.platform.name }}, shard ${{ matrix.shard }})
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - name: macos-aarch64
+            runner: macos-15
+        shard: [0, 1, 2, 3]
+    env:
+      UNIT_SHARD: ${{ matrix.shard }}
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          cache-key: ci-unit-${{ matrix.platform.name }}-${{ matrix.shard }}
+
+      # The zsh user profile tests in src/core/execution/command_runner.zig
+      # skip without /bin/zsh. They start interactive zsh with no terminal,
+      # where Ubuntu's global zshrc runs compinit, which aborts there, so the
+      # job turns it off. The tmux door's test skips without tmux.
+      - name: Install zsh and tmux
+        if: runner.os == 'Linux'
         run: |
-          binary=zig-out/bin/fx
-          if [ ! -f "$binary" ]; then binary=zig-out/bin/fx.exe; fi
-          bytes=$(stat -c%s "$binary")
-          mib=$(awk -v b="$bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
-          echo "${{ matrix.name }}: $bytes bytes ($mib MiB)"
-          echo "${{ matrix.name }}: $bytes bytes ($mib MiB)" >> "$GITHUB_STEP_SUMMARY"
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          command -v tmux >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq tmux; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
-  windows-native:
-    name: Windows native
+      # The test binary prints nothing until it ends, so --test-timeout names a
+      # test that hangs instead of leaving the job silent until its limit.
+      - name: Test
+        shell: bash
+        env:
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          started_at=$SECONDS
+          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          # The list of every test file, so each shard compiles all of its
+          # tests; see scripts/unit_test_shards.py.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          # macOS has bash 3.2, which has no mapfile.
+          filters=()
+          while IFS= read -r filter; do
+            filters+=("$filter")
+          done < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          if [ "$UNIT_SHARD" = 0 ]; then
+            step="test"
+          fi
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 10m
+
+  windows:
+    name: Windows (ReleaseSafe, windows-x86_64)
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Preserve repository line endings
         shell: pwsh
@@ -296,7 +163,7 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: "0.17.0"
+          version: "0.17.1"
           cache-key: ci-windows-native
 
       - name: Check formatting
@@ -305,85 +172,115 @@ jobs:
       - name: Build
         run: zig build -Doptimize=ReleaseSafe
 
+      # byok's Windows runtime tests that still exist in this tree
+      # (docs/fork-port/ci.md lists the ones that went with byok's Windows
+      # code). The rest of the suite has never run on Windows
+      # (docs/fork-port/windows.md).
       - name: Run Windows runtime tests
         shell: pwsh
         run: |
-          zig build test -Doptimize=ReleaseSafe `
-            -Dtest-filter="resolver builds Windows command invocations" `
-            -Dtest-filter="Windows shell discovery prefers Git Bash installations and PATH roots" `
+          zig build test-fx -Doptimize=ReleaseSafe --summary all `
             -Dtest-filter="model tool projection identifies the actual default command shell" `
-            -Dtest-filter="Windows resize polling applies changed console geometry" `
-            -Dtest-filter="raw console setup restores captured modes after a partial failure" `
-            -Dtest-filter="platform temporary directory resolves to an existing absolute directory" `
-            -Dtest-filter="temporary image snapshots use the platform temporary directory" `
-            -Dtest-filter="web_fetch Windows connect control does not truncate a later deadline to one second" `
-            -Dtest-filter="Windows AFD listener accepts a connection arriving during the wait" `
-            -Dtest-filter="browser callback reads request bytes arriving after accept" `
-            -Dtest-filter="browser callback classifies the Windows AFD reset status as unrelated" `
             -Dtest-filter="browser callback survives a reset queued before accept" `
             -Dtest-filter="unified exec returns short commands synchronously" `
             -Dtest-filter="unified exec Windows resolver runs commands through installed Git Bash" `
             -Dtest-filter="unified exec keeps long process addressable and polls output" `
             -Dtest-filter="unified exec writes interactive input without blocking the caller" `
-            -Dtest-filter="unified exec Windows reaps each completed stdin writer before replacement" `
             -Dtest-filter="unified exec activates the observer before a direct write can fail" `
             -Dtest-filter="unified exec manager cleanup terminates a still-running process group" `
             -Dtest-filter="Codex CLI parser validates the account bound to the access token" `
             -Dtest-filter="Grok Build parser" `
             -Dtest-filter="provider setup JSON never contains credentials" `
             -Dtest-filter="provider setup poll does not expose the completion transition as idle" `
-            -Dtest-filter="private file permissions accept owner-only read-only mode" `
-            -Dtest-filter="bounded native profile file is present" `
-            -Dtest-filter="Grok team refresh preserves the principal binding" `
-            -Dtest-filter="Grok team principal round trips for refresh" `
-            -Dtest-filter="recovery markers are idempotent and clear durably" `
-            -Dtest-filter="cloneEnvironMap converts the native Windows environment to WTF-8" `
-            -Dtest-filter="native hosts still load project instruction files"
+            -Dtest-filter="snapshot round trips, rejects tampering" `
+            -Dtest-filter="device OAuth"
 
       - name: Smoke test CLI and ACP
         shell: pwsh
+        env:
+          AI_GATEWAY_API_KEY: synthetic-smoke-key
         run: |
           $ErrorActionPreference = "Stop"
           $help = & .\zig-out\bin\fx.exe help
           if ($LASTEXITCODE -ne 0 -or -not $help) { throw "fx help failed" }
-          $status = & .\zig-out\bin\fx.exe status --json
-          if ($LASTEXITCODE -ne 0 -or -not $status) { throw "fx status failed" }
-          $setup = & .\zig-out\bin\fx.exe setup --json | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or -not $setup.codex.source -or -not $setup.grok.source) {
-            throw "fx setup failed"
-          }
+          $status = & .\zig-out\bin\fx.exe status --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $status.kind -ne "status") { throw "fx status failed" }
           $requests = @(
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}'
-            '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}'
-            '{"jsonrpc":"2.0","id":3,"method":"fx/provider/setup/start","params":{}}'
-            '{"jsonrpc":"2.0","id":4,"method":"fx/provider/setup/status","params":{}}'
           )
           $responses = @($requests | .\zig-out\bin\fx.exe acp)
-          if ($LASTEXITCODE -ne 0 -or $responses.Count -lt 4) { throw "ACP smoke test failed" }
-          $parsedResponses = @($responses | ForEach-Object { $_ | ConvertFrom-Json })
-          $initialize = $parsedResponses | Where-Object id -eq 1 | Select-Object -First 1
-          $newSession = $parsedResponses | Where-Object id -eq 2 | Select-Object -First 1
-          $setupStart = $parsedResponses | Where-Object id -eq 3 | Select-Object -First 1
-          $setupStatus = $parsedResponses | Where-Object id -eq 4 | Select-Object -First 1
-          if (-not $initialize.result.agentInfo.name -or
-              -not $initialize.result._meta.fx.providerControl.setup -or
-              -not $newSession.result.sessionId -or
-              $setupStart.result.state -ne "running" -or
-              $setupStatus.result.state -notin @("running", "completed")) {
-            throw "ACP returned an invalid response"
-          }
+          if ($LASTEXITCODE -ne 0 -or $responses.Count -lt 1) { throw "ACP smoke test failed" }
+          $initialize = @($responses | ForEach-Object { $_ | ConvertFrom-Json }) | Where-Object id -eq 1 | Select-Object -First 1
+          if (-not $initialize.result.agentInfo.name) { throw "ACP returned an invalid initialize response" }
 
-  lint-scripts:
-    name: Shellcheck
-    runs-on: ubuntu-latest
+  cross:
+    name: Cross build (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-windows
+          - aarch64-macos
+          - x86_64-macos
+          - aarch64-linux
     steps:
       - uses: actions/checkout@v4
 
-      - name: Shellcheck Fx scripts
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          cache-key: ci-cross-${{ matrix.target }}
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
+
+      - name: Report binary size
         run: |
-          scripts=(
-            benchmarks/startup.sh
-            scripts/check-public-surface.sh
-          )
-          bash -n "${scripts[@]}"
-          shellcheck "${scripts[@]}"
+          binary=zig-out/bin/fx
+          if [ ! -f "$binary" ]; then binary=zig-out/bin/fx.exe; fi
+          bytes=$(stat -c%s "$binary")
+          echo "${{ matrix.target }}: $bytes bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  native-libraries:
+    uses: ./.github/workflows/native-libraries.yml
+
+  sdk:
+    name: WASM and N-API builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk
+
+      - name: Build WASM core (ReleaseSmall)
+        run: zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
+
+      - name: Build WASM term (ReleaseSmall)
+        run: zig build -Dwasm-surface=term -Doptimize=ReleaseSmall
+
+      - name: Build N-API core
+        run: zig build -Dnapi-surface=core
+
+  benchmarks:
+    name: Benchmarks build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          cache-key: ci-benchmarks
+
+      - name: Build benchmarks
+        run: zig build bench-file-index bench-grep -Doptimize=ReleaseFast

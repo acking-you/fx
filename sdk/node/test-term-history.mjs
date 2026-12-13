@@ -24,8 +24,8 @@ const promptHistoryStore = {
 const encoded = new TextEncoder();
 const fetch = async () => new Response(new ReadableStream({
   start(controller) {
-    controller.enqueue(encoded.encode('data: {"type":"response.output_text.delta","item_id":"answer_1","output_index":0,"content_index":0,"delta":"ok"}\n\n'));
-    controller.enqueue(encoded.encode('data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n\n'));
+    controller.enqueue(encoded.encode('data: {"type":"text-delta","delta":"ok"}\n\n'));
+    controller.enqueue(encoded.encode('data: {"type":"finish","finishReason":{"unified":"stop"}}\n\n'));
     controller.enqueue(encoded.encode("data: [DONE]\n\n"));
     controller.close();
   },
@@ -59,7 +59,7 @@ async function start() {
   backend: "wasm",
     wasm,
     terminal: xtermAdapter(terminal),
-    env: { OPENAI_API_KEY: "term-history-key" },
+    env: { AI_GATEWAY_API_KEY: "term-history-key" },
     fetch,
     promptHistoryStore,
     onEvent(event) { events.push(event); },
@@ -87,8 +87,11 @@ if (!second.events.some((event) => event.type === "history.restore" && event.cou
 }
 second.runtime.write("\x1b[A");
 await waitFor(second.terminal, () => grid(second.terminal).includes("/exit"), "restored Up-arrow slash command");
-second.runtime.write("\x10");
-await waitFor(second.terminal, () => grid(second.terminal).includes("remember this prompt"), "restored Ctrl-P prompt");
+// A recalled entry lands with the cursor at the end of the line: the next Up
+// moves to the draft start, and only the one after walks further back.
+second.runtime.write("\x1b[A");
+second.runtime.write("\x1b[A");
+await waitFor(second.terminal, () => grid(second.terminal).includes("remember this prompt"), "restored Up-arrow prompt");
 if (grid(second.terminal).includes("durable prompt history unavailable")) {
   throw new Error("terminal reported unavailable history despite a host provider");
 }

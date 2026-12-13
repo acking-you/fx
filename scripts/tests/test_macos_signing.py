@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -10,10 +11,19 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.workflow_text import (
+    WORKFLOW_SUFFIXES,
+    has_line,
+    read_workflow,
+    top_level_block,
+    workflow_job,
+    workflow_job_span,
+    workflow_step,
+)
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "sign-and-notarize-macos.sh"
-RELEASE_SCRIPT_PATH = REPO_ROOT / "scripts" / "sign-macos-release.sh"
 RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
 PUBLISH_LIBFX_WORKFLOW_PATH = (
     REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
@@ -21,9 +31,15 @@ PUBLISH_LIBFX_WORKFLOW_PATH = (
 PGSO_WORKFLOW_PATH = (
     REPO_ROOT / ".github" / "workflows" / "pgso-macos-arm64.yml"
 )
+PGSO_LINUX_WORKFLOW_PATH = (
+    REPO_ROOT / ".github" / "workflows" / "pgso-linux-arm64.yml"
+)
+PGSO_LINUX_X86_64_WORKFLOW_PATH = (
+    REPO_ROOT / ".github" / "workflows" / "pgso-linux-x86_64.yml"
+)
+DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
 PGSO_SETUP_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
-SIGNING_IDENTITY = "Developer ID Application: Example Developer (EXAMPLE123)"
-SIGNING_IDENTITY_HASH = "0123456789ABCDEF0123456789ABCDEF01234567"
+SIGNING_IDENTITY = "Developer ID Application: Vercel, Inc (JW6Y669B67)"
 TEST_CDHASH = "0123456789abcdef0123456789abcdef01234567"
 SECRET_NAMES = (
     "APPLE_DEVELOPER_ID_P12_BASE64",
@@ -32,6 +48,40 @@ SECRET_NAMES = (
     "APPLE_NOTARY_KEY_ID",
     "APPLE_NOTARY_ISSUER_ID",
 )
+LIBFX_PUBLISH_STEP_NAME = "      - name: Publish the verified archive with npm trusted publishing\n"
+
+
+def insert_after_libfx_publish_step(workflow: str, step: str) -> str:
+    """Return the workflow with `step` added as the publish job's last step,
+    right after the npm publish step, which ends that job."""
+    _, job_end = workflow_job_span(workflow, "publish")
+    before = workflow[:job_end]
+    if before and not before.endswith("\n"):
+        before += "\n"
+    return before + step + workflow[job_end:]
+
+
+GOOGLE_CLIENT_SECRET_ONLY = (
+    "    secrets:\n"
+    "      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}\n"
+)
+
+
+def local_uses_file(target: pathlib.Path) -> pathlib.Path:
+    """The file a local `uses: ./<target>` reads: a reusable workflow itself,
+    or the action.yml of an action folder."""
+    return target if target.suffix in WORKFLOW_SUFFIXES else target / "action.yml"
+
+
+def assert_pgso_caller_passes_only_google_client_secret(test: unittest.TestCase, caller: str) -> None:
+    """A PGSO caller may pass fx's Google OAuth client secret, which the
+    release binaries are built with, and no other secret: signing secrets
+    stay in the signing jobs."""
+    test.assertEqual(1, caller.count("secrets:"))
+    test.assertIn(GOOGLE_CLIENT_SECRET_ONLY, caller)
+    test.assertEqual(1, caller.count("${{ secrets."))
+    for secret_name in SECRET_NAMES:
+        test.assertNotIn(secret_name, caller)
 
 
 class MacosSigningScriptTests(unittest.TestCase):
@@ -106,7 +156,7 @@ if args and args[0] == "set-key-partition-list":
         print("error: The specified item could not be found in the keychain.", file=sys.stderr)
         raise SystemExit(1)
 if args and args[0] == "find-identity":
-    print('  1) {SIGNING_IDENTITY_HASH} "{SIGNING_IDENTITY}"')
+    print('  1) HASH "{SIGNING_IDENTITY}"')
     print("     1 valid identities found")
 ''',
         )
@@ -128,10 +178,9 @@ if "--force" in args:
     binary = pathlib.Path(args[-1])
     binary.write_bytes(binary.read_bytes() + b"signed\\n")
 if "--display" in args:
-    identifier = os.environ.get("FX_SIGNING_TEST_IDENTIFIER", "fx")
-    team_id = os.environ.get("FX_SIGNING_TEST_TEAM_ID", "EXAMPLE123")
+    identifier = os.environ.get("FX_SIGNING_TEST_IDENTIFIER", "com.vercel.fx")
+    team_id = os.environ.get("FX_SIGNING_TEST_TEAM_ID", "JW6Y669B67")
     print(f"Identifier={{identifier}}", file=sys.stderr)
-    print("Signature=adhoc", file=sys.stderr)
     print(f"TeamIdentifier={{team_id}}", file=sys.stderr)
     print("CDHash={TEST_CDHASH}", file=sys.stderr)
 ''',
@@ -165,7 +214,9 @@ with pathlib.Path(os.environ["FX_SIGNING_TEST_LOG"]).open("a") as log:
 if len(args) > 1 and args[1] == os.environ.get("FX_SIGNING_TEST_XCRUN_FAIL_COMMAND"):
     print("injected xcrun failure", file=sys.stderr)
     raise SystemExit(1)
-if args[:2] == ["notarytool", "submit"]:
+if args[:2] == ["lipo", "-archs"]:
+    print(os.environ.get("FX_SIGNING_TEST_ARCHS", "arm64"))
+elif args[:2] == ["notarytool", "submit"]:
     status = os.environ.get("FX_SIGNING_TEST_SUBMISSION_STATUS", "Accepted")
     print(json.dumps({{"id": "test-submission", "status": status}}))
 elif args[:2] == ["notarytool", "log"]:
@@ -194,6 +245,7 @@ else:
         self,
         root: pathlib.Path,
         extra_env: dict[str, str] | None = None,
+        page_size: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path, pathlib.Path, pathlib.Path]:
         runner_temp = root / "runner-temp"
         runner_temp.mkdir()
@@ -222,7 +274,8 @@ else:
         if extra_env:
             env.update(extra_env)
         result = subprocess.run(
-            [str(SCRIPT_PATH), str(binary)],
+            [str(SCRIPT_PATH), str(binary)]
+            + ([page_size] if page_size is not None else []),
             cwd=REPO_ROOT,
             env=env,
             capture_output=True,
@@ -230,6 +283,51 @@ else:
             check=False,
         )
         return result, binary, runner_temp, event_log
+
+    def test_selects_native_defaults_and_preserves_explicit_page_sizes(self) -> None:
+        for arch, page_size, expected in (
+            ("arm64", None, "16384"),
+            ("x86_64", None, "4096"),
+            ("arm64 x86_64", None, "4096"),
+            ("x86_64 arm64", None, "4096"),
+            ("x86_64", "4096", "4096"),
+            ("arm64", "4096", "4096"),
+            ("arm64", "16384", "16384"),
+        ):
+            with self.subTest(arch=arch, page_size=page_size):
+                with tempfile.TemporaryDirectory(prefix="fx-signing-pages-") as tmp:
+                    result, _, runner_temp, event_log = self.run_script(
+                        pathlib.Path(tmp),
+                        {"FX_SIGNING_TEST_ARCHS": arch},
+                        page_size,
+                    )
+                    self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                    self.assertIn(f"--pagesize {expected} ", event_log.read_text())
+                    self.assertEqual([], list(runner_temp.iterdir()))
+
+    def test_rejects_unsupported_page_sizes_before_importing_credentials(self) -> None:
+        for arch, page_size in (
+            ("arm64", "8192"),
+            ("arm64", "0"),
+            ("arm64", ""),
+            ("arm64", "--force"),
+            ("x86_64", "16384"),
+            ("arm64 x86_64", "16384"),
+            ("x86_64 arm64", "16384"),
+            ("", "16384"),
+        ):
+            with self.subTest(arch=arch, page_size=page_size):
+                with tempfile.TemporaryDirectory(prefix="fx-signing-pages-") as tmp:
+                    result, binary, runner_temp, event_log = self.run_script(
+                        pathlib.Path(tmp),
+                        {"FX_SIGNING_TEST_ARCHS": arch},
+                        page_size,
+                    )
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertEqual(b"unsigned\n", binary.read_bytes())
+                    events = event_log.read_text() if event_log.exists() else ""
+                    self.assertNotIn("security import", events)
+                    self.assertEqual([], list(runner_temp.iterdir()))
 
     def test_signs_notarizes_and_cleans_credentials_without_printing_secrets(
         self,
@@ -254,8 +352,7 @@ else:
             self.assertIn("security import", events)
             self.assertIn("security delete-keychain", events)
             self.assertIn("codesign --force", events)
-            self.assertIn(f"--sign {SIGNING_IDENTITY_HASH}", events)
-            self.assertIn("--identifier fx", events)
+            self.assertIn("--identifier com.vercel.fx", events)
             self.assertIn("--options runtime", events)
             self.assertIn("--timestamp", events)
             self.assertIn("xcrun notarytool submit", events)
@@ -307,6 +404,10 @@ else:
     def test_reports_failing_signing_stage_without_printing_secrets(self) -> None:
         self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
         cases = (
+            (
+                {"FX_SIGNING_TEST_XCRUN_FAIL_COMMAND": "-archs"},
+                "architecture inspection",
+            ),
             (
                 {"FX_SIGNING_TEST_SECURITY_FAIL_COMMAND": "import"},
                 "PKCS#12 import",
@@ -394,19 +495,19 @@ else:
             self.assertNotIn("p8-private-material", output)
             self.assertEqual([], list(runner_temp.iterdir()))
 
-    def test_rejects_a_signature_without_an_apple_team(self) -> None:
+    def test_rejects_a_signature_from_the_wrong_apple_team(self) -> None:
         self.assertTrue(SCRIPT_PATH.is_file(), "macOS signing helper is missing")
         with tempfile.TemporaryDirectory(prefix="fx-macos-signing-test-") as tmp:
             root = pathlib.Path(tmp)
 
             result, _, runner_temp, _ = self.run_script(
                 root,
-                {"FX_SIGNING_TEST_TEAM_ID": ""},
+                {"FX_SIGNING_TEST_TEAM_ID": "WRONGTEAM1"},
             )
 
             output = result.stdout + result.stderr
             self.assertNotEqual(0, result.returncode, output)
-            self.assertIn("missing its team identifier", output)
+            self.assertIn("wrong team identifier", output)
             self.assertEqual([], list(runner_temp.iterdir()))
 
     def test_rejects_a_signature_with_the_wrong_identifier(self) -> None:
@@ -461,129 +562,1033 @@ else:
             )
             self.assertEqual([], list(runner_temp.iterdir()))
 
-    def run_release_script(
-        self,
-        root: pathlib.Path,
-        secret_values: dict[str, str] | None = None,
-    ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path, pathlib.Path]:
-        tool_paths = self.make_tools(root)
-        binary = root / "fx"
-        binary.write_bytes(b"unsigned\n")
-        binary.chmod(0o755)
-        event_log = root / "events.log"
-        env = os.environ.copy()
-        for secret_name in SECRET_NAMES:
-            env.pop(secret_name, None)
-        env.update({key: str(value) for key, value in tool_paths.items()})
-        env["FX_SIGNING_TEST_LOG"] = str(event_log)
-        if secret_values:
-            env.update(secret_values)
-        result = subprocess.run(
-            [str(RELEASE_SCRIPT_PATH), str(binary)],
-            cwd=REPO_ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return result, binary, event_log
-
-    def test_release_wrapper_uses_verified_ad_hoc_signing_without_secrets(
-        self,
-    ) -> None:
-        self.assertTrue(RELEASE_SCRIPT_PATH.is_file())
-        with tempfile.TemporaryDirectory(prefix="fx-macos-release-signing-test-") as tmp:
-            result, binary, event_log = self.run_release_script(pathlib.Path(tmp))
-
-            output = result.stdout + result.stderr
-            self.assertEqual(0, result.returncode, output)
-            self.assertEqual(b"unsigned\nsigned\n", binary.read_bytes())
-            self.assertIn("Ad-hoc signed", output)
-            self.assertIn("notarization skipped", output)
-            events = event_log.read_text(encoding="utf-8")
-            self.assertIn("codesign --force --sign - --identifier fx", events)
-            self.assertIn("codesign --verify --strict", events)
-            self.assertIn("codesign --display --verbose=4", events)
-            self.assertNotIn("xcrun", events)
-
-    def test_release_wrapper_rejects_partial_apple_credentials(self) -> None:
-        self.assertTrue(RELEASE_SCRIPT_PATH.is_file())
-        with tempfile.TemporaryDirectory(prefix="fx-macos-release-signing-test-") as tmp:
-            result, binary, event_log = self.run_release_script(
-                pathlib.Path(tmp),
-                {"APPLE_NOTARY_KEY_ID": "partial-key"},
-            )
-
-            output = result.stdout + result.stderr
-            self.assertNotEqual(0, result.returncode, output)
-            self.assertIn("only partially configured", output)
-            self.assertEqual(b"unsigned\n", binary.read_bytes())
-            self.assertFalse(event_log.exists())
-
 
 class MacosSigningWorkflowTests(unittest.TestCase):
+    def test_validation_builds_existing_versions_without_publishing(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        check_job = workflow_job(release, "check-version")
+        check_step = workflow_step(check_job, "      - name: Check if release needed\n")
+        check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
+        # A push starts a release only when it changes the version; a later
+        # push under the same version skips, and a manual run still releases.
+        for event, validate, tag_exists, previous, expected_needed, expected_publish in (
+            ("workflow_dispatch", "true", True, "0.0.8", "true", "false"),
+            ("workflow_dispatch", "true", False, "0.0.8", "true", "false"),
+            ("push", "false", True, "0.0.7", "false", "false"),
+            ("push", "false", False, "0.0.7", "true", "true"),
+            ("push", "false", False, "0.0.8", "false", "false"),
+            ("push", "false", False, None, "true", "true"),
+            ("workflow_dispatch", "false", False, "0.0.8", "true", "true"),
+        ):
+            with self.subTest(event=event, validate=validate, tag_exists=tag_exists, previous=previous):
+                with tempfile.TemporaryDirectory(prefix="fx-release-check-") as tmp:
+                    root = pathlib.Path(tmp)
+                    (root / "src").mkdir()
+                    (root / "src/version.zig").write_text(
+                        'pub const version = "0.0.8";\n'
+                    )
+                    shown = (
+                        f"printf 'pub const version = \"{previous}\";\\n'"
+                        if previous is not None
+                        else "exit 128"
+                    )
+                    git = root / "git"
+                    git.write_text(
+                        "#!/bin/sh\n"
+                        'case "$1" in\n'
+                        f"  rev-parse) exit {0 if tag_exists else 1} ;;\n"
+                        f"  show) {shown} ;;\n"
+                        "esac\n"
+                    )
+                    git.chmod(0o755)
+                    output = root / "outputs"
+                    env = dict(
+                        os.environ,
+                        PATH=f"{root}:{os.environ['PATH']}",
+                        GITHUB_OUTPUT=str(output),
+                        VALIDATE_ONLY=validate,
+                        EVENT_NAME=event,
+                        BEFORE_SHA="before",
+                    )
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", check_script],
+                        cwd=root, env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertIn(f"needed={expected_needed}\n", output.read_text())
+                    self.assertIn(f"publish={expected_publish}\n", output.read_text())
+                    self.assertIn("version=v0.0.8\n", output.read_text())
+
+    def test_a_push_reads_the_previous_version_from_main_zig_before_version_zig_existed(self) -> None:
+        # The push that adds src/version.zig compares it with the version
+        # src/main.zig held before, so it does not release again.
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        check_step = workflow_step(workflow_job(release, "check-version"), "      - name: Check if release needed\n")
+        check_script = textwrap.dedent(check_step.split("        run: |\n", 1)[1])
+        for previous, expected_needed in (("0.0.8", "false"), ("0.0.7", "true")):
+            with self.subTest(previous=previous), tempfile.TemporaryDirectory(prefix="fx-release-check-") as tmp:
+                root = pathlib.Path(tmp)
+                (root / "src").mkdir()
+                (root / "src/version.zig").write_text('pub const version = "0.0.8";\n')
+                git = root / "git"
+                git.write_text(
+                    "#!/bin/sh\n"
+                    'case "$1 $2" in\n'
+                    "  rev-parse*) exit 1 ;;\n"
+                    f"  'show before:src/main.zig') printf 'pub const version = \"{previous}\";\\n' ;;\n"
+                    "  show*) exit 128 ;;\n"
+                    "esac\n"
+                )
+                git.chmod(0o755)
+                output = root / "outputs"
+                env = dict(
+                    os.environ,
+                    PATH=f"{root}:{os.environ['PATH']}",
+                    GITHUB_OUTPUT=str(output),
+                    VALIDATE_ONLY="false",
+                    EVENT_NAME="push",
+                    BEFORE_SHA="before",
+                )
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", check_script],
+                    cwd=root, env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn(f"needed={expected_needed}\n", output.read_text())
+
+    def test_validation_keeps_both_arm64_signatures(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step = workflow_step(release, "      - name: Sign and notarize stable release candidate\n")
+        run = step.split("        run: ", 1)[1]
+        script = textwrap.dedent(run[2:]) if run.startswith("|\n") else run.strip()
+        for validate in ("true", "false"):
+            with self.subTest(validate=validate):
+                with tempfile.TemporaryDirectory(prefix="fx-signing-route-") as tmp:
+                    root = pathlib.Path(tmp)
+                    (root / "scripts").mkdir()
+                    signer = root / "scripts/sign-and-notarize-macos.sh"
+                    signer.write_text(
+                        "#!/bin/sh\nprintf '%s' \"${2-default}\" >> \"$1\"\n"
+                    )
+                    signer.chmod(0o755)
+                    candidate = root / "fx-pgso-aggregate/candidate/fx"
+                    candidate.parent.mkdir(parents=True)
+                    candidate.write_bytes(b"native:")
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        cwd=root,
+                        env=dict(
+                            os.environ, RUNNER_TEMP=str(root), VALIDATE_ONLY=validate,
+                        ),
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    control = root / "fx-signing-control/fx"
+                    if validate == "true":
+                        self.assertEqual(b"native:16384", candidate.read_bytes())
+                        self.assertEqual(b"native:4096", control.read_bytes())
+                    else:
+                        self.assertEqual(b"native:default", candidate.read_bytes())
+                        self.assertFalse(control.exists())
+
     def test_every_privileged_publish_job_uses_an_environment_gate(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         publish_libfx = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
 
-        release_job = release.split("  release:\n", 1)[1]
-        npm_publish_job = publish_libfx.split("  publish:\n", 1)[1]
+        release_job = workflow_job(release, "release")
+        npm_publish_job = workflow_job(publish_libfx, "publish")
 
-        self.assertIn("environment: release", release_job)
-        self.assertIn("environment: npm", npm_publish_job)
+        self.assertTrue(has_line(release_job, "environment: release"))
+        self.assertIn(
+            "environment: ${{ github.event_name == 'workflow_run' && "
+            "needs.metadata.outputs.channel == 'dev' && 'npm-dev' || 'npm' }}",
+            npm_publish_job,
+        )
+        self.assertIn(
+            'if [ "$CHANNEL" != stable ] && [ "$NPM_TAG" != dev ]; then',
+            npm_publish_job,
+        )
+
+    def test_workflow_step_ends_at_the_next_step_or_job(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  one:\n"
+            "    steps:\n"
+            "      - name: First\n"
+            "        run: echo one\n"
+            "      - run: echo unnamed\n"
+            "      - name: Second\n"
+            "        run: echo two\n"
+            "      -\n"
+            "        run: echo bare\n"
+            "      - name: Empty\n"
+            "      - name: Third\n"
+            "        run: echo three\n"
+            "  two:\n"
+            "    steps:\n"
+            "      - name: Empty last\n"
+            "  three:\n"
+            "    steps:\n"
+            "      - name: Before a header with a trailing space\n"
+            "        run: echo spaced\n"
+            "  four: \n"
+            "    steps:\n"
+            "      - name: Before a header with a comment\n"
+            "        run: echo commented\n"
+            "  five:  # the last job\n"
+            "    steps:\n"
+            "      - name: Last\n"
+            "        run: echo last\n"
+            "env:\n"
+            "  GLOBAL: value\n"
+        )
+        for name, expected in (
+            ("First", "        run: echo one\n"),
+            ("Second", "        run: echo two\n"),
+            ("Empty", ""),
+            ("Third", "        run: echo three\n"),
+            ("Empty last", ""),
+            ("Before a header with a trailing space", "        run: echo spaced\n"),
+            ("Before a header with a comment", "        run: echo commented\n"),
+            ("Last", "        run: echo last\n"),
+        ):
+            with self.subTest(step=name):
+                self.assertEqual(expected, workflow_step(workflow, f"      - name: {name}\n"))
+
+    def test_workflow_job_ends_at_the_next_job_header_or_top_level_key(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  one:\n"
+            "    runs-on: ubuntu-latest\n"
+            "  two: \n"
+            "    runs-on: macos-latest\n"
+            "  three:  # the last job\n"
+            "    runs-on: windows-latest\n"
+            "env:\n"
+            "  GLOBAL: value\n"
+        )
+        for name, expected in (
+            ("one", "    runs-on: ubuntu-latest\n"),
+            ("two", "    runs-on: macos-latest\n"),
+            ("three", "    runs-on: windows-latest\n"),
+        ):
+            with self.subTest(job=name):
+                self.assertEqual(expected, workflow_job(workflow, name))
+        with self.subTest(job="no jobs: block"):
+            with self.assertRaises(AssertionError):
+                workflow_job("on:\n  one:\n    types: [published]\n", "one")
+        with self.subTest(job="missing"):
+            with self.assertRaises(AssertionError):
+                workflow_job(workflow, "four")
+        with self.subTest(job="a key under env:, not a job"):
+            with self.assertRaises(AssertionError):
+                workflow_job(workflow, "GLOBAL")
+
+    def test_workflow_job_reads_only_job_headers_inside_jobs(self) -> None:
+        for name, workflow, expected in (
+            ("an empty job", "jobs:\n  one:\n  two:\n    runs-on: b\n", ""),
+            ("an empty last job with no final newline", "jobs:\n  zero:\n    runs-on: a\n  one:", ""),
+            (
+                "the same name under on: before jobs:",
+                "on:\n  one:\n    types: [published]\njobs:\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            (
+                "the same name under env: before jobs:",
+                "env:\n  one: true\njobs:\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            (
+                "a key with no space after its colon",
+                "jobs:\n  one:not_a_header\n    runs-on: fake\n  one:\n    runs-on: real\n",
+                "    runs-on: real\n",
+            ),
+            ("a jobs: line with a comment", "jobs:  # all jobs\n  one:\n    runs-on: real\n", "    runs-on: real\n"),
+        ):
+            with self.subTest(workflow=name):
+                self.assertEqual(expected, workflow_job(workflow, "one"))
+
+    def test_insert_after_libfx_publish_step_works_when_publish_is_the_last_job(self) -> None:
+        job = "jobs:\n  publish:\n    steps:\n      - name: Publish\n        run: echo publish"
+        step = "      - run: echo done\n"
+        for name, workflow, expected in (
+            ("ends with a newline", job + "\n", job + "\n" + step),
+            ("ends without a newline", job, job + "\n" + step),
+            ("a top-level key follows", job + "\nenv:\n  GLOBAL: value\n", job + "\n" + step + "env:\n  GLOBAL: value\n"),
+            ("a job header with a trailing space follows", job + "\n  later: \n", job + "\n" + step + "  later: \n"),
+            (
+                "the publish header has a trailing space",
+                job.replace("  publish:\n", "  publish: \n") + "\n",
+                job.replace("  publish:\n", "  publish: \n") + "\n" + step,
+            ),
+            (
+                "the publish header has a comment",
+                job.replace("  publish:\n", "  publish:  # npm\n") + "\n",
+                job.replace("  publish:\n", "  publish:  # npm\n") + "\n" + step,
+            ),
+        ):
+            with self.subTest(workflow=name):
+                self.assertEqual(expected, insert_after_libfx_publish_step(workflow, step))
+
+    def test_libfx_publish_guard_lets_only_stable_publish_a_tag_other_than_dev(
+        self,
+    ) -> None:
+        self.assert_libfx_publish_step_is_guarded(
+            PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        )
+
+    def test_libfx_publish_step_check_ignores_a_trailing_unnamed_step(self) -> None:
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        trailing_step = "      - run: echo done\n        env:\n          EXTRA: value\n"
+
+        self.assert_libfx_publish_step_is_guarded(
+            insert_after_libfx_publish_step(workflow, trailing_step)
+        )
+
+    def test_libfx_publish_step_check_rejects_env_moved_into_a_trailing_unnamed_step(
+        self,
+    ) -> None:
+        workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
+        step_start = workflow.index(LIBFX_PUBLISH_STEP_NAME)
+        env_start = workflow.index("        env:\n", step_start)
+        env_end = workflow.index("        run: |\n", env_start)
+        env_block = workflow[env_start:env_end]
+        without_env = workflow[:env_start] + workflow[env_end:]
+
+        with self.assertRaises(AssertionError):
+            self.assert_libfx_publish_step_is_guarded(
+                insert_after_libfx_publish_step(without_env, "      - run: echo done\n" + env_block)
+            )
+
+    def assert_libfx_publish_step_is_guarded(self, publish_libfx: str) -> None:
+        publish_job = workflow_job(publish_libfx, "publish")
+        publish_step = workflow_step(publish_job, LIBFX_PUBLISH_STEP_NAME)
+        _, step_script = publish_step.split("        run: |\n", 1)
+
+        # Step keys sit at indent 8 and the run script at indent 10, so this also
+        # finds a second env: after run: |.
+        step_lines = publish_step.splitlines()
+        key_pattern = re.compile(r"""^( *)(["']?)([A-Za-z_][A-Za-z0-9_]*)\2\s*:\s*(.*?)\s*$""")
+        step_keys = [
+            (i, match.group(3), match.group(4))
+            for i, match in enumerate(map(key_pattern.match, step_lines))
+            if match and len(match.group(1)) == 8
+        ]
+        env_entries = [(i, rest) for i, key, rest in step_keys if key == "env"]
+        self.assertEqual(1, len(env_entries), step_keys)
+        env_start, env_rest = env_entries[0]
+        self.assertTrue(
+            env_rest == "" or env_rest.startswith("#"),
+            f"the publish step's env: line is not a plain mapping: {env_rest!r}",
+        )
+        env_block = []
+        for line in step_lines[env_start + 1 :]:
+            if not line.strip() or line.strip().startswith("#"):
+                continue
+            if len(line) - len(line.lstrip()) <= 8:
+                break
+            env_block.append(line)
+        env_keys = []
+        for line in env_block:
+            match = key_pattern.match(line)
+            self.assertTrue(
+                match and len(match.group(1)) == 10,
+                f"the publish step's env block has a line that is not one plain key: {line!r}",
+            )
+            env_keys.append((match.group(3), match.group(4)))
+        for name, value in (
+            ("NPM_TAG", "${{ needs.metadata.outputs.npm_tag }}"),
+            ("CHANNEL", "${{ needs.metadata.outputs.channel }}"),
+        ):
+            with self.subTest(env=name):
+                self.assertEqual([value], [v for key, v in env_keys if key == name], env_keys)
+
+        script_lines = [line.strip() for line in step_script.splitlines()]
+        # The guard must run before anything else in the step, so nothing can
+        # publish or change CHANNEL or NPM_TAG before it decides.
+        self.assertEqual("set -euo pipefail", script_lines[0])
+        self.assertTrue(
+            script_lines[1].startswith('if [ "$CHANNEL" != stable ]'),
+            f"the dev-tag guard is not the first command of the publish step: {script_lines[1]!r}",
+        )
+        guard_start = 1
+        guard_end = script_lines.index("fi", guard_start) + 1
+        guard = "\n".join(script_lines[guard_start:guard_end]) + "\n"
+
+        cases = [
+            ("stable", "latest", 0),
+            ("stable", "dev", 0),
+            ("dev", "dev", 0),
+            ("dev", "latest", 1),
+            ("dev", "", 1),
+            ("", "latest", 1),
+            ("", "dev", 0),
+        ]
+        for channel, npm_tag, want in cases:
+            with self.subTest(channel=channel, npm_tag=npm_tag):
+                result = subprocess.run(
+                    ["bash", "-c", "set -euo pipefail\n" + guard],
+                    env={"PATH": os.environ["PATH"], "CHANNEL": channel, "NPM_TAG": npm_tag},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(want, result.returncode, result.stdout + result.stderr)
 
     def test_stable_release_is_the_only_workflow_with_signing_secrets(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         pgso = PGSO_WORKFLOW_PATH.read_text(encoding="utf-8")
+        pgso_linux = PGSO_LINUX_WORKFLOW_PATH.read_text(
+            encoding="utf-8"
+        ) + PGSO_LINUX_X86_64_WORKFLOW_PATH.read_text(encoding="utf-8")
+        dev_release = DEV_RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
 
         self.assertIn("build-macos-x86_64:", release)
-        self.assertIn("runs-on: macos-15-intel", release)
-        self.assertIn("build-macos-arm64:", release)
-        self.assertIn("runs-on: macos-15", release)
-        self.assertIn("build-windows-x86_64:", release)
-        self.assertIn("runs-on: windows-2025", release)
-        self.assertEqual(2, release.count("environment: apple-signing"))
-        self.assertEqual(
-            2,
-            release.count("scripts/sign-macos-release.sh zig-out/bin/fx"),
+        self.assertIn("sign-macos:", release)
+        # One job holds the signing secrets, so one approval signs both.
+        self.assertEqual(1, release.count("environment: apple-signing"))
+        intel_build = workflow_job(release, "build-macos-x86_64")
+        self.assertNotIn("environment:", intel_build)
+        self.assertNotIn("secrets.APPLE_", intel_build)
+        self.assertNotIn("sign-stable-release:", pgso)
+        self.assertNotIn("package_release", pgso)
+        self.assertNotIn("environment: apple-signing", pgso)
+        self.assertIn(
+            "scripts/sign-and-notarize-macos.sh "
+            '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"',
+            release,
+        )
+        arm64_caller = workflow_job(release, "build-macos-arm64")
+        assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
+        self.assertNotIn("package_release", arm64_caller)
+        sign_release = workflow_job(release, "sign-macos")
+        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64, build-macos-x86_64]"))
+        self.assertTrue(has_line(sign_release, "environment: apple-signing"))
+        self.assertIn(
+            'scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"',
+            sign_release,
         )
         self.assertIn(
-            "needs: [check-version, build-linux, build-macos-x86_64, "
-            "build-macos-arm64, build-windows-x86_64]",
+            "needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]",
             release,
         )
         workflow_call = pgso.split("  workflow_dispatch:\n", 1)[0]
-        self.assertNotIn("environment: apple-signing", pgso)
-        self.assertNotIn("sign-stable-release:", pgso)
-        self.assertNotIn("package_release", workflow_call)
-        self.assertNotIn("sign-macos-release.sh", pgso)
+        aggregate = workflow_job(pgso, "aggregate")
+        self.assertIn(
+            "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+            sign_release,
+        )
+        self.assertIn(
+            "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+            sign_release,
+        )
+        self.assertIn(
+            "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+            sign_release,
+        )
+        report_position = sign_release.index("python3 -m scripts.pgso report")
+        signing_position = sign_release.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"')
+        package_position = sign_release.index('tar -czf "$archive"')
+        self.assertLess(report_position, signing_position)
+        self.assertLess(signing_position, package_position)
+        intel_check = sign_release.index("      - name: Confirm the Intel binary is the one the build made\n")
+        intel_signing = sign_release.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"')
+        intel_package = sign_release.index("tar -czf fx-macos-x86_64.tar.gz")
+        self.assertLess(intel_check, intel_signing)
+        self.assertLess(intel_signing, intel_package)
         for secret_name in SECRET_NAMES:
             secret_reference = f"${{{{ secrets.{secret_name} }}}}"
             self.assertIn(secret_reference, release)
+            self.assertIn(secret_reference, sign_release)
             self.assertNotIn(secret_name, workflow_call)
+            self.assertNotIn(secret_name, aggregate)
             self.assertNotIn(secret_name, pgso)
-        for workflow_path in (REPO_ROOT / ".github" / "workflows").glob("*.yml"):
-            if workflow_path in (RELEASE_WORKFLOW_PATH, PGSO_WORKFLOW_PATH):
-                continue
-            workflow = workflow_path.read_text(encoding="utf-8")
-            for secret_name in SECRET_NAMES:
-                self.assertNotIn(secret_name, workflow, workflow_path.name)
-            self.assertNotIn("sign-and-notarize-macos", workflow, workflow_path.name)
+            self.assertNotIn(secret_name, pgso_linux)
+            self.assertNotIn(secret_name, dev_release)
+        self.assertNotIn("sign-and-notarize-macos", pgso)
+        self.assertNotIn("sign-and-notarize-macos", dev_release)
+
+    def test_a_local_uses_reads_a_yml_or_yaml_workflow_or_an_action_folder(self) -> None:
+        workflows = REPO_ROOT / ".github" / "workflows"
+        for name in ("pgso.yml", "pgso.yaml"):
+            with self.subTest(name):
+                self.assertEqual(workflows / name, local_uses_file(workflows / name))
+        action = REPO_ROOT / ".github" / "actions" / "setup-pgso"
+        self.assertEqual(action / "action.yml", local_uses_file(action))
 
     def test_pgso_release_chain_pins_every_external_action(self) -> None:
         mutable_references: list[str] = []
-        for path in (PGSO_WORKFLOW_PATH, PGSO_SETUP_ACTION_PATH):
+        pending = [RELEASE_WORKFLOW_PATH]
+        checked: set[pathlib.Path] = set()
+        while pending:
+            path = pending.pop()
+            if path in checked:
+                continue
+            checked.add(path)
             for line_number, line in enumerate(
                 path.read_text(encoding="utf-8").splitlines(),
                 start=1,
             ):
+                local = re.search(r"uses:\s+\./(\S+)", line)
+                if local:
+                    target = REPO_ROOT / local.group(1)
+                    pending.append(local_uses_file(target))
+                    continue
                 match = re.search(r"uses:\s+([^\s@]+)@([^\s#]+)", line)
                 if match and not re.fullmatch(r"[0-9a-f]{40}", match.group(2)):
                     mutable_references.append(
                         f"{path.relative_to(REPO_ROOT)}:{line_number}: {line.strip()}"
                     )
 
+        for path in (
+            PGSO_WORKFLOW_PATH,
+            PGSO_LINUX_WORKFLOW_PATH,
+            PGSO_LINUX_X86_64_WORKFLOW_PATH,
+            PGSO_SETUP_ACTION_PATH,
+        ):
+            self.assertIn(path, checked)
         self.assertEqual([], mutable_references)
+
+
+class LinuxReleaseWorkflowTests(unittest.TestCase):
+    def release_job(self, name: str) -> str:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        return workflow_job(release, name)
+
+    def test_release_ships_the_qualified_pgso_candidate_for_each_linux_target(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("\n  build-linux:\n", release)
+        self.assertNotIn("zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}", release)
+
+        for job, workflow_path in (
+            ("build-linux-aarch64", PGSO_LINUX_WORKFLOW_PATH),
+            ("build-linux-x86_64", PGSO_LINUX_X86_64_WORKFLOW_PATH),
+        ):
+            with self.subTest(job=job):
+                caller = self.release_job(job)
+                self.assertIn(f"uses: ./.github/workflows/{workflow_path.name}", caller)
+                self.assertIn("evidence-retention-days: 90", caller)
+                assert_pgso_caller_passes_only_google_client_secret(self, caller)
+                workflow = workflow_path.read_text(encoding="utf-8")
+                triggers = top_level_block(workflow, "on")
+                self.assertIn("  workflow_call:\n", triggers)
+                self.assertIn("value: ${{ jobs.aggregate.outputs.artifact-id }}", triggers)
+                self.assertIn("artifact-id: ${{ steps.upload.outputs.artifact-id }}", workflow)
+                self.assertIn(
+                    "retention-days: ${{ inputs.evidence-retention-days || 14 }}", workflow
+                )
+
+        package = self.release_job("package-linux")
+        self.assertIn("needs: [check-version, build-linux-aarch64, build-linux-x86_64]", package)
+        self.assertIn("runs-on: ${{ matrix.runner }}", package)
+        for name, runner, arch, build in (
+            ("linux-aarch64", "ubuntu-24.04-arm", "aarch64", "build-linux-aarch64"),
+            ("linux-x86_64", "ubuntu-24.04", "x86_64", "build-linux-x86_64"),
+        ):
+            with self.subTest(name=name):
+                self.assertIn(
+                    f"          - name: {name}\n"
+                    f"            runner: {runner}\n"
+                    f"            arch: {arch}\n"
+                    f"            artifact-id: ${{{{ needs.{build}.outputs.artifact-id }}}}\n",
+                    package,
+                )
+        self.assertIn('test "$(uname -m)" = "$ARCH"', package)
+        self.assertIn("artifact-ids: ${{ matrix.artifact-id }}", package)
+        self.assertNotIn("environment:", package)
+        report = package.index("python3 -m scripts.pgso report")
+        digest = package.index("- name: Confirm the candidate is the qualified binary")
+        smoke = package.index('candidate/fx" --version')
+        archive = package.index("tar -czf")
+        self.assertLess(report, digest)
+        self.assertLess(digest, smoke)
+        self.assertLess(smoke, archive)
+        self.assertIn("ARCHIVE: fx-${{ matrix.name }}.tar.gz", package)
+        self.assertIn("          name: fx-${{ matrix.name }}\n", package)
+
+    def test_the_evidence_artifact_keeps_the_candidate_at_its_root(self) -> None:
+        # package-linux reads candidate/fx and manifest.json from the root of
+        # the evidence artifact, which is the folder `distributed aggregate`
+        # writes them to.
+        for workflow_path in (PGSO_LINUX_WORKFLOW_PATH, PGSO_LINUX_X86_64_WORKFLOW_PATH):
+            with self.subTest(workflow=workflow_path.name):
+                workflow = workflow_path.read_text(encoding="utf-8")
+                aggregate = workflow_job(workflow, "aggregate")
+                self.assertIn('--output-dir "$RUNNER_TEMP/fx-pgso-aggregate"', aggregate)
+                evidence = workflow_step(aggregate, "      - name: Upload evidence\n")
+                self.assertIn("        id: upload\n", evidence)
+                self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
+                logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
+                self.assertTrue(has_line(logs, "if: always()"))
+                self.assertIn("path: ${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
+                self.assertNotIn("id: upload", logs)
+                self.assertIn("needs: [unit-tests, candidate, behavior, measure]", aggregate)
+
+    def test_release_rejects_a_candidate_that_is_not_the_qualified_binary(self) -> None:
+        package = self.release_job("package-linux")
+        step = workflow_step(package, "      - name: Confirm the candidate is the qualified binary\n")
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        qualified = hashlib.sha256(b"qualified").hexdigest()
+        for shipped, expected_exit in ((b"qualified", 0), (b"rebuilt", 1)):
+            with self.subTest(shipped=shipped):
+                with tempfile.TemporaryDirectory(prefix="fx-linux-release-") as tmp:
+                    root = pathlib.Path(tmp)
+                    candidate = root / "fx-pgso/candidate/fx"
+                    candidate.parent.mkdir(parents=True)
+                    candidate.write_bytes(shipped)
+                    (root / "fx-pgso/manifest.json").write_text(
+                        json.dumps(
+                            {"evidence": {"artifacts": {"candidate": {"sha256": qualified}}}}
+                        ),
+                        encoding="utf-8",
+                    )
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        cwd=root,
+                        env=dict(os.environ, RUNNER_TEMP=str(root)),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(expected_exit, result.returncode, result.stderr)
+                    if expected_exit:
+                        self.assertIn("is not the qualified", result.stderr)
+
+
+class IntelReleaseWorkflowTests(unittest.TestCase):
+    """The Intel binary builds on Linux, sign-macos signs it with the arm64
+    candidate, and an Intel Mac runs the signed archive before release."""
+
+    def setUp(self) -> None:
+        self.release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.build = workflow_job(self.release, "build-macos-x86_64")
+        self.sign = workflow_job(self.release, "sign-macos")
+        self.verify = workflow_job(self.release, "verify-macos-x86_64")
+
+    def test_builds_on_linux_with_the_release_flags(self) -> None:
+        self.assertTrue(has_line(self.build, "runs-on: ubuntu-24.04", "    "))
+        # The same shallow checkout as the macOS build had, so the build
+        # number and commit that build.zig reads are the same.
+        self.assertIn("      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n\n", self.build)
+        self.assertNotIn("fetch-depth", self.build)
+        setup = workflow_step(self.build, "      - name: Setup Zig\n")
+        self.assertTrue(has_line(setup, 'version: "0.17.1"'))
+        self.assertTrue(has_line(setup, "use-cache: false"))
+        build = workflow_step(self.build, "      - name: Build\n")
+        self.assertTrue(has_line(build, "FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}"))
+        self.assertTrue(has_line(build, "run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos"))
+        self.assertNotIn("update-channel", self.build)
+        upload = workflow_step(self.build, "      - name: Upload the unsigned Intel binary\n")
+        # The release job downloads fx-*, so the unsigned binary never ships.
+        self.assertTrue(has_line(upload, "name: unsigned-macos-x86_64"))
+
+    def confirm_script(self) -> str:
+        return step_script(workflow_step(self.sign, "      - name: Confirm the Intel binary is the one the build made\n"))
+
+    def run_confirm(self, content: bytes, expected: str, archs: str = "x86_64") -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="fx-intel-confirm-"))
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(tmp)], check=False))
+        binary = tmp / "fx-macos-x86_64" / "fx"
+        binary.parent.mkdir()
+        binary.write_bytes(content)
+        binary.chmod(0o644)
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        xcrun = bin_dir / "xcrun"
+        xcrun.write_text(f"#!/bin/sh\ntest \"$1\" = lipo && test \"$2\" = -archs && echo {archs}\n")
+        xcrun.chmod(0o755)
+        shasum = bin_dir / "shasum"
+        shasum.write_text('#!/bin/sh\ntest "$1 $2" = "-a 256" && sha256sum "$3"\n')
+        shasum.chmod(0o755)
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", self.confirm_script()],
+            env=dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", RUNNER_TEMP=str(tmp), EXPECTED_SHA256=expected),
+            capture_output=True, text=True,
+        )
+        return result, binary
+
+    def test_signs_only_the_bytes_the_build_checked(self) -> None:
+        content = b"intel binary"
+        good = hashlib.sha256(content).hexdigest()
+        result, binary = self.run_confirm(content, good)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(os.access(binary, os.X_OK))
+        for expected, archs in ((hashlib.sha256(b"other").hexdigest(), "x86_64"), ("", "x86_64"), (good, "arm64")):
+            with self.subTest(expected=expected, archs=archs):
+                result, binary = self.run_confirm(content, expected, archs)
+                self.assertNotEqual(0, result.returncode)
+                self.assertFalse(os.access(binary, os.X_OK))
+        self.assertIn("EXPECTED_SHA256: ${{ needs.build-macos-x86_64.outputs.sha256 }}", self.sign)
+        self.assertIn("sha256: ${{ steps.binary.outputs.sha256 }}", self.build)
+
+    def test_the_signed_archive_runs_on_an_intel_mac_before_release(self) -> None:
+        self.assertTrue(has_line(self.verify, "runs-on: macos-15-intel", "    "))
+        self.assertTrue(has_line(self.verify, "needs: [check-version, sign-macos]", "    "))
+        self.assertTrue(has_line(
+            self.verify,
+            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos.result != 'skipped' }}",
+            "    ",
+        ))
+        self.assertIn('run: test "$(uname -m)" = x86_64', self.verify)
+        verify = workflow_step(self.verify, "      - name: Verify notarized Intel binary\n")
+        # It runs in every release, not only in a validation run.
+        self.assertNotIn("if:", verify)
+        binary = '"$RUNNER_TEMP/fx-macos-x86_64/unpacked/fx"'
+        self.assertTrue(has_line(verify, f"codesign --verify --strict --check-notarization -R=notarized {binary}"))
+        self.assertTrue(has_line(verify, f"{binary} --version"))
+        self.assertTrue(has_line(verify, f"{binary} help"))
+        download = workflow_step(self.verify, "      - name: Download the Intel release artifact\n")
+        self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
+        self.assertIn("    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]\n", self.release)
+
+    def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
+        unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
+        self.assertTrue(has_line(unpack, "shasum -a 256 -c fx-macos-x86_64.tar.gz.sha256"))
+        self.assertTrue(has_line(unpack, "test -x unpacked/fx"))
+        for key in ("if:", "continue-on-error"):
+            self.assertNotIn(key, unpack)
+        script = step_script(unpack)
+        if subprocess.run(["sh", "-c", "command -v shasum"], capture_output=True).returncode != 0:
+            self.skipTest("shasum is not installed")
+        for case in ("good", "tampered", "not executable"):
+            with self.subTest(case), tempfile.TemporaryDirectory(prefix="fx-intel-unpack-") as tmp:
+                root = pathlib.Path(tmp)
+                folder = root / "fx-macos-x86_64"
+                package = root / "package"
+                folder.mkdir()
+                package.mkdir()
+                fx = package / "fx"
+                fx.write_bytes(b"signed intel binary")
+                fx.chmod(0o644 if case == "not executable" else 0o755)
+                for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                    (package / name).write_text(name)
+                subprocess.run(
+                    ["tar", "-czf", "fx-macos-x86_64.tar.gz", "-C", str(package), "fx", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+                    cwd=folder, check=True,
+                )
+                digest = subprocess.run(
+                    ["shasum", "-a", "256", "fx-macos-x86_64.tar.gz"], cwd=folder, check=True, capture_output=True, text=True,
+                ).stdout
+                (folder / "fx-macos-x86_64.tar.gz.sha256").write_text(digest)
+                if case == "tampered":
+                    with open(folder / "fx-macos-x86_64.tar.gz", "ab") as archive:
+                        archive.write(b"x")
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", script],
+                    env=dict(os.environ, RUNNER_TEMP=str(root)), capture_output=True, text=True,
+                )
+                self.assertEqual(case == "good", result.returncode == 0, result.stdout + result.stderr)
+
+    def test_the_intel_steps_cannot_be_skipped(self) -> None:
+        for name in (
+            "Download the unsigned Intel binary",
+            "Confirm the Intel binary is the one the build made",
+            "Sign and notarize the Intel binary",
+            "Package the Intel release binary",
+            "Upload the Intel release artifact",
+        ):
+            with self.subTest(name):
+                step = workflow_step(self.sign, f"      - name: {name}\n")
+                self.assertNotIn("if:", step)
+                self.assertNotIn("continue-on-error", step)
+
+    def test_the_intel_archive_is_signed_before_the_arm64_candidate_is_read(self) -> None:
+        # A Release run whose arm64 candidate did not qualify, as v0.0.20's
+        # did, still signs, uploads, and verifies the Intel archive for a
+        # release published by hand with sign-macos-arm64-from-run.yml.
+        self.assertTrue(has_line(
+            self.sign,
+            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}",
+            "    ",
+        ))
+        order = [
+            "      - name: Download the unsigned Intel binary\n",
+            "      - name: Confirm the Intel binary is the one the build made\n",
+            "      - name: Sign and notarize the Intel binary\n",
+            "      - name: Package the Intel release binary\n",
+            "      - name: Upload the Intel release artifact\n",
+            "      - name: Stop when the arm64 candidate did not qualify\n",
+            "      - name: Download eligible candidate\n",
+            "      - name: Confirm release eligibility\n",
+            "      - name: Sign and notarize stable release candidate\n",
+        ]
+        positions = [self.sign.index(name) for name in order]
+        self.assertEqual(sorted(positions), positions)
+        stop = workflow_step(self.sign, "      - name: Stop when the arm64 candidate did not qualify\n")
+        self.assertTrue(has_line(stop, "if: needs.build-macos-arm64.result != 'success'"))
+        self.assertTrue(has_line(stop, "exit 1"))
+        self.assertNotIn("continue-on-error", stop)
+
+    def test_the_intel_archive_is_packaged_as_before(self) -> None:
+        package = workflow_step(self.sign, "      - name: Package the Intel release binary\n")
+        self.assertTrue(has_line(package, "tar -czf fx-macos-x86_64.tar.gz -C \"$package_dir\" fx LICENSE THIRD_PARTY_NOTICES.md"))
+        self.assertTrue(has_line(package, "shasum -a 256 fx-macos-x86_64.tar.gz > fx-macos-x86_64.tar.gz.sha256"))
+        upload = workflow_step(self.sign, "      - name: Upload the Intel release artifact\n")
+        self.assertTrue(has_line(upload, "name: fx-macos-x86_64"))
+        self.assertTrue(has_line(upload, "if-no-files-found: error"))
+
+
+SIGN_FROM_RUN_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "sign-macos-arm64-from-run.yml"
+RELEASE_ARM64_COPIED_STEPS = (
+    "      - name: Require native arm64 host\n",
+    "      - name: Restore executable mode\n",
+    "      - name: Package stable release candidate\n",
+    "      - name: Upload stable release artifact\n",
+)
+SIGN_FROM_RUN_GUARD_STEP = "      - name: Confirm the run is a Release push run on main\n"
+SIGN_FROM_RUN_HASH_STEP = "      - name: Confirm the candidate is the expected binary\n"
+SIGN_FROM_RUN_CANDIDATE = '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'
+GOOD_RUN_FIELDS = (
+    ".github/workflows/release.yml",
+    "push",
+    "main",
+    "vercel-labs/fx",
+    "vercel-labs/fx",
+    "1da8221cafc4df7893d5afd78ede6b93f1413837",
+)
+
+
+def step_code(step: str) -> list[str]:
+    """The step's lines without whole-line comments or blank lines, so a
+    comment before the next step does not count as part of this one."""
+    return [line for line in step.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def step_script(step: str) -> str:
+    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+
+class ReleaseWorkflowStructureTests(unittest.TestCase):
+    """release.yml read as YAML, so a file GitHub cannot load, or a key that
+    the text checks above read from the wrong place, fails here."""
+
+    # sign-macos runs when the arm64 build failed, so the Intel archive is
+    # signed for the recovery path. Only release's implicit success() over
+    # every job it needs stops a publish then: no status function belongs in
+    # its condition.
+    RELEASE_IF = (
+        "needs.check-version.outputs.publish == 'true'"
+        " && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)"
+    )
+    RELEASE_NEEDS = ["check-version", "package-linux", "build-macos-arm64", "sign-macos", "verify-macos-x86_64"]
+
+    def setUp(self) -> None:
+        self.workflow = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
+
+    def test_release_yml_is_a_workflow_github_can_load(self) -> None:
+        self.assertIsInstance(self.workflow, dict)
+        for key in ("name", "on", "jobs"):
+            self.assertIn(key, self.workflow)
+        jobs = self.workflow["jobs"]
+        self.assertIsInstance(jobs, dict)
+        self.assertIn("release", jobs)
+        for name, job in jobs.items():
+            with self.subTest(name):
+                self.assertIsInstance(job, dict)
+                needs = job.get("needs", [])
+                needs = [needs] if isinstance(needs, str) else needs
+                self.assertIsInstance(needs, list)
+                for need in needs:
+                    self.assertIn(need, jobs)
+                    self.assertNotEqual(need, name)
+                if "uses" in job:
+                    # A job that calls a reusable workflow has no runner or steps.
+                    self.assertIsInstance(job["uses"], str)
+                    self.assertNotIn("runs-on", job)
+                    self.assertNotIn("steps", job)
+                    continue
+                self.assertIsInstance(job.get("runs-on"), str)
+                steps = job.get("steps")
+                self.assertIsInstance(steps, list)
+                self.assertTrue(steps)
+                for step in steps:
+                    self.assertIsInstance(step, dict)
+                    self.assertEqual(1, ("uses" in step) + ("run" in step), step)
+
+    def test_release_publishes_only_when_every_job_it_needs_passed(self) -> None:
+        release = self.workflow["jobs"]["release"]
+        self.assertEqual(release.get("if"), self.RELEASE_IF)
+        self.assertIsNone(re.search(r"\b(?:always|cancelled|failure|success)\s*\(", release["if"]))
+        self.assertEqual(release.get("needs"), self.RELEASE_NEEDS)
+        self.assertEqual(release.get("environment"), "release")
+        self.assertNotIn("continue-on-error", release)
+
+
+class SignFromRunWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.release_job = workflow_job(release, "sign-macos")
+        self.workflow = SIGN_FROM_RUN_WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.job = workflow_job(self.workflow, "sign-macos-arm64")
+
+    def test_copied_steps_are_release_copies(self) -> None:
+        for name_line in RELEASE_ARM64_COPIED_STEPS:
+            with self.subTest(step=name_line.strip()):
+                self.assertEqual(
+                    step_code(workflow_step(self.release_job, name_line)),
+                    step_code(workflow_step(self.job, name_line)),
+                )
+        for line in (
+            "    runs-on: macos-15\n",
+            "    environment: apple-signing\n",
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n",
+        ):
+            self.assertIn(line, self.release_job)
+            self.assertIn(line, self.job)
+
+    def test_signing_runs_release_publish_command_with_the_same_secrets(self) -> None:
+        name_line = "      - name: Sign and notarize stable release candidate\n"
+        release_step = step_code(workflow_step(self.release_job, name_line))
+        step = step_code(workflow_step(self.job, name_line))
+        command = f"scripts/sign-and-notarize-macos.sh {SIGN_FROM_RUN_CANDIDATE}"
+        self.assertIn("            " + command, release_step)
+        self.assertEqual(
+            ["        env:"]
+            + [line for line in release_step if "secrets.APPLE_" in line]
+            + ["        run: " + command],
+            step,
+        )
+
+    def test_runs_only_on_main_outside_the_release_queue(self) -> None:
+        self.assertTrue(has_line(self.workflow, "  workflow_dispatch:"))
+        self.assertNotIn("\n  push:", self.workflow)
+        self.assertTrue(has_line(self.job, "    if: github.ref == 'refs/heads/main'"))
+        self.assertTrue(has_line(self.workflow, "  group: sign-macos-arm64-from-run"))
+        self.assertNotIn("stable-release", self.workflow)
+        self.assertIn("python3 -m scripts.pgso report", self.release_job)
+        self.assertNotIn("scripts.pgso report", self.job)
+
+    def test_the_run_guard_comes_before_checkout_and_download(self) -> None:
+        guard = self.job.index(SIGN_FROM_RUN_GUARD_STEP)
+        self.assertEqual(-1, self.job.find("      - ", 0, guard))
+        self.assertLess(guard, self.job.index("actions/checkout@"))
+        self.assertLess(guard, self.job.index("actions/download-artifact@"))
+        step = workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", step)
+        self.assertIn("RUN_ID: ${{ inputs.run_id }}", step)
+        self.assertIn("run-id: ${{ inputs.run_id }}", self.job)
+
+    def run_guard(self, fields: tuple[str, ...], run_id: str = "48386029908") -> subprocess.CompletedProcess[str]:
+        script = step_script(workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP))
+        with tempfile.TemporaryDirectory(prefix="fx-sign-from-run-") as tmp:
+            root = pathlib.Path(tmp)
+            calls = root / "gh-calls"
+            fake_gh = root / "bin/gh"
+            fake_gh.parent.mkdir()
+            # The fake answers the guard's jq query with the fields in order;
+            # the test of the query text below pins which fields it reads.
+            fake_gh.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_CALLS\"\nprintf '%s' \"$FAKE_RUN_FIELDS\"\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                cwd=root,
+                env=dict(
+                    os.environ,
+                    PATH=f"{fake_gh.parent}:{os.environ['PATH']}",
+                    GH_CALLS=str(calls),
+                    GH_TOKEN="token",
+                    FAKE_RUN_FIELDS="\n".join(fields),
+                    RUN_ID=run_id,
+                    REPOSITORY="vercel-labs/fx",
+                    EXPECTED_HEAD_SHA=GOOD_RUN_FIELDS[-1],
+                ),
+                capture_output=True,
+                text=True,
+            )
+            result.gh_calls = calls.read_text(encoding="utf-8") if calls.exists() else ""  # type: ignore[attr-defined]
+            return result
+
+    def test_the_run_guard_reads_each_field_it_checks(self) -> None:
+        step = workflow_step(self.job, SIGN_FROM_RUN_GUARD_STEP)
+        self.assertIn(
+            "[.path, .event, .head_branch, .repository.full_name, .head_repository.full_name, .head_sha]",
+            step,
+        )
+        self.assertIn('gh api "repos/$REPOSITORY/actions/runs/$RUN_ID"', step)
+        self.assertIn("REPOSITORY: ${{ github.repository }}", step)
+        self.assertIn("EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}", step)
+
+    def test_the_run_guard_accepts_only_a_release_push_run_on_main(self) -> None:
+        result = self.run_guard(GOOD_RUN_FIELDS)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertIn("api repos/vercel-labs/fx/actions/runs/48386029908", result.gh_calls)  # type: ignore[attr-defined]
+        bad_values = (
+            ".github/workflows/ci.yml",
+            "pull_request",
+            "feature",
+            "someone/fx",
+            "someone/fx",
+            "0" * 40,
+        )
+        for index, bad in enumerate(bad_values):
+            fields = GOOD_RUN_FIELDS[:index] + (bad,) + GOOD_RUN_FIELDS[index + 1 :]
+            with self.subTest(field=index, value=bad):
+                result = self.run_guard(fields)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        result = self.run_guard(GOOD_RUN_FIELDS[:4] + ("",) + GOOD_RUN_FIELDS[5:])
+        self.assertEqual(1, result.returncode)
+
+    def test_the_run_guard_refuses_a_run_id_that_is_not_a_number(self) -> None:
+        for run_id in ("", "../../pulls/1", "48386029908/attempts/1"):
+            with self.subTest(run_id=run_id):
+                result = self.run_guard(GOOD_RUN_FIELDS, run_id=run_id)
+                self.assertEqual(1, result.returncode)
+                self.assertEqual("", result.gh_calls)  # type: ignore[attr-defined]
+
+    def test_the_maintainer_hash_decides_not_the_manifest(self) -> None:
+        step = workflow_step(self.job, SIGN_FROM_RUN_HASH_STEP)
+        self.assertIn("EXPECTED_SHA256: ${{ inputs.expected_sha256 }}", step)
+        self.assertNotIn("manifest", step)
+        self.assertLess(self.job.index(SIGN_FROM_RUN_HASH_STEP), self.job.index("scripts/sign-and-notarize-macos.sh"))
+        script = step_script(step)
+        expected = hashlib.sha256(b"qualified").hexdigest()
+        for shipped, given, expected_exit in (
+            (b"qualified", expected, 0),
+            (b"rebuilt", expected, 1),
+            (b"qualified", expected.upper(), 1),
+            (b"qualified", "", 1),
+        ):
+            with self.subTest(shipped=shipped, given=given):
+                with tempfile.TemporaryDirectory(prefix="fx-sign-from-run-") as tmp:
+                    root = pathlib.Path(tmp)
+                    candidate = root / "fx-pgso-aggregate/candidate/fx"
+                    candidate.parent.mkdir(parents=True)
+                    candidate.write_bytes(shipped)
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", script],
+                        cwd=root,
+                        env=dict(os.environ, RUNNER_TEMP=str(root), EXPECTED_SHA256=given),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(expected_exit, result.returncode, result.stdout + result.stderr)
+
+    def test_no_step_runs_the_downloaded_candidate(self) -> None:
+        code_lines = step_code(self.job)
+        code = "\n".join(code_lines)
+        self.assertNotIn("--version", code)
+        self.assertNotIn(" help", code)
+        self.assertNotIn("validate_only", "\n".join(step_code(self.workflow)))
+        self.assertNotIn('"$binary"', code)
+        self.assertNotIn("codesign --verify", code)
+        for line in code_lines:
+            code = line.strip().removeprefix("run: ")
+            with self.subTest(line=code):
+                self.assertFalse(code.startswith('"$RUNNER_TEMP/fx-pgso-aggregate'), code)
+                self.assertNotIn('$("$RUNNER_TEMP', code)
+
+    def test_the_signing_script_never_runs_the_binary(self) -> None:
+        # Join continued lines, so an argument on its own line stays part of
+        # the command that takes it.
+        script = SCRIPT_PATH.read_text(encoding="utf-8").replace("\\\n", " ")
+        uses = [line.strip() for line in script.splitlines() if "${binary_path}" in line]
+        self.assertTrue(uses)
+        for line in uses:
+            with self.subTest(line=line):
+                self.assertFalse(line.startswith('"${binary_path}"'), line)
+                self.assertFalse(line.startswith("${binary_path}"), line)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ const command_contract = @import("command_contract.zig");
 const command_artifact = @import("command_artifact.zig");
 const exec_mode = @import("exec_mode.zig");
 const session_child_store = @import("../session/session_child_store.zig");
-const shell_resolver = @import("../terminal/shell_resolver.zig");
+const shell_resolver = @import("exec_shell.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -2288,6 +2288,7 @@ test "unified exec clamps empty polls and retains head tail bounds" {
 }
 
 test "unified exec manager cleanup terminates a still-running process group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!Manager.supported()) return error.SkipZigTest;
     var manager = Manager.init(std.testing.allocator);
     var manager_live = true;

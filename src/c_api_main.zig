@@ -1,8 +1,11 @@
-//! Versioned C boundary. Valid handles remain owned by the host, which must
-//! serialize destruction against every other operation on the same handle.
+//! fork(byok): the versioned C boundary of libfx_core (`include/fx.h`).
+//! Valid handles stay owned by the host, which must serialize destruction
+//! against every other operation on the same handle.
 const std = @import("std");
 const runtime = @import("core/embedding/runtime.zig");
 const build_options = @import("build_options");
+
+pub const abi_version: u32 = 1;
 
 pub const Handle = opaque {};
 threadlocal var error_buffer: [256]u8 = @splat(0);
@@ -22,7 +25,7 @@ fn unwrap(handle: *Handle) *runtime.Runtime {
 }
 
 export fn fx_abi_version() callconv(.c) u32 {
-    return 1;
+    return abi_version;
 }
 
 export fn fx_revision() callconv(.c) [*:0]const u8 {

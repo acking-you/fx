@@ -3,10 +3,14 @@ const builtin_tools = @import("../../../../builtins/tools.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const types = @import("../../../shared/types.zig");
 const session_runtime = @import("../../../session/session.zig");
+const session_child_store = @import("../../../session/session_child_store.zig");
+const command_replay_store = @import("../../../session/command_replay_store.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
 const io_mod = @import("../../../shared/io.zig");
 
 const test_support = @import("support.zig");
+const runtime_deps = @import("../deps.zig");
+const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 const HistoryTurn = types.HistoryTurn;
@@ -20,6 +24,7 @@ const read_file_advertised_functions = [_]model_tool_schema.FunctionSchema{built
 const FakeCompletion = test_support.FakeCompletion;
 const FakeGateway = test_support.FakeGateway;
 const FakeAgentRuntimeDeps = test_support.FakeAgentRuntimeDeps;
+const FakeExecPlan = test_support.FakeExecPlan;
 const PromptFixture = test_support.PromptFixture;
 
 const runFakePrompt = test_support.runFakePrompt;
@@ -74,22 +79,21 @@ fn expectGatewayPromptRoleContentKinds(gateway: *const FakeGateway, index: usize
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[index], .{});
     defer parsed.deinit();
 
-    const input = parsed.value.object.get("input") orelse return error.TestExpectedPromptMessageMissing;
-    try std.testing.expect(input == .array);
-    for (input.array.items) |entry| {
+    const prompt = parsed.value.object.get("prompt").?.array.items;
+    for (prompt) |entry| {
         try std.testing.expect(entry == .object);
-        const item_type = entry.object.get("type") orelse return error.TestExpectedPromptMessageMissing;
-        try std.testing.expect(item_type == .string);
-        if (std.mem.eql(u8, item_type.string, "message")) {
-            const role = entry.object.get("role") orelse return error.TestExpectedPromptRoleMissing;
-            try std.testing.expect(role == .string);
-            try std.testing.expect(std.mem.eql(u8, role.string, "user") or
-                std.mem.eql(u8, role.string, "assistant"));
-            try std.testing.expect(entry.object.get("content") != null);
+        const role = entry.object.get("role") orelse return error.TestExpectedPromptRoleMissing;
+        try std.testing.expect(role == .string);
+        const content = entry.object.get("content") orelse return error.TestExpectedPromptMessageMissing;
+        if (std.mem.eql(u8, role.string, "system")) {
+            try std.testing.expect(content == .string);
+        } else if (std.mem.eql(u8, role.string, "user") or
+            std.mem.eql(u8, role.string, "assistant") or
+            std.mem.eql(u8, role.string, "tool"))
+        {
+            try std.testing.expect(content == .array);
         } else {
-            try std.testing.expect(std.mem.eql(u8, item_type.string, "function_call") or
-                std.mem.eql(u8, item_type.string, "function_call_output") or
-                std.mem.eql(u8, item_type.string, "reasoning"));
+            return error.TestUnexpectedPromptRole;
         }
     }
 }
@@ -169,6 +173,74 @@ test "processQueuedPrompt persists partial-text cancellation as interrupted once
     try std.testing.expect(hooks.history_turns.items[0].interrupted.tool_call == null);
 }
 
+test "automatic text steering resumes the same turn without interrupted history" {
+    const alloc = std.testing.allocator;
+    const chunks = [_][]const u8{"Partial answer"};
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &chunks, .cancel_after_chunks = true },
+        .{ .content = "Updated answer" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    const steering = [_][]const u8{ "first update", "second update" };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{
+        "Partial answer",
+        "user_steering",
+        "first update",
+        "user_steering",
+        "second update",
+    });
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_event_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expect(hooks.history_turns.items[0] == .assistant);
+    try std.testing.expectEqualStrings("Updated answer", hooks.finish_assistant_text.?);
+    const execution = hooks.history_turns.items[0].assistant.execution;
+    try std.testing.expectEqual(@as(usize, 2), execution.steering.len);
+    try std.testing.expectEqualStrings("first update", execution.steering[0].text);
+    try std.testing.expectEqualStrings("second update", execution.steering[1].text);
+}
+
+test "a steer that joins before a step's first request does not spend the step" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"a\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Answer" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "first output" } }};
+    // The tool's run sets the cancel and its result stands, so the cancel is
+    // seen at the top of step 2, before its request goes out.
+    hooks.set_on_exec = &fixture.cancel_flag;
+    const steering = [_][]const u8{"STEER_BEFORE_REQUEST"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var config = fixture.config();
+    // Step 2 is the last step: the steer joins its request and must not spend it.
+    config.agent_step_limit = 2;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "first output", "user_steering", "STEER_BEFORE_REQUEST" });
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    try std.testing.expectEqualStrings("Answer", hooks.finish_assistant_text.?);
+}
+
 test "streamed presentation preserves raw partial through cancellation" {
     const alloc = std.testing.allocator;
     const invisible_chunks = [_][]const u8{" \t\r\n"};
@@ -224,6 +296,30 @@ test "streamed presentation preserves raw partial through cancellation" {
     }
 }
 
+test "clear language mismatch is absent from cancelled history" {
+    const alloc = std.testing.allocator;
+    const chunks = [_][]const u8{"我会先检查锁文件和依赖清单。"};
+    const completions = [_]FakeCompletion{.{
+        .chunks = &chunks,
+        .cancel_after_chunks = true,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.prompt = @constCast("The lockfile is broken again.");
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+    try std.testing.expect(hooks.history_turns.items[0].interrupted.assistant == null);
+    try std.testing.expectEqual(@as(usize, 0), hooks.assistant_sources.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+}
+
 test "processQueuedPrompt cancellation after valid tool finish settles streamed calls" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
@@ -266,7 +362,7 @@ test "processQueuedPrompt cancellation after valid tool finish settles streamed 
 test "processQueuedPrompt in-stream cancellation settles every eligible provisional start" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
-        toolCall("call_command", "exec_command", "{\"cmd\":\"true\"}"),
+        toolCall("call_command", "terminal", "{}"),
         toolCall("call_read", "read_file", "{}"),
     };
     const completions = [_]FakeCompletion{.{
@@ -287,7 +383,6 @@ test "processQueuedPrompt in-stream cancellation settles every eligible provisio
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_event_count);
     try std.testing.expectEqual(@as(usize, 1), hooks.finish_event_count);
     try expectToolTerminalsBeforeTurnFinished(&hooks, &.{
-        .{ .call_id = "call_command", .kind = .cancelled },
         .{ .call_id = "call_read", .kind = .cancelled },
     });
 }
@@ -362,6 +457,124 @@ test "processQueuedPrompt persists completed tool names when cancelled during ne
     try std.testing.expectEqual(@as(usize, 0), follow_hooks.executed_names.items.len);
 }
 
+test "a tool's notice stays in a turn cancelled while the request after it is in flight" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        toolCall("call_first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("call_second", "read_file", "{\"path\":\"b\"}"),
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .cancel_before_output = true },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "first output", .system_notice = "notice from the first call" } },
+        .{ .result = .{ .model_output = "second output" } },
+    };
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+    // The cut-off request carried the notice after both results, so the saved
+    // turn keeps it there.
+    const follow_completions = [_]FakeCompletion{.{ .content = "Carrying on." }};
+    var follow_gateway = FakeGateway.init(alloc, &follow_completions);
+    defer follow_gateway.deinit();
+    var follow_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer follow_hooks.deinit();
+    var follow_fixture = PromptFixture{};
+    var follow_job = follow_fixture.job();
+    follow_job.prompt = @constCast("go on");
+    follow_job.history = hooks.history_turns.items;
+    try runFakePrompt(&follow_gateway, &follow_hooks, follow_fixture.config(), follow_job);
+    try expectBodyContainsInOrder(&follow_gateway, 0, &.{
+        "first output",
+        "second output",
+        "notice from the first call",
+        "<turn_aborted>",
+        "go on",
+    });
+}
+
+test "a tool's notice raised before a later call is cancelled stays in the interrupted turn" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        toolCall("call_first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("call_second", "read_file", "{\"path\":\"b\"}"),
+    };
+    const completions = [_]FakeCompletion{.{ .tool_calls = &calls }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "first output", .system_notice = "notice from the first call" } },
+        .{ .err = error.Cancelled },
+    };
+    hooks.cancel_on_execute = &fixture.cancel_flag;
+    hooks.cancel_on_execute_index = 1;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+    const follow_completions = [_]FakeCompletion{.{ .content = "Carrying on." }};
+    var follow_gateway = FakeGateway.init(alloc, &follow_completions);
+    defer follow_gateway.deinit();
+    var follow_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer follow_hooks.deinit();
+    var follow_fixture = PromptFixture{};
+    var follow_job = follow_fixture.job();
+    follow_job.prompt = @constCast("go on");
+    follow_job.history = hooks.history_turns.items;
+    try runFakePrompt(&follow_gateway, &follow_hooks, follow_fixture.config(), follow_job);
+    try expectBodyContainsInOrder(&follow_gateway, 0, &.{
+        "first output",
+        "notice from the first call",
+        "<turn_aborted>",
+        "go on",
+    });
+}
+
+test "a call that finishes as the user cancels keeps its result, and no model request follows it" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_done", "read_file", "{\"path\":\"a\"}")};
+    // The second completion is the request the cancelled turn must not make.
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "never asked for" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    // The call returns its result, not marked cancelled, and the flag is set as it returns.
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "finished result" } }};
+    hooks.cancel_on_execute = &fixture.cancel_flag;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+    const follow_completions = [_]FakeCompletion{.{ .content = "Carrying on." }};
+    var follow_gateway = FakeGateway.init(alloc, &follow_completions);
+    defer follow_gateway.deinit();
+    var follow_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer follow_hooks.deinit();
+    var follow_fixture = PromptFixture{};
+    var follow_job = follow_fixture.job();
+    follow_job.prompt = @constCast("go on");
+    follow_job.history = hooks.history_turns.items;
+    try runFakePrompt(&follow_gateway, &follow_hooks, follow_fixture.config(), follow_job);
+    try expectBodyContainsInOrder(&follow_gateway, 0, &.{ "finished result", "<turn_aborted>", "go on" });
+}
+
 test "processQueuedPrompt projects no-output interrupted turn as closed before follow-up" {
     const alloc = std.testing.allocator;
     const interrupted_prompt = "create another file in the folder called test.md and add 200 lines in that - anything";
@@ -388,7 +601,7 @@ test "processQueuedPrompt projects no-output interrupted turn as closed before f
     };
     try expectBodyContainsInOrder(&gateway, 0, &expected_order);
     try expectBodyNotContains(&gateway, 0, session_runtime.aborted_tool_output);
-    try expectBodyNotContains(&gateway, 0, "\"call_id\"");
+    try expectBodyNotContains(&gateway, 0, "\"toolCallId\"");
     try expectBodyNotContains(&gateway, 0, removed_direct_question_guidance);
     try expectBodyNotContains(&gateway, 0, removed_resume_guidance);
 
@@ -477,8 +690,8 @@ test "processQueuedPrompt persists interrupted turn with aborted tool output for
 
     try expectBodyContains(&follow_gateway, 0, "<turn_aborted>");
     try expectBodyContains(&follow_gateway, 0, session_runtime.aborted_tool_output);
-    try expectBodyContains(&follow_gateway, 0, "\"name\":\"browser_snapshot\"");
-    try expectBodyContains(&follow_gateway, 0, "\"call_id\":\"call_browser\"");
+    try expectBodyContains(&follow_gateway, 0, "\"toolName\":\"browser_snapshot\"");
+    try expectBodyContains(&follow_gateway, 0, "\"toolCallId\":\"call_browser\"");
     try expectBodyNotContains(&follow_gateway, 0, "Continue from where you left off.");
     try expectBodyNotContains(&follow_gateway, 0, removed_direct_question_guidance);
     try expectBodyNotContains(&follow_gateway, 0, removed_resume_guidance);
@@ -486,9 +699,202 @@ test "processQueuedPrompt persists interrupted turn with aborted tool output for
     try expectGatewayPromptRoleContentKinds(&follow_gateway, 0);
 }
 
+test "processQueuedPrompt keeps the names a cancelled wait's row showed in interrupted history (D102)" {
+    const alloc = std.testing.allocator;
+    const Case = struct { call: ToolCall, target: ?[]const u8, wait: bool };
+    const cases = [_]Case{
+        .{ .call = toolCall("call_wait", "subagent", "{\"action\":\"wait\"}"), .target = "lander", .wait = true },
+        .{ .call = toolCall("call_named", "subagent", "{\"action\":\"wait\",\"agent\":\"lander\"}"), .target = "lander, scout", .wait = true },
+        .{ .call = toolCall("call_unnamed", "subagent", "{\"action\":\"wait\"}"), .target = null, .wait = true },
+        // A message or a read the user cancelled is no wait.
+        .{ .call = toolCall("call_message", "subagent", "{\"action\":\"message\",\"agent\":\"lander\",\"message\":\"go\"}"), .target = "lander", .wait = false },
+        .{ .call = toolCall("call_read", "read_file", "{\"path\":\"notes.md\"}"), .target = null, .wait = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.call.id});
+        const calls = [_]ToolCall{case.call};
+        const completions = [_]FakeCompletion{.{ .tool_calls = &calls }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        hooks.exec_plans = &.{.{ .err = error.Cancelled }};
+        hooks.cancel_on_execute = &fixture.cancel_flag;
+        hooks.tool_display_target = case.target;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+        const interrupted = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqualStrings(case.call.id, interrupted.tool_call.?.id);
+        try std.testing.expect(interrupted.cancelled_command == null);
+        if (!case.wait) {
+            try std.testing.expect(interrupted.cancelled_wait == null);
+            continue;
+        }
+        const wait = interrupted.cancelled_wait orelse return error.TestExpectedCancelledWait;
+        if (case.target) |target| {
+            try std.testing.expectEqualStrings(target, wait.waited_for.?);
+        } else try std.testing.expect(wait.waited_for == null);
+    }
+}
+
+test "processQueuedPrompt retains cancelled command replay in interrupted history" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    try tmp.dir.createDir(
+        io_mod.getIo(),
+        "session",
+        io_mod.permissionsFromMode(0o700),
+    );
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        session_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "cancelled-command.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "interrupt");
+
+    const artifact_path = "/tmp/session/logs/commands/fx-command-cancelled.log";
+    const artifact_handle = "fx-command-cancelled.log";
+    const result_output = "RESULT-ONLY-OUTPUT-SENTINEL\nTERM-TAIL-SENTINEL\n";
+    const result_json =
+        "{\"kind\":\"command\",\"command\":\"sleep 5\",\"cwd\":\"/tmp/RESULT-JSON-ONLY-SENTINEL\",\"exit_code\":null,\"signal\":15,\"timed_out\":false,\"duration_ms\":7,\"stdout_bytes\":49,\"stderr_bytes\":0,\"truncated\":false,\"output_file\":\"" ++ artifact_path ++ "\",\"stdout_file\":null,\"stderr_file\":null}";
+    const replay_output = "CANCELLED-REPLAY-SENTINEL\n";
+    const calls = [_]ToolCall{toolCall("call_cancelled_command", "terminal", "{\"action\":\"exec\",\"command\":\"sleep 5\",\"timeout_ms\":600000}")};
+    const completions = [_]FakeCompletion{.{ .tool_calls = &calls }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.exec_plans = &.{.{ .result = .{
+        .status = .failure,
+        .cancelled = true,
+        .model_output = result_output,
+        .command_result_json = result_json,
+    } }};
+    hooks.command_replay_output = replay_output;
+    hooks.command_replay_capability = &capability;
+    hooks.cancel_on_execute = &fixture.cancel_flag;
+
+    var config = fixture.config();
+    config.session_child_capability = &capability;
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+    debug_trace.shutdown();
+
+    const trace = try readTraceFile(alloc, trace_path, 65_536);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=cancel_observed"));
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqualStrings("terminal", hooks.executed_names.items[0]);
+    try std.testing.expectEqual(@as(usize, 3), hooks.lifecycle_events.items.len);
+    const terminal = hooks.lifecycle_events.items[2].terminal;
+    try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, terminal.outcome.kind);
+    try std.testing.expectEqualStrings("Cancelled terminal", terminal.outcome.summary);
+    try std.testing.expectEqualStrings(
+        artifact_handle,
+        terminal.command_artifact_handle orelse return error.TestExpectedArtifactHandle,
+    );
+    try std.testing.expect(terminal.result == null);
+    try std.testing.expect(terminal.result_memory == null);
+    try std.testing.expectEqual(@as(usize, 1), hooks.command_complete_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_event_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    const interrupted = hooks.history_turns.items[0].interrupted;
+    const interrupted_call = interrupted.tool_call orelse return error.TestExpectedInterruptedToolCall;
+    try std.testing.expectEqualStrings("call_cancelled_command", interrupted_call.id);
+    try std.testing.expectEqualStrings("terminal", interrupted_call.name);
+    try std.testing.expectEqual(@as(usize, 0), interrupted.completed_tool_names.len);
+    try std.testing.expect(interrupted.execution.isEmpty());
+    const presentation = interrupted.cancelled_command orelse
+        return error.TestExpectedCancelledCommandPresentation;
+    const descriptor = switch (presentation.output_replay orelse
+        return error.TestExpectedReplay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedReplay,
+    };
+    const page = try command_replay_store.readAgentPageManaged(
+        alloc,
+        &capability,
+        descriptor.handle,
+        1,
+        4096,
+    );
+    defer alloc.free(page);
+    try std.testing.expect(
+        std.mem.find(u8, page, "CANCELLED-REPLAY-SENTINEL") != null,
+    );
+    var artifacts = try capability.iterate(alloc, .command_artifacts);
+    defer artifacts.deinit();
+    try std.testing.expectEqual(@as(usize, 1), artifacts.names.len);
+
+    const complete_log = try alloc.print(
+        "command_output_complete:{d}:call_cancelled_command",
+        .{terminal.id.turn_id},
+    );
+    defer alloc.free(complete_log);
+    const terminal_index = logIndex(&hooks, "status:finished:Cancelled terminal") orelse return error.TestMissingCancelledTerminal;
+    const complete_index = logIndex(&hooks, complete_log) orelse return error.TestMissingCommandCompletion;
+    const history_index = logIndex(&hooks, "history:interrupted") orelse return error.TestMissingInterruptedHistory;
+    const finalized_index = logIndex(&hooks, "event:turn_finished") orelse return error.TestMissingTurnFinalization;
+    try std.testing.expect(terminal_index < complete_index);
+    try std.testing.expect(complete_index < history_index);
+    try std.testing.expect(history_index < finalized_index);
+
+    const follow_completions = [_]FakeCompletion{.{ .content = "The command was interrupted." }};
+    var follow_gateway = FakeGateway.init(alloc, &follow_completions);
+    defer follow_gateway.deinit();
+    var follow_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer follow_hooks.deinit();
+    var follow_fixture = PromptFixture{};
+    var follow_job = follow_fixture.job();
+    follow_job.prompt = @constCast("what happened?");
+    follow_job.history = hooks.history_turns.items;
+
+    try runFakePrompt(&follow_gateway, &follow_hooks, follow_fixture.config(), follow_job);
+
+    try expectBodyContains(&follow_gateway, 0, "<turn_aborted>");
+    try expectBodyContains(&follow_gateway, 0, session_runtime.aborted_tool_output);
+    // History replays the legacy exec as the shell run it maps to.
+    try expectBodyContains(&follow_gateway, 0, "\"toolName\":\"shell\"");
+    try expectBodyContains(&follow_gateway, 0, "\"toolCallId\":\"call_cancelled_command\"");
+    try expectBodyNotContains(&follow_gateway, 0, "RESULT-ONLY-OUTPUT-SENTINEL");
+    try expectBodyNotContains(&follow_gateway, 0, "RESULT-JSON-ONLY-SENTINEL");
+    try expectBodyNotContains(&follow_gateway, 0, "TERM-TAIL-SENTINEL");
+    try expectBodyNotContains(&follow_gateway, 0, replay_output);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, follow_gateway.request_bodies.items[0], descriptor.handle),
+    );
+    try expectBodyNotContains(&follow_gateway, 0, artifact_handle);
+    try expectBodyNotContains(&follow_gateway, 0, artifact_path);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, follow_gateway.request_bodies.items[0], session_runtime.aborted_tool_output));
+}
+
 test "processQueuedPrompt does not interrupt for an unconfirmed cancellation result" {
     const alloc = std.testing.allocator;
-    const calls = [_]ToolCall{toolCall("call_unconfirmed", "exec_command", "{\"cmd\":\"sleep 5\"}")};
+    const calls = [_]ToolCall{toolCall("call_unconfirmed", "terminal", "{\"action\":\"exec\",\"command\":\"sleep 5\"}")};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &calls },
         .{ .content = "Recovered after the failed command." },
@@ -513,6 +919,127 @@ test "processQueuedPrompt does not interrupt for an unconfirmed cancellation res
     try std.testing.expect(hooks.history_turns.items[0] == .assistant);
     try std.testing.expectEqual(types.ToolOutcomeKind.failed, hooks.lifecycle_events.items[2].terminal.outcome.kind);
     try expectBodyContains(&gateway, 1, "command cancelled");
+}
+
+/// Sets the turn's cancel flag when it runs after the host's first tool call
+/// or permission request, as the browser terminal's pulse does once it reads
+/// a cancel that came while that host wait ran, which pulses nothing: input
+/// that `abort()` closed, or a Ctrl+C.
+const LateCancelPulse = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    hooks: *const FakeAgentRuntimeDeps,
+    after: enum { first_execution, first_permission },
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *LateCancelPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        const waited = switch (self.after) {
+            .first_execution => self.hooks.executed_names.items.len > 0,
+            .first_permission => self.hooks.permission_names.items.len > 0,
+        };
+        if (waited) self.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-3625: a tool the host cancelled pulses first, and a cancel the pulse learns of ends the step there" {
+    const alloc = std.testing.allocator;
+    const cancelled_result: FakeExecPlan = .{ .result = .{
+        .status = .failure,
+        .cancelled = true,
+        .model_output = "command cancelled\n",
+    } };
+    const step_calls = [_]ToolCall{
+        toolCall("call_held", "terminal", "{\"action\":\"exec\",\"command\":\"hold-1\"}"),
+        toolCall("call_next", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-2\"}"),
+    };
+    // The host ends the first call as a cancelled result or as error.Cancelled,
+    // with a call after it or as the step's last call, after which no check
+    // before a next call runs the pulse.
+    for ([_]FakeExecPlan{ cancelled_result, .{ .err = error.Cancelled } }) |first_plan| for ([_]usize{ 2, 1 }) |call_count| {
+        errdefer std.debug.print("failed case: {s} calls={d}\n", .{ @tagName(first_plan), call_count });
+        const calls = step_calls[0..call_count];
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = calls },
+            .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        const plans = [_]FakeExecPlan{ first_plan, .{ .result = .{ .model_output = "ok" } } };
+        hooks.exec_plans = &plans;
+        hooks.enable_recovery_checkpoint = true;
+        var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_execution };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expect(pulse.runs >= 1);
+        // The second call never starts, and no request or checkpoint follows.
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        for (hooks.recovery_checkpoints.items) |checkpoint| {
+            try std.testing.expectEqual(@as(usize, 0), checkpoint.execution.tool_steps.len);
+        }
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+        const interrupted = hooks.history_turns.items[0].interrupted;
+        try std.testing.expectEqual(@as(usize, 0), interrupted.completed_tool_names.len);
+    };
+}
+
+test "FXC-3774: a cancel the pulse learns of after a tool that returned normally starts no next call" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}"),
+        toolCall("call_next", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-2\"}"),
+    };
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    const plans = [_]FakeExecPlan{ .{ .result = .{ .model_output = "first ran" } }, .{ .result = .{ .model_output = "ok" } } };
+    hooks.exec_plans = &plans;
+    var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_execution };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // The second call never starts: fx asks no permission for it, runs
+    // nothing, and sends no request after the cancel.
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+}
+
+test "FXC-3774: a cancel the pulse learns of after a tool's permission keeps the tool from running" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var pulse: LateCancelPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = .first_permission };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = LateCancelPulse.run };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
 test "processQueuedPrompt cancellation during permission persists active tool call" {
@@ -564,9 +1091,77 @@ test "processQueuedPrompt cancellation during permission persists active tool ca
 
     try expectBodyContains(&follow_gateway, 0, "<turn_aborted>");
     try expectBodyContains(&follow_gateway, 0, session_runtime.aborted_tool_output);
-    try expectBodyContains(&follow_gateway, 0, "\"name\":\"write_file\"");
-    try expectBodyContains(&follow_gateway, 0, "\"call_id\":\"call_write\"");
+    try expectBodyContains(&follow_gateway, 0, "\"toolName\":\"write_file\"");
+    try expectBodyContains(&follow_gateway, 0, "\"toolCallId\":\"call_write\"");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, follow_gateway.request_bodies.items[0], "<turn_aborted>"));
+}
+
+test "a cancel while a subagent's live check reads a tool's names ends the call as cancelled and saves the turn as interrupted" {
+    // A cancel can stop the live check. The first resolve is the check before the
+    // call's permission; the second is the check again after it. Either cancel ends the call unrun, saves the turn as
+    // interrupted, and lets the next prompt go on.
+    const Provider = struct {
+        cancel_on: usize,
+        cancel_flag: *std.atomic.Value(bool),
+        calls: usize = 0,
+
+        fn resolve(raw: *anyopaque, _: Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == self.cancel_on) {
+                self.cancel_flag.store(true, .seq_cst);
+                return error.Cancelled;
+            }
+            return .{
+                .authority = .{ .generation = self.calls, .root_id = "root", .tools = &.{"write_file"}, .integrations = &.{}, .rules = .{}, .grants = &.{}, .permission_mode = .ask },
+                .decision = .ask,
+            };
+        }
+    };
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 2 }) |cancel_on| {
+        const calls = [_]ToolCall{toolCall("call_write", "write_file", "{\"path\":\"test.md\",\"content\":\"x\"}")};
+        const completions = [_]FakeCompletion{.{ .tool_calls = &calls }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.permission_decisions = &.{.once};
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var provider = Provider{ .cancel_on = cancel_on, .cancel_flag = &fixture.cancel_flag };
+        hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(cancel_on, provider.calls);
+        try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+        try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+        try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+        // The saved turn keeps the cancelled call, so the next prompt answers it.
+        const saved_call = hooks.history_turns.items[0].interrupted.tool_call orelse return error.TestExpectedSavedCancelledCall;
+        try std.testing.expectEqualStrings("call_write", saved_call.id);
+        if (hooks.lifecycle_events.items.len > 0) {
+            const last = hooks.lifecycle_events.items[hooks.lifecycle_events.items.len - 1];
+            try std.testing.expect(last == .terminal);
+            try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, last.terminal.outcome.kind);
+        }
+
+        const follow_completions = [_]FakeCompletion{.{ .content = "The file creation was interrupted." }};
+        var follow_gateway = FakeGateway.init(alloc, &follow_completions);
+        defer follow_gateway.deinit();
+        var follow_hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer follow_hooks.deinit();
+        var follow_fixture = PromptFixture{};
+        var follow_job = follow_fixture.job();
+        follow_job.prompt = @constCast("are you stuck?");
+        follow_job.history = hooks.history_turns.items;
+
+        try runFakePrompt(&follow_gateway, &follow_hooks, follow_fixture.config(), follow_job);
+
+        try expectBodyContains(&follow_gateway, 0, "<turn_aborted>");
+        try expectBodyContains(&follow_gateway, 0, "\"toolCallId\":\"call_write\"");
+    }
 }
 
 test "interrupted write follow-up defers write_file until explicit continue" {
@@ -590,7 +1185,7 @@ test "interrupted write follow-up defers write_file until explicit continue" {
     try runFakePrompt(&follow_gateway, &follow_hooks, follow_fixture.config(), follow_job);
 
     try expectBodyContains(&follow_gateway, 0, "<turn_aborted>");
-    try expectBodyContains(&follow_gateway, 0, "\"name\":\"write_file\"");
+    try expectBodyContains(&follow_gateway, 0, "\"toolName\":\"write_file\"");
     try std.testing.expectEqual(@as(usize, 0), follow_hooks.executed_names.items.len);
 
     const continue_calls = [_]ToolCall{write_call};

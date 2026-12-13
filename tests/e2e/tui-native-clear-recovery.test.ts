@@ -1,10 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { composerContains, FAKE_GATEWAY_MODEL, fakeGatewayFinalText, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { composerContains, FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeShellRun, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
 const PASTE_START = ["1b", "5b", "32", "30", "30", "7e"] as const;
@@ -30,8 +29,7 @@ async function waitForTrace(path: string, text: string, timeout_ms = 5_000): Pro
 }
 
 function clearPaneTerminal(active: TmuxSession): void {
-  const tty = execFileSync(
-    "tmux",
+  const tty = active.run(
     ["display-message", "-t", active.name, "-p", "#{pane_tty}"],
     { encoding: "utf-8" },
   ).trim();
@@ -52,12 +50,13 @@ tmuxTest("direct native-clear recovery resets the view and replays the held draf
   const old_marker = "PRE_NATIVE_CLEAR_MARKER_8213";
 
   session = await TmuxSession.create({
-    cmd: `sh -c "printf '${old_marker}\\n'; exec '${FX_BIN}'"`,
+    cmd: `sh -c ${shellQuote(`printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
     width: 100,
     height: 30,
     stderrPath: stderr_path,
     env: {
-      OPENAI_API_KEY: undefined,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
       FX_THEME: undefined,
       TMUX: undefined,
       FX_TRACE_LOG: trace_path,
@@ -77,6 +76,65 @@ tmuxTest("direct native-clear recovery resets the view and replays the held draf
   expect(readFileSync(stderr_path, "utf8")).toBe("");
 }, 30_000);
 
+tmuxTest("native-clear recovery after a tool call keeps fx running and the tool in full history", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-tool-"));
+  temp_dirs.push(dir);
+  const trace_path = join(dir, "trace.log");
+  const stderr_path = join(dir, "stderr.log");
+  mkdirSync(join(dir, ".fx"), { recursive: true });
+  writeFileSync(join(dir, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+  const gateway = startFakeGateway([
+    fakeShellRun("native_clear_tool", "echo TOOL_BEFORE_CLEAR"),
+    fakeGatewayFinalText("TOOL_TURN_DONE"),
+  ]);
+
+  session = await TmuxSession.create({
+    cwd: dir,
+    width: 100,
+    height: 30,
+    stderrPath: stderr_path,
+    env: {
+      HOME: dir,
+      AI_GATEWAY_API_KEY: "fake-native-clear-tool-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_THEME: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_PERMISSION_MODE: "yolo",
+      TMUX: undefined,
+      FX_TRACE_LOG: trace_path,
+      FX_TRACE_SCOPES: "native_clear",
+    },
+  });
+  try {
+    await session.waitForComposer(10_000);
+    await session.sendLiteral("run the check");
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("TOOL_TURN_DONE", 10_000);
+
+    clearPaneTerminal(session);
+    await session.sendLiteral("abc");
+    await waitForTrace(trace_path, "native_clear_recovery_requested");
+    await session.waitForPane((pane) => composerContains(pane, "abc"), 10_000);
+
+    const history = await session.captureFullScrollback();
+    expect(history).not.toContain("TOOL_TURN_DONE");
+    expect(history).toContain("𝒇x v");
+
+    await session.sendKeys("C-o");
+    await session.waitForText("echo TOOL_BEFORE_CLEAR", 10_000);
+    await session.sendKeys("C-o");
+    await session.waitForPane((pane) => composerContains(pane, "abc"), 10_000);
+
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderr_path, "utf8")).toBe("");
+  } finally {
+    gateway.stop();
+  }
+}, 30_000);
+
 tmuxTest("direct healthy screens retain an ordinary burst without resetting", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-match-"));
   temp_dirs.push(dir);
@@ -85,12 +143,13 @@ tmuxTest("direct healthy screens retain an ordinary burst without resetting", as
   const old_marker = "PRE_NATIVE_MATCH_MARKER_4051";
 
   session = await TmuxSession.create({
-    cmd: `sh -c "printf '${old_marker}\\n'; exec '${FX_BIN}'"`,
+    cmd: `sh -c ${shellQuote(`printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
     width: 100,
     height: 30,
     stderrPath: stderr_path,
     env: {
-      OPENAI_API_KEY: undefined,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
       FX_THEME: undefined,
       TMUX: undefined,
       FX_TRACE_LOG: trace_path,
@@ -120,7 +179,8 @@ tmuxTest("native-clear replay settles a complete paste before the next key", asy
     height: 30,
     stderrPath: stderr_path,
     env: {
-      OPENAI_API_KEY: undefined,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
       FX_THEME: undefined,
       TMUX: undefined,
       FX_TRACE_LOG: trace_path,
@@ -154,7 +214,8 @@ tmuxTest("tmux leaves native-clear probing disabled and preserves ordinary input
     height: 30,
     stderrPath: stderr_path,
     env: {
-      OPENAI_API_KEY: undefined,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
       FX_TRACE_LOG: trace_path,
       FX_TRACE_SCOPES: "native_clear",
     },
@@ -183,10 +244,13 @@ tmuxTest("typing inside the ctrl+o full transcript never starts the native-clear
     stderrPath: stderr_path,
     env: {
       HOME: dir,
-      OPENAI_API_KEY: "fake-native-clear-key",
+      AI_GATEWAY_API_KEY: "fake-native-clear-key",
+      VERCEL_OIDC_TOKEN: undefined,
       FX_THEME: undefined,
-      FX_RESPONSES_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
       TMUX: undefined,
       FX_TRACE_LOG: trace_path,
       FX_TRACE_SCOPES: "native_clear",
@@ -198,7 +262,7 @@ tmuxTest("typing inside the ctrl+o full transcript never starts the native-clear
     // One completed turn so the full transcript has content to open.
     await session.sendLiteral("hello");
     await session.sendKeys("Enter");
-    await session.waitForText("ctrl-o probe target", 10_000);
+    await session.waitForReplyAndTurnEnd("ctrl-o probe target", 10_000);
 
     // Control: a printable byte in the main view starts and settles the probe.
     await session.sendLiteral("a");
@@ -210,7 +274,7 @@ tmuxTest("typing inside the ctrl+o full transcript never starts the native-clear
     // While the full transcript owns the alternate screen, the terminal cursor
     // no longer reflects the main-grid footer row, so the probe must not begin.
     await session.sendKeys("C-o");
-    await session.waitForText("ctrl o close", 10_000);
+    await session.waitForText("esc close · pgup/pgdn scroll", 10_000);
     await session.sendLiteral("j");
 
     // The typed byte still reaches the composer through the modal fallthrough.
@@ -229,3 +293,51 @@ tmuxTest("typing inside the ctrl+o full transcript never starts the native-clear
     gateway.stop();
   }
 }, 30_000);
+
+tmuxTest("bracketed paste comes back after the terminal turns it off under fx", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-paste-rearm-"));
+  temp_dirs.push(dir);
+  const home = join(dir, "home");
+  const stderr_path = join(dir, "stderr.log");
+  const capture_path = join(dir, "pane-output.bin");
+  const paste_off = "\x1b[?2004l";
+  const paste_on = "\x1b[?2004h";
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  writeFileSync(capture_path, "");
+
+  session = await TmuxSession.create({
+    cwd: dir,
+    width: 100,
+    height: 30,
+    stderrPath: stderr_path,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_THEME: undefined,
+      TMUX: undefined,
+    },
+  });
+  await session.waitForComposer(10_000);
+  session.startPaneOutputCapture(capture_path);
+
+  // A terminal reset, or another program's restore, turns bracketed paste off
+  // and tells fx nothing. Without it, each line break in a paste presses Enter.
+  const tty = session.run(
+    ["display-message", "-t", session.name, "-p", "#{pane_tty}"],
+    { encoding: "utf-8" },
+  ).trim();
+  writeFileSync(tty, paste_off);
+  await session.waitForPane(() => readFileSync(capture_path, "latin1").includes(paste_off), 5_000);
+
+  // fx turns bracketed paste on again within one 30 second interval.
+  await session.waitForPane(() => {
+    const bytes = readFileSync(capture_path, "latin1");
+    const off = bytes.lastIndexOf(paste_off);
+    return off >= 0 && bytes.indexOf(paste_on, off) > off;
+  }, 40_000);
+  expect(readFileSync(stderr_path, "utf8")).toBe("");
+}, 60_000);

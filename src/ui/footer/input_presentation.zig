@@ -1,4 +1,3 @@
-const text_utils = @import("../../core/shared/text_utils.zig");
 const std = @import("std");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
@@ -9,7 +8,8 @@ const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const types = @import("../../core/shared/types.zig");
-const paste_blocks = @import("../../core/input/pasted_blocks.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const visual_layout = @import("../input/visual_layout.zig");
 const ui_render = @import("../render.zig");
@@ -28,7 +28,7 @@ pub const composeDividerRow = row_text.composeDividerRow;
 pub const appendClipped = row_text.appendClipped;
 pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
-pub const PickerKind = enum { model_stage, models, file, slash, skills, help, settings, sessions, auth };
+pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, usage, auth };
 pub const CappedInputRows = struct {
     row_limit: usize,
     total_lines: u16,
@@ -54,147 +54,172 @@ pub const ComposedInputRows = struct {
     }
 };
 
-// Collapsed queue banner: the prompts stay hidden until the review is opened,
-// so this row only reports how many are waiting and how to reach them.
-pub fn composeQueuedSummaryRow(
+pub fn composeSteeringMessageRows(
     alloc: Allocator,
-    queued_count: usize,
-    steering_count: usize,
-    queued_paused: bool,
+    message: []const u8,
     width: u16,
-) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    try row.appendSlice(alloc, ui_render.hint_style);
-
-    // The paused hint row already owns the controls, so it drops the affordance.
-    const affordance = if (queued_paused) "" else " · ↑ to edit";
-    var row_buf: [max_top_row_len]u8 = undefined;
-    const label = if (steering_count > 0 and steering_count == queued_count)
-        if (steering_count == 1)
-            std.mem.print(&row_buf, "1 message steering current turn{s}", .{affordance}) catch "message steering current turn"
-        else
-            std.mem.print(&row_buf, "{d} messages steering current turn{s}", .{ steering_count, affordance }) catch "messages steering current turn"
-    else if (steering_count > 0)
-        std.mem.print(
-            &row_buf,
-            "{d} steering · {d} queued{s}",
-            .{ steering_count, queued_count - steering_count, affordance },
-        ) catch "steering and queued messages"
-    else if (queued_count == 0)
-        "queued"
-    else if (queued_count == 1)
-        std.mem.print(&row_buf, "1 queued message{s}", .{affordance}) catch "1 queued message"
-    else
-        std.mem.print(&row_buf, "{d} queued messages{s}", .{ queued_count, affordance }) catch "queued messages";
-
-    try row_text.appendClipped(alloc, &row, label, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
-}
-
-/// Single-line preview of the oldest queued follow-up. Codex-cli keeps the
-/// pending message body visible while a turn is running; retaining one clipped
-/// row gives fx the same affordance without expanding every queued draft on
-/// every frame.
-pub fn composeQueuedPreviewRow(
-    alloc: Allocator,
-    preview: []const u8,
-    width: u16,
-) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, "  ↳ ", width);
-    const prefix_width: u16 = @intCast(display_width.visibleWidthIgnoringAnsi("  ↳ "));
-    if (width > prefix_width) {
-        try row_text.appendClipped(alloc, &row, preview, width -| prefix_width);
+    row_limit: u16,
+    waits_for_boundary: bool,
+) !ComposedInputRows {
+    var composed: ComposedInputRows = .{};
+    errdefer composed.deinit(alloc);
+    const layout = render_input.steering_message_layout(message, width, waits_for_boundary, row_limit);
+    for (0..layout.row_count) |index| {
+        var row: std.ArrayList(u8) = .empty;
+        errdefer row.deinit(alloc);
+        try row.appendSlice(alloc, if (waits_for_boundary) ui_render.dim_style else ui_render.hint_style);
+        if (waits_for_boundary) try row_text.appendClipped(alloc, &row, "┋ ", width);
+        try appendMessageLayoutRow(alloc, &row, layout, index);
+        try row.appendSlice(alloc, ui_render.reset_style);
+        try composed.rows.append(alloc, row);
     }
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
+    return composed;
 }
 
-pub fn composeQueueReviewHintRow(
+/// Appends row `index` of a `steering_message_layout` as terminal-safe text,
+/// tabs as spaces, ending in `…` when it is the last row of a cut message.
+pub fn appendMessageLayoutRow(
     alloc: Allocator,
-    width: u16,
-    empty_draft: bool,
-    cancel_all_available: bool,
-    steering: bool,
-) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    try row.appendSlice(alloc, ui_render.dim_style);
-    const hint = if (steering)
-        "steering paused · enter to apply"
-    else if (cancel_all_available)
-        "paused · enter to send · press esc to cancel all queued"
-    else if (empty_draft)
-        "paused · delete again to remove queued prompt · enter to send unchanged"
-    else
-        "paused · enter to send";
-    try row_text.appendClipped(alloc, &row, hint, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
+    row: *std.ArrayList(u8),
+    layout: render_input.SteeringMessageLayout,
+    index: usize,
+) !void {
+    const normalized = try alloc.dupe(u8, layout.rows[index]);
+    defer alloc.free(normalized);
+    for (normalized) |*byte| {
+        if (byte.* == '\t') byte.* = ' ';
+    }
+    var safe = try text_utils.encodeTerminalSafe(alloc, normalized, std.math.maxInt(usize));
+    defer safe.deinit(alloc);
+    const ellipsis = layout.truncated and index + 1 == layout.row_count and layout.content_width > 0;
+    try row_text.appendClipped(alloc, row, safe.bytes, layout.content_width - @as(u16, @intFromBool(ellipsis)));
+    if (ellipsis) try row.appendSlice(alloc, "…");
 }
 
-test "collapsed queue banner counts the waiting prompts and offers the review" {
-    var single = try composeQueuedSummaryRow(std.testing.allocator, 1, 0, false, 80);
-    defer single.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, single.items, "1 queued message · ↑ to edit") != null);
+test "steering rows use the dotted rail without an escape hint" {
+    var first = try composeSteeringMessageRows(std.testing.allocator, "First steer", 80, 2, true);
+    defer first.deinit(std.testing.allocator);
+    var second = try composeSteeringMessageRows(std.testing.allocator, "Second steer", 80, 2, true);
+    defer second.deinit(std.testing.allocator);
 
-    var many = try composeQueuedSummaryRow(std.testing.allocator, 3, 0, false, 80);
-    defer many.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, many.items, "3 queued messages · ↑ to edit") != null);
+    try std.testing.expectEqual(@as(usize, 1), first.rows.items.len);
+    try std.testing.expectEqual(@as(usize, 1), second.rows.items.len);
+    try std.testing.expect(std.mem.find(u8, first.rows.items[0].items, "┋ First steer") != null);
+    try std.testing.expect(std.mem.find(u8, second.rows.items[0].items, "┋ Second steer") != null);
+    try std.testing.expect(std.mem.find(u8, first.rows.items[0].items, "Esc to steer now") == null);
+    try std.testing.expect(std.mem.find(u8, second.rows.items[0].items, "Esc to steer now") == null);
 }
 
-test "collapsed queue banner drops the affordance while the review is paused" {
-    var row = try composeQueuedSummaryRow(std.testing.allocator, 2, 0, true, 80);
-    defer row.deinit(std.testing.allocator);
+test "steering preview preserves the first two lines and hides the rest" {
+    const alloc = std.testing.allocator;
+    var rows = try composeSteeringMessageRows(alloc, "what is this\r\nLockfile\tfailed\nHIDDEN_TAIL", 40, 2, true);
+    defer rows.deinit(alloc);
 
-    try std.testing.expect(std.mem.find(u8, row.items, "2 queued messages") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "↑ to edit") == null);
+    try std.testing.expectEqual(@as(usize, 2), rows.rows.items.len);
+    const first = rows.rows.items[0].items;
+    const second = rows.rows.items[1].items;
+    try std.testing.expectEqualStrings("┋ what is this", first[ui_render.dim_style.len .. first.len - ui_render.reset_style.len]);
+    try std.testing.expectEqualStrings("┋ Lockfile failed…", second[ui_render.dim_style.len .. second.len - ui_render.reset_style.len]);
 }
 
-test "collapsed queue banner identifies same-turn steering" {
-    var row = try composeQueuedSummaryRow(std.testing.allocator, 1, 1, false, 80);
-    defer row.deinit(std.testing.allocator);
+test "steering preview keeps the beginning of long paragraphs" {
+    const message = "one two three four five six seven eight nine ten HIDDEN_END";
+    var rows = try composeSteeringMessageRows(std.testing.allocator, message, 18, 2, true);
+    defer rows.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.find(u8, row.items, "steering current turn") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "queued message") == null);
+    try std.testing.expectEqual(@as(usize, 2), rows.rows.items.len);
+    try std.testing.expect(std.mem.find(u8, rows.rows.items[0].items, "┋ one two three") != null);
+    try std.testing.expect(std.mem.find(u8, rows.rows.items[1].items, "┋ ") != null);
+    try std.testing.expect(std.mem.find(u8, rows.rows.items[1].items, "┋ four five six…") != null);
+    for (rows.rows.items) |row| {
+        try std.testing.expect(std.mem.find(u8, row.items, "HIDDEN_END") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "Esc to steer now") == null);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 18);
+    }
 }
 
-test "queued preview keeps the oldest follow-up visible" {
-    var row = try composeQueuedPreviewRow(std.testing.allocator, "BLOCKED_DURING_COMPACTION", 80);
-    defer row.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, row.items, "↳ BLOCKED_DURING_COMPACTION") != null);
+test "steering preview layout and painted rows agree at narrow widths" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "first\nsecond\nthird", "alpha\tbeta", "界海語", "é\xff\x1b[2Jtail", "abc\n\ndef", "12\r\n34\r56", "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f469}" }) |message| {
+        for ([_]u16{ 0, 1, 2, 3, 5, 12, 31, 33, 80 }) |width| {
+            for ([_]bool{ false, true }) |waiting| {
+                for ([_]u16{ 0, 1, 2 }) |limit| {
+                    const layout = render_input.steering_message_layout(message, width, waiting, limit);
+                    var rows = try composeSteeringMessageRows(alloc, message, width, limit, waiting);
+                    defer rows.deinit(alloc);
+                    try std.testing.expectEqual(@as(usize, layout.row_count), rows.rows.items.len);
+                    try std.testing.expect(rows.rows.items.len <= limit);
+                    for (rows.rows.items) |row| {
+                        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+                        try std.testing.expect(std.unicode.utf8ValidateSlice(row.items));
+                        try std.testing.expect(std.mem.find(u8, row.items, "\\x0a") == null);
+                        try std.testing.expect(std.mem.find(u8, row.items, "\\x0d") == null);
+                        try std.testing.expect(std.mem.find(u8, row.items, "\\x09") == null);
+                        try std.testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+                    }
+                }
+            }
+        }
+    }
 }
 
-test "queue review hint explains empty draft deletion" {
-    var row = try composeQueueReviewHintRow(std.testing.allocator, 100, true, false, false);
-    defer row.deinit(std.testing.allocator);
+test "steering preview truncates after the second wide glyph" {
+    var rows = try composeSteeringMessageRows(std.testing.allocator, "界海語", 5, 2, true);
+    defer rows.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.find(u8, row.items, "delete again to remove queued prompt") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "enter to send unchanged") != null);
+    try std.testing.expectEqual(@as(usize, 2), rows.rows.items.len);
+    try std.testing.expect(std.mem.find(u8, rows.rows.items[0].items, "┋ 界") != null);
+    try std.testing.expect(std.mem.find(u8, rows.rows.items[1].items, "┋ 海…") != null);
 }
 
-test "post-cancel queue review hint offers cancelling every queued prompt" {
-    var row = try composeQueueReviewHintRow(std.testing.allocator, 100, false, true, false);
-    defer row.deinit(std.testing.allocator);
-
-    try std.testing.expect(std.mem.find(u8, row.items, "press esc to cancel all queued") != null);
+test "steering rows visibly escape terminal control bytes" {
+    var unsafe = try composeSteeringMessageRows(std.testing.allocator, "before\x1b[2Jafter", 80, 2, true);
+    defer unsafe.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), unsafe.rows.items.len);
+    try std.testing.expect(std.mem.find(u8, unsafe.rows.items[0].items, "┋ before\\x1b[2Jafter") != null);
+    try std.testing.expect(std.mem.find(u8, unsafe.rows.items[0].items, "Esc to steer now") == null);
+    try std.testing.expect(std.mem.find(u8, unsafe.rows.items[0].items, "\x1b[2J") == null);
 }
 
 // Ordered widest-first; every fallback keeps the enter/esc controls so narrow
-// terminals never lose the submit and cancel instructions.
+// terminals never lose the submit and cancel instructions. Tab moves between
+// the questions of a batch, so a lone question's hints leave it out.
+const freeform_batch_hints = [_][]const u8{
+    "type answer    ↑↓←→ cursor    shift+↑↓ options    tab questions    enter answer    esc cancel",
+    "↑↓ cursor · shift+↑↓ options · tab questions · enter answer · esc cancel",
+    "shift+↑↓ options · tab questions · enter answer · esc cancel",
+    "tab questions · enter answer · esc cancel",
+    "enter answer · esc cancel",
+};
+
 const freeform_question_hints = [_][]const u8{
-    "↑↓ Cursor · Shift+↑↓ Options · Tab Questions · Enter Answer · Esc Cancel",
-    "Shift+↑↓ Options · Tab Questions · Enter Answer · Esc Cancel",
-    "Tab Questions · Enter Answer · Esc Cancel",
-    "Enter Answer · Esc Cancel",
+    "type answer    ↑↓←→ cursor    shift+↑↓ options    enter answer    esc cancel",
+    "↑↓ cursor · shift+↑↓ options · enter answer · esc cancel",
+    "shift+↑↓ options · enter answer · esc cancel",
+    "enter answer · esc cancel",
+};
+
+// Each list follows its widest hint, which names the option count.
+const predefined_batch_hints = [_][]const u8{
+    "↑↓ options · tab questions · enter answer · esc cancel",
+    "tab questions · enter answer · esc cancel",
+    "enter answer · esc cancel",
 };
 
 const predefined_question_hints = [_][]const u8{
-    "↑↓ Options · Tab Questions · Enter Answer · Esc Cancel",
-    "Tab Questions · Enter Answer · Esc Cancel",
-    "Enter Answer · Esc Cancel",
+    "↑↓ options · enter answer · esc cancel",
+    "enter answer · esc cancel",
 };
+
+/// The widest hint that fits `width`, or null when none does. `widest` is
+/// the formatted hint that leads `variants`.
+fn widestQuestionHint(widest: []const u8, variants: []const []const u8, width: usize) ?[]const u8 {
+    if (widest.len > 0 and display_width.visibleWidth(widest) <= width) return widest;
+    for (variants) |variant| {
+        if (display_width.visibleWidth(variant) <= width) return variant;
+    }
+    return null;
+}
 
 fn questionInteractionHint(
     projection: question_prompt.Projection,
@@ -202,48 +227,66 @@ fn questionInteractionHint(
     out_buf: []u8,
 ) []const u8 {
     const option_count = if (projection.current_entry) |entry| entry.options.len else 0;
-    const variants: []const []const u8 = if (projection.isFreeformSelected())
-        &freeform_question_hints
+    const batch = projection.entry_count > 1;
+    const freeform = projection.isFreeformSelected();
+    const variants: []const []const u8 = if (freeform)
+        (if (batch) &freeform_batch_hints else &freeform_question_hints)
+    else if (batch)
+        &predefined_batch_hints
     else
         &predefined_question_hints;
 
-    var out: std.Io.Writer = .fixed(out_buf);
-    if (projection.isFreeformSelected()) {
-        out.writeAll(
-            "Type answer    ↑↓←→ Cursor    Shift+↑↓ Options    Tab Questions    Enter Answer    Esc Cancel",
-        ) catch return display_width.widestFitting(variants, width);
-    } else {
-        out.print(
-            "1–{d} Choose now    ↑↓ Options    Tab Questions    Enter Answer    Esc Cancel",
-            .{option_count},
-        ) catch return display_width.widestFitting(variants, width);
-    }
-    var base = out.buffered();
-    if (display_width.visibleWidth(base) > width) {
-        const variant = display_width.widestFitting(variants, width);
-        out = .fixed(out_buf);
-        out.writeAll(variant) catch return variant;
-        base = out.buffered();
-    }
+    var widest_buf: [128]u8 = undefined;
+    const widest = if (freeform)
+        ""
+    else
+        std.mem.print(&widest_buf, "1–{d} choose now    ↑↓ options    {s}enter answer    esc cancel", .{
+            option_count,
+            if (batch) "tab questions    " else "",
+        }) catch "";
 
     // Batch progress rides the hint row, right-aligned like the rest of the
-    // footer chrome; a lone question needs no counter.
-    if (projection.entry_count > 1) {
-        var counter_buf: [32]u8 = undefined;
-        const counter = std.mem.print(
-            &counter_buf,
-            "Question {d} of {d}",
-            .{ projection.current_index + 1, projection.entry_count },
-        ) catch "";
-        const base_width = display_width.visibleWidth(base);
-        const counter_width = display_width.visibleWidth(counter);
-        if (counter.len > 0 and base_width + counter_width + 2 <= width) {
-            out.splatByteAll(' ', width - base_width - counter_width) catch return base;
-            out.writeAll(counter) catch return base;
-            return out.buffered();
-        }
+    // footer chrome; a lone question needs no counter. A subagent's question
+    // on main's screen names the subagent there. The hint gives up width
+    // before the counter does, and a narrow row shortens the counter.
+    var counter_bufs: [2][96]u8 = undefined;
+    var counters: [2][]const u8 = .{ "", "" };
+    if (projection.asker.len > 0 and batch) {
+        counters[0] = std.mem.print(&counter_bufs[0], "{s} asks · Question {d} of {d}", .{
+            projection.asker,
+            projection.current_index + 1,
+            projection.entry_count,
+        }) catch "";
+    } else if (projection.asker.len > 0) {
+        counters[0] = std.mem.print(&counter_bufs[0], "{s} asks", .{projection.asker}) catch "";
+    } else if (batch) {
+        counters[0] = std.mem.print(&counter_bufs[0], "Question {d} of {d}", .{
+            projection.current_index + 1,
+            projection.entry_count,
+        }) catch "";
     }
-    return base;
+    if (batch) {
+        counters[1] = std.mem.print(&counter_bufs[1], "{d}/{d}", .{
+            projection.current_index + 1,
+            projection.entry_count,
+        }) catch "";
+    }
+
+    var out: std.Io.Writer = .fixed(out_buf);
+    for (counters) |counter| {
+        if (counter.len == 0) continue;
+        const counter_width = display_width.visibleWidth(counter);
+        const hint = widestQuestionHint(widest, variants, @as(usize, width) -| (counter_width + 2)) orelse continue;
+        out.writeAll(hint) catch break;
+        out.splatByteAll(' ', width - display_width.visibleWidth(hint) - counter_width) catch break;
+        out.writeAll(counter) catch break;
+        return out.buffered();
+    }
+
+    const hint = widestQuestionHint(widest, variants, width) orelse variants[variants.len - 1];
+    out = .fixed(out_buf);
+    out.writeAll(hint) catch return variants[variants.len - 1];
+    return out.buffered();
 }
 
 pub fn slashInputPrefix(registry: command_specs.SlashRegistry, items: []const u8) []const u8 {
@@ -268,9 +311,9 @@ pub fn cappedInputRows(total_rows: usize, content_bottom: u16, input_visible: bo
 }
 
 pub fn slashCompletionPickerPrefix(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) ?[]const u8 {
-    if (ctx.input.picker.isInlinePickerSuppressed(.slash) or modal_active or show_model_query or show_file_query) return null;
+    if (ctx.input.picker.isInlinePickerHidden(&ctx.input.edit_state) or modal_active or show_model_query or show_file_query) return null;
     if (ctx.input.picker.inlinePickerTriggerKind(&ctx.input.edit_state) != .slash) return null;
-    // Mid-turn model-shaped input owns the footer slot even while the model list is hidden.
+    // Mid-turn bare `/model` owns the footer slot before the staged picker opens.
     if (ctx.stream.active and ctx.input.picker.isModelShapedInput(&ctx.input.edit_state)) return null;
     const prefix = slashInputPrefix(ctx.slash_registry, ctx.input.edit_state.input.items);
     return if (prefix.len > 0) prefix else null;
@@ -323,17 +366,41 @@ pub fn measureRawInputGeometryPrepared(
     show_file_query: bool,
     prepared_slash_completion_count: ?usize,
 ) RawInputGeometry {
-    const display_input: []const u8 = if (ctx.queued_editor_active) "" else ctx.input.edit_state.input.items;
-    const display_cursor: usize = if (ctx.queued_editor_active) 0 else ctx.input.edit_state.cursor;
-    const display_images: []const types.ImageAttachment = if (ctx.queued_editor_active) &.{} else ctx.pending_images;
-    const display_pasted_blocks: []const paste_blocks.PastedBlock = if (ctx.queued_editor_active) &.{} else ctx.input.entities.pasted_blocks.items;
-    const display_image_tokens: []const visual_layout.ImageTokenSpan = if (ctx.queued_editor_active) &.{} else ctx.input.entities.image_tokens.items;
-    const display_skill_tokens: []const visual_layout.SkillTokenSpan = if (ctx.queued_editor_active) &.{} else ctx.input.entities.skill_tokens.items;
+    return measureRawInputGeometryPreparedWithProvider(
+        ctx,
+        terminal_cols,
+        content_bottom,
+        input_visible,
+        modal_active,
+        show_model_query,
+        false,
+        show_file_query,
+        prepared_slash_completion_count,
+    );
+}
+
+pub fn measureRawInputGeometryPreparedWithProvider(
+    ctx: RenderContext,
+    terminal_cols: u16,
+    content_bottom: u16,
+    input_visible: bool,
+    modal_active: bool,
+    show_model_query: bool,
+    show_provider_query: bool,
+    show_file_query: bool,
+    prepared_slash_completion_count: ?usize,
+) RawInputGeometry {
+    const display_input = ctx.input.edit_state.input.items;
+    const display_cursor = ctx.input.edit_state.cursor;
+    const display_images = ctx.pending_images;
+    const display_pasted_blocks = ctx.input.entities.pasted_blocks.items;
+    const display_image_tokens = ctx.input.entities.image_tokens.items;
+    const display_skill_tokens = ctx.input.entities.skill_tokens.items;
     const slash_prefix = slashInputPrefix(ctx.slash_registry, ctx.input.edit_state.input.items);
-    const raw_anchor: ?usize = if (ctx.queued_editor_active)
-        null
-    else if (show_model_query)
+    const raw_anchor: ?usize = if (show_model_query)
         ctx.model_completion_anchor
+    else if (show_provider_query)
+        ctx.provider_picker_completion_anchor
     else if (show_file_query)
         ctx.file_completion_anchor
     else
@@ -350,14 +417,14 @@ pub fn measureRawInputGeometryPrepared(
     }, raw_anchor);
     const capped = cappedInputRows(summary.total_rows, content_bottom, input_visible);
     const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, capped.row_limit);
-    const slash_query_active = slashCompletionPickerActive(ctx, modal_active, show_model_query, show_file_query);
+    const slash_query_active = slashCompletionPickerActive(ctx, modal_active, show_model_query, show_provider_query or show_file_query);
     const slash_completion_count = if (slash_query_active)
         prepared_slash_completion_count orelse
-            slashCompletionPickerCount(ctx, modal_active, show_model_query, show_file_query)
+            slashCompletionPickerCount(ctx, modal_active, show_model_query, show_provider_query or show_file_query)
     else
         0;
     const show_slash_query = slash_query_active and slash_completion_count > 0;
-    const picker_start_col = if (show_model_query or show_file_query or show_slash_query)
+    const picker_start_col = if (show_model_query or show_provider_query or show_file_query or show_slash_query)
         visual_layout.projectedAnchorColumn(summary, terminal_cols)
     else
         @as(u16, 1);
@@ -376,47 +443,94 @@ pub fn measureRawInputGeometryPrepared(
 fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const u8 {
     if (!view.active or view.include_skip) return null;
 
+    if (view.stage == .api_key and view.api_key_inline) {
+        const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, credentials.keychain_backend_label))
+            "enter saves     esc cancels     macOS Keychain"
+        else
+            "enter saves     esc cancels     profile file";
+        const key_variants = [_][]const u8{
+            full_hint,
+            "enter saves  esc cancels",
+            "enter  esc",
+        };
+        for (key_variants) |candidate| {
+            if (display_width.visibleWidth(candidate) <= width) return candidate;
+        }
+        return key_variants[key_variants.len - 1];
+    }
+
     const root_variants = [_][]const u8{
-        "↑↓ Navigate     Enter Open     Esc Close",
-        "↑↓ Move  Enter Open  Esc",
-        "Enter Open  Esc Close",
-        "Enter Esc",
+        "↑↓ navigate     enter open     esc close",
+        "↑↓ move  enter open  esc",
+        "enter open  esc close",
+        "enter esc",
+    };
+    const connections_variants = [_][]const u8{
+        "↑↓ navigate     enter open     esc back",
+        "↑↓ move  enter open  esc",
+        "enter open  esc back",
+        "enter esc",
     };
     const selection_variants = [_][]const u8{
-        "↑↓ Navigate     Enter Use     Esc Back",
-        "↑↓ Move  Enter Use  Esc",
-        "Enter Use  Esc Back",
-        "Enter Esc",
+        "↑↓ navigate     enter use     esc back",
+        "↑↓ move  enter use  esc",
+        "enter use  esc back",
+        "enter esc",
+    };
+    const team_variants = [_][]const u8{
+        "type to search     ↑↓ navigate     enter use     esc back",
+        "type  ↑↓ move  enter  esc",
+        "↑↓ move  enter  esc",
+        "enter esc",
     };
     const codex_sign_in_variants = [_][]const u8{
-        "Enter reopens browser · Esc cancels",
-        "Enter reopens  Esc cancels",
-        "Enter  Esc",
-        "Enter Esc",
+        "enter reopens browser · esc cancels",
+        "enter reopens  esc cancels",
+        "enter  esc",
+        "enter esc",
     };
     const grok_browser_variants = [_][]const u8{
-        "Enter reopens browser · Tab enters code · Esc cancels",
-        "Enter reopens  Tab code  Esc cancels",
-        "Enter  Tab  Esc",
-        "Enter Tab Esc",
+        "enter reopens browser · tab enters code · esc cancels",
+        "enter reopens  tab code  esc cancels",
+        "enter  tab  esc",
+        "enter tab esc",
     };
     const grok_manual_variants = [_][]const u8{
-        "Enter submits code · Tab returns to browser · Esc cancels",
-        "Enter submits  Tab browser  Esc cancels",
-        "Enter  Tab  Esc",
-        "Enter Tab Esc",
+        "enter submits code · tab returns to browser · esc cancels",
+        "enter submits  tab browser  esc cancels",
+        "enter  tab  esc",
+        "enter tab esc",
+    };
+    const google_browser_variants = [_][]const u8{
+        "enter reopens browser · tab pastes URL · esc cancels",
+        "enter browser  tab paste url  esc cancels",
+        "enter  tab  esc",
+        "enter tab esc",
+    };
+    const google_manual_variants = [_][]const u8{
+        "enter submits URL · tab returns to browser · esc cancels",
+        "enter submits  tab browser  esc cancels",
+        "enter  tab  esc",
+        "enter tab esc",
     };
     const variants = switch (view.stage) {
         .root => root_variants,
+        .connections => connections_variants,
         .provider, .switch_credential => selection_variants,
+        .change_team => team_variants,
         .sign_in => switch (view.sign_in_source) {
             .chatgpt_subscription => codex_sign_in_variants,
             .grok_subscription => if (view.sign_in_code_visible)
                 grok_manual_variants
             else
                 grok_browser_variants,
+            .google_subscription => if (view.sign_in_code_visible)
+                google_manual_variants
+            else
+                google_browser_variants,
             else => return null,
         },
+        .api_key => return null,
     };
     for (variants) |candidate| {
         if (display_width.visibleWidth(candidate) <= width) return candidate;
@@ -424,11 +538,16 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
     return variants[variants.len - 1];
 }
 
+/// Whether the footer draws the sign-in picker or its key field, so the hint
+/// row names their keys. The footer decides it (`paint_plan`), never the hint
+/// row on its own.
+pub const SignInOnScreen = enum { hidden, shown };
+
 pub fn composeHintRow(
     alloc: Allocator,
     approval_active: bool,
-    active_label: ?[]const u8,
     ctx: RenderContext,
+    sign_in: SignInOnScreen,
     width: u16,
 ) !std.ArrayList(u8) {
     var question_hint_buf: [512]u8 = undefined;
@@ -436,95 +555,197 @@ pub fn composeHintRow(
         questionInteractionHint(projection, width, &question_hint_buf)
     else
         null;
-    const auth_hint = if (!approval_active and question_hint == null and !ctx.ctrl_c_pending)
+    const auth_hint = if (sign_in == .shown)
         authPickerInteractionHint(ctx.auth_picker, width)
     else
         null;
     var hint_buf: [max_status_line_len]u8 = undefined;
-    var hint_with_subagents_buf: [max_status_line_len + 128]u8 = undefined;
-    const base_hint_line = ui_render.buildHintLine(
-        ctx.stream.active,
-        approval_active,
-        ctx.has_api_key or (ctx.auth_picker.active and ctx.auth_picker.include_skip),
-        ctx.model,
-        ctx.permission_mode,
-        ctx.queued_count,
-        active_label,
-        ctx.fast_mode,
-        ctx.model_supports_fast,
-        ctx.effort,
-        ctx.statusline,
-        width,
-        &hint_buf,
-    );
-    const hint_line = if (question_hint) |hint|
+    const base_hint_line = buildModelHintLine(approval_active, ctx, width, &hint_buf);
+    var hint_line = if (question_hint) |hint|
         hint
     else if (ctx.ctrl_c_pending)
         "press ctrl+c again to exit"
     else if (auth_hint) |hint|
         hint
-    else if (ctx.selected_subagent_label) |label|
-        if (ctx.selected_subagent_status) |status|
-            std.mem.print(
-                &hint_with_subagents_buf,
-                "{s} · {s} · {s}",
-                .{
-                    label,
-                    switch (status) {
-                        .awaiting_approval => "approval",
-                        else => @tagName(status),
-                    },
-                    base_hint_line,
-                },
-            ) catch base_hint_line
-        else
-            base_hint_line
-    else if (ctx.subagent_view_active)
-        std.mem.print(&hint_with_subagents_buf, "Subagent manager · tracked {d} · ctrl+x exit", .{ctx.subagent_count}) catch base_hint_line
     else
         base_hint_line;
+    var hint_is_model_line = question_hint == null and !ctx.ctrl_c_pending and auth_hint == null;
 
     const width_usize: usize = width;
     const danger_text = dangerStatusText(approval_active, ctx, width);
+    // The armed interrupt hint shrinks through compact variants so narrow
+    // terminals still show the confirming-press cue; when no variant fits
+    // beside the left hint, the cue owns the whole row like ctrl+c does.
+    const esc_interrupt_variants = [_][]const u8{
+        "esc again to interrupt",
+        "esc esc interrupt",
+        "esc esc",
+    };
+    var esc_interrupt_hint: []const u8 = "";
+    if (ctx.esc_interrupt_armed) {
+        const left_width = display_width.visibleWidthIgnoringAnsi(hint_line);
+        for (esc_interrupt_variants) |candidate| {
+            if (width_usize > left_width + display_width.visibleWidth(candidate)) {
+                esc_interrupt_hint = candidate;
+                break;
+            }
+        }
+        if (esc_interrupt_hint.len == 0) {
+            hint_line = "esc esc to interrupt";
+            hint_is_model_line = false;
+        }
+    }
+    // The right side reads status, then the hidden subagents' count, then the
+    // agent indicator, as in "update ready: ctrl+g to reload · 1 subagent
+    // working · fx 1/3 ↓". When the row is short the count gives way first:
+    // the status names a key to press, and the count also shows in the wait
+    // row and the agent list.
+    const status_text = if (ctx.waiting_note.len > 0)
+        ctx.waiting_note
+    else if (ctx.upgrade_status.len > 0)
+        ctx.upgrade_status
+    else
+        ctx.trace_status;
+    var indicated_buf: [max_status_line_len + 192]u8 = undefined;
+    const indicated_text = joinStatusParts(&indicated_buf, &.{ status_text, ctx.working_note, ctx.agent_label });
+    var without_count_buf: [max_status_line_len + 192]u8 = undefined;
+    const without_count: ?[]const u8 = if (status_text.len > 0 and ctx.working_note.len > 0)
+        joinStatusParts(&without_count_buf, &.{ status_text, ctx.agent_label })
+    else
+        null;
     // The armed clear indicator outranks the question suppression: a
     // freeform draft mid-question uses the same double-Esc contract as the
-    // composer and needs the same cue.
-    const right_text: []const u8 = if (ctx.esc_clear_armed)
-        "esc again to clear"
+    // composer and needs the same cue. The armed interrupt indicator outranks
+    // both: it guards an irreversible cancel of active work.
+    var right: HintRowRight = if (ctx.esc_interrupt_armed)
+        .{ .text = esc_interrupt_hint, .kind = .cue }
+    else if (ctx.esc_clear_armed)
+        .{ .text = "esc again to clear", .kind = .cue }
     else if (question_hint != null)
-        ""
+        .{ .text = "", .kind = .cue }
     else if (danger_text.len > 0)
-        danger_text
+        .{ .text = danger_text, .kind = .warning }
     else
-        "";
-    const right_width = display_width.visibleWidth(right_text);
-    const danger_visible = danger_text.len > 0 and right_text.ptr == danger_text.ptr;
-    const left_width: u16 = if (!danger_visible and right_width > 0 and width_usize > right_width)
-        @intCast(width_usize - right_width - 1)
-    else
-        width;
+        .{ .text = indicated_text, .kind = .status };
+    var beside_buf: [max_status_line_len]u8 = undefined;
+    var layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
+    if (right.kind == .status and (!layout.right_shown or layout.left_cut)) {
+        if (without_count) |text| {
+            right = .{ .text = text, .kind = .status };
+            layout = layoutHintRow(approval_active, ctx, hint_line, hint_is_model_line, right, width, &beside_buf);
+        }
+    }
 
+    const left_style = if (question_hint != null) ui_render.dim_style else ui_render.statusline_style;
     var row: std.ArrayList(u8) = .empty;
-    try row.appendSlice(alloc, if (question_hint != null) ui_render.dim_style else ui_render.statusline_style);
-    try row_text.appendClipped(alloc, &row, hint_line, left_width);
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, left_style);
+    try appendHintCut(alloc, &row, layout.left_text, layout.left_width, left_style);
     try row.appendSlice(alloc, ui_render.reset_style);
 
-    const hint_width = @min(
-        display_width.visibleWidthIgnoringAnsi(hint_line),
-        @as(usize, left_width),
-    );
-    if (right_text.len > 0 and right_width > 0 and
-        ((danger_visible and width_usize >= right_width) or
-            (!danger_visible and width_usize > hint_width + right_width)))
-    {
-        const tag_col: u16 = @intCast(width_usize - right_width + 1);
+    if (layout.right_shown) {
+        const tag_col: u16 = @intCast(width_usize - display_width.visibleWidth(right.text) + 1);
         try row_text.appendAbsoluteColumn(alloc, &row, tag_col);
-        try row.appendSlice(alloc, if (danger_visible) ui_render.red_style else ui_render.dim_style);
-        try row.appendSlice(alloc, right_text);
+        try row.appendSlice(alloc, if (right.kind == .warning) ui_render.red_style else ui_render.dim_style);
+        try row.appendSlice(alloc, right.text);
         try row.appendSlice(alloc, ui_render.reset_style);
     }
 
     return row;
+}
+
+/// How the left hint and the right text share the hint row.
+const HintRowLayout = struct {
+    left_text: []const u8,
+    left_width: u16,
+    right_shown: bool,
+    /// Whether the left hint is cut to fit beside the right text.
+    left_cut: bool = false,
+};
+
+/// Joins the non-empty `parts` with " · " in `buf`. A join that does not fit
+/// keeps the last part, the agent indicator, alone.
+fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
+    var writer: std.Io.Writer = .fixed(buf);
+    for (parts) |part| {
+        if (part.len == 0) continue;
+        if (writer.end > 0) writer.writeAll(" · ") catch return parts[parts.len - 1];
+        writer.writeAll(part) catch return parts[parts.len - 1];
+    }
+    return writer.buffered();
+}
+
+/// Decides how `hint_line` and `right` share `width` columns. The right text
+/// keeps one blank column before it, and the left hint gets the rest. The model
+/// line is built again for that space in `beside_buf`, so the permission label
+/// and the workspace give way before the model name. A status gives way when it
+/// would cut a cue line, such as the ctrl+c one, or cut the model line to fewer
+/// than `min_hint_columns`.
+fn layoutHintRow(
+    approval_active: bool,
+    ctx: RenderContext,
+    hint_line: []const u8,
+    hint_is_model_line: bool,
+    right: HintRowRight,
+    width: u16,
+    beside_buf: []u8,
+) HintRowLayout {
+    const whole_row: HintRowLayout = .{ .left_text = hint_line, .left_width = width, .right_shown = false };
+    const width_usize: usize = width;
+    const right_width = display_width.visibleWidth(right.text);
+    const right_fits = right_width > 0 and switch (right.kind) {
+        .warning, .cue => width_usize >= right_width,
+        .status => width_usize > right_width,
+    };
+    if (!right_fits) return whole_row;
+
+    const beside_width: u16 = if (width_usize > right_width) @intCast(width_usize - right_width - 1) else 0;
+    const beside_text = if (hint_is_model_line)
+        buildModelHintLine(approval_active, ctx, beside_width, beside_buf)
+    else
+        hint_line;
+    const cut = display_width.visibleWidthIgnoringAnsi(beside_text) > beside_width;
+    const cut_too_far = !hint_is_model_line or beside_width < min_hint_columns;
+    if (right.kind == .status and cut and cut_too_far) return whole_row;
+    return .{ .left_text = beside_text, .left_width = beside_width, .right_shown = true, .left_cut = cut };
+}
+
+/// A status on the right of the hint row gives way when it would cut the model
+/// line to fewer columns than this, so the model name never shrinks to a
+/// letter or two.
+const min_hint_columns: u16 = 8;
+
+/// The text on the right of the hint row, and how it shares the row: a status
+/// can give way to the left hint, and an esc cue or the red warning that fits
+/// the row never does.
+const HintRowRight = struct {
+    text: []const u8,
+    kind: enum { cue, warning, status },
+};
+
+fn buildModelHintLine(approval_active: bool, ctx: RenderContext, width: u16, out: []u8) []const u8 {
+    return ui_render.buildHintLine(
+        approval_active,
+        ctx.has_api_key or (ctx.auth_picker.active and ctx.auth_picker.include_skip),
+        ctx.model,
+        ctx.permission_mode,
+        ctx.fast_indicator_active,
+        ctx.effort,
+        ctx.model_supports_effort,
+        ctx.statusline,
+        width,
+        out,
+    );
+}
+
+/// Appends `text` cut to `width` columns. A cut ends in "…" in `style`, so a
+/// color that the cut text leaves open does not tint it.
+fn appendHintCut(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: u16, style: []const u8) !void {
+    if (display_width.visibleWidthIgnoringAnsi(text) <= width) return row_text.appendClipped(alloc, row, text, width);
+    if (width == 0) return;
+    try row_text.appendClipped(alloc, row, text, width - 1);
+    try row.appendSlice(alloc, style);
+    try row.appendSlice(alloc, "…");
 }
 
 pub fn dangerStatusText(
@@ -534,7 +755,7 @@ pub fn dangerStatusText(
 ) []const u8 {
     // Transient interaction hints own the whole row: the warning is placed at
     // an absolute column and would overwrite them on narrow terminals.
-    if (approval_active or ctx.question != null or ctx.esc_clear_armed or ctx.ctrl_c_pending) return "";
+    if (approval_active or ctx.question != null or ctx.esc_clear_armed or ctx.esc_interrupt_armed or ctx.ctrl_c_pending) return "";
     if (ctx.danger_status.len > 0 and
         display_width.visibleWidth(ctx.danger_status) <= width)
     {
@@ -548,86 +769,95 @@ pub fn dangerStatusText(
     return "";
 }
 
-pub fn composeSkillsMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
-    return composeCatalogMenuHintRow(alloc, width, ctrl_c_pending, .source);
+/// What a catalog menu can do right now, so its hint names only keys that
+/// act: moving and choosing need items, and tab needs another tab to go to.
+pub const CatalogHintState = struct {
+    has_items: bool = true,
+    can_tab: bool = true,
+};
+
+pub fn composeSkillsMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, state: CatalogHintState) !std.ArrayList(u8) {
+    return composeCatalogMenuHintRow(alloc, width, ctrl_c_pending, .source, state);
 }
 
-pub fn composeModelsMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
-    return composeCatalogMenuHintRow(alloc, width, ctrl_c_pending, .provider);
+pub fn composeModelsMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, state: CatalogHintState) !std.ArrayList(u8) {
+    return composeCatalogMenuHintRow(alloc, width, ctrl_c_pending, .provider, state);
 }
 
 pub fn composeResumeMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
-    return composeCatalogMenuHintRow(alloc, width, ctrl_c_pending, .scope);
+    return composeCatalogMenuHintRow(alloc, width, ctrl_c_pending, .scope, .{});
 }
 
-pub fn composeHelpMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
-    if (ctrl_c_pending) {
-        var warning: std.ArrayList(u8) = .empty;
-        errdefer warning.deinit(alloc);
-        try warning.appendSlice(alloc, ui_render.statusline_style);
-        try row_text.appendClipped(alloc, &warning, "press ctrl+c again to exit", width);
-        try warning.appendSlice(alloc, ui_render.reset_style);
-        return warning;
-    }
-
-    const variants = [_][]const u8{
-        "↑↓ Navigate     Tab Category     Enter Open     Esc Close",
-        "↑↓ Navigate  Tab Category  Enter Open  Esc Close",
-        "↑↓ Move  Tab Category  Enter  Esc",
-        "Tab Category  Enter Open  Esc",
-        "Tab Enter Esc",
-    };
-    var hint = variants[variants.len - 1];
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) {
-            hint = candidate;
-            break;
-        }
-    }
-
+/// fx's hint line: the widest of `variants` that fits, or the warning that
+/// a second Ctrl+C exits.
+pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, variants: []const []const u8) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
+    if (ctrl_c_pending) {
+        try row.appendSlice(alloc, ui_render.statusline_style);
+        try row_text.appendClipped(alloc, &row, "press ctrl+c again to exit", width);
+        try row.appendSlice(alloc, ui_render.reset_style);
+        return row;
+    }
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, hint, width);
+    try row_text.appendClipped(alloc, &row, widestFittingHint(variants, width), width);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
+pub fn composeHelpMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
+    const variants = [_][]const u8{
+        "↑↓ navigate     tab category     enter open     esc close",
+        "↑↓ navigate  tab category  enter open  esc close",
+        "↑↓ move  tab category  enter  esc",
+        "tab category  enter open  esc",
+        "tab enter esc",
+    };
+    return composeVariantHintRow(alloc, width, ctrl_c_pending, &variants);
+}
+
+pub fn composeEffortMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
+    return composeVariantHintRow(alloc, width, ctrl_c_pending, &use_hint_variants);
+}
+
+/// The keys of a menu whose Enter uses the highlighted entry, strictly widest to narrowest.
+const use_hint_variants = [_][]const u8{
+    "↑↓ navigate     enter use     esc close",
+    "↑↓ navigate  enter use  esc close",
+    "↑↓ move  enter use  esc",
+    "enter use  esc close",
+    "enter esc",
+};
+
+fn widestFittingHint(variants: []const []const u8, width: u16) []const u8 {
+    for (variants) |candidate| {
+        if (display_width.visibleWidth(candidate) <= width) return candidate;
+    }
+    return variants[variants.len - 1];
+}
+
+/// `models_open`: the model list under the Model row is open, and Tab
+/// changes its provider tab.
 pub fn composeSettingsMenuHintRow(
     alloc: Allocator,
     width: u16,
     ctrl_c_pending: bool,
+    models_open: bool,
 ) !std.ArrayList(u8) {
-    if (ctrl_c_pending) {
-        var warning: std.ArrayList(u8) = .empty;
-        errdefer warning.deinit(alloc);
-        try warning.appendSlice(alloc, ui_render.statusline_style);
-        try row_text.appendClipped(alloc, &warning, "press ctrl+c again to exit", width);
-        try warning.appendSlice(alloc, ui_render.reset_style);
-        return warning;
-    }
-
-    const variants = [_][]const u8{
-        "↑↓ Navigate     Tab Category     ←→ Change     Esc Close",
-        "↑↓ Navigate  Tab Category  ←→ Change  Esc Close",
-        "↑↓ Move  Tab Category  ←→ Change  Esc",
-        "Tab Category  ←→ Change  Esc",
-        "Tab ←→ Esc",
+    const variants: []const []const u8 = if (models_open) &.{
+        "↑↓ navigate     tab provider     ←→ change     esc close",
+        "↑↓ navigate  tab provider  ←→ change  esc close",
+        "↑↓ move  tab provider  ←→ change  esc",
+        "tab provider  ←→ change  esc",
+        "tab ←→ esc",
+    } else &.{
+        "↑↓ navigate     tab category     ←→ change     esc close",
+        "↑↓ navigate  tab category  ←→ change  esc close",
+        "↑↓ move  tab category  ←→ change  esc",
+        "tab category  ←→ change  esc",
+        "tab ←→ esc",
     };
-    var hint = variants[variants.len - 1];
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) {
-            hint = candidate;
-            break;
-        }
-    }
-
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, hint, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
+    return composeVariantHintRow(alloc, width, ctrl_c_pending, variants);
 }
 
 pub fn composeCompactCommandMenuHintRow(
@@ -637,35 +867,54 @@ pub fn composeCompactCommandMenuHintRow(
 ) !std.ArrayList(u8) {
     const variants = switch (menu) {
         .statusline => [_][]const u8{
-            "↑↓ Navigate     ←→ Change     Esc Close",
-            "↑↓ Move  ←→ Change  Esc",
-            "←→ Esc",
+            "↑↓ navigate     ←→ change     esc close",
+            "↑↓ move  ←→ change  esc",
+            "←→ esc",
         },
-        .usage => [_][]const u8{
-            "←→ Scope     ↑↓ Model     Enter Expand     R Refresh     Esc Close",
-            "←→ Scope  ↑↓ Model  Enter Expand  R Refresh  Esc",
-            "←→ ↑↓  Enter  R  Esc",
+        .info_panel => |panel| if (panel.overflows) [_][]const u8{
+            "↑↓ scroll     esc close",
+            "↑↓ scroll  esc",
+            "↑↓ esc",
+        } else [_][]const u8{
+            "esc close",
+            "esc close",
+            "esc",
         },
         .workspace => [_][]const u8{
-            "↑↓ Navigate     Enter Use     Esc Close",
-            "↑↓ Move  Enter Use  Esc",
-            "Enter Esc",
+            "↑↓ navigate     enter use     esc close",
+            "↑↓ move  enter use  esc",
+            "enter esc",
         },
     };
-    var hint = variants[variants.len - 1];
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) {
-            hint = candidate;
-            break;
-        }
-    }
+    return composeVariantHintRow(alloc, width, false, &variants);
+}
 
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, hint, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
+pub fn composeUsageMenuHintRow(
+    alloc: Allocator,
+    width: u16,
+    ctrl_c_pending: bool,
+    usage_menu: render_input.UsageMenuProjection,
+) !std.ArrayList(u8) {
+    const variants: []const []const u8 = if (!render_input.usageShowsTables(usage_menu)) &.{
+        "esc close",
+        "esc",
+    } else if (render_input.usageCodexHasPeriods(usage_menu)) &.{
+        "↑↓ navigate     tab period     ctrl+r refresh     esc close",
+        "↑↓ move  tab period  ctrl+r  esc",
+        "tab  ctrl+r  esc",
+    } else if (render_input.usageIsPlan(usage_menu)) &.{
+        "ctrl+r refresh     esc close",
+        "ctrl+r  esc",
+    } else if (usage_menu.detail) &.{
+        "↑↓ next model     esc back     ctrl+r refresh",
+        "↑↓ model  esc back  ctrl+r",
+        "↑↓  esc  ctrl+r",
+    } else &.{
+        "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close",
+        "↑↓ move  tab period  enter detail  ctrl+r  esc",
+        "↑↓  enter  tab  ctrl+r  esc",
+    };
+    return composeVariantHintRow(alloc, width, ctrl_c_pending, variants);
 }
 
 const CatalogTabKind = enum {
@@ -674,92 +923,102 @@ const CatalogTabKind = enum {
     scope,
 };
 
-fn composeCatalogMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool, tab_kind: CatalogTabKind) !std.ArrayList(u8) {
-    if (ctrl_c_pending) {
-        var warning: std.ArrayList(u8) = .empty;
-        errdefer warning.deinit(alloc);
-        try warning.appendSlice(alloc, ui_render.statusline_style);
-        try row_text.appendClipped(alloc, &warning, "press ctrl+c again to exit", width);
-        try warning.appendSlice(alloc, ui_render.reset_style);
-        return warning;
-    }
-
-    const source_variants = [_][]const u8{
-        "↑↓ Navigate     Tab Source     Enter Use     Esc Close",
-        "↑↓ Navigate  Tab Source  Enter Use  Esc Close",
-        "↑↓ Move  Tab Source  Enter  Esc",
-        "Enter Use  Esc Close",
-        "Enter Esc",
+fn composeCatalogMenuHintRow(
+    alloc: Allocator,
+    width: u16,
+    ctrl_c_pending: bool,
+    tab_kind: CatalogTabKind,
+    state: CatalogHintState,
+) !std.ArrayList(u8) {
+    const variants: []const []const u8 = if (!state.has_items and !state.can_tab)
+        &.{ "esc close", "esc" }
+    else if (!state.has_items) switch (tab_kind) {
+        .source => &.{ "tab source     esc close", "tab source  esc", "tab  esc" },
+        .provider => &.{ "tab provider     esc close", "tab provider  esc", "tab  esc" },
+        .scope => &.{ "tab scope     esc close", "tab scope  esc", "tab  esc" },
+    } else if (!state.can_tab) switch (tab_kind) {
+        .source, .provider => &catalog_use_hint_variants,
+        .scope => &catalog_resume_hint_variants,
+    } else switch (tab_kind) {
+        .source => &catalog_source_hint_variants,
+        .provider => &catalog_provider_hint_variants,
+        .scope => &catalog_scope_hint_variants,
     };
-    const provider_variants = [_][]const u8{
-        "↑↓ Navigate     Tab Provider     Enter Use     Esc Close",
-        "↑↓ Navigate  Tab Provider  Enter Use  Esc Close",
-        "↑↓ Move  Tab Provider  Enter  Esc",
-        "Enter Use  Esc Close",
-        "Enter Esc",
-    };
-    const scope_variants = [_][]const u8{
-        "↑↓ Navigate     Tab Scope     Enter Resume     Esc Close",
-        "↑↓ Navigate  Tab Scope  Enter Resume  Esc Close",
-        "↑↓ Move  Tab Scope  Enter  Esc",
-        "Enter Resume  Esc Close",
-        "Enter Esc",
-    };
-    const variants = switch (tab_kind) {
-        .source => source_variants,
-        .provider => provider_variants,
-        .scope => scope_variants,
-    };
-    var hint = variants[variants.len - 1];
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) {
-            hint = candidate;
-            break;
-        }
-    }
-
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, hint, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
+    return composeVariantHintRow(alloc, width, ctrl_c_pending, variants);
 }
 
-pub fn composeSlashMenuHintRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
-    const variants = [_][]const u8{
-        "↑↓ Navigate     Enter Use     Esc Close",
-        "↑↓ Navigate  Enter Use  Esc Close",
-        "↑↓ Move  Enter  Esc",
-        "Enter Use  Esc Close",
-        "Enter Esc",
-    };
-    var hint = variants[variants.len - 1];
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) {
-            hint = candidate;
-            break;
-        }
-    }
+const catalog_source_hint_variants = [_][]const u8{
+    "↑↓ navigate     tab source     enter use     esc close",
+    "↑↓ navigate  tab source  enter use  esc close",
+    "↑↓ move  tab source  enter  esc",
+    "enter use  esc close",
+    "enter esc",
+};
+const catalog_provider_hint_variants = [_][]const u8{
+    "↑↓ navigate     tab provider     enter use     esc close",
+    "↑↓ navigate  tab provider  enter use  esc close",
+    "↑↓ move  tab provider  enter  esc",
+    "enter use  esc close",
+    "enter esc",
+};
+const catalog_scope_hint_variants = [_][]const u8{
+    "↑↓ navigate     tab scope     enter resume     esc close",
+    "↑↓ navigate  tab scope  enter resume  esc close",
+    "↑↓ move  tab scope  enter  esc",
+    "enter resume  esc close",
+    "enter esc",
+};
+const catalog_use_hint_variants = [_][]const u8{
+    "↑↓ navigate     enter use     esc close",
+    "↑↓ navigate  enter use  esc close",
+    "↑↓ move  enter  esc",
+    "enter use  esc close",
+    "enter esc",
+};
+const catalog_resume_hint_variants = [_][]const u8{
+    "↑↓ navigate     enter resume     esc close",
+    "↑↓ navigate  enter resume  esc close",
+    "↑↓ move  enter  esc",
+    "enter resume  esc close",
+    "enter esc",
+};
 
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, hint, width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
+pub fn composeSlashMenuHintRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
+    return composeVariantHintRow(alloc, width, false, &use_hint_variants);
 }
 
 test "slash menu hint keeps navigation and selection controls width safe" {
     var wide = try composeSlashMenuHintRow(std.testing.allocator, 80);
     defer wide.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, wide.items, "↑↓ Navigate     Enter Use     Esc Close") != null);
+    try std.testing.expect(std.mem.find(u8, wide.items, "↑↓ navigate     enter use     esc close") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(wide.items) <= 80);
 
     var narrow = try composeSlashMenuHintRow(std.testing.allocator, 12);
     defer narrow.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, narrow.items, "Enter Esc") != null);
+    try std.testing.expect(std.mem.find(u8, narrow.items, "enter esc") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow.items) <= 12);
+}
+
+test "slash and effort menu hints keep 'use' while it fits and reach every variant" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { width: u16, hint: []const u8 }{
+        .{ .width = 32, .hint = "↑↓ move  enter use  esc" },
+        .{ .width = 23, .hint = "↑↓ move  enter use  esc" },
+        .{ .width = 22, .hint = "enter use  esc close" },
+        .{ .width = 20, .hint = "enter use  esc close" },
+        .{ .width = 19, .hint = "enter esc" },
+    };
+    for (cases) |case| {
+        var slash = try composeSlashMenuHintRow(alloc, case.width);
+        defer slash.deinit(alloc);
+        var effort = try composeEffortMenuHintRow(alloc, case.width, false);
+        defer effort.deinit(alloc);
+        for ([_][]const u8{ slash.items, effort.items }) |row| {
+            const start = std.mem.find(u8, row, case.hint) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= case.width);
+            try std.testing.expect(start > 0);
+        }
+    }
 }
 
 pub fn composeVisibleInputRows(
@@ -817,29 +1076,6 @@ pub fn composeVisibleInputRows(
     };
 
     return result;
-}
-
-// A queued prompt is an unsent draft, so it wears the composer's chrome instead
-// of a submitted-turn card. Rows stay newline-terminated for the banner painter.
-pub fn composeQueuedPromptCard(
-    alloc: Allocator,
-    source: visual_layout.Source,
-) ![]u8 {
-    const summary = visual_layout.summarize(source, null);
-    var rows = try composeVisibleInputRows(
-        alloc,
-        source,
-        .{ .first_row = 0, .row_count = summary.total_rows },
-    );
-    defer rows.deinit(alloc);
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    for (rows.rows.items) |row| {
-        try out.writer.writeAll(row.items);
-        try out.writer.writeByte('\n');
-    }
-    return out.toOwnedSlice();
 }
 
 pub fn appendInlineCompletionSuffix(
@@ -921,11 +1157,11 @@ fn appendLayoutUnitContent(
     switch (unit.kind) {
         .text => {
             if (unit.cell_width == 0) {
-                if (!omitted_positive_unit.*) try row.appendSlice(alloc, source.input[unit.raw_start..unit.raw_end]);
+                if (!omitted_positive_unit.*) try text_utils.appendWithoutControls(alloc, row, source.input[unit.raw_start..unit.raw_end]);
                 return;
             }
             if (unit.cell_width <= remaining_cells.*) {
-                try row.appendSlice(alloc, source.input[unit.raw_start..unit.raw_end]);
+                try text_utils.appendWithoutControls(alloc, row, source.input[unit.raw_start..unit.raw_end]);
                 remaining_cells.* -= unit.cell_width;
                 omitted_positive_unit.* = false;
             } else {
@@ -973,6 +1209,9 @@ fn appendLayoutUnitContent(
                 return;
             }
             var writer = std.Io.Writer.Allocating.fromArrayList(alloc, row);
+            // The writer holds the row's bytes, so a write that fails gives
+            // them back.
+            errdefer row.* = writer.toArrayList();
             const attachment = source.images[badge.attachment_index];
             try image_attachments.writeImageBadgeClipped(&writer.writer, attachment.id, attachment.path, emit_cells);
             row.* = writer.toArrayList();
@@ -990,7 +1229,7 @@ const input_test_slash_specs = [_]command_specs.SlashSpec{
     .{ .kind = .model, .command = "/model", .help_entry = "/model <id-or-query>", .completion_description = "choose what model and reasoning effort to use", .presentation_category = .model, .has_args = true },
     .{ .kind = .resume_session, .command = "/resume", .help_entry = "/resume", .completion_description = "resume a session", .presentation_category = .session },
 };
-const input_test_slash_registry = command_specs.SlashRegistry{ .commands = input_test_slash_specs[0..] };
+const input_test_slash_registry = command_specs.SlashRegistry.fromSpecs(input_test_slash_specs[0..]);
 
 fn testRenderContext(input: *const InputRuntime) RenderContext {
     return .{
@@ -998,12 +1237,6 @@ fn testRenderContext(input: *const InputRuntime) RenderContext {
         .stream = .{},
         .has_api_key = true,
         .model = "gpt-5.1",
-        .queued_count = 0,
-        .subagent_count = 0,
-        .subagent_view_active = false,
-        .selected_subagent_id = null,
-        .selected_subagent_label = null,
-        .selected_subagent_status = null,
         .input = input,
     };
 }
@@ -1034,6 +1267,42 @@ test "composer badge labels a later-turn image with its own id" {
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "[Image 1]") == null);
 }
 
+test "composer rows that run out of memory while an image badge grows are freed" {
+    // From #4679's deep review: the badge hands the row to a writer, and a
+    // write that failed left the writer holding the row's bytes.
+    const path = "/tmp/" ++ text_utils.repeat("p", 300) ++ ".png";
+    const images = [_]types.ImageAttachment{
+        .{ .id = 2, .path = @constCast(path), .media_type = @constCast("image/png") },
+    };
+    const input = "before the badge [Image #2]";
+    const image_tokens = [_]visual_layout.ImageTokenSpan{.{
+        .id = 2,
+        .span = .{ .raw_start = "before the badge ".len, .raw_end = input.len },
+    }};
+    const source = visual_layout.Source{
+        .input = input,
+        .cursor = input.len,
+        .terminal_cols = 80,
+        .images = &images,
+        .image_tokens = &image_tokens,
+    };
+    const summary = visual_layout.summarize(source, null);
+    const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 4);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        if (composeVisibleInputRows(failing.allocator(), source, window)) |composed| {
+            var rows = composed;
+            rows.deinit(failing.allocator());
+        } else |err| {
+            const any: anyerror = err;
+            if (any != error.OutOfMemory and any != error.WriteFailed) return err;
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(fail_index > 2);
+}
+
 test "composer skill token shows only its name" {
     const alloc = std.testing.allocator;
     const skill_tokens = [_]visual_layout.SkillTokenSpan{.{
@@ -1057,6 +1326,49 @@ test "composer skill token shows only its name" {
     try std.testing.expectEqual(@as(usize, 1), composed.rows.items.len);
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "review") != null);
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "workspace .codex") == null);
+}
+
+test "composer rows draw no control codepoint from the draft" {
+    const alloc = std.testing.allocator;
+    const source = visual_layout.Source{
+        .input = "pre\u{85}post\u{9b}31m o\u{80}k \xff!",
+        .cursor = 0,
+        .terminal_cols = 60,
+    };
+    const summary = visual_layout.summarize(source, null);
+    const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 1);
+    var composed = try composeVisibleInputRows(alloc, source, window);
+    defer composed.deinit(alloc);
+    const row = composed.rows.items[0].items;
+    for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}", "\xff" }) |unsafe| {
+        try std.testing.expect(std.mem.find(u8, row, unsafe) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, row, "prepost31m ok \u{fffd}!") != null);
+}
+
+test "composer rows cut at a narrow width or painted as a selection draw no control codepoint" {
+    const alloc = std.testing.allocator;
+    const input = "ab\u{85}漢\u{9b}漢\u{80}c d";
+    for ([_]u16{ 4, 5, 7, 40 }) |cols| {
+        for ([_]?visual_layout.RawRange{ null, .{ .start = 1, .end = input.len - 1 } }) |selection| {
+            const source = visual_layout.Source{
+                .input = input,
+                .cursor = 0,
+                .terminal_cols = cols,
+                .selection = selection,
+            };
+            const summary = visual_layout.summarize(source, null);
+            const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, summary.total_rows);
+            var composed = try composeVisibleInputRows(alloc, source, window);
+            defer composed.deinit(alloc);
+            for (composed.rows.items) |row| {
+                for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}" }) |control| {
+                    try std.testing.expect(std.mem.find(u8, row.items, control) == null);
+                }
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= cols);
+            }
+        }
+    }
 }
 
 test "composeVisibleInputRows avoids clear-to-eol after full-width input" {
@@ -1185,22 +1497,6 @@ test "trailing empty clipped composer row remains visibly nonempty" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(rows.rows.items[0].items) <= source.terminal_cols);
 }
 
-test "queued prompt card wears composer chrome without a card background" {
-    const alloc = std.testing.allocator;
-    const source = visual_layout.Source{
-        .input = "queued one\nqueued two",
-        .cursor = 0,
-        .terminal_cols = 40,
-    };
-
-    const card = try composeQueuedPromptCard(alloc, source);
-    defer alloc.free(card);
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[48;") == null);
-    try std.testing.expect(std.mem.find(u8, card, "❯") == null);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, card, "┃"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, card, "\n"));
-}
-
 test "footer raw input row composition matches hard newlines and soft wraps" {
     const alloc = std.testing.allocator;
     var hard_input = InputRuntime{};
@@ -1245,23 +1541,6 @@ test "footer raw geometry windows capped input around the cursor" {
     try std.testing.expect(geometry.window.first_row <= geometry.summary.cursor.row_index);
     try std.testing.expect(geometry.summary.cursor.row_index < geometry.window.first_row + geometry.window.row_count);
     try std.testing.expectEqual(geometry.window.row_count, geometry.total_lines);
-}
-
-test "queued editor keeps standalone composer geometry empty" {
-    const alloc = std.testing.allocator;
-    var input = InputRuntime{};
-    defer input.deinit(alloc);
-    try input.edit_state.input.appendSlice(alloc, "first queued line\nsecond queued line");
-    input.edit_state.cursor = input.edit_state.input.items.len;
-
-    var ctx = testRenderContext(&input);
-    ctx.queued_editor_active = true;
-    const geometry = measureRawInputGeometry(ctx, 12, 20, true, false, false, false);
-
-    try std.testing.expectEqual(@as(usize, 1), geometry.summary.total_rows);
-    try std.testing.expectEqual(@as(u16, 1), geometry.total_lines);
-    try std.testing.expectEqual(@as(u16, 0), geometry.input_extra);
-    try std.testing.expectEqual(@as(usize, 0), geometry.summary.cursor.raw_offset);
 }
 
 test "footer image badges wrap atomically and close clipped OSC output" {
@@ -1451,7 +1730,7 @@ test "footer slash completion projection honors dismissed input state" {
     input.edit_state.cursor = input.edit_state.input.items.len;
 
     try std.testing.expect(slashCompletionPickerCount(testRenderContext(&input), false, false, false) > 0);
-    input.picker.dismissInlinePicker(.slash);
+    input.picker.dismissInlinePicker(&input.edit_state, .slash);
     try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 
     const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
@@ -1466,11 +1745,11 @@ test "footer does not reinterpret dismissed model or file input as slash complet
     defer input.deinit(alloc);
 
     try input.textReplacementState().replace(alloc, "/model ");
-    input.picker.dismissInlinePicker(.model);
+    input.picker.dismissInlinePicker(&input.edit_state, .model);
     try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 
     try input.textReplacementState().replace(alloc, "/help @src");
-    input.picker.dismissInlinePicker(.file);
+    input.picker.dismissInlinePicker(&input.edit_state, .file);
     try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 }
 
@@ -1509,6 +1788,56 @@ test "footer suppresses slash rows for streaming model-shaped input" {
     try std.testing.expect(slashCompletionPickerCount(generic_ctx, false, false, false) > 0);
 }
 
+test "compose hint row prioritizes the armed interrupt hint and shrinks it on narrow widths" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+
+    var ctx = testRenderContext(&input);
+    ctx.esc_interrupt_armed = true;
+    ctx.esc_clear_armed = true;
+    ctx.danger_status = "danger";
+    ctx.danger_status_compact = "danger";
+
+    var wide = try composeHintRow(alloc, false, ctx, .hidden, 96);
+    defer wide.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, wide.items, "esc again to interrupt") != null);
+    try std.testing.expect(std.mem.find(u8, wide.items, "esc again to clear") == null);
+    try std.testing.expect(std.mem.find(u8, wide.items, "danger") == null);
+
+    // Narrow widths fall back to compact variants instead of dropping the cue.
+    // The test context left hint is "ask · gpt-5.1" (13 columns).
+    var compact = try composeHintRow(alloc, false, ctx, .hidden, 32);
+    defer compact.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, compact.items, "esc esc interrupt") != null);
+
+    var narrowest = try composeHintRow(alloc, false, ctx, .hidden, 18);
+    defer narrowest.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, narrowest.items, "esc esc to") != null);
+
+    ctx.esc_interrupt_armed = false;
+    var clear_only = try composeHintRow(alloc, false, ctx, .hidden, 96);
+    defer clear_only.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, clear_only.items, "esc again to clear") != null);
+}
+
+test "compose hint row carries the Ultrafast marker projection" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    const ctx: RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "openai/gpt-6-astra",
+        .effort = types.ReasoningEffort.literal("xhigh"),
+        .model_supports_effort = true,
+        .statusline = .{ .ultrafast_indicator_active = true },
+        .input = &input,
+    };
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
+    defer row.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, row.items, "gpt-6-astra · xhigh · \x1b[38;2;255;204;0m⚡︎") != null);
+}
+
 test "compose hint row keeps model in left hint text" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
@@ -1517,18 +1846,11 @@ test "compose hint row keeps model in left hint text" {
         .stream = .{},
         .has_api_key = true,
         .model = "gpt-5.1",
-        .queued_count = 0,
-        .subagent_count = 0,
-        .subagent_view_active = false,
-        .selected_subagent_id = null,
-        .selected_subagent_label = null,
-        .selected_subagent_status = null,
-        .fast_mode = true,
-        .model_supports_fast = true,
+        .fast_indicator_active = true,
         .input = &input,
     };
 
-    var row = try composeHintRow(std.testing.allocator, false, null, ctx, 32);
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 32);
     defer row.deinit(std.testing.allocator);
 
     try std.testing.expect(std.mem.startsWith(u8, row.items, ui_render.statusline_style));
@@ -1536,30 +1858,36 @@ test "compose hint row keeps model in left hint text" {
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[14G") == null);
 }
 
-test "compose hint row replaces model status with auth navigation" {
+test "compose hint row replaces model status with setup navigation" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
     ctx.auth_picker = .{
         .active = true,
         .available_sources = .empty,
-        .selected_choice = .{ .action = .chatgpt_login },
+        .selected_choice = .{ .action = .connections },
         .active_source = null,
         .include_skip = false,
     };
 
-    var root = try composeHintRow(std.testing.allocator, false, null, ctx, 96);
+    var root = try composeHintRow(std.testing.allocator, false, ctx, .shown, 96);
     defer root.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, root.items, "↑↓ Navigate") != null);
-    try std.testing.expect(std.mem.find(u8, root.items, "Enter Open") != null);
-    try std.testing.expect(std.mem.find(u8, root.items, "Esc Close") != null);
+    try std.testing.expect(std.mem.find(u8, root.items, "↑↓ navigate") != null);
+    try std.testing.expect(std.mem.find(u8, root.items, "enter open") != null);
+    try std.testing.expect(std.mem.find(u8, root.items, "esc close") != null);
     try std.testing.expect(std.mem.find(u8, root.items, "gpt-5.1") == null);
 
-    ctx.auth_picker.stage = .provider;
-    ctx.auth_picker.selected_choice = .{ .provider = .gateway };
-    var child = try composeHintRow(std.testing.allocator, false, null, ctx, 96);
+    // A picker that the footer does not draw keeps the model status.
+    var hidden = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 96);
+    defer hidden.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, hidden.items, "↑↓ navigate") == null);
+    try std.testing.expect(std.mem.find(u8, hidden.items, "gpt-5.1") != null);
+
+    ctx.auth_picker.stage = .connections;
+    ctx.auth_picker.selected_choice = .{ .action = .login };
+    var child = try composeHintRow(std.testing.allocator, false, ctx, .shown, 96);
     defer child.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, child.items, "Esc Back") != null);
+    try std.testing.expect(std.mem.find(u8, child.items, "esc back") != null);
 }
 
 test "compose hint row replaces model status with subscription sign-in controls" {
@@ -1572,17 +1900,27 @@ test "compose hint row replaces model status with subscription sign-in controls"
         .{
             .source = .chatgpt_subscription,
             .manual_code_visible = false,
-            .expected = "Enter reopens browser · Esc cancels",
+            .expected = "enter reopens browser · esc cancels",
         },
         .{
             .source = .grok_subscription,
             .manual_code_visible = false,
-            .expected = "Enter reopens browser · Tab enters code · Esc cancels",
+            .expected = "enter reopens browser · tab enters code · esc cancels",
         },
         .{
             .source = .grok_subscription,
             .manual_code_visible = true,
-            .expected = "Enter submits code · Tab returns to browser · Esc cancels",
+            .expected = "enter submits code · tab returns to browser · esc cancels",
+        },
+        .{
+            .source = .google_subscription,
+            .manual_code_visible = false,
+            .expected = "enter reopens browser · tab pastes URL · esc cancels",
+        },
+        .{
+            .source = .google_subscription,
+            .manual_code_visible = true,
+            .expected = "enter submits URL · tab returns to browser · esc cancels",
         },
     };
 
@@ -1602,14 +1940,14 @@ test "compose hint row replaces model status with subscription sign-in controls"
             .sign_in_code_visible = case.manual_code_visible,
         };
 
-        var row = try composeHintRow(alloc, false, null, ctx, 80);
+        var row = try composeHintRow(alloc, false, ctx, .shown, 80);
         defer row.deinit(alloc);
         try std.testing.expect(std.mem.find(u8, row.items, case.expected) != null);
         try std.testing.expect(std.mem.find(u8, row.items, "model-status-sentinel") == null);
     }
 }
 
-test "compose hint row uses dots in subagent view" {
+test "compose hint row keeps configured fast mode visible" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
 
@@ -1617,121 +1955,475 @@ test "compose hint row uses dots in subagent view" {
         .stream = .{},
         .has_api_key = true,
         .model = "gpt-5.1",
-        .queued_count = 0,
-        .subagent_count = 2,
-        .subagent_view_active = true,
-        .selected_subagent_id = null,
-        .selected_subagent_label = null,
-        .selected_subagent_status = null,
+        .fast_indicator_active = true,
         .input = &input,
     };
 
-    var row = try composeHintRow(std.testing.allocator, false, null, ctx, 96);
-    defer row.deinit(std.testing.allocator);
-
-    try std.testing.expect(std.mem.find(u8, row.items, "Subagent manager · tracked 2 · ctrl+x exit") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, " | ") == null);
-}
-
-test "compose hint row keeps active child identity ahead of model status" {
-    var input = InputRuntime{};
-    defer input.deinit(std.testing.allocator);
-    var ctx = testRenderContext(&input);
-    ctx.selected_subagent_label = "header-child";
-    ctx.selected_subagent_status = .awaiting_approval;
-
-    var row = try composeHintRow(std.testing.allocator, false, null, ctx, 64);
-    defer row.deinit(std.testing.allocator);
-
-    try std.testing.expect(std.mem.find(u8, row.items, "header-child · approval") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "gpt-5.1") != null);
-}
-
-test "compose hint row omits the inactive subagent manager marker" {
-    var input = InputRuntime{};
-    defer input.deinit(std.testing.allocator);
-
-    const ctx: RenderContext = .{
-        .stream = .{},
-        .has_api_key = true,
-        .model = "gpt-5.1",
-        .queued_count = 0,
-        .subagent_count = 2,
-        .subagent_view_active = false,
-        .selected_subagent_id = null,
-        .selected_subagent_label = null,
-        .selected_subagent_status = null,
-        .fast_mode = true,
-        .model_supports_fast = true,
-        .input = &input,
-    };
-
-    var row = try composeHintRow(std.testing.allocator, false, null, ctx, 96);
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 96);
     defer row.deinit(std.testing.allocator);
 
     try std.testing.expect(std.mem.find(u8, row.items, "gpt-5.1 · ⚡︎") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "subagents 2") == null);
-    try std.testing.expect(std.mem.find(u8, row.items, "ctrl+x manager") == null);
 }
 
-test "compose hint row does not advertise background terminals or the manager shortcut" {
+test "compose hint row does not advertise background terminals" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
     ctx.shimmer_pos = 1;
 
-    var row = try composeHintRow(std.testing.allocator, false, null, ctx, 96);
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 96);
     defer row.deinit(std.testing.allocator);
 
     try std.testing.expect(std.mem.find(u8, row.items, "gpt-5.1") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "background (") == null);
-    try std.testing.expect(std.mem.find(u8, row.items, "ctrl+x manager") == null);
+}
+
+test "compose hint row right-aligns upgrade status" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+
+    const ctx: RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .upgrade_status = "update ready: ctrl+g to reload",
+        .statusline = .{
+            .workspace_label = "/a/long/workspace/path/that/uses/the/statusline-tail",
+        },
+        .input = &input,
+    };
+
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 48);
+    defer row.deinit(std.testing.allocator);
+
+    try std.testing.expect(std.mem.find(u8, row.items, "gpt-5.1") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "update ready: ctrl+g to reload") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "\x1b[19G") != null);
+}
+
+test "compose hint row right-aligns upgrade status after styled auto mode" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+
+    const ctx: RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "openai/gpt-4o",
+        .permission_mode = .auto,
+        .upgrade_status = "update ready: ctrl+g to reload",
+        .input = &input,
+    };
+
+    ui_render.initTheme(false, null);
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 56);
+    defer row.deinit(std.testing.allocator);
+
+    try std.testing.expect(std.mem.find(u8, row.items, "auto") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "gpt-4o") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "update ready: ctrl+g to reload") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "\x1b[27G") != null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 56);
+}
+
+/// Returns the text a hint row paints before it moves to its right-side
+/// text, without styles, written into `buf`.
+fn hintRowLeftText(row: []const u8, buf: []u8) []const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < row.len) {
+        if (row[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(row, i);
+            if (row[end - 1] == 'G') break;
+            i = end;
+            continue;
+        }
+        buf[len] = row[i];
+        len += 1;
+        i += 1;
+    }
+    return buf[0..len];
+}
+
+/// Returns the column a hint row moves to for its right-side text, or null
+/// when the row has no right-side text.
+fn hintRowRightColumn(row: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < row.len) {
+        if (row[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(row, i);
+            if (row[end - 1] == 'G') return std.fmt.parseInt(usize, row[i + 2 .. end - 1], 10) catch null;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+test "compose hint row drops the permission label before it cuts the model for a status" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.permission_mode = .auto;
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 40);
+    defer row.deinit(std.testing.allocator);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("gpt-5.1", hintRowLeftText(row.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 11), hintRowRightColumn(row.items));
+    try std.testing.expect(std.mem.find(u8, row.items, "update ready: ctrl+g to reload") != null);
+}
+
+test "compose hint row ends a model name cut for a status in an ellipsis" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.model = "openai/gpt-6-astra";
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    var buf: [256]u8 = undefined;
+
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 40);
+    defer row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("gpt-6-as…", hintRowLeftText(row.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 11), hintRowRightColumn(row.items));
+
+    var narrower = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 39);
+    defer narrower.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("gpt-6-a…", hintRowLeftText(narrower.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 10), hintRowRightColumn(narrower.items));
+}
+
+test "compose hint row hides a status that leaves the model fewer than eight columns" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    var buf: [256]u8 = undefined;
+
+    // Seven columns hold "gpt-5.1" whole, so the status stays.
+    var whole = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 38);
+    defer whole.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("gpt-5.1", hintRowLeftText(whole.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 9), hintRowRightColumn(whole.items));
+
+    for ([_]u16{ 37, 32 }) |width| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("ask · gpt-5.1", hintRowLeftText(row.items, &buf));
+        try std.testing.expectEqual(@as(?usize, null), hintRowRightColumn(row.items));
+        try std.testing.expect(std.mem.find(u8, row.items, "update ready") == null);
+    }
+
+    ctx.model = "openai/gpt-6-astra";
+    var long_model = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 38);
+    defer long_model.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("ask · gpt-6-astra", hintRowLeftText(long_model.items, &buf));
+    try std.testing.expect(std.mem.find(u8, long_model.items, "update ready") == null);
+}
+
+test "compose hint row keeps the red warning and the esc cue beside a cut model" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var buf: [256]u8 = undefined;
+
+    var danger_ctx = testRenderContext(&input);
+    danger_ctx.permission_mode = .yolo;
+    danger_ctx.danger_status = "Full access enabled: fx permission checks disabled";
+    danger_ctx.danger_status_compact = "Full access";
+
+    var danger = try composeHintRow(std.testing.allocator, false, danger_ctx, .hidden, 60);
+    defer danger.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("gpt-5.1", hintRowLeftText(danger.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 11), hintRowRightColumn(danger.items));
+    try std.testing.expect(std.mem.find(u8, danger.items, danger_ctx.danger_status) != null);
+
+    // The warning never gives way, even when it leaves one column.
+    var tight = try composeHintRow(std.testing.allocator, false, danger_ctx, .hidden, 52);
+    defer tight.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("…", hintRowLeftText(tight.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 3), hintRowRightColumn(tight.items));
+    try std.testing.expect(std.mem.find(u8, tight.items, danger_ctx.danger_status) != null);
+
+    var cue_ctx = testRenderContext(&input);
+    cue_ctx.esc_clear_armed = true;
+    var cue = try composeHintRow(std.testing.allocator, false, cue_ctx, .hidden, 24);
+    defer cue.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("gpt-…", hintRowLeftText(cue.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 7), hintRowRightColumn(cue.items));
+    try std.testing.expect(std.mem.find(u8, cue.items, "esc again to clear") != null);
+}
+
+test "compose hint row gives the red warning and the esc cue a row they exactly fill" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var buf: [256]u8 = undefined;
+
+    var cue_ctx = testRenderContext(&input);
+    cue_ctx.esc_clear_armed = true;
+    var cue = try composeHintRow(std.testing.allocator, false, cue_ctx, .hidden, 18);
+    defer cue.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("", hintRowLeftText(cue.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 1), hintRowRightColumn(cue.items));
+    try std.testing.expect(std.mem.find(u8, cue.items, "esc again to clear") != null);
+
+    var danger_ctx = testRenderContext(&input);
+    danger_ctx.danger_status = "Full access enabled: fx permission checks disabled";
+    var danger = try composeHintRow(std.testing.allocator, false, danger_ctx, .hidden, 50);
+    defer danger.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("", hintRowLeftText(danger.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 1), hintRowRightColumn(danger.items));
+    try std.testing.expect(std.mem.find(u8, danger.items, danger_ctx.danger_status) != null);
+}
+
+test "compose hint row hides a status that would cut the ctrl+c cue" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.ctrl_c_pending = true;
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    var buf: [256]u8 = undefined;
+
+    var narrow = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 40);
+    defer narrow.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("press ctrl+c again to exit", hintRowLeftText(narrow.items, &buf));
+    try std.testing.expect(std.mem.find(u8, narrow.items, "update ready") == null);
+
+    var wide = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 57);
+    defer wide.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("press ctrl+c again to exit", hintRowLeftText(wide.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 28), hintRowRightColumn(wide.items));
+}
+
+test "compose hint row cuts a wide-character model name before a whole character" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.model = "vendor/测试模型名字";
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    var buf: [256]u8 = undefined;
+
+    // Ten columns hold four two-column characters and the ellipsis.
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 41);
+    defer row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("测试模型…", hintRowLeftText(row.items, &buf));
+    try std.testing.expectEqual(@as(?usize, 12), hintRowRightColumn(row.items));
+}
+
+test "compose hint row never paints wider than its width" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "openai/gpt-6-astra",
+        .permission_mode = .auto,
+        .effort = types.ReasoningEffort.literal("xhigh"),
+        .model_supports_effort = true,
+        .statusline = .{ .ultrafast_indicator_active = true },
+        .input = &input,
+    };
+    for ([_][]const u8{ "", "update ready: ctrl+g to reload" }) |status| {
+        ctx.upgrade_status = status;
+        for (0..64) |width| {
+            var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, @intCast(width));
+            defer row.deinit(std.testing.allocator);
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+        }
+    }
+}
+
+/// Returns the text a hint row paints after it moves to its right-side
+/// column, without styles, written into `buf`; empty when it has none.
+fn hintRowRightText(row: []const u8, buf: []u8) []const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    var right = false;
+    while (i < row.len) {
+        if (row[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(row, i);
+            if (row[end - 1] == 'G') right = true;
+            i = end;
+            continue;
+        }
+        if (right) {
+            buf[len] = row[i];
+            len += 1;
+        }
+        i += 1;
+    }
+    return buf[0..len];
+}
+
+test "compose hint row keeps the subagent count beside the update notice when it fits" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.agent_label = "main ↓";
+    ctx.working_note = "1 subagent working";
+    var left_buf: [256]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+
+    const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const notice_only = "update ready: ctrl+g to reload · main ↓";
+    const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
+        .{ .width = 200, .left = "ask · gpt-5.1", .right = both },
+        .{ .width = 120, .left = "ask · gpt-5.1", .right = both },
+        // The permission label gives way first, as it does for any status.
+        .{ .width = 73, .left = "gpt-5.1", .right = both },
+        .{ .width = 68, .left = "gpt-5.1", .right = both },
+        // The count gives way before it would cut the model name, and the
+        // update notice, which names its key, stays.
+        .{ .width = 67, .left = "ask · gpt-5.1", .right = notice_only },
+        .{ .width = 48, .left = "gpt-5.1", .right = notice_only },
+        // Too short for the notice too: the model line has the row, as before.
+        .{ .width = 40, .left = "ask · gpt-5.1", .right = "" },
+    };
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    for (cases) |case| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.left, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(case.right, hintRowRightText(row.items, &right_buf));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
+    }
+
+    // Without the notice the count shows as it always has.
+    ctx.upgrade_status = "";
+    var count_only = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
+    defer count_only.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 subagent working · main ↓", hintRowRightText(count_only.items, &right_buf));
+
+    // Without subagents the notice shows as it always has.
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    ctx.working_note = "";
+    var no_count = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
+    defer no_count.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(notice_only, hintRowRightText(no_count.items, &right_buf));
+
+    // The count joins any other status the same way.
+    ctx.upgrade_status = "";
+    ctx.working_note = "2 subagents working";
+    ctx.trace_status = "Preparing trace…";
+    var trace = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
+    defer trace.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("Preparing trace… · 2 subagents working · main ↓", hintRowRightText(trace.items, &right_buf));
+
+    // No width paints past the row.
+    ctx.trace_status = "";
+    ctx.upgrade_status = "update ready · restarts when the turn stops · ctrl+g cancel · esc esc stop turn · /quit skip";
+    for (0..220) |width| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, @intCast(width));
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+    }
+}
+
+test "compose hint row drops the subagent count before it cuts a long model name" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    // Eleven columns, wider than `min_hint_columns`, so a status may cut it.
+    ctx.model = "openai/gpt-6-astra";
+    ctx.agent_label = "main ↓";
+    ctx.working_note = "1 subagent working";
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    var left_buf: [256]u8 = undefined;
+    var right_buf: [256]u8 = undefined;
+
+    const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const notice_only = "update ready: ctrl+g to reload · main ↓";
+    const cases = [_]struct { width: u16, left: []const u8, right: []const u8 }{
+        .{ .width = 72, .left = "gpt-6-astra", .right = both },
+        // Ten columns beside both would cut the model name, so the count goes.
+        .{ .width = 71, .left = "ask · gpt-6-astra", .right = notice_only },
+        .{ .width = 51, .left = "gpt-6-astra", .right = notice_only },
+        // With no count left to drop, the notice may cut the model name.
+        .{ .width = 50, .left = "gpt-6-ast…", .right = notice_only },
+        .{ .width = 47, .left = "ask · gpt-6-astra", .right = "" },
+    };
+    for (cases) |case| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.left, hintRowLeftText(row.items, &left_buf));
+        try std.testing.expectEqualStrings(case.right, hintRowRightText(row.items, &right_buf));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
+    }
+}
+
+test "compose hint row joins the subagent count to the trace status and without an agent label" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    ctx.working_note = "1 subagent working";
+    var right_buf: [256]u8 = undefined;
+
+    const statuses = [_]struct { trace: []const u8 = "", shown: []const u8 }{
+        .{ .trace = "Preparing trace…", .shown = "Preparing trace… · 1 subagent working" },
+        .{ .shown = "1 subagent working" },
+    };
+    for (statuses) |status| {
+        ctx.trace_status = status.trace;
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 200);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(status.shown, hintRowRightText(row.items, &right_buf));
+    }
+
+    // With no agent label, the count still gives way first on a short row.
+    ctx.trace_status = "";
+    ctx.upgrade_status = "update ready: ctrl+g to reload";
+    var wide = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer wide.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("update ready: ctrl+g to reload · 1 subagent working", hintRowRightText(wide.items, &right_buf));
+    var short = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 50);
+    defer short.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("update ready: ctrl+g to reload", hintRowRightText(short.items, &right_buf));
 }
 
 test "compose hint row prioritizes red yolo warning with compact fallback" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
-    ctx.danger_status = "YOLO enabled: fx permission checks disabled";
-    ctx.danger_status_compact = "YOLO: unrestricted";
+    ctx.danger_status = "Full access enabled: fx permission checks disabled";
+    ctx.danger_status_compact = "Full access";
 
-    var full = try composeHintRow(std.testing.allocator, false, null, ctx, 80);
+    var full = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
     defer full.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, full.items, ctx.danger_status) != null);
     try std.testing.expect(std.mem.find(u8, full.items, ui_render.red_style) != null);
 
-    var compact = try composeHintRow(std.testing.allocator, false, null, ctx, 24);
+    var compact = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 24);
     defer compact.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, compact.items, ctx.danger_status_compact) != null);
     try std.testing.expect(std.mem.find(u8, compact.items, ctx.danger_status) == null);
 
     ctx.esc_clear_armed = true;
-    var suppressed = try composeHintRow(std.testing.allocator, false, null, ctx, 80);
+    var suppressed = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
     defer suppressed.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, suppressed.items, "esc again to clear") != null);
-    try std.testing.expect(std.mem.find(u8, suppressed.items, "YOLO") == null);
+    try std.testing.expect(std.mem.find(u8, suppressed.items, "Full access") == null);
 }
 
 test "compose hint row yields the yolo warning to a pending ctrl+c quit hint" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
-    ctx.danger_status = "YOLO enabled: fx permission checks disabled";
-    ctx.danger_status_compact = "YOLO: unrestricted";
+    ctx.danger_status = "Full access enabled: fx permission checks disabled";
+    ctx.danger_status_compact = "Full access";
     ctx.ctrl_c_pending = true;
 
     // Reported as unpainted so the warning's visible budget pauses.
     try std.testing.expectEqualStrings("", dangerStatusText(false, ctx, 60));
 
-    var pending = try composeHintRow(std.testing.allocator, false, null, ctx, 60);
+    var pending = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 60);
     defer pending.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, pending.items, "press ctrl+c again to exit") != null);
-    try std.testing.expect(std.mem.find(u8, pending.items, "YOLO") == null);
+    try std.testing.expect(std.mem.find(u8, pending.items, "Full access") == null);
 
     ctx.ctrl_c_pending = false;
     try std.testing.expectEqualStrings(ctx.danger_status, dangerStatusText(false, ctx, 60));
 
-    var resumed = try composeHintRow(std.testing.allocator, false, null, ctx, 60);
+    var resumed = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 60);
     defer resumed.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, resumed.items, ctx.danger_status) != null);
     try std.testing.expect(std.mem.find(u8, resumed.items, "press ctrl+c again to exit") == null);
@@ -1749,7 +2441,7 @@ fn syncHintTestQuestion(prompt: *question_prompt.QuestionPrompt) !void {
     try prompt.syncFrom(std.testing.allocator, &entries);
 }
 
-test "question hint row excludes the model at supported widths" {
+test "question hint row excludes model and upgrade status at supported widths" {
     var prompt = question_prompt.QuestionPrompt{};
     defer prompt.deinit(std.testing.allocator);
     try syncHintTestQuestion(&prompt);
@@ -1759,11 +2451,12 @@ test "question hint row excludes the model at supported widths" {
         freeform: bool,
         hint: []const u8,
     }{
-        .{ .width = 120, .freeform = false, .hint = "1–4 Choose now    ↑↓ Options    Tab Questions    Enter Answer    Esc Cancel" },
-        .{ .width = 88, .freeform = false, .hint = "1–4 Choose now    ↑↓ Options    Tab Questions    Enter Answer    Esc Cancel" },
-        .{ .width = 40, .freeform = false, .hint = predefined_question_hints[2] },
-        .{ .width = 120, .freeform = true, .hint = "Type answer    ↑↓←→ Cursor    Shift+↑↓ Options    Tab Questions    Enter Answer    Esc Cancel" },
-        .{ .width = 72, .freeform = true, .hint = freeform_question_hints[0] },
+        .{ .width = 120, .freeform = false, .hint = "1–4 choose now    ↑↓ options    enter answer    esc cancel" },
+        .{ .width = 60, .freeform = false, .hint = "1–4 choose now    ↑↓ options    enter answer    esc cancel" },
+        .{ .width = 40, .freeform = false, .hint = predefined_question_hints[0] },
+        .{ .width = 30, .freeform = false, .hint = predefined_question_hints[1] },
+        .{ .width = 120, .freeform = true, .hint = freeform_question_hints[0] },
+        .{ .width = 72, .freeform = true, .hint = freeform_question_hints[1] },
         .{ .width = 32, .freeform = true, .hint = freeform_question_hints[3] },
     };
 
@@ -1776,16 +2469,18 @@ test "question hint row excludes the model at supported widths" {
         var ctx = testRenderContext(&input);
         ctx.question = prompt.projection();
         ctx.model = "model-x";
-        var row = try composeHintRow(std.testing.allocator, false, null, ctx, case.width);
+        ctx.upgrade_status = "update ready: ctrl+g to reload";
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
         defer row.deinit(std.testing.allocator);
 
         try std.testing.expect(std.mem.find(u8, row.items, case.hint) != null);
         try std.testing.expect(std.mem.find(u8, row.items, "model-x") == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "update ready: ctrl+g to reload") == null);
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
     }
 }
 
-test "question hint row right-aligns batch progress and drops it when narrow" {
+test "question hint row keeps batch progress while the hint narrows" {
     var prompt = question_prompt.QuestionPrompt{};
     defer prompt.deinit(std.testing.allocator);
     const opts = [_]types.QuestionOption{
@@ -1802,19 +2497,40 @@ test "question hint row right-aligns batch progress and drops it when narrow" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
-    ctx.question = prompt.projection();
 
-    var row = try composeHintRow(std.testing.allocator, false, null, ctx, 120);
-    defer row.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, row.items, "  Question 1 of 3") != null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 120);
+    const cases = [_]struct {
+        width: u16,
+        freeform: bool,
+        hint: []const u8,
+        counter: []const u8,
+    }{
+        .{ .width = 120, .freeform = false, .hint = "1–3 choose now    ↑↓ options    tab questions    enter answer    esc cancel", .counter = "  Question 1 of 3" },
+        .{ .width = 72, .freeform = false, .hint = predefined_batch_hints[0], .counter = "  Question 1 of 3" },
+        .{ .width = 44, .freeform = false, .hint = predefined_batch_hints[2], .counter = "  Question 1 of 3" },
+        .{ .width = 32, .freeform = false, .hint = predefined_batch_hints[2], .counter = "  1/3" },
+        .{ .width = 26, .freeform = false, .hint = predefined_batch_hints[2], .counter = "" },
+        .{ .width = 120, .freeform = true, .hint = freeform_batch_hints[0], .counter = "  Question 1 of 3" },
+        .{ .width = 100, .freeform = true, .hint = freeform_batch_hints[1], .counter = "  Question 1 of 3" },
+        .{ .width = 32, .freeform = true, .hint = freeform_batch_hints[4], .counter = "  1/3" },
+    };
+    for (cases) |case| {
+        if (case.freeform) prompt.moveChoice(-1);
+        defer if (case.freeform) prompt.moveChoice(1);
+        ctx.question = prompt.projection();
 
-    var narrow = try composeHintRow(std.testing.allocator, false, null, ctx, 40);
-    defer narrow.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, narrow.items, "Question 1 of 3") == null);
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, case.width);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expect(std.mem.find(u8, row.items, case.hint) != null);
+        if (case.counter.len > 0) {
+            try std.testing.expect(std.mem.find(u8, row.items, case.counter) != null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, row.items, "1/3") == null);
+        }
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
+    }
 }
 
-test "question hint assigns tab to question pagination" {
+test "question hint names tab only for a batch of questions" {
     var prompt = question_prompt.QuestionPrompt{};
     defer prompt.deinit(std.testing.allocator);
     try syncHintTestQuestion(&prompt);
@@ -1824,9 +2540,23 @@ test "question hint assigns tab to question pagination" {
     var ctx = testRenderContext(&input);
     ctx.question = prompt.projection();
 
-    var row = try composeHintRow(std.testing.allocator, false, null, ctx, 120);
+    var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer row.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, row.items, "tab") == null);
 
-    try std.testing.expect(std.mem.find(u8, row.items, "Tab Questions") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "tab to choose") == null);
+    const opts = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "First?", .options = &opts },
+        .{ .question = "Second?", .options = &opts },
+    };
+    try prompt.syncFrom(std.testing.allocator, &entries);
+    ctx.question = prompt.projection();
+
+    var batch_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer batch_row.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, batch_row.items, "tab questions") != null);
+    try std.testing.expect(std.mem.find(u8, batch_row.items, "tab to choose") == null);
 }

@@ -49,7 +49,7 @@ def verify(binary, revision):
             (root / "workspace").mkdir()
             configuration = root / "config.json"
             configuration.write_text(json.dumps({"home": str(root / "home"), "workspace_root": str(root / "workspace"),
-                "native_tools": False, "model": "openai/gpt-5", "api_key": "synthetic-fixture-key",
+                "native_tools": False, "provider": "gateway", "model": "openai/gpt-5", "api_key": "synthetic-fixture-key",
                 "responses_base_url": f"http://127.0.0.1:{server.server_port}/v1"}))
             process = subprocess.Popen([str(binary), str(configuration), revision, "--bridge"],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

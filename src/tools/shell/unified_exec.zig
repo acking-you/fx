@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const command_admission = @import("../../core/permissions/command_admission.zig");
 const command_contract = @import("../../core/execution/command_contract.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
-const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
+const shell_resolver = @import("../../core/execution/exec_shell.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const types = @import("../../core/shared/types.zig");
@@ -152,14 +152,15 @@ pub fn callExec(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolIn
     const command_context: command_admission.CommandContext = .{
         .command = input.cmd,
         .resolved_cwd = cwd,
-        .background = false,
         .target_os = builtin.target.os.tag,
         .environment = .{ .user = input.shell },
+        .execution_mode = if (input.tty) .tty else .captured,
+        .placement = .local,
     };
     const fingerprint = switch (ctx.execution_authority orelse {
         return .{ .failure = try ctx.allocator.dupe(u8, "exec_command requires command execution authority") };
     }) {
-        .command => |authority| switch (authority) {
+        .run_command => |authority| switch (authority) {
             .direct_only => |value| value,
             .shell_allowed => |value| value.fingerprint,
         },
@@ -242,10 +243,10 @@ fn outputSink(ctx: tool_dispatch.DispatchContext) ?unified_exec.Manager.OutputSi
 }
 
 fn reportResultMemory(ctx: tool_dispatch.DispatchContext, result: unified_exec.Manager.Result) !void {
+    // fork(byok): upstream's ToolResultMemory has no command artifact handle;
+    // the artifact paths reach hosts through the command result JSON
+    // (`output_file`, `stdout_file`, `stderr_file`).
     var memory: types.ToolResultMemory = .{};
-    if (result.output_file) |path| {
-        memory.command_artifact_handle = try ctx.allocator.dupe(u8, std.Io.Dir.path.basename(path));
-    }
     if (result.status == .exited) {
         if (result.signal) |signal| {
             memory.command_process_presentation = .{ .signal = signal };
@@ -253,15 +254,14 @@ fn reportResultMemory(ctx: tool_dispatch.DispatchContext, result: unified_exec.M
             memory.command_process_presentation = .{ .exit_code = code };
         }
     }
-    if (memory.command_artifact_handle != null or
-        memory.command_process_presentation != null)
-    {
+    if (memory.command_process_presentation != null) {
         tool_dispatch.reportToolResultMemory(ctx, memory);
     }
+    _ = ctx.allocator;
 }
 
 fn commandResultJson(alloc: Allocator, command: []const u8, cwd: []const u8, result: unified_exec.Manager.Result) ![]u8 {
-    var foreground = command_contract.ForegroundCommandResult{
+    var foreground = command_contract.CommandResult{
         .command = command,
         .cwd = cwd,
         .exit_code = if (result.exit_code) |code| @as(i64, code) else null,
@@ -275,7 +275,7 @@ fn commandResultJson(alloc: Allocator, command: []const u8, cwd: []const u8, res
     if (result.output_file) |path| foreground.output_file = path;
     if (result.stdout_file) |path| foreground.stdout_file = path;
     if (result.stderr_file) |path| foreground.stderr_file = path;
-    return (command_contract.CommandResult{ .foreground = foreground }).toJson(alloc);
+    return foreground.toJson(alloc);
 }
 
 fn formatResult(alloc: Allocator, result: unified_exec.Manager.Result) ![]u8 {

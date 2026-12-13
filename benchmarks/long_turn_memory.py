@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Bounded Linux RSS measurement of a saved fx turn against a local Responses fixture.
+"""Bounded Linux RSS measurement of a saved fx turn against a local Gateway fixture.
 
 Only fx is measured. The fixture never retains requests; changing file contents
-make each read useful. --repeat instead models an unchanged inspection loop.
+make each read useful.
 Artifacts include RSS samples, stdout/stderr and the private session directory.
 """
 import argparse
@@ -14,6 +14,7 @@ from pathlib import Path
 import resource
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -26,8 +27,9 @@ def main():
     parser.add_argument("--bytes", type=int, default=1024)
     parser.add_argument("--limit-mib", type=int, default=2048)
     parser.add_argument("--timeout", type=int, default=600)
-    parser.add_argument("--repeat", action="store_true")
     args = parser.parse_args()
+    if not sys.platform.startswith("linux"):
+        parser.error("RSS measurement requires Linux /proc")
     binary = str(Path(args.binary).resolve())
     binary_sha256 = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
     root = Path(args.output).resolve()
@@ -35,7 +37,9 @@ def main():
     home, workspace = root / "home", root / "workspace"
     (home / ".fx").mkdir(parents=True, mode=0o700)
     workspace.mkdir()
-    (home / ".fx/settings.json").write_text(json.dumps({"provider": "gateway", "model": "fixture-model", "max_agent_steps": 0}))
+    # Background title generation would consume one fixture response and shift
+    # the step accounting, so the fixture profile keeps titles off.
+    (home / ".fx/settings.json").write_text(json.dumps({"provider": "gateway", "model": "openai/gpt-5.5", "max_agent_steps": 0, "session_titles": False}))
     count = 0
     request_bytes = 0
 
@@ -53,7 +57,7 @@ def main():
             self.wfile.write(data)
 
         def do_GET(self):
-            self.reply(json.dumps({"object": "list", "data": [{"id": "fixture-model", "object": "model", "context_window": 1000000}]}).encode(), "application/json")
+            self.reply(json.dumps({"object": "list", "data": [{"id": "openai/gpt-5.5", "type": "language", "tags": ["tool-use"], "context_window": 1000000}]}).encode(), "application/json")
 
         def do_POST(self):
             nonlocal count, request_bytes
@@ -62,32 +66,21 @@ def main():
             request_bytes = size
             count += 1
             if count <= args.steps:
-                text = "stable" if args.repeat else str(count)
+                text = str(count)
                 (workspace / "evidence.txt").write_text(text + " " + "x" * args.bytes + "\n")
                 call = f"read_{count}"
-                events = [
-                    {"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": call + "_item", "call_id": call, "name": "read_file", "arguments": ""}},
-                    {"type": "response.function_call_arguments.done", "item_id": call + "_item", "call_id": call, "output_index": 0, "arguments": json.dumps({"path": "evidence.txt"})},
-                ]
-                if args.repeat:
-                    for offset, (name, arguments) in enumerate([
-                        ("glob_files", {"pattern": "*.txt"}),
-                        ("grep_files", {"pattern": "stable", "include": "*.txt"}),
-                    ], 1):
-                        identity = f"inspect_{count}_{offset}"
-                        events.extend([
-                            {"type": "response.output_item.added", "output_index": offset, "item": {"type": "function_call", "id": identity + "_item", "call_id": identity, "name": name, "arguments": ""}},
-                            {"type": "response.function_call_arguments.done", "item_id": identity + "_item", "call_id": identity, "output_index": offset, "arguments": json.dumps(arguments)},
-                        ])
+                events = [{"type": "tool-call", "toolCallId": call, "toolName": "read_file", "input": {"path": "evidence.txt"}}]
+                reason = "tool-calls"
             else:
-                events = [{"type": "response.output_text.delta", "item_id": "answer", "output_index": 0, "content_index": 0, "delta": "LONG_TURN_COMPLETE"}]
-            events.append({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8}}})
+                events = [{"type": "text-delta", "id": "answer", "delta": "LONG_TURN_COMPLETE"}]
+                reason = "stop"
+            events.append({"type": "finish", "finishReason": {"unified": reason, "raw": reason}, "usage": {"inputTokens": {"total": 3}, "outputTokens": {"total": 5}}})
             self.reply(("".join("data: " + json.dumps(e) + "\n\n" for e in events) + "data: [DONE]\n\n").encode(), "text/event-stream")
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "OPENAI_", "GROK_", "XAI_"))}
-    env.update(HOME=str(home), OPENAI_API_KEY="fixture-key", FX_RESPONSES_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1", FX_MODEL="fixture-model", FX_MAX_AGENT_STEPS="0")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "OPENAI_", "GROK_", "XAI_", "AI_GATEWAY_", "VERCEL_"))}
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    env.update(HOME=str(home), AI_GATEWAY_API_KEY="fixture-key", FX_GATEWAY_BASE_URL=base_url, FX_TEST_GATEWAY_CHAT_URL=base_url + "/chat", FX_TEST_GATEWAY_MODELS_URL=base_url + "/coding-agent/v1/models", FX_MODEL="openai/gpt-5.5", FX_MAX_AGENT_STEPS="0")
 
     def limits():
         resource.setrlimit(resource.RLIMIT_AS, (args.limit_mib * 1024**2,) * 2)
@@ -97,6 +90,7 @@ def main():
     samples = []
     with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
         proc = subprocess.Popen([binary, "ask", "--json", "--yolo", "Read the changing evidence file until the fixture finishes."], cwd=workspace, env=env, stdout=out, stderr=err, preexec_fn=limits, start_new_session=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
         while proc.poll() is None:
             try:
                 status = dict(line.split(":", 1) for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines() if ":" in line)
@@ -110,32 +104,35 @@ def main():
             time.sleep(0.1)
         code = proc.wait()
     server.shutdown()
-    retained = {"execution_json_bytes": 0, "tool_output_bytes": 0, "tool_steps": 0}
-
-    def measure(value):
-        if isinstance(value, dict):
-            if isinstance(value.get("tool_steps"), list):
-                size = len(json.dumps(value, separators=(",", ":")).encode())
-                if size > retained["execution_json_bytes"]:
-                    retained.update(execution_json_bytes=size, tool_steps=len(value["tool_steps"]), tool_output_bytes=sum(result.get("output_bytes", 0) for step in value["tool_steps"] for result in step.get("tool_results", [])))
-            for child in value.values():
-                measure(child)
-        elif isinstance(value, list):
-            for child in value:
-                measure(child)
-
-    for checkpoint in (home / ".fx/sessions").glob("*/checkpoint.json"):
-        measure(json.loads(checkpoint.read_text()))
-    for event_log in (home / ".fx/sessions").glob("*/events.jsonl"):
-        for line in event_log.open():
-            measure(json.loads(line))
-    report = {"binary": binary, "binary_sha256": binary_sha256, "steps_requested": args.steps, "requests": count, "code": code, "elapsed_seconds": round(time.monotonic() - started, 3), "peak_rss_kib": max((s["rss_kib"] for s in samples), default=0), "limit_mib": args.limit_mib, "retained": retained, "samples": samples}
+    # What the session kept: its log and blobs, and each step's tool result.
+    retained = {"session_bytes": 0, "tool_output_bytes": 0, "tool_steps": 0}
+    for log in (home / ".fx/sessions/v2").glob("*/log.jsonl"):
+        retained["session_bytes"] += sum(path.stat().st_size for path in log.parent.rglob("*") if path.is_file())
+        result_count = 0
+        output_bytes = 0
+        for line in log.open():
+            value = json.loads(line)
+            if value.get("kind") == "item" and value.get("type") == "tool_result":
+                result_count += 1
+                output_bytes += value["data"].get("output_bytes", 0)
+        if result_count > retained["tool_steps"]:
+            retained.update(tool_steps=result_count, tool_output_bytes=output_bytes)
+    try:
+        result = json.loads((root / "stdout.json").read_text())
+    except json.JSONDecodeError:
+        result = {}
+    calls = result.get("tool_calls", [])
+    expected = (
+        code == 0
+        and count == args.steps + 1
+        and result.get("final_output") == "LONG_TURN_COMPLETE"
+        and len(calls) == args.steps
+        and all(call.get("name") == "read_file" and call.get("status") == "success" for call in calls)
+        and retained["tool_steps"] == args.steps
+    )
+    report = {"binary": binary, "binary_sha256": binary_sha256, "steps_requested": args.steps, "requests": count, "code": code, "completed": expected, "elapsed_seconds": round(time.monotonic() - started, 3), "peak_rss_kib": max((s["rss_kib"] for s in samples), default=0), "limit_mib": args.limit_mib, "retained": retained, "samples": samples}
     (root / "measurements.json").write_text(json.dumps(report, indent=2))
     print(json.dumps({k: v for k, v in report.items() if k != "samples"}, indent=2))
-    if args.repeat:
-        expected = code == 1 and "Stopped after repeated inspections" in (root / "stderr.log").read_text()
-    else:
-        expected = code == 0 and count == args.steps + 1 and "LONG_TURN_COMPLETE" in (root / "stdout.json").read_text()
     return 0 if expected else 1
 
 

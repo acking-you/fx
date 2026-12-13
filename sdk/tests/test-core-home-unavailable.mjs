@@ -2,7 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createFxAgent, supportsJspi } from "../node.js";
+import { createFxEngine, supportsJspi } from "../node.js";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const defaultWasm = resolve(scriptDir, "../../zig-out/bin/fx-core.wasm");
@@ -15,9 +15,10 @@ if (!supportsJspi()) {
 
 const encoded = new TextEncoder();
 const catalogModels = [
-  { id: "gpt-5.4-mini", object: "model", created: 2, owned_by: "openai" },
+  { id: "sdk/catalog-alpha", type: "language", released: 2, tags: ["tool-use"] },
 ];
 let fetchCalls = 0;
+let workspaceExecs = 0;
 const mockFetch = async (url, init) => {
   if (init.method === "GET" && String(url).endsWith("/v1/models")) {
     return Response.json({ object: "list", data: catalogModels });
@@ -25,14 +26,14 @@ const mockFetch = async (url, init) => {
   fetchCalls++;
   if (init.method !== "POST") throw new Error(`unexpected method ${init.method}`);
   const requestBody = JSON.parse(new TextDecoder().decode(init.body));
-  if (!Array.isArray(requestBody.input)) {
-    throw new Error("Responses request did not contain input items");
+  if (!Array.isArray(requestBody.prompt) && !Array.isArray(requestBody.messages)) {
+    throw new Error("gateway request did not contain prompt messages");
   }
   return new Response(new ReadableStream({
     start(controller) {
-      controller.enqueue(encoded.encode('data: {"type":"response.output_text.delta","item_id":"answer_1","output_index":0,"content_index":0,"delta":"hello"}\n\n'));
-      controller.enqueue(encoded.encode('data: {"type":"response.output_text.delta","item_id":"answer_1","output_index":0,"content_index":0,"delta":" world"}\n\n'));
-      controller.enqueue(encoded.encode('data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}\n\n'));
+      controller.enqueue(encoded.encode('data: {"type":"text-delta","delta":"hello"}\n\n'));
+      controller.enqueue(encoded.encode('data: {"type":"text-delta","delta":" world"}\n\n'));
+      controller.enqueue(encoded.encode('data: {"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":{"total":3},"outputTokens":{"total":2}}}\n\n'));
       controller.enqueue(encoded.encode("data: [DONE]\n\n"));
       controller.close();
     },
@@ -49,14 +50,11 @@ const timeout = (label, ms = 8000) => {
 
 const initializeTimeout = timeout("fx-core initialize");
 const agent = await Promise.race([
-  createFxAgent({
+  createFxEngine({
     backend: "wasm",
     wasm: await readFile(wasmPath),
     fetch: mockFetch,
-    env: {
-      OPENAI_API_KEY: "sdk-test-key",
-      HOME: "/repo",
-    },
+    apiKey: "sdk-test-key",
     workspace: {
       info: {
         version: 1,
@@ -67,21 +65,20 @@ const agent = await Promise.race([
         ephemeral: true,
       },
       permission: "allow-sandboxed",
-
+      async exec() {
+        workspaceExecs += 1;
+        throw new Error("workspace.exec should not run during a text-only prompt");
+      },
     },
   }),
   initializeTimeout.promise,
 ]).finally(() => initializeTimeout.cancel());
 
-const session = await agent.createSession();
-const turn = session.prompt("say hello");
+const turn = agent.prompt("say hello");
 const chunks = [];
 const notices = [];
 for await (const update of turn) {
-  if (update.sessionUpdate !== "agent_message_chunk") continue;
-  const text = update.content.text;
-  if (text.startsWith("[context]")) notices.push(text);
-  else chunks.push(text);
+  if (update.type === "text_delta") chunks.push(update.delta);
 }
 const resultTimeout = timeout("prompt result");
 const result = await Promise.race([turn.result, resultTimeout.promise]).finally(() => resultTimeout.cancel());
@@ -92,6 +89,7 @@ if (notices.some((notice) => notice.includes("home unavailable"))) {
 if (streamedText !== "hello world") throw new Error(`unexpected streamed text: ${JSON.stringify(chunks)}`);
 if (result.stopReason !== "end_turn") throw new Error(`unexpected stop reason: ${result.stopReason}`);
 if (fetchCalls !== 1) throw new Error(`expected one gateway fetch, got ${fetchCalls}`);
+if (workspaceExecs !== 0) throw new Error(`workspace.exec ran ${workspaceExecs} time(s)`);
 
 await agent.close();
 console.log("core SDK HOME=/repo unavailable filesystem passed: prompt reached the model");

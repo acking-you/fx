@@ -1,12 +1,12 @@
-const text_utils = @import("../core/shared/text_utils.zig");
 const std = @import("std");
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
-const message_history = @import("../core/gateway/message_history.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
-const session_usage = @import("../core/session/session_usage.zig");
+const vercel_protocol = @import("vercel_protocol.zig");
+const gateway_client = @import("client.zig");
+const model_provider = @import("../core/config/model_provider.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -22,6 +22,8 @@ pub const ValidateFn = *const fn (
 ) anyerror!void;
 
 pub const Adapter = struct {
+    /// The provider whose sign-ins this reviewer takes.
+    provider: model_provider.ProviderId,
     source: types.CredentialSource,
     model: []const u8,
     require_account: bool = false,
@@ -41,24 +43,18 @@ pub fn review(
     request: permission_auto_classifier.ReviewRequest,
     adapter: Adapter,
 ) !permission_auto_classifier.ParseOutcome {
-    if (input.credential.len == 0) {
-        debugUnavailable(adapter.source, "validate", .missing_credential);
-        return .invalid;
+    // The send below labels the credential with `adapter.source`, so a
+    // sign-in for another provider is refused here, before any request (R4.8).
+    if (permission_auto_classifier.refusedSignIn(adapter.provider, input.credential_source)) |refused| return refused;
+    if (reviewInputFailure(input, adapter.require_account)) |reason| {
+        return .{ .invalid = reason };
     }
-    if (adapter.require_account and input.account_id == null) {
-        debugUnavailable(adapter.source, "validate", .missing_account);
-        return .invalid;
+    if (input.credential_source != .host_managed) {
+        adapter.validate_fn(alloc, input) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .invalid = .provider_failed };
+        };
     }
-    adapter.validate_fn(alloc, input) catch |err| {
-        debugUnavailable(adapter.source, "validate", switch (err) {
-            error.OutOfMemory => .out_of_memory,
-            error.InvalidAccount => .invalid_account,
-            error.OpenAIResponsesApiKeyRequired => .credential_source_mismatch,
-            else => .invalid_credential,
-        });
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .invalid;
-    };
     var runtime = Runtime{ .input = input, .adapter = adapter };
     return permission_auto_classifier.Reviewer.withTransportModel(
         .{
@@ -72,17 +68,32 @@ pub fn review(
     ).review(alloc, request);
 }
 
+fn reviewInputFailure(
+    input: permission_auto_classifier.ProviderInput,
+    require_account: bool,
+) ?permission_auto_classifier.InvalidReason {
+    if (input.credential_source == .host_managed) return null;
+    if (input.credential.len == 0) return .provider_context_missing;
+    if (require_account and input.account_id == null) return .provider_context_missing;
+    return null;
+}
+
 fn buildReviewPayload(
     raw: *anyopaque,
     alloc: Allocator,
     model: []const u8,
+    _: []const u8,
+    instructions: []const types.ChatMessage,
     messages: []const types.ChatMessage,
+    follow_up: []const types.ChatMessage,
     target_call_id: []const u8,
     deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
 ) ![]u8 {
+    // This reviewer does not read stored answers, so it never gets read turns.
+    if (follow_up.len > 0) return error.ReadTurnsUnsupported;
     const runtime: *Runtime = @ptrCast(@alignCast(raw));
-    const expanded = try message_history.expandPendingToolReviewMessages(
+    const expanded = try vercel_protocol.expandPendingToolReviewMessages(
         alloc,
         messages,
         target_call_id,
@@ -92,6 +103,7 @@ fn buildReviewPayload(
     defer alloc.free(expanded);
     return runtime.adapter.build_fn(alloc, .{
         .model = model,
+        .instructions = instructions,
         .messages = expanded,
         .tools = .{ .additional_functions = &.{permission_auto_classifier.function_schema} },
         .tool_choice = .required,
@@ -104,6 +116,7 @@ fn buildReviewPayload(
 pub fn buildPayloadForTest(
     alloc: Allocator,
     model: []const u8,
+    instructions: []const types.ChatMessage,
     messages: []const types.ChatMessage,
     target_call_id: []const u8,
     deadline: std.Io.Clock.Timestamp,
@@ -113,7 +126,8 @@ pub fn buildPayloadForTest(
     var runtime = Runtime{
         .input = .{},
         .adapter = .{
-            .source = .openai_api_key,
+            .provider = .gateway,
+            .source = .ai_gateway_api_key,
             .model = model,
             .build_fn = build_fn,
             .validate_fn = validateUnavailable,
@@ -124,7 +138,10 @@ pub fn buildPayloadForTest(
         &runtime,
         alloc,
         model,
+        "",
+        instructions,
         messages,
+        &.{},
         target_call_id,
         deadline,
         cancel_flag,
@@ -133,19 +150,120 @@ pub fn buildPayloadForTest(
 
 fn validateUnavailable(_: Allocator, _: permission_auto_classifier.ProviderInput) !void {}
 
+test "host-managed permission review accepts absent local credential metadata" {
+    try std.testing.expect(reviewInputFailure(.{
+        .credential_source = .host_managed,
+    }, true) == null);
+}
+
+test "a Responses reviewer sends nothing with a sign-in its provider does not take" {
+    const Fake = struct {
+        var sends: usize = 0;
+
+        fn build(alloc: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return alloc.dupe(u8, "payload");
+        }
+
+        fn send(_: Allocator, request: stream_provider.ModelRequest, _: []const u8) anyerror!stream_provider.Result {
+            try request.admission.admit();
+            sends += 1;
+            return .{ .failed = .{ .kind = .unauthorized } };
+        }
+    };
+    const pending = types.ChatMessage{ .role = .assistant, .tool_calls = &.{.{ .id = "call_review", .name = "write_file", .arguments_json = "{}" }} };
+    const request: permission_auto_classifier.ReviewRequest = .{
+        .review_turn = .{ .model = "model", .pending_assistant = pending, .target_call_id = "call_review", .origin = .root },
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = "write_file", .arguments_json = "{}" } },
+    };
+    const Case = struct { name: []const u8, provider: model_provider.ProviderId, source: types.CredentialSource, sends: usize };
+    // Grok's checks pass a ChatGPT token with an account, so only the
+    // provider's rule keeps it from xAI. Each reviewer's own sign-in, and
+    // one the host manages, are still sent.
+    const cases = [_]Case{
+        .{ .name = "a ChatGPT sign-in sent to Grok", .provider = .grok, .source = .chatgpt_subscription, .sends = 0 },
+        .{ .name = "a Grok sign-in sent to Codex", .provider = .codex, .source = .grok_subscription, .sends = 0 },
+        .{ .name = "an AI Gateway key sent to Codex", .provider = .codex, .source = .ai_gateway_api_key, .sends = 0 },
+        .{ .name = "an fx login sent to Google", .provider = .google, .source = .fx_login, .sends = 0 },
+        .{ .name = "Grok's own sign-in", .provider = .grok, .source = .grok_subscription, .sends = 1 },
+        .{ .name = "Codex's own sign-in", .provider = .codex, .source = .chatgpt_subscription, .sends = 1 },
+        .{ .name = "a sign-in the host manages", .provider = .codex, .source = .host_managed, .sends = 1 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        Fake.sends = 0;
+        var outcome = try review(std.testing.allocator, .{
+            .credential = "tok_test_123",
+            .credential_source = case.source,
+            .account_id = "acct_test_123",
+        }, request, .{
+            .provider = case.provider,
+            .source = .grok_subscription,
+            .model = "model",
+            .require_account = true,
+            .validate_fn = validateUnavailable,
+            .build_fn = Fake.build,
+            .send_fn = Fake.send,
+        });
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.sends, Fake.sends);
+        if (case.sends == 0) try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, outcome);
+    }
+}
+
+test "permission review separates instructions from tool conversation" {
+    const Capture = struct {
+        fn build(alloc: Allocator, request: stream_provider.RequestData) ![]u8 {
+            try std.testing.expectEqual(@as(usize, 1), request.instructions.len);
+            try std.testing.expectEqual(types.ChatRole.system, request.instructions[0].role);
+            try std.testing.expectEqualStrings("Review only install.", request.instructions[0].content.?);
+            try std.testing.expectEqual(@as(usize, 3), request.messages.len);
+            for (request.messages) |message| try std.testing.expect(message.role != .system);
+            return alloc.dupe(u8, "payload");
+        }
+    };
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromSeconds(1),
+    });
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review only install." }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "Install dependencies." },
+        .{ .role = .assistant, .tool_calls = &.{.{
+            .id = "install",
+            .name = "run_command",
+            .arguments_json = "{\"command\":\"pnpm install\"}",
+        }} },
+    };
+    const payload = try buildPayloadForTest(
+        std.testing.allocator,
+        "gpt-review",
+        &instructions,
+        &messages,
+        "install",
+        deadline,
+        &cancel,
+        Capture.build,
+    );
+    defer std.testing.allocator.free(payload);
+    try std.testing.expectEqualStrings("payload", payload);
+}
+
 const OwnedResult = struct {
     result: stream_provider.Result,
 };
 
+/// The provider admits the review exactly once, before it can be sent.
 const ReviewAdmission = struct {
-    usage: ?*session_usage.Usage,
     evidence: *stream_provider.AttemptEvidence,
-    observation: ?session_usage.InvocationObservation = null,
+    admitted: bool = false,
 
     fn admit(raw: *anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (self.observation != null) return error.ProviderAdmissionRepeated;
-        self.observation = try session_usage.InvocationObservation.begin(self.usage);
+        if (self.admitted) return error.ProviderAdmissionRepeated;
+        self.admitted = true;
         self.evidence.provider_admitted = true;
     }
 };
@@ -167,33 +285,29 @@ fn sendReview(
     cancel_flag: *std.atomic.Value(bool),
 ) !permission_auto_classifier.TransportOutcome {
     const runtime: *Runtime = @ptrCast(@alignCast(raw));
-    if (cancel_flag.load(.seq_cst)) {
-        debugUnavailable(runtime.adapter.source, "transport", .cancelled);
-        return .cancelled;
-    }
+    if (cancel_flag.load(.seq_cst)) return .cancelled;
     if (!std.Io.Clock.Timestamp.compare(
         std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake),
         .lt,
         deadline,
-    )) {
-        debugUnavailable(runtime.adapter.source, "transport", .timed_out);
-        return .timed_out;
-    }
+    )) return .{ .failed = .{ .kind = .timed_out, .error_name = "deadline_passed" } };
 
     var delivery = stream_provider.DeliveryCertainty.init();
     var evidence: stream_provider.AttemptEvidence = .{};
     var admission = ReviewAdmission{
-        .usage = runtime.input.usage,
         .evidence = &evidence,
     };
     var callback_context: u8 = 0;
     var result = runtime.adapter.send_fn(alloc, .{
-        .credential = .{
-            .secret = runtime.input.credential,
-            .source = runtime.adapter.source,
-            .account_id = runtime.input.account_id,
-        },
-        .endpoint = if (runtime.input.endpoint.len > 0) runtime.input.endpoint else null,
+        .credential = if (runtime.input.credential_source == .host_managed)
+            .host_managed
+        else
+            .{ .direct = .{
+                .secret_bytes = runtime.input.credential,
+                .source = runtime.adapter.source,
+                .account_id = runtime.input.account_id,
+                .tenant_context = runtime.input.tenant,
+            } },
         .model = model,
         .retry_count = 1,
         .messages = &.{},
@@ -209,67 +323,58 @@ fn sendReview(
         .cancel_flag = cancel_flag,
         .provider_attempt_owner = .transport,
     }, payload) catch |err| {
-        debugUnavailable(runtime.adapter.source, "transport", switch (err) {
-            error.OutOfMemory => .out_of_memory,
-            error.Cancelled => .cancelled,
-            error.Timeout => .timed_out,
-            else => .transport_error,
-        });
-        if (admission.observation) |observation| observation.fail(
-            if (delivery.load() == .possibly_sent) .ambiguous_delivery else .unbilled,
-        ) catch |usage_err| {
-            debugUsageFailure("transport_failure", usage_err);
-            return .permanent_failure;
-        };
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (err == error.Cancelled or cancel_flag.load(.seq_cst)) return .cancelled;
-        if (err == error.Timeout) return .timed_out;
-        return .transient_failure;
+        // A proxy that rejects its credentials (407) is no network failure,
+        // so the review is not sent again through the same refused tunnel.
+        const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
+        const failure = switch (outcome) {
+            .failed => |failure| failure,
+            else => return outcome,
+        };
+        debug_trace.logf(
+            "permission",
+            "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
+            .{ @tagName(failure.kind), @errorName(err) },
+        );
+        return .{ .failed = failure };
     };
     var result_owned = true;
     defer if (result_owned) result.deinit(alloc);
-    const observation = admission.observation orelse {
-        debugUsageFailure("completion", error.ProviderAdmissionMissing);
-        return .permanent_failure;
-    };
-    (switch (result) {
-        .failed => observation.fail(.unbilled),
-        .completed => |completed| observation.complete(
-            runtime.input.usage_allocator,
-            model,
-            completed.completion,
-            completed.usage,
-        ),
-    }) catch |err| {
-        debugUsageFailure("completion", err);
-        return .permanent_failure;
-    };
-    if (cancel_flag.load(.seq_cst)) {
-        debugUnavailable(runtime.adapter.source, "completion", .cancelled);
-        return .cancelled;
-    }
-    if (std.meta.activeTag(result) == .failed) {
-        debug_trace.logDurable(
+    if (!admission.admitted) {
+        debug_trace.logf(
             "permission",
-            "event=auto_review_unavailable layer=provider source={s} phase=response reason={s}",
-            .{ @tagName(runtime.adapter.source), @tagName(result.failed.kind) },
+            "event=auto_review_transport result=failed kind=rejected reason={s}",
+            .{@errorName(error.ProviderAdmissionMissing)},
         );
-        return switch (result.failed.kind) {
-            .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => .transient_failure,
-            else => .permanent_failure,
-        };
+        return .{ .failed = .{ .kind = .rejected, .error_name = @errorName(error.ProviderAdmissionMissing) } };
     }
-    if (result.completed.completion.finish_reason) |reason| switch (reason) {
-        .provider_error => {
-            debugUnavailable(runtime.adapter.source, "completion", .provider_error);
-            return .transient_failure;
+    if (cancel_flag.load(.seq_cst)) return .cancelled;
+    if (std.meta.activeTag(result) == .failed) {
+        const failure = permission_auto_classifier.TransportFailure.ofProvider(result.failed);
+        debug_trace.logf(
+            "permission",
+            "event=auto_review_transport result=failed kind={s} reason=provider_failure failure_kind={s}",
+            .{ @tagName(failure.kind), @tagName(result.failed.kind) },
+        );
+        return .{ .failed = failure };
+    }
+    if (permission_auto_classifier.TransportFailure.ofFinishReason(result.completed.completion.finish_reason)) |failure| {
+        debug_trace.logf(
+            "permission",
+            "event=auto_review_transport result=failed kind={s} reason={s}",
+            .{ @tagName(failure.kind), failure.error_name },
+        );
+        return .{ .failed = failure };
+    }
+    debug_trace.logf(
+        "permission",
+        "event=auto_review_transport result=completion finish_reason={s} tool_calls={d} content_bytes={d}",
+        .{
+            if (result.completed.completion.finish_reason) |reason| @tagName(reason) else "absent",
+            result.completed.completion.tool_calls.len,
+            if (result.completed.completion.content) |content| content.len else 0,
         },
-        .content_filter => {
-            debugUnavailable(runtime.adapter.source, "completion", .content_filter);
-            return .permanent_failure;
-        },
-        .stop, .length, .tool_calls, .other => {},
-    };
+    );
     const owned = try alloc.create(OwnedResult);
     owned.* = .{ .result = result };
     result_owned = false;
@@ -280,250 +385,7 @@ fn sendReview(
     } };
 }
 
-const UnavailableReason = enum {
-    missing_credential,
-    missing_account,
-    invalid_account,
-    credential_source_mismatch,
-    invalid_credential,
-    out_of_memory,
-    cancelled,
-    timed_out,
-    transport_error,
-    provider_error,
-    content_filter,
-};
-
-fn debugUnavailable(source: types.CredentialSource, comptime phase: []const u8, reason: UnavailableReason) void {
-    debug_trace.logDurable(
-        "permission",
-        "event=auto_review_unavailable layer=provider source={s} phase={s} reason={s}",
-        .{ @tagName(source), phase, @tagName(reason) },
-    );
-}
-
-fn debugUsageFailure(phase: []const u8, err: anyerror) void {
-    debug_trace.logf(
-        "permission",
-        "event=auto_review_usage result=permanent_failure phase={s} reason={s}",
-        .{ phase, @errorName(err) },
-    );
-}
-
-test "direct review unavailable diagnostics retain bounded reasons without credentials or provider payloads" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "review.log" });
-    defer alloc.free(trace_path);
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
-
-    const Fake = struct {
-        fn validate(_: Allocator, _: permission_auto_classifier.ProviderInput) !void {
-            return error.InvalidAccount;
-        }
-
-        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
-            return error.TestUnexpectedBuild;
-        }
-
-        fn send(_: Allocator, request: stream_provider.ModelRequest, payload: []const u8) !stream_provider.Result {
-            try request.admission.admit();
-            if (std.meta.stringToEnum(stream_provider.FailureKind, payload)) |kind| {
-                return .{ .failed = .{
-                    .kind = kind,
-                    .detail = @constCast(text_utils.repeat("private-provider-payload Bearer sk-private-credential\n", 256)),
-                } };
-            }
-            if (std.mem.eql(u8, payload, "timeout")) return error.Timeout;
-            if (std.mem.eql(u8, payload, "cancelled")) return error.Cancelled;
-            if (std.mem.eql(u8, payload, "unknown")) return error.@"private-provider-payload";
-            return .{ .completed = .{ .completion = .{
-                .content = text_utils.repeat("private-provider-payload", 256),
-                .finish_reason = if (std.mem.eql(u8, payload, "filtered")) .content_filter else .provider_error,
-            } } };
-        }
-    };
-    const adapter = Adapter{
-        .source = .openai_api_key,
-        .model = "private-model",
-        .require_account = true,
-        .validate_fn = Fake.validate,
-        .build_fn = Fake.build,
-        .send_fn = Fake.send,
-    };
-    const request = permission_auto_classifier.ReviewRequest{
-        .review_turn = .{
-            .model = "test-model",
-            .pending_assistant = .{ .role = .assistant },
-            .target_call_id = "target",
-            .origin = .root,
-            .current_root_request = "Run this.",
-        },
-        .targets = &.{},
-        .action = .{ .command = .{
-            .command = "true",
-            .resolved_cwd = "/tmp/workspace",
-            .background = false,
-            .target_os = .linux,
-        } },
-    };
-    const inputs = [_]permission_auto_classifier.ProviderInput{
-        .{},
-        .{ .credential = "sk-private-credential" },
-        .{ .credential = "sk-private-credential", .account_id = "private-account" },
-    };
-    for (inputs) |input| {
-        try std.testing.expectEqual(.invalid, std.meta.activeTag(try review(alloc, input, request, adapter)));
-    }
-
-    var runtime = Runtime{
-        .input = .{
-            .credential = "sk-private-credential",
-            .account_id = "private-account",
-            .endpoint = "https://private-user:private-password@example.test/?key=private-query",
-        },
-        .adapter = adapter,
-    };
-    const cases = [_]struct {
-        payload: []const u8,
-        expected: std.meta.Tag(permission_auto_classifier.TransportOutcome),
-    }{
-        .{ .payload = "unauthorized", .expected = .permanent_failure },
-        .{ .payload = "rate_limited", .expected = .transient_failure },
-        .{ .payload = "timeout", .expected = .timed_out },
-        .{ .payload = "cancelled", .expected = .cancelled },
-        .{ .payload = "unknown", .expected = .transient_failure },
-        .{ .payload = "filtered", .expected = .permanent_failure },
-        .{ .payload = "completion_error", .expected = .transient_failure },
-    };
-    for (cases) |case| {
-        var cancelled = std.atomic.Value(bool).init(false);
-        const outcome = try sendReview(
-            &runtime,
-            alloc,
-            adapter.model,
-            case.payload,
-            std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromSeconds(5) }),
-            &cancelled,
-        );
-        try std.testing.expectEqual(case.expected, std.meta.activeTag(outcome));
-    }
-
-    debug_trace.shutdown();
-    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
-    defer trace_file.close(io_mod.getIo());
-    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
-    defer alloc.free(trace);
-    for ([_][]const u8{
-        "phase=validate reason=missing_credential",
-        "phase=validate reason=missing_account",
-        "phase=validate reason=invalid_account",
-        "phase=response reason=unauthorized",
-        "phase=response reason=rate_limited",
-        "phase=transport reason=timed_out",
-        "phase=transport reason=cancelled",
-        "phase=transport reason=transport_error",
-        "phase=completion reason=content_filter",
-        "phase=completion reason=provider_error",
-    }) |reason| {
-        try std.testing.expect(std.mem.find(u8, trace, reason) != null);
-    }
-    try std.testing.expect(std.mem.find(u8, trace, "private-") == null);
-    try std.testing.expect(std.mem.find(u8, trace, "Bearer") == null);
-    var lines = std.mem.tokenizeScalar(u8, trace, '\n');
-    var count: usize = 0;
-    while (lines.next()) |line| {
-        try std.testing.expect(line.len < 256);
-        count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 10), count);
-}
-
-test "direct review exact usage settles through the session ledger" {
-    const Fake = struct {
-        fn validate(_: Allocator, _: permission_auto_classifier.ProviderInput) !void {}
-
-        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
-            return error.TestUnexpectedBuild;
-        }
-
-        fn send(
-            _: Allocator,
-            request: stream_provider.ModelRequest,
-            _: []const u8,
-        ) !stream_provider.Result {
-            try std.testing.expectEqualStrings(
-                "https://review.example.test/v1/responses",
-                request.endpoint orelse return error.MissingProviderEndpoint,
-            );
-            try request.admission.admit();
-            request.delivery.markPossiblySent();
-            return .{ .completed = .{
-                .completion = .{
-                    .content = "clear",
-                    .generation_id = "response-review-1",
-                    .billing = .{
-                        .created_at_ms = 1,
-                        .model = "codex/gpt-review",
-                        .total_cost = 0,
-                        .input_tokens = 11,
-                        .output_tokens = 3,
-                        .cache_read_tokens = 0,
-                        .cache_write_tokens = 0,
-                        .reasoning_tokens = null,
-                        .billable_web_search_calls = 0,
-                    },
-                    .finish_reason = .stop,
-                },
-                .usage = .{ .exact = .codex },
-            } };
-        }
-    };
-
-    const alloc = std.testing.allocator;
-    var usage = session_usage.Usage.initFresh();
-    defer usage.deinit(alloc);
-    var runtime = Runtime{
-        .input = .{
-            .endpoint = "https://review.example.test/v1/responses",
-            .usage = &usage,
-            .usage_allocator = alloc,
-        },
-        .adapter = .{
-            .source = .chatgpt_subscription,
-            .model = "gpt-review",
-            .validate_fn = Fake.validate,
-            .build_fn = Fake.build,
-            .send_fn = Fake.send,
-        },
-    };
-    var cancelled = std.atomic.Value(bool).init(false);
-    var outcome = try sendReview(
-        &runtime,
-        alloc,
-        "gpt-review",
-        "{}",
-        std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-            .clock = .awake,
-            .raw = .fromSeconds(5),
-        }),
-        &cancelled,
-    );
-    defer if (outcome == .completion) outcome.completion.deinit(alloc);
-
-    var snapshot = try usage.snapshot(alloc);
-    defer snapshot.deinit(alloc);
-    try std.testing.expectEqual(@as(u64, 11), snapshot.input_tokens);
-    try std.testing.expectEqual(@as(u64, 3), snapshot.output_tokens);
-    try std.testing.expectEqual(@as(?u64, 1), snapshot.request_count);
-}
-
-test "direct review settles every post-admission outcome before projection" {
+test "direct review maps every post-admission outcome" {
     const Fake = struct {
         fn validate(_: Allocator, _: permission_auto_classifier.ProviderInput) !void {}
 
@@ -535,20 +397,8 @@ test "direct review settles every post-admission outcome before projection" {
             return .{ .completed = .{
                 .completion = .{
                     .generation_id = "response-review-outcome",
-                    .billing = .{
-                        .created_at_ms = 1,
-                        .model = "codex/gpt-review",
-                        .total_cost = 0,
-                        .input_tokens = 11,
-                        .output_tokens = 3,
-                        .cache_read_tokens = 0,
-                        .cache_write_tokens = 0,
-                        .reasoning_tokens = null,
-                        .billable_web_search_calls = 0,
-                    },
                     .finish_reason = .stop,
                 },
-                .usage = .{ .exact = .codex },
             } };
         }
 
@@ -566,13 +416,33 @@ test "direct review settles every post-admission outcome before projection" {
                 request.delivery.markPossiblySent();
                 return error.Timeout;
             }
+            if (std.mem.eql(u8, payload, "proxy_407")) {
+                request.delivery.markPossiblySent();
+                return error.ProxyAuthenticationRequired;
+            }
+            if (std.mem.eql(u8, payload, "proxy_407_after_cancel")) {
+                request.cancel_flag.store(true, .seq_cst);
+                return error.ProxyAuthenticationRequired;
+            }
+            if (std.mem.eql(u8, payload, "proxy_canceled")) {
+                request.delivery.markPossiblySent();
+                return error.Canceled;
+            }
+            if (std.mem.eql(u8, payload, "content_filter")) {
+                var result = exactCompletion();
+                result.completed.completion.finish_reason = .content_filter;
+                return result;
+            }
+            if (std.mem.eql(u8, payload, "proxy_refused")) {
+                request.delivery.markPossiblySent();
+                return error.ProxyConnectFailed;
+            }
             if (std.mem.eql(u8, payload, "provider_failure")) {
                 return .{ .failed = .{ .kind = .unauthorized } };
             }
             if (std.mem.eql(u8, payload, "malformed")) {
                 return .{ .completed = .{
                     .completion = .{ .finish_reason = .stop },
-                    .usage = .{ .unavailable = .possibly_billed },
                 } };
             }
             if (std.mem.eql(u8, payload, "cancel_after_completion")) {
@@ -591,24 +461,30 @@ test "direct review settles every post-admission outcome before projection" {
     const cases = [_]struct {
         payload: []const u8,
         outcome: std.meta.Tag(permission_auto_classifier.TransportOutcome),
-        billing: session_usage.Availability,
-        request_count: ?u64,
-        publication_backlog: usize,
+        kind: ?permission_auto_classifier.TransportFailure.Kind = null,
     }{
-        .{ .payload = "cancelled", .outcome = .cancelled, .billing = .incomplete, .request_count = 0, .publication_backlog = 0 },
-        .{ .payload = "timed_out", .outcome = .timed_out, .billing = .incomplete, .request_count = 0, .publication_backlog = 0 },
-        .{ .payload = "provider_failure", .outcome = .permanent_failure, .billing = .complete, .request_count = 0, .publication_backlog = 0 },
-        .{ .payload = "malformed", .outcome = .completion, .billing = .incomplete, .request_count = 0, .publication_backlog = 0 },
-        .{ .payload = "cancel_after_completion", .outcome = .cancelled, .billing = .complete, .request_count = 1, .publication_backlog = 1 },
-        .{ .payload = "provider_error", .outcome = .transient_failure, .billing = .complete, .request_count = 1, .publication_backlog = 1 },
+        .{ .payload = "cancelled", .outcome = .cancelled },
+        .{ .payload = "timed_out", .outcome = .failed, .kind = .timed_out },
+        // The proxy rejects the same credentials again, so a 407 is not sent
+        // again, while a refused tunnel still is.
+        .{ .payload = "proxy_407", .outcome = .failed, .kind = .rejected },
+        .{ .payload = "proxy_407_after_cancel", .outcome = .cancelled },
+        // The proxy tunnel spells a cancel `Canceled`.
+        .{ .payload = "proxy_canceled", .outcome = .cancelled },
+        .{ .payload = "content_filter", .outcome = .failed, .kind = .content_filter },
+        .{ .payload = "proxy_refused", .outcome = .failed, .kind = .dropped },
+        .{ .payload = "provider_failure", .outcome = .failed, .kind = .sign_in },
+        .{ .payload = "malformed", .outcome = .completion },
+        .{ .payload = "cancel_after_completion", .outcome = .cancelled },
+        .{ .payload = "provider_error", .outcome = .failed, .kind = .server },
     };
 
     for (cases) |case| {
-        var usage = session_usage.Usage.initFresh();
-        defer usage.deinit(std.testing.allocator);
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var runtime = Runtime{
-            .input = .{ .usage = &usage, .usage_allocator = std.testing.allocator },
+            .input = .{},
             .adapter = .{
+                .provider = .codex,
                 .source = .chatgpt_subscription,
                 .model = "gpt-review",
                 .validate_fn = Fake.validate,
@@ -630,16 +506,6 @@ test "direct review settles every post-admission outcome before projection" {
         );
         defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
-
-        var snapshot = try usage.snapshot(std.testing.allocator);
-        defer snapshot.deinit(std.testing.allocator);
-        try std.testing.expectEqual(case.billing, snapshot.billing);
-        try std.testing.expectEqual(case.request_count, snapshot.request_count);
-        try std.testing.expectEqual(@as(u64, 2), snapshot.next_sequence);
-        try std.testing.expectEqual(@as(u64, 1), snapshot.settled_through_sequence);
-        try std.testing.expectEqual(
-            case.publication_backlog,
-            snapshot.publication_backlog.len,
-        );
+        if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);
     }
 }

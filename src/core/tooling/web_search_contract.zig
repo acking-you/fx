@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -35,14 +36,15 @@ pub const Request = struct {
     query: []const u8,
     allowed_domains: ?[]const []const u8 = null,
     blocked_domains: ?[]const []const u8 = null,
-    /// Exact latest Codex `web.run` command object. When absent, providers
-    /// project the legacy query/domain fields into one search command.
+    /// fork(byok): exact latest Codex `web.run` command object. When absent,
+    /// providers project the legacy query/domain fields into one search
+    /// command.
     commands_json: ?[]const u8 = null,
-    /// Bounded latest-Codex `SearchInput` projection. The slice is borrowed for
-    /// the synchronous backend call and is either a JSON string or item array.
+    /// fork(byok): bounded latest-Codex `SearchInput` projection, borrowed for
+    /// the synchronous backend call: a JSON string or item array.
     input_json: ?[]const u8 = null,
-    /// Provider search-session identity. This is distinct from the model tool
-    /// call id so follow-up open/click/find commands share server-side state.
+    /// fork(byok): provider search-session identity, distinct from the model
+    /// tool call id so follow-up open/click/find commands share server state.
     request_id: ?[]const u8 = null,
 };
 
@@ -60,6 +62,9 @@ pub const ProviderRequest = struct {
     max_output_chars: usize = 100_000,
     timeout_ms: u32 = 30_000,
     cancel_flag: *const std.atomic.Value(bool),
+    /// The session's AI Gateway routing for the search's own model request,
+    /// which goes as a side request (`GatewayRouting.apply`).
+    gateway_routing: model_capabilities.GatewayRouting = .{},
 };
 
 pub const Progress = union(enum) {

@@ -1,19 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-
-type Category =
-  | "frame_commit"
-  | "interactive_terminal_owner"
-  | "initialization_teardown"
-  | "terminal_reset"
-  | "crash_recovery"
-  | "terminal_probe"
-  | "title_control"
-  | "noninteractive_output"
-  | "benchmark_output"
-  | "acp_protocol_transport"
-  | "subprocess_protocol_transport"
-  | "tests";
+import { allowlist, type AllowRule, type Category, unusedRuleFindings } from "./direct-write-rules";
 
 type Site = {
   path: string;
@@ -25,83 +12,17 @@ type Site = {
   reason: string;
 };
 
-type AllowRule = {
-  path: string;
-  functionName: RegExp;
-  primitive: RegExp;
-  category: Category;
-  reason: string;
-};
-
 type StdioProvenance = {
   acquirers: Set<string>;
   handles: Set<string>;
 };
-
-const allowlist: AllowRule[] = [
-  rule("src/ui/transcript/io.zig", "writeFrameBytes", /stdio_write/, "frame_commit", "normal interactive frame delivery"),
-  rule("src/ui/transcript/runtime.zig", "(?:<top-level>|stdoutFile)", /stdio_acquisition/, "interactive_terminal_owner", "stored interactive stdout handle and accessor fallback"),
-  rule("src/ui/transcript/io.zig", "outputFile", /stdio_acquisition/, "interactive_terminal_owner", "select the transcript-owned frame output handle"),
-  rule("src/core/app/app_lifecycle.zig", "writeLifecycleTerminalBytes", /stdio_write/, "initialization_teardown", "interactive startup and teardown control"),
-  rule("src/core/app/app_lifecycle.zig", "bootstrapInteractiveApp", /stdio_acquisition_write/, "initialization_teardown", "pre-raw-mode Keychain onboarding prompt"),
-  rule("src/ui/shell_runtime.zig", "clearTmuxScreenAndHistory", /stdio_(?:acquisition|write)/, "terminal_reset", "tmux pane reset before history cleanup"),
-  rule("src/ui/shell_runtime.zig", "enableThemeNotifications", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal theme notification control"),
-  rule("src/core/app/app_lifecycle.zig", "abnormalExitHandlerWithRestore", /(?:fixed_descriptor|raw_fd_write)/, "crash_recovery", "async-signal-safe terminal restoration"),
-  rule("src/core/hosts/wasm_panic.zig", "panicToStderr", /debug_print/, "crash_recovery", "WASM panic message before trap"),
-  rule("src/ui/shell_runtime.zig", "ensureInteractive", /fixed_descriptor/, "terminal_probe", "TTY capability probe"),
-  rule("src/ui/terminal/terminal.zig", "stdoutLayoutHandle", /fixed_descriptor/, "terminal_probe", "portable stdout geometry handle"),
-  rule("src/ui/terminal/windows_console.zig", "capture", /stdio_acquisition/, "interactive_terminal_owner", "capture the Windows console modes owned by the interactive session"),
-  rule("src/ui/terminal/windows_console.zig", "(?:ensureInteractive|querySize)", /stdio_acquisition/, "terminal_probe", "Windows console capability and geometry probe"),
-  rule("src/ui/shell_runtime.zig", "(?:query|requestResize)CursorPosition", /stdio_(?:acquisition|write)/, "terminal_probe", "cursor-position query"),
-  rule("src/ui/shell_runtime.zig", "(?:requestThemeColorScheme|requestThemeResponseFence|requestThemeBackground)", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal theme query"),
-  rule("src/ui/terminal/theme_detection.zig", "queryTerminalBackground", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal background query"),
-  rule("src/ui/ask_presentation.zig", "init", /fixed_descriptor/, "terminal_probe", "ask stdout geometry probe"),
-  rule("src/ui/ask_presentation.zig", "init", /stdio_acquisition/, "interactive_terminal_owner", "stored ask presenter stdout handle"),
-  rule("src/ui/ask_presentation.zig", "refreshGeometry", /fixed_descriptor/, "terminal_probe", "ask stdout geometry refresh"),
-  rule("src/ui/ask_presentation.zig", "writeTerminalBytes", /stdio_(?:acquisition|write)/, "initialization_teardown", "ask terminal prepare and restore control"),
-  rule("src/ui/render.zig", "(?:setTerminalTitleLabel|clearTerminalTitleProvider)", /stdio_(?:acquisition|write)/, "title_control", "terminal title control"),
-  rule("src/acp/jsonrpc.zig", ".+", /stdio_(?:acquisition|write)/, "acp_protocol_transport", "ACP JSON-RPC transport"),
-  rule("src/core/shared/darwin_process_spawn.zig", "process_spawn_inheriting_fd", /fixed_descriptor/, "subprocess_protocol_transport", "child stdio and witness file-action mapping"),
-  rule("src/core/app/app_entry_runtime.zig", "(?:writeRealStdout|writeRealStderr)", /stdio_acquisition_write/, "noninteractive_output", "post-terminal handoff or failure output"),
-  rule("src/core/cli/cli_ask.zig", "(?:writeRealStdout|writeRealStderr)", /stdio_acquisition_write/, "noninteractive_output", "workflow CLI output"),
-  rule("src/core/cli/cli_ask.zig", "realStdoutIsTty", /stdio_acquisition/, "terminal_probe", "ask presentation TTY capability probe"),
-  rule("src/core/cli/cli_ask.zig", "realStderrIsTty", /stdio_acquisition/, "terminal_probe", "notification fallback TTY capability probe"),
-  rule("src/core/cli/cli_replay.zig", "(?:writeStdout|writeStderr)", /stdio_acquisition_write/, "noninteractive_output", "replay process output"),
-  rule("src/core/cli/cli_surface.zig", "(?:writeRealStdout|writeRealStderr|writeFdAll)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write|delegated_fd_write)/, "noninteractive_output", "top-level CLI output"),
-  rule("src/core/auth/login_flow.zig", "(?:canUseInteractiveTeamPicker|enable)", /fixed_descriptor/, "terminal_probe", "auth login team-picker TTY probe"),
-  rule("src/core/auth/login_flow.zig", "writeStdout", /stdio_acquisition_write/, "noninteractive_output", "CLI auth login output"),
-  rule("src/core/auth/chatgpt_oauth.zig", "writeStdout", /stdio_acquisition_write/, "noninteractive_output", "Codex CLI login output"),
-  rule("src/core/auth/grok_oauth.zig", "writeStdout", /stdio_acquisition_write/, "noninteractive_output", "Grok CLI login output"),
-  rule("src/core/shared/debug_trace.zig", "(?:writeLine|writeNoninteractiveStderr)", /debug_print/, "noninteractive_output", "opt-in tracing"),
-  rule("src/main.zig", "(?:writeStdoutFast|writeStderrFast)", /(?:stdio_acquisition_write|fixed_fd_write|raw_fd_write)/, "noninteractive_output", "top-level help and CLI validation output"),
-  rule("src/main.zig", "init", /stdio_acquisition/, "interactive_terminal_owner", "composition root installs the stable interactive stdout handle"),
-  rule("src/main.zig", "(?:stdoutIsTerminal|stdoutTerminalColumns)", /fixed_descriptor/, "terminal_probe", "top-level help terminal capability probe"),
-  rule("src/main.zig", "runExternalInteractive", /stdio_acquisition_write/, "initialization_teardown", "external CLI handoff spacing"),
-  rule("benchmarks/activity_progress.zig", "main", /stdio_acquisition/, "benchmark_output", "benchmark report output"),
-  rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready)", /debug_print/, "tests", "git fixture diagnostics"),
-  rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "pattern fixture diagnostics"),
-  rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "index fixture diagnostics"),
-  rule("src/core/shell_command/command_effect.zig", "(?:expectDirect|expectNativePrintfEquivalent)", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/app/app_render_runtime.zig", "checkRewritePublicationRetry", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/app/app_worker_runtime.zig", "(?:printModelTrace|printLifecycleDrainTrace)", /debug_print/, "tests", "test diagnostics"),
-];
-
-function rule(
-  path: string,
-  functionName: string,
-  primitive: RegExp,
-  category: Category,
-  reason: string,
-): AllowRule {
-  return { path, functionName: new RegExp(`^${functionName}$`), primitive, category, reason };
-}
 
 function listZigFiles(root: string, directory = "src"): string[] {
   const absolute = join(root, directory);
   if (!existsSync(absolute)) return [];
   const files: string[] = [];
   for (const entry of readdirSync(absolute)) {
-    const path = join(directory, entry).replaceAll("\\", "/");
+    const path = join(directory, entry);
     const metadata = statSync(join(root, path));
     if (metadata.isDirectory()) files.push(...listZigFiles(root, path));
     else if (entry.endsWith(".zig")) files.push(path);
@@ -109,14 +30,139 @@ function listZigFiles(root: string, directory = "src"): string[] {
   return files;
 }
 
-function braceDelta(line: string): number {
+function quotedTextEnd(line: string, start: number): number {
+  const quote = line[start];
+  let index = start + 1;
+  while (index < line.length) {
+    if (line[index] === "\\") index += 2;
+    else if (line[index] === quote) return index + 1;
+    else index += 1;
+  }
+  return index;
+}
+
+// A line's code: a string or a character literal becomes spaces of its
+// length, and a comment or a multiline string line is cut off. A brace, a
+// parenthesis or a semicolon in text is not code.
+function codeText(line: string): string {
+  if (!/["'/\\]/.test(line)) return line;
+  let code = "";
+  let kept = 0;
+  let index = 0;
+  while (index < line.length) {
+    const character = line[index]!;
+    const next = line[index + 1];
+    if ((character === "/" && next === "/") || (character === "\\" && next === "\\")) {
+      return code + line.slice(kept, index);
+    }
+    if (character === '"' || character === "'") {
+      const end = quotedTextEnd(line, index);
+      code += line.slice(kept, index) + " ".repeat(end - index);
+      kept = index = end;
+      continue;
+    }
+    index += 1;
+  }
+  return code + line.slice(kept);
+}
+
+const openBrace = "{".charCodeAt(0);
+const closeBrace = "}".charCodeAt(0);
+
+function braceDelta(code: string): number {
   let delta = 0;
-  for (const character of line) {
-    if (character === "{") delta += 1;
-    else if (character === "}") delta -= 1;
+  for (let index = 0; index < code.length; index += 1) {
+    const character = code.charCodeAt(index);
+    if (character === openBrace) delta += 1;
+    else if (character === closeBrace) delta -= 1;
   }
   return delta;
 }
+
+// A function declaration with any of Zig's prefixes: `pub`, then `export`,
+// `extern` and its library name, `inline` or `noinline`.
+const functionStart = /^\s*(?:pub\s+)?(?:(?:export|extern|inline|noinline)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+
+const typeKeywordAtEnd = /\b(?:error|struct|union|enum|opaque)$/;
+
+/**
+ * Whether `before`, the code before a brace, makes it a brace that opens a
+ * type, such as `error{`, `struct {`, `union(enum) {` or
+ * `packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {`: a type's
+ * keyword, then its parentheses at any depth.
+ */
+function opensType(before: string): boolean {
+  let end = before.trimEnd().length;
+  if (before[end - 1] === ")") {
+    let depth = 0;
+    let index = end - 1;
+    for (; index >= 0; index -= 1) {
+      if (before[index] === ")") depth += 1;
+      else if (before[index] === "(" && --depth === 0) break;
+    }
+    if (index < 0) return false;
+    end = before.slice(0, index).trimEnd().length;
+  }
+  return typeKeywordAtEnd.test(before.slice(0, end));
+}
+
+/** The part of a function signature read so far, from its name on. */
+type Signature = {
+  /** How deep the parentheses are, of the parameters and of `callconv(...)`. */
+  parens: number;
+  paramsClosed: boolean;
+  /** How deep the braces of a type in the return type are, such as `error{...}`. */
+  typeBraces: number;
+  /** The code after the parameters, to tell a type's brace from the body's. */
+  afterParams: string;
+};
+
+/**
+ * Reads `code` from `from` as more of `signature`. Returns the index of the
+ * brace that opens the body, "prototype" when a `;` ends a declaration that
+ * has no body, such as an `extern` one, or null when the line does neither.
+ * A brace in a parameter type or in the return type is not the body's.
+ */
+function readSignature(signature: Signature, code: string, from: number): number | "prototype" | null {
+  for (let index = from; index < code.length; index += 1) {
+    const character = code[index]!;
+    if (signature.paramsClosed) signature.afterParams += character;
+    if (character === "(") {
+      signature.parens += 1;
+    } else if (character === ")") {
+      signature.parens -= 1;
+      if (signature.parens === 0) signature.paramsClosed = true;
+    } else if (signature.parens > 0) {
+      continue;
+    } else if (character === "{") {
+      if (signature.typeBraces === 0 && !opensType(signature.afterParams.slice(0, -1))) return index;
+      signature.typeBraces += 1;
+    } else if (character === "}") {
+      signature.typeBraces = Math.max(0, signature.typeBraces - 1);
+    } else if (character === ";" && signature.typeBraces === 0) {
+      return "prototype";
+    }
+  }
+  // A line break parts two words as a space does, such as `packed` at the end
+  // of a line and `struct` at the start of the next.
+  if (signature.paramsClosed) signature.afterParams += " ";
+  return null;
+}
+
+/**
+ * A function being read: its signature up to the brace that opens its body,
+ * then its body. A method of a struct in a parameter's type or in the return
+ * type is a frame above its enclosing signature, which reads on past the
+ * method as past any type's braces.
+ */
+type Frame = {
+  name: string;
+  /** The signature read so far, or null once the body is open. */
+  signature: Signature | null;
+  /** The brace depth just outside the body, once the body is open. */
+  depth: number;
+  provenance: StdioProvenance;
+};
 
 function assignment(line: string): { target: string; expression: string } | null {
   const match = /\b(?:const|var)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:[^=;]+)?\s*=\s*([^;]+);/.exec(line);
@@ -220,12 +266,24 @@ function detectPrimitive(
   return null;
 }
 
+const usedRules = new Set<AllowRule>();
+/** The names of a rule's list that classified a site. */
+const usedNames = new Map<AllowRule, Set<string>>();
+
 function classify(path: string, functionName: string, primitive: string): Pick<Site, "category" | "reason"> {
   const match = allowlist.find((entry) =>
     entry.path === path &&
     entry.functionName.test(functionName) &&
     entry.primitive.test(primitive)
   );
+  if (match) {
+    usedRules.add(match);
+    if (match.names) {
+      const names = usedNames.get(match) ?? new Set<string>();
+      names.add(functionName);
+      usedNames.set(match, names);
+    }
+  }
   return match
     ? { category: match.category, reason: match.reason }
     : { category: "unclassified", reason: "no matching ownership exception" };
@@ -237,33 +295,50 @@ function scanFile(root: string, path: string): Site[] {
   const sites: Site[] = [];
   let depth = 0;
   let testDepth: number | null = null;
-  let pendingFunction: string | null = null;
   const topLevel: StdioProvenance = { acquirers: new Set(), handles: new Set() };
-  let activeFunction: { name: string; depth: number; provenance: StdioProvenance } | null = null;
+  /** The functions being read, the innermost last. */
+  let frames: Frame[] = [];
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
-    if (testDepth === null && /^\s*test(?:\s+"[^"]*"|\s*)\s*\{/.test(line)) {
+    const code = codeText(line);
+    if (testDepth === null && /^\s*test(?:\s+"(?:[^"\\]|\\.)*"|\s*)\s*\{/.test(line)) {
       testDepth = depth;
     }
     if (testDepth !== null) {
-      depth += braceDelta(line);
+      depth += braceDelta(code);
       if (depth <= testDepth) testDepth = null;
       continue;
     }
 
-    const functionMatch = /^\s*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
-    if (functionMatch) pendingFunction = functionMatch[1]!;
-    if (pendingFunction && line.includes("{")) {
-      activeFunction = {
-        name: pendingFunction,
-        depth,
+    // A function starts at the brace that opens its body, which can be lines
+    // after its name. Every signature still open reads the whole line, so an
+    // enclosing one counts the parentheses and braces of a method in its types.
+    const functionMatch = functionStart.exec(code);
+    let started: Frame | null = null;
+    if (functionMatch) {
+      // Only a type in a signature can hold a function, so a signature left
+      // open outside one was misread, and the new function replaces it.
+      const open = frames.at(-1)?.signature;
+      if (open && open.parens === 0 && open.typeBraces === 0) frames.pop();
+      started = {
+        name: functionMatch[1]!,
+        signature: { parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" },
+        depth: 0,
         provenance: { acquirers: new Set(), handles: new Set() },
       };
-      pendingFunction = null;
+      frames.push(started);
     }
-    const functionName = activeFunction?.name ?? "<top-level>";
-    const provenance = activeFunction?.provenance ?? topLevel;
+    frames = frames.flatMap((frame) => {
+      if (frame.signature === null) return [frame];
+      const body = readSignature(frame.signature, code, frame === started ? functionMatch![0].length : 0);
+      if (body === "prototype") return [];
+      if (body === null) return [frame];
+      return [{ ...frame, signature: null, depth: depth + braceDelta(code.slice(0, body)) }];
+    });
+    // A line of a signature belongs to its function, never to the top level.
+    const functionName = frames.at(-1)?.name ?? "<top-level>";
+    const provenance = frames.at(-1)?.provenance ?? topLevel;
     const aliasedAcquisition = recordStdioProvenance(line, provenance, topLevel);
     const isStdioAcquirer = (name: string) =>
       hasVisibleName(provenance.acquirers, topLevel.acquirers, name);
@@ -289,8 +364,8 @@ function scanFile(root: string, path: string): Site[] {
       });
     }
 
-    depth += braceDelta(line);
-    if (activeFunction && depth <= activeFunction.depth) activeFunction = null;
+    depth += braceDelta(code);
+    frames = frames.filter((frame) => frame.signature !== null || depth > frame.depth);
   }
   return sites;
 }
@@ -311,6 +386,27 @@ for (const site of failures) {
 }
 if (failures.length > 0) {
   throw new Error(`direct-write audit found ${failures.length} unclassified site(s)`);
+}
+
+// Every rule must classify a site in this repository, and so must every name
+// of a rule that lists names. A rule or a name left behind by deleted code
+// would otherwise quietly allow a later write in its place. A fixture tree
+// holds only a few files, so this applies to the repository.
+const repositoryRoot = join(import.meta.dir, "..", "..", "..");
+if (realpathSync(root) === realpathSync(repositoryRoot)) {
+  const { rules: unused, names: unusedNames } = unusedRuleFindings(allowlist, usedRules, usedNames);
+  for (const entry of unused) {
+    console.error(`unused_direct_write_rule ${entry.path} function=${entry.functionName.source}`);
+  }
+  for (const { entry, name } of unusedNames) {
+    console.error(`unused_direct_write_rule_name ${entry.path} function=${name}`);
+  }
+  if (unused.length > 0) {
+    throw new Error(`direct-write audit found ${unused.length} rule(s) that classify no site`);
+  }
+  if (unusedNames.length > 0) {
+    throw new Error(`direct-write audit found ${unusedNames.length} rule name(s) that classify no site`);
+  }
 }
 
 const frameCommits = sites.filter((site) => site.category === "frame_commit");

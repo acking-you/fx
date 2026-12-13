@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -15,6 +16,17 @@ const b: f64 = 0.75;
 const min_secondary_evidence_token_bytes: usize = 4;
 const rare_short_token_catalog_divisor: usize = 32;
 
+pub const Kind = enum {
+    all,
+    skill,
+
+    pub fn includes(self: Kind, domain: Domain) bool {
+        return self == .all or switch (domain) {
+            .skill => self == .skill,
+        };
+    }
+};
+
 pub const Domain = enum {
     skill,
 };
@@ -26,6 +38,7 @@ pub const RelevancePolicy = enum {
 
 pub const Request = struct {
     query: *const lexical_relevance.PreparedQuery,
+    kind: Kind = .all,
     limit: usize = default_limit,
     cursor: ?[]const u8 = null,
     relevance_policy: RelevancePolicy = .compatible,
@@ -37,13 +50,21 @@ pub const Request = struct {
             if (cursor.len == 0 or cursor.len > max_cursor_bytes) {
                 return error.InvalidCursor;
             }
+            if (self.kind == .all) {
+                return error.CursorRequiresDomain;
+            }
         }
+    }
+
+    pub fn includes(self: Request, domain: Domain) bool {
+        return self.kind.includes(domain);
     }
 };
 
 pub const ValidationError = error{
     QueryRequired,
     InvalidLimit,
+    CursorRequiresDomain,
     InvalidCursor,
 };
 
@@ -57,7 +78,6 @@ pub const Document = struct {
 
 pub const Match = struct {
     document_index: usize,
-    clear_match: bool,
 };
 
 pub const Page = struct {
@@ -104,7 +124,6 @@ const Ranked = struct {
     exact_identity: bool,
     score: f64,
     primary_hits: u8,
-    secondary_hits: u8,
 };
 
 const CorpusStats = struct {
@@ -140,9 +159,9 @@ pub fn retrieve(
     defer alloc.free(ranked);
     var ranked_count: usize = 0;
     const stats = corpusStats(documents);
-    const query_tokens = request.query.tokenSlice();
     var document_frequencies: [lexical_relevance.max_query_tokens]usize = undefined;
-    for (query_tokens, 0..) |token, index| {
+    for (0..request.query.token_count) |index| {
+        const token = request.query.tokenAt(index);
         document_frequencies[index] = corpusDocumentFrequency(documents, token);
     }
 
@@ -159,7 +178,8 @@ pub fn retrieve(
         var score: f64 = 0;
         const primary_length = primaryLength(document);
         const secondary_length = secondaryLength(document);
-        for (query_tokens, 0..) |token, token_index| {
+        for (0..request.query.token_count) |token_index| {
+            const token = request.query.tokenAt(token_index);
             const primary_tf = primaryTermFrequency(document, token);
             const secondary_tf = secondaryTermFrequency(document, token);
             if (primary_tf > 0) primary_hits += 1;
@@ -191,7 +211,7 @@ pub fn retrieve(
 
         const inventory = request.query.raw.len == 0;
         const clear_match = clearMatch(
-            query_tokens.len,
+            request.query.token_count,
             exact_identity,
             primary_hits,
             secondary_hits,
@@ -202,7 +222,6 @@ pub fn retrieve(
             .exact_identity = exact_identity,
             .score = score,
             .primary_hits = primary_hits,
-            .secondary_hits = secondary_hits,
         };
         ranked_count += 1;
     }
@@ -222,12 +241,6 @@ pub fn retrieve(
     for (ranked[start_offset..end], 0..) |match, index| {
         page_matches[index] = .{
             .document_index = match.document_index,
-            .clear_match = clearMatch(
-                query_tokens.len,
-                match.exact_identity,
-                match.primary_hits,
-                match.secondary_hits,
-            ),
         };
     }
     return .{
@@ -308,7 +321,8 @@ fn secondaryTokenProvidesEvidence(
     if (token.len < min_secondary_evidence_token_bytes) {
         return document_frequency <= document_count / rare_short_token_catalog_divisor;
     }
-    return relevance_policy == .compatible or document_frequency < document_count;
+    return relevance_policy == .compatible or
+        document_frequency < document_count;
 }
 
 fn clearMatch(
@@ -433,15 +447,18 @@ fn updateHashField(hash: *std.hash.Wyhash, field: []const u8) void {
 
 fn renderCursor(
     alloc: Allocator,
-    _: Domain,
+    domain: Domain,
     fingerprint: u64,
     request_hash: u64,
     offset: usize,
 ) Allocator.Error![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "c1:{c}:{x}:{x}:{d}",
         .{
-            @as(u8, 's'),
+            @as(u8, switch (domain) {
+                .skill => 's',
+            }),
             fingerprint,
             request_hash,
             offset,
@@ -460,7 +477,10 @@ fn parseCursor(raw: []const u8) error{InvalidCursor}!Cursor {
     if (parts.next() != null or !std.mem.eql(u8, version, "c1") or domain_raw.len != 1) {
         return error.InvalidCursor;
     }
-    const domain: Domain = if (domain_raw[0] == 's') .skill else return error.InvalidCursor;
+    const domain: Domain = switch (domain_raw[0]) {
+        's' => .skill,
+        else => return error.InvalidCursor,
+    };
     return .{
         .domain = domain,
         .fingerprint = std.fmt.parseInt(u64, fingerprint_raw, 16) catch
@@ -489,6 +509,10 @@ test "request validation rejects invalid source and cursor states" {
         error.InvalidCursor,
         (Request{ .query = &query, .cursor = "" }).validate(),
     );
+    try std.testing.expectError(
+        error.CursorRequiresDomain,
+        (Request{ .query = &query, .cursor = "c1:s:1:1:1" }).validate(),
+    );
 }
 
 test "corpus relevance prefers identities and rejects one weak generic hit" {
@@ -501,16 +525,16 @@ test "corpus relevance prefers identities and rejects one weak generic hit" {
             .secondary = .{ "Write prompts for tools", "", "" },
         },
         .{
-            .identities = .{ "skill_datadog_monitoring", "datadog-monitoring" },
-            .stable_key = "skill:datadog-monitoring",
-            .primary = .{ "datadog", "monitoring", "skill_datadog_monitoring", "" },
+            .identities = .{ "datadog_list_monitors", "list_monitors" },
+            .stable_key = "tool:datadog:list_monitors",
+            .primary = .{ "datadog", "list_monitors", "datadog_list_monitors", "" },
             .secondary = .{ "List Datadog monitors and incidents", "", "" },
         },
         .{
-            .identities = .{ "skill_other_tools", "other-tools" },
-            .stable_key = "skill:other-tools",
-            .primary = .{ "other", "tools", "skill_other_tools", "" },
-            .secondary = .{ "Describe general tools", "", "" },
+            .identities = .{ "other_list_tools", "list_tools" },
+            .stable_key = "tool:other:list_tools",
+            .primary = .{ "other", "list_tools", "other_list_tools", "" },
+            .secondary = .{ "Return tools from a catalog", "", "" },
         },
     };
     var page = try retrieve(
@@ -539,8 +563,8 @@ test "relevance rejects isolated generic primary and short secondary evidence" {
             },
         },
         .{
-            .identities = .{ "context7-query-docs", "" },
-            .stable_key = "skill:context7-query-docs",
+            .identities = .{ "context7_query-docs", "" },
+            .stable_key = "tool:context7:query-docs",
             .primary = .{ "context7", "query-docs", "", "" },
             .secondary = .{ "Call this tool on every documentation request.", "", "" },
         },
@@ -564,23 +588,23 @@ test "relevance rejects isolated generic primary and short secondary evidence" {
     }
 }
 
-test "exact skill identity bypasses the two-hit relevance floor" {
+test "an exact identity bypasses the two-hit relevance floor" {
     const query = try lexical_relevance.prepare("datadog");
     const documents = [_]Document{
         .{
-            .identities = .{ "context7-query-docs", "" },
-            .stable_key = "skill:context7-query-docs",
+            .identities = .{ "context7_query-docs", "" },
+            .stable_key = "tool:context7:query-docs",
             .primary = .{ "context7", "query-docs", "", "" },
         },
         .{
-            .identities = .{ "datadog-monitoring", "" },
-            .stable_key = "skill:datadog-monitoring",
+            .identities = .{ "datadog_list-monitors", "" },
+            .stable_key = "tool:datadog:list-monitors",
             .primary = .{ "datadog", "list-monitors", "", "" },
         },
     };
     var page = try retrieve(
         std.testing.allocator,
-        .{ .query = &query },
+        .{ .query = &query, .kind = .skill },
         .skill,
         &documents,
     );
@@ -608,7 +632,7 @@ test "rare short technical terms remain secondary evidence" {
     }
     var page = try retrieve(
         std.testing.allocator,
-        .{ .query = &query },
+        .{ .query = &query, .kind = .skill },
         .skill,
         &documents,
     );
@@ -623,21 +647,21 @@ test "intent relevance rejects corpus-wide procedural description terms" {
     const query = try lexical_relevance.prepare("query list production monitors");
     const documents = [_]Document{
         .{
-            .identities = .{ "context7-query-docs", "" },
-            .stable_key = "skill:context7-query-docs",
+            .identities = .{ "context7_query-docs", "" },
+            .stable_key = "tool:context7:query-docs",
             .primary = .{ "context7", "query-docs", "", "" },
             .secondary = .{ "Query and list documentation", "", "" },
         },
         .{
-            .identities = .{ "context7-resolve-library-id", "" },
-            .stable_key = "skill:context7-resolve-library-id",
+            .identities = .{ "context7_resolve-library-id", "" },
+            .stable_key = "tool:context7:resolve-library-id",
             .primary = .{ "context7", "resolve-library-id", "", "" },
             .secondary = .{ "Query and list documentation", "", "" },
         },
     };
     var page = try retrieve(
         std.testing.allocator,
-        .{ .query = &query, .relevance_policy = .intent },
+        .{ .query = &query, .kind = .skill, .relevance_policy = .intent },
         .skill,
         &documents,
     );
@@ -647,71 +671,27 @@ test "intent relevance rejects corpus-wide procedural description terms" {
     try std.testing.expectEqual(@as(usize, 0), page.matches.len);
 }
 
-test "cursor partitions twenty eight skills without gaps" {
-    const alloc = std.testing.allocator;
-    const query = try lexical_relevance.prepare("tool");
-    var name_storage: [28][24]u8 = undefined;
-    var documents: [28]Document = undefined;
-    for (&documents, 0..) |*document, index| {
-        const name = try std.mem.print(&name_storage[index], "skill-tool-{d:0>2}", .{index});
-        document.* = .{
-            .identities = .{ name, "" },
-            .stable_key = name,
-            .primary = .{ "datadog", name, "", "" },
-        };
-    }
-
-    var seen: [28]bool = @splat(false);
-    var cursor: ?[]u8 = null;
-    defer if (cursor) |value| alloc.free(value);
-    var total_seen: usize = 0;
-    while (true) {
-        var page = try retrieve(
-            alloc,
-            .{
-                .query = &query,
-                .limit = 5,
-                .cursor = cursor,
-            },
-            .skill,
-            &documents,
-        );
-        defer page.deinit(alloc);
-        for (page.matches) |match| {
-            try std.testing.expect(!seen[match.document_index]);
-            seen[match.document_index] = true;
-            total_seen += 1;
-        }
-        const next = try page.cursorAfter(alloc, page.matches.len);
-        if (cursor) |value| alloc.free(value);
-        cursor = next;
-        if (cursor == null) break;
-    }
-    try std.testing.expectEqual(@as(usize, 28), total_seen);
-    for (seen) |value| try std.testing.expect(value);
-}
-
 test "cursor is bound to request and catalog fingerprint" {
     const alloc = std.testing.allocator;
     const query = try lexical_relevance.prepare("monitor incidents");
     const changed_query = try lexical_relevance.prepare("security signals");
     const documents = [_]Document{
         .{
-            .identities = .{ "datadog-monitors", "" },
-            .stable_key = "skill:datadog-monitors",
+            .identities = .{ "datadog_monitors", "" },
+            .stable_key = "tool:datadog:monitors",
             .primary = .{ "datadog", "monitors", "", "" },
             .secondary = .{ "Monitor incidents", "", "" },
         },
         .{
-            .identities = .{ "datadog-incidents", "" },
-            .stable_key = "skill:datadog-incidents",
+            .identities = .{ "datadog_incidents", "" },
+            .stable_key = "tool:datadog:incidents",
             .primary = .{ "datadog", "incidents", "", "" },
             .secondary = .{ "Monitor incidents", "", "" },
         },
     };
     var first = try retrieve(
         alloc,
-        .{ .query = &query, .limit = 1 },
+        .{ .query = &query, .kind = .skill, .limit = 1 },
         .skill,
         &documents,
     );
@@ -725,6 +705,7 @@ test "cursor is bound to request and catalog fingerprint" {
             alloc,
             .{
                 .query = &changed_query,
+                .kind = .skill,
                 .limit = 1,
                 .cursor = cursor,
             },
@@ -741,6 +722,7 @@ test "cursor is bound to request and catalog fingerprint" {
             alloc,
             .{
                 .query = &query,
+                .kind = .skill,
                 .limit = 1,
                 .cursor = cursor,
             },
@@ -765,7 +747,7 @@ test "large catalog retrieval remains bounded to the requested page" {
     }
     var page = try retrieve(
         alloc,
-        .{ .query = &query, .limit = max_limit },
+        .{ .query = &query, .kind = .skill, .limit = max_limit },
         .skill,
         documents,
     );
@@ -784,20 +766,20 @@ test "retrieval releases every allocation failure" {
             const documents = [_]Document{
                 .{
                     .identities = .{ "monitor", "" },
-                    .stable_key = "skill:datadog-monitor",
+                    .stable_key = "tool:datadog:monitor",
                     .primary = .{ "datadog", "monitor", "", "" },
                     .secondary = .{ "Read monitor incidents", "", "" },
                 },
                 .{
                     .identities = .{ "incident", "" },
-                    .stable_key = "skill:datadog-incident",
+                    .stable_key = "tool:datadog:incident",
                     .primary = .{ "datadog", "incident", "", "" },
                     .secondary = .{ "Read monitor incidents", "", "" },
                 },
             };
             var page = try retrieve(
                 alloc,
-                .{ .query = &query, .limit = 1 },
+                .{ .query = &query, .kind = .skill, .limit = 1 },
                 .skill,
                 &documents,
             );

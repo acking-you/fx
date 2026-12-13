@@ -12,6 +12,8 @@ import sys
 import tarfile
 import tempfile
 
+ZIG_VERSION = "0.17.1"
+
 TARGETS = {
     "x86_64-unknown-linux-gnu": ("x86_64-linux-gnu.2.28", ["pthread", "dl", "m"], "glibc 2.28"),
     "aarch64-unknown-linux-gnu": ("aarch64-linux-gnu.2.28", ["pthread", "dl", "m"], "glibc 2.28"),
@@ -45,10 +47,10 @@ def main():
     root = Path(__file__).resolve().parents[1]
     os.chdir(root)
     zig = os.environ.get("ZIG", "zig")
-    if subprocess.check_output([zig, "version"], text=True).strip() != "0.17.0":
-        raise SystemExit("Native releases require Zig 0.17.0")
+    if subprocess.check_output([zig, "version"], text=True).strip() != ZIG_VERSION:
+        raise SystemExit(f"Native releases require Zig {ZIG_VERSION}")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    version = re.search(r'pub const version = "([^"]+)";', (root / "src/main.zig").read_text())[1]
+    version = re.search(r'pub const version = "([^"]+)";', (root / "src/version.zig").read_text())[1]
     target, libraries, minimum = TARGETS[args.target]
     prefix = root / "zig-out/native" / args.target
     subprocess.run([zig, "build", "libfx", "-j1", f"-Dtarget={target}", "-Dcpu=baseline",
@@ -69,7 +71,7 @@ def main():
             shutil.copyfile(root / name, stage / name)
         manifest = {
             "schema_version": 1, "version": version, "revision": revision, "abi_version": 1,
-            "target": args.target, "zig_target": target, "zig_version": "0.17.0",
+            "target": args.target, "zig_target": target, "zig_version": ZIG_VERSION,
             "optimization": "ReleaseSafe", "cpu": "baseline", "minimum_system": minimum,
             "linkage": "static", "library": f"lib/{archive}", "system_libraries": libraries,
             "library_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),

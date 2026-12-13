@@ -68,7 +68,7 @@ test "permission request exposes amendment capability" {
 
 test "owned permission request carries an independent explanation" {
     const request: PermissionRequest = .{
-        .label = "exec_command touch marker.txt",
+        .label = "shell.run touch marker.txt",
         .explanation = "Auto agent couldn’t approve because the action needs review",
     };
     var owned = try OwnedPermissionRequest.dupe(std.testing.allocator, request);
@@ -82,7 +82,7 @@ test "owned permission request carries an independent explanation" {
 
 test "owned permission request carries an independent tool arguments preview" {
     const request: PermissionRequest = .{
-        .label = "custom_fixture_echo",
+        .label = "fixture_echo",
         .tool_arguments_preview = "{\"text\":\"sentinel\"}",
     };
     var owned = try OwnedPermissionRequest.dupe(std.testing.allocator, request);
@@ -101,7 +101,7 @@ test "owned permission request carries an independent tool arguments preview" {
 
 test "owned permission request carries an independent subagent origin" {
     const request: PermissionRequest = .{
-        .label = "exec_command touch marker.txt",
+        .label = "shell.run touch marker.txt",
         .origin = .{ .subagent = "approval-child" },
     };
     var owned = try OwnedPermissionRequest.dupe(std.testing.allocator, request);
@@ -128,7 +128,7 @@ test "permission request bounds the optional explanation" {
     try std.testing.expectError(
         error.ExplanationTooLong,
         OwnedPermissionRequest.dupe(std.testing.allocator, .{
-            .label = "exec_command touch marker.txt",
+            .label = "shell.run touch marker.txt",
             .explanation = explanation,
         }),
     );
@@ -145,7 +145,7 @@ test "permission request bounds the optional tool arguments preview" {
     try std.testing.expectError(
         error.ToolArgumentsPreviewTooLong,
         OwnedPermissionRequest.dupe(std.testing.allocator, .{
-            .label = "custom_fixture_echo",
+            .label = "fixture_echo",
             .tool_arguments_preview = preview,
         }),
     );
@@ -159,7 +159,7 @@ test "permission request bounds the subagent origin" {
     try std.testing.expectError(
         error.SubagentOriginTooLong,
         OwnedPermissionRequest.dupe(std.testing.allocator, .{
-            .label = "exec_command touch marker.txt",
+            .label = "shell.run touch marker.txt",
             .origin = .{ .subagent = child_name },
         }),
     );

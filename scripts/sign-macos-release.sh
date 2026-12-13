@@ -22,7 +22,7 @@ done
 
 if [[ "${configured_secrets}" -eq "${#required_secrets[@]}" ]]; then
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    exec "${script_dir}/sign-and-notarize-macos.sh" "${binary_path}"
+    exec "${script_dir}/fork-sign-and-notarize-macos.sh" "${binary_path}"
 fi
 
 if [[ "${configured_secrets}" -ne 0 ]]; then

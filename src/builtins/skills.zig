@@ -1,8 +1,11 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const process_group = @import("../core/shared/process_group.zig");
+const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const skill_commands = @import("../core/skills/skill_commands.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -45,8 +48,8 @@ pub fn loadVisibleSkillsForTool(
     workspace_root: []const u8,
     skills_dir: []const u8,
 ) !skill_runtime.SkillDiscovery {
-    const home = io_mod.getenv("HOME") orelse homeFromSkillsDir(skills_dir);
-    return skill_runtime.loadVisibleSkills(
+    const home = io_mod.homeDir() orelse homeFromSkillsDir(skills_dir);
+    return skill_runtime.loadDiscoveryWithMods(
         alloc,
         workspace_root,
         home,
@@ -229,6 +232,10 @@ fn normalizeInstallRequest(alloc: Allocator, raw_source: []const u8, explicit_fi
     };
 }
 
+pub fn looksLikeInstallCommand(input: []const u8) bool {
+    return looksLikeSkillsInstallCommand(std.mem.trim(u8, input, " \t\r\n"));
+}
+
 pub fn removeSkill(skills_dir: []const u8, name: []const u8) !void {
     try skill_contract.validateManagedSkillName(name);
 
@@ -261,7 +268,7 @@ pub fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []con
 }
 
 fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8) !InstallResult {
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
     defer alloc.free(tmp_dir);
@@ -271,17 +278,22 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
     defer alloc.free(git_url);
 
     const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
-    var child = try std.process.spawn(io_mod.getIo(), .{
+    const spawned = try process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stderr = .pipe,
         .stdout = .pipe,
-    });
+    }, .{});
+    var child = spawned.child;
 
     var child_needs_cleanup = true;
     errdefer if (child_needs_cleanup) child.kill(io_mod.getIo());
+    errdefer process_group.release(spawned.slot);
 
     try drainCloneOutput(alloc, &child);
     const term = try child.wait(io_mod.getIo());
+    // Reaped, so its id is free: the listing ends before the install copies
+    // the files.
+    process_group.release(spawned.slot);
     child_needs_cleanup = false;
 
     switch (term) {
@@ -318,7 +330,7 @@ fn installFromDirectoryWithMetadataReader(
     filter: ?[]const u8,
     metadata_reader: InstallMetadataReader,
 ) !InstallResult {
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     var result = InstallResult{ .installed = .empty };
     errdefer result.deinit(alloc);
@@ -326,7 +338,8 @@ fn installFromDirectoryWithMetadataReader(
     var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), source_dir, .{ .iterate = true });
     defer root_dir.close(io_mod.getIo());
 
-    var maybe_root_file = root_dir.openFile(io_mod.getIo(), "SKILL.md", .{ .follow_symlinks = false }) catch |err| blk: {
+    var maybe_root_file: ?std.Io.File = io_mod.openExistingReadOnlyRegularFile(root_dir, "SKILL.md", .no_follow) catch |err| blk: {
+        if (err == error.DurablePathUnsafe) break :blk null;
         try propagateInstallOpenError(err);
         break :blk null;
     };
@@ -411,7 +424,7 @@ fn readInstallMetadataPrefix(alloc: Allocator, file: *std.Io.File) InstallMetada
     return try skill_contract.readMetadataPrefix(alloc, file, file_size);
 }
 
-fn propagateInstallOpenError(err: std.Io.File.OpenError) std.Io.File.OpenError!void {
+fn propagateInstallOpenError(err: anytype) @TypeOf(err)!void {
     return switch (err) {
         error.Canceled,
         error.Unexpected,
@@ -711,7 +724,7 @@ fn copySkillDirWithOptions(
     options: CopySkillDirOptions,
 ) !void {
     try skill_contract.validateManagedSkillName(skill_name);
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     const dest_dir = try std.Io.Dir.path.join(alloc, &.{ skills_dir, skill_name });
     defer alloc.free(dest_dir);
@@ -752,7 +765,7 @@ fn copySkillDirWithOptions(
 }
 
 fn copyDirRecursive(alloc: Allocator, src_dir: []const u8, dest_dir: []const u8) !void {
-    try ensureDir(dest_dir);
+    try io_mod.makeDirRecursive(dest_dir);
 
     var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), src_dir, .{ .iterate = true });
     defer dir.close(io_mod.getIo());
@@ -775,22 +788,8 @@ fn copyDirRecursive(alloc: Allocator, src_dir: []const u8, dest_dir: []const u8)
 }
 
 fn copyFile(alloc: Allocator, src_path: []const u8, dst_path: []const u8) !void {
-    if (std.Io.Dir.path.dirname(dst_path)) |parent| try ensureDir(parent);
+    if (std.Io.Dir.path.dirname(dst_path)) |parent| try io_mod.makeDirRecursive(parent);
     try io_mod.copyFileAtomic(alloc, src_path, dst_path);
-}
-
-fn ensureDir(path: []const u8) !void {
-    std.Io.Dir.createDirAbsolute(io_mod.getIo(), path, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => {
-            if (std.Io.Dir.path.dirname(path)) |parent| {
-                try ensureDir(parent);
-                try std.Io.Dir.createDirAbsolute(io_mod.getIo(), path, .default_dir);
-            } else {
-                return err;
-            }
-        },
-    };
 }
 
 fn resetInstalledSkillFixture(tmp: *std.testing.TmpDir) !void {
@@ -1688,16 +1687,16 @@ test "installFromDirectory propagates nested metadata allocation failures" {
 test "cloneUrlForSource preserves clone urls and expands owner repo shorthand" {
     const alloc = std.testing.allocator;
 
-    const http_url = try cloneUrlForSource(alloc, "https://github.com/example/agent-skills.git");
+    const http_url = try cloneUrlForSource(alloc, "https://github.com/vercel-labs/agent-skills.git");
     defer alloc.free(http_url);
-    const ssh_url = try cloneUrlForSource(alloc, "git@github.com:example/agent-skills.git");
+    const ssh_url = try cloneUrlForSource(alloc, "git@github.com:vercel-labs/agent-skills.git");
     defer alloc.free(ssh_url);
-    const shorthand_url = try cloneUrlForSource(alloc, "example/agent-skills");
+    const shorthand_url = try cloneUrlForSource(alloc, "vercel-labs/agent-skills");
     defer alloc.free(shorthand_url);
 
-    try std.testing.expectEqualStrings("https://github.com/example/agent-skills.git", http_url);
-    try std.testing.expectEqualStrings("git@github.com:example/agent-skills.git", ssh_url);
-    try std.testing.expectEqualStrings("https://github.com/example/agent-skills.git", shorthand_url);
+    try std.testing.expectEqualStrings("https://github.com/vercel-labs/agent-skills.git", http_url);
+    try std.testing.expectEqualStrings("git@github.com:vercel-labs/agent-skills.git", ssh_url);
+    try std.testing.expectEqualStrings("https://github.com/vercel-labs/agent-skills.git", shorthand_url);
 }
 
 test "install_skill clone output drain consumes stdout and stderr" {
@@ -1733,50 +1732,83 @@ test "normalizeInstallRequest rejects blank input" {
 }
 
 test "normalizeInstallRequest parses npx skills add with skill value" {
-    var request = try normalizeInstallRequest(std.testing.allocator, "npx skills add example/agent-skills --skill review -g -y", null);
+    var request = try normalizeInstallRequest(std.testing.allocator, "npx skills add vercel-labs/agent-skills --skill review -g -y", null);
     defer request.deinit(std.testing.allocator);
 
-    try std.testing.expectEqualStrings("example/agent-skills", request.source);
+    try std.testing.expectEqualStrings("vercel-labs/agent-skills", request.source);
     try std.testing.expectEqualStrings("review", request.filter.?);
 }
 
 test "normalizeInstallRequest parses bunx skills add with skill equals" {
-    var request = try normalizeInstallRequest(std.testing.allocator, "bunx skills add example/agent-skills --skill=review --yes", null);
+    var request = try normalizeInstallRequest(std.testing.allocator, "bunx skills add vercel-labs/agent-skills --skill=review --yes", null);
     defer request.deinit(std.testing.allocator);
 
-    try std.testing.expectEqualStrings("example/agent-skills", request.source);
+    try std.testing.expectEqualStrings("vercel-labs/agent-skills", request.source);
     try std.testing.expectEqualStrings("review", request.filter.?);
 }
 
 test "normalizeInstallRequest parses owner repo skill shorthand" {
-    var request = try normalizeInstallRequest(std.testing.allocator, "example/agent-skills@frontend-best-practices", null);
+    var request = try normalizeInstallRequest(std.testing.allocator, "vercel-labs/agent-skills@vercel-react-best-practices", null);
     defer request.deinit(std.testing.allocator);
 
-    try std.testing.expectEqualStrings("example/agent-skills", request.source);
-    try std.testing.expectEqualStrings("frontend-best-practices", request.filter.?);
+    try std.testing.expectEqualStrings("vercel-labs/agent-skills", request.source);
+    try std.testing.expectEqualStrings("vercel-react-best-practices", request.filter.?);
 }
 
 test "normalizeInstallRequest parses skills dot sh urls" {
-    var request = try normalizeInstallRequest(std.testing.allocator, "https://skills.sh/example/agent-skills/frontend-best-practices", null);
+    var request = try normalizeInstallRequest(std.testing.allocator, "https://skills.sh/vercel-labs/agent-skills/vercel-react-best-practices", null);
     defer request.deinit(std.testing.allocator);
 
-    try std.testing.expectEqualStrings("example/agent-skills", request.source);
-    try std.testing.expectEqualStrings("frontend-best-practices", request.filter.?);
+    try std.testing.expectEqualStrings("vercel-labs/agent-skills", request.source);
+    try std.testing.expectEqualStrings("vercel-react-best-practices", request.filter.?);
 }
 
 test "normalizeInstallRequest rejects conflicting filters" {
     try std.testing.expectError(
         error.ConflictingSkillInstallFilter,
-        normalizeInstallRequest(std.testing.allocator, "npx skills add example/agent-skills@inline --skill command", "explicit"),
+        normalizeInstallRequest(std.testing.allocator, "npx skills add vercel-labs/agent-skills@inline --skill command", "explicit"),
     );
 }
 
 test "normalizeInstallRequest ignores empty filters and allows identical duplicates" {
-    var request = try normalizeInstallRequest(std.testing.allocator, "npx skills add example/agent-skills@same --skill=", "same");
+    var request = try normalizeInstallRequest(std.testing.allocator, "npx skills add vercel-labs/agent-skills@same --skill=", "same");
     defer request.deinit(std.testing.allocator);
 
-    try std.testing.expectEqualStrings("example/agent-skills", request.source);
+    try std.testing.expectEqualStrings("vercel-labs/agent-skills", request.source);
     try std.testing.expectEqualStrings("same", request.filter.?);
+}
+
+test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
+    try std.testing.expect(looksLikeInstallCommand(" \n\tnpx skills add vercel-labs/agent-skills\r\n"));
+    try std.testing.expect(looksLikeInstallCommand("bunx skills add vercel-labs/agent-skills"));
+    try std.testing.expect(!looksLikeInstallCommand("pnpm dlx skills add vercel-labs/agent-skills"));
+    try std.testing.expect(!looksLikeInstallCommand("npx skills list"));
+}
+
+test "FXC-2591: installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "pack");
+    try tmp.dir.createDirPath(io_mod.getIo(), "dest");
+    const pack_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "pack");
+    defer alloc.free(pack_dir);
+    const dest_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "dest");
+    defer alloc.free(dest_dir);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ pack_dir, "SKILL.md" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    var result = try installFromDirectory(alloc, dest_dir, pack_dir, "pack", null);
+    defer result.deinit(alloc);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(@as(usize, 0), result.installed.items.len);
 }
 
 test "installFromDirectory installs root skill using fallback when no frontmatter name exists" {
@@ -1941,19 +1973,19 @@ fn staticCommandRequest(skills_dir: []const u8, static_ctx: *StaticSkillCtx) Com
 }
 
 test "built-in skills command parses install aliases and filters" {
-    const add_command = parseCommand("add example/agent-skills --skill review");
+    const add_command = parseCommand("add vercel-labs/agent-skills --skill review");
     switch (add_command) {
         .install => |install| {
-            try std.testing.expectEqualStrings("example/agent-skills", install.source);
+            try std.testing.expectEqualStrings("vercel-labs/agent-skills", install.source);
             try std.testing.expectEqualStrings("review", install.filter.?);
         },
         else => return error.TestExpectedEqual,
     }
 
-    const install_command = parseCommand("install example/agent-skills --skill=workflow");
+    const install_command = parseCommand("install vercel-labs/agent-skills --skill=workflow");
     switch (install_command) {
         .install => |install| {
-            try std.testing.expectEqualStrings("example/agent-skills", install.source);
+            try std.testing.expectEqualStrings("vercel-labs/agent-skills", install.source);
             try std.testing.expectEqualStrings("workflow", install.filter.?);
         },
         else => return error.TestExpectedEqual,
@@ -2199,5 +2231,81 @@ test "built-in skills command refuses to remove compatibility roots" {
             try std.testing.expect(!notice.reload);
         },
         else => return error.TestExpectedEqual,
+    }
+}
+
+test "a mod skill root is not a workspace root" {
+    for (workspace_roots) |root| try std.testing.expect(root.source != .mod);
+}
+
+const copy_race_threads = 8;
+const copy_race_rounds = 100;
+
+const CopyRacer = struct {
+    alloc: Allocator,
+    src_path: []const u8,
+    dst_path: []const u8,
+    go: *const std.atomic.Value(bool),
+    err: ?anyerror = null,
+
+    fn run(self: *CopyRacer) void {
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        copyFile(self.alloc, self.src_path, self.dst_path) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+/// Copies `src_path` into `dst_dir` from several threads at once, one file
+/// each. Every thread is joined before this returns, and the first error any
+/// thread got is returned.
+fn copyFileRace(alloc: Allocator, src_path: []const u8, dst_dir: []const u8) !void {
+    var dst_paths: [copy_race_threads][]u8 = undefined;
+    var made: usize = 0;
+    defer for (dst_paths[0..made]) |dst_path| alloc.free(dst_path);
+    for (&dst_paths, 0..) |*dst_path, i| {
+        dst_path.* = try alloc.print("{s}/skill-{d}.md", .{ dst_dir, i });
+        made += 1;
+    }
+
+    var go = std.atomic.Value(bool).init(false);
+    var racers: [copy_race_threads]CopyRacer = undefined;
+    var threads: [copy_race_threads]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&racers, &threads, dst_paths) |*racer, *thread, dst_path| {
+        racer.* = .{ .alloc = alloc, .src_path = src_path, .dst_path = dst_path, .go = &go };
+        thread.* = try io_mod.spawn(.{}, CopyRacer.run, .{racer});
+        started += 1;
+    }
+    go.store(true, .release);
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    for (racers) |racer| {
+        if (racer.err) |err| return err;
+    }
+}
+
+test "copyFile: threads that copy into one new deep folder at once all succeed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "src/SKILL.md", "skill\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const src_path = try std.Io.Dir.path.join(alloc, &.{ root, "src", "SKILL.md" });
+    defer alloc.free(src_path);
+
+    for (0..copy_race_rounds) |round| {
+        const dst_dir = try alloc.print("{s}/round-{d}/a/b/c", .{ root, round });
+        defer alloc.free(dst_dir);
+        try copyFileRace(alloc, src_path, dst_dir);
+        const last = try alloc.print("{s}/skill-{d}.md", .{ dst_dir, copy_race_threads - 1 });
+        defer alloc.free(last);
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), last, .{});
+        file.close(io_mod.getIo());
     }
 }

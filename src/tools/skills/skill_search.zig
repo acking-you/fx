@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
 const context_limits = @import("../../core/config/context_limits.zig");
@@ -11,17 +12,34 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-const ProjectionCheck = union(enum) {
-    valid,
-    invalid,
-    identity_changed: usize,
+pub const SearchResult = struct {
+    model_output: []u8,
+    items_start: usize,
+    items_end: usize,
+    count: usize,
+    total_matches: usize,
+
+    pub fn deinit(self: *SearchResult, alloc: Allocator) void {
+        alloc.free(self.model_output);
+        self.* = undefined;
+    }
+
+    pub fn itemsJson(self: *const SearchResult) []const u8 {
+        return self.model_output[self.items_start..self.items_end];
+    }
+};
+
+const RenderedSearch = struct {
+    bytes: []u8,
+    items_start: usize,
+    items_end: usize,
 };
 
 pub fn searchRequest(
     ctx: tool_dispatch.DispatchContext,
     request: capability_retrieval.Request,
     max_bytes: usize,
-) ![]u8 {
+) !SearchResult {
     var discovery = try builtin_skills.loadVisibleSkillsForTool(
         ctx.allocator,
         ctx.workspace_root,
@@ -33,6 +51,7 @@ pub fn searchRequest(
 
     return renderProjectedSearch(
         ctx.allocator,
+        ctx.scratch_allocator,
         request,
         discovery.skills,
         ctx.context_limits.skill_description_bytes,
@@ -54,20 +73,25 @@ fn reportDiagnostics(
     }
 }
 
+/// The caller owns the result, allocated in `alloc`. The identity checks run
+/// in `scratch_alloc` and are freed on return.
 fn renderProjectedSearch(
     alloc: Allocator,
+    scratch_alloc: Allocator,
     request: capability_retrieval.Request,
     skills: []const skill_runtime.Skill,
     description_limit: context_limits.Resolved,
     max_bytes: usize,
-) ![]u8 {
+) !SearchResult {
     const documents = try alloc.alloc(capability_retrieval.Document, skills.len);
     defer alloc.free(documents);
     const document_skills = try alloc.alloc(*const skill_runtime.Skill, skills.len);
     defer alloc.free(document_skills);
-    var identity_scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var identity_scratch_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer identity_scratch_state.deinit();
     const identity_scratch = identity_scratch_state.allocator();
+    var listed: std.ArrayList(skill_runtime.Skill) = .empty;
+    defer listed.deinit(alloc);
     var document_count: usize = 0;
     for (skills) |*skill| {
         if (!try tool_result_limits.modelProjectionPreservesText(identity_scratch, skill.name) or
@@ -75,6 +99,11 @@ fn renderProjectedSearch(
         {
             continue;
         }
+        // A copy of a skill already found gives the model nothing to choose
+        // between, so only the first in discovery order is, as the skill
+        // catalog and the toolbox menu list it.
+        if (skill_runtime.listsSameSkill(listed.items, skill.*)) continue;
+        try listed.append(alloc, skill.*);
         documents[document_count] = .{
             .identities = .{ skill.name, "" },
             .stable_key = skill.path,
@@ -107,41 +136,25 @@ fn renderProjectedSearch(
             error.WriteFailed => return error.OutOfMemory,
             else => return err,
         };
-        defer alloc.free(raw);
+        defer alloc.free(raw.bytes);
 
         const projected = @constCast(try tool_result_limits.prepareModelOutput(
             alloc,
             "capability_search",
-            raw,
+            raw.bytes,
             max_bytes,
         ));
         errdefer alloc.free(projected);
-        const check = try checkProjection(
-            alloc,
-            projected,
-            page.matches[0..retained_count],
-            document_skills[0..document_count],
-            page.total_matches,
-            next_cursor,
-        );
-        switch (check) {
-            .valid => {
-                const second = try tool_result_limits.prepareModelOutput(
-                    alloc,
-                    "capability_search",
-                    projected,
-                    max_bytes,
-                );
-                defer alloc.free(@constCast(second));
-                if (std.mem.eql(u8, projected, second)) return projected;
-            },
-            .invalid, .identity_changed => {},
-        }
-        alloc.free(projected);
-        retained_count = switch (check) {
-            .identity_changed => |index| index,
-            .valid, .invalid => if (retained_count > 0) retained_count - 1 else return error.SkillSearchResultLimitTooSmall,
+        if (std.mem.eql(u8, raw.bytes, projected)) return .{
+            .model_output = projected,
+            .items_start = raw.items_start,
+            .items_end = raw.items_end,
+            .count = retained_count,
+            .total_matches = page.total_matches,
         };
+        alloc.free(projected);
+        if (retained_count == 0) return error.SkillSearchResultLimitTooSmall;
+        retained_count -= 1;
     }
 }
 
@@ -152,10 +165,11 @@ fn renderRawSearch(
     description_limit: usize,
     total_matches: usize,
     next_cursor: ?[]const u8,
-) ![]u8 {
+) !RenderedSearch {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"skills\":[");
+    const items_start = out.written().len;
     for (matches, 0..) |match, index| {
         if (index > 0) try out.writer.writeByte(',');
         const skill = skills[match.document_index];
@@ -164,77 +178,26 @@ fn renderRawSearch(
             description_limit,
         );
         try out.writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(skill.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.name, &out.writer);
         try out.writer.writeAll(",\"description\":");
-        try std.json.Stringify.value(skill.description[0..description_end], .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.description[0..description_end], &out.writer);
         try out.writer.writeAll(",\"location\":");
-        try std.json.Stringify.value(skill.path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(skill.path, &out.writer);
         try out.writer.writeByte('}');
     }
-    try out.writer.print("],\"count\":{d},\"total_matches\":{d},\"more_available\":{s},\"next_cursor\":", .{
+    const items_end = out.written().len;
+    try fmt_rt.print(&out.writer, "],\"count\":{d},\"total_matches\":{d},\"more_available\":{s},\"next_cursor\":", .{
         matches.len,
         total_matches,
         if (next_cursor != null) "true" else "false",
     });
-    try std.json.Stringify.value(next_cursor, .{}, &out.writer);
+    try text_utils.writeJsonCompact(next_cursor, &out.writer);
     try out.writer.writeByte('}');
-    return try out.toOwnedSlice();
-}
-
-fn checkProjection(
-    alloc: Allocator,
-    projected: []const u8,
-    matches: []const capability_retrieval.Match,
-    skills: []const *const skill_runtime.Skill,
-    total_matches: usize,
-    next_cursor: ?[]const u8,
-) !ProjectionCheck {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, projected, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .invalid,
+    return .{
+        .bytes = try out.toOwnedSlice(),
+        .items_start = items_start,
+        .items_end = items_end,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return .invalid;
-
-    const skills_value = parsed.value.object.get("skills") orelse return .invalid;
-    const count_value = parsed.value.object.get("count") orelse return .invalid;
-    const total_value = parsed.value.object.get("total_matches") orelse return .invalid;
-    const more_value = parsed.value.object.get("more_available") orelse return .invalid;
-    const cursor_value = parsed.value.object.get("next_cursor") orelse return .invalid;
-    if (skills_value != .array or
-        count_value != .integer or
-        count_value.integer < 0 or
-        total_value != .integer or
-        total_value.integer < 0 or
-        more_value != .bool or
-        more_value.bool != (next_cursor != null) or
-        skills_value.array.items.len != matches.len)
-    {
-        return .invalid;
-    }
-    const count = std.math.cast(usize, count_value.integer) orelse return .invalid;
-    const total = std.math.cast(usize, total_value.integer) orelse return .invalid;
-    if (count != matches.len or total != total_matches) return .invalid;
-    if (next_cursor) |expected| {
-        if (cursor_value != .string or !std.mem.eql(u8, cursor_value.string, expected)) {
-            return .invalid;
-        }
-    } else if (cursor_value != .null) return .invalid;
-
-    for (skills_value.array.items, matches, 0..) |value, match, index| {
-        if (value != .object) return .invalid;
-        const name = value.object.get("name") orelse return .invalid;
-        const description = value.object.get("description") orelse return .invalid;
-        const location = value.object.get("location") orelse return .invalid;
-        if (name != .string or description != .string or location != .string) return .invalid;
-        const skill = skills[match.document_index];
-        if (!std.mem.eql(u8, name.string, skill.name) or
-            !std.mem.eql(u8, location.string, skill.path))
-        {
-            return .{ .identity_changed = index };
-        }
-    }
-    return .valid;
 }
 
 test "skill search ranks metadata and returns final-projection-stable JSON" {
@@ -244,14 +207,16 @@ test "skill search ranks metadata and returns final-projection-stable JSON" {
         .{ .name = "fx-review", .description = "Review fx runtime changes", .path = "/skills/fx-review/SKILL.md", .source = .workspace_fx },
     };
     const query = try lexical_relevance.prepare("review fx runtime public");
-    const output = try renderProjectedSearch(
+    var result = try renderProjectedSearch(
         alloc,
-        .{ .query = &query, .limit = capability_retrieval.default_limit },
+        alloc,
+        .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
         &skills,
         (context_limits.Values{}).skill_description_bytes,
         4096,
     );
-    defer alloc.free(output);
+    defer result.deinit(alloc);
+    const output = result.model_output;
     try std.testing.expect(std.mem.find(u8, output, "\"name\":\"fx-review\"") != null);
     try std.testing.expect(std.mem.find(u8, output, "\"count\":1") != null);
 
@@ -260,26 +225,96 @@ test "skill search ranks metadata and returns final-projection-stable JSON" {
     try std.testing.expectEqualStrings(output, projected_again);
 }
 
-test "skill search omits projected identities and permits redacted descriptions" {
-    const alloc = std.testing.allocator;
+test "skill search checks each identity in the scratch allocator, not in the turn" {
+    const not_text = [_]u8{ 'b', 'a', 'd', 0xff };
     const skills = [_]skill_runtime.Skill{
-        .{ .name = "unsafe-location", .description = "Review files", .path = "/skills/TOKEN=runtime-location-secret/SKILL.md", .source = .workspace_fx },
-        .{ .name = "safe", .description = "API_KEY=runtime-description-secret", .path = "/skills/safe/SKILL.md", .source = .workspace_fx },
+        .{ .name = &not_text, .description = "Review files", .path = "/skills/bad/SKILL.md", .source = .workspace_fx },
+        .{ .name = "review", .description = "Review a change.", .path = "/skills/review/SKILL.md", .source = .workspace_fx },
     };
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
     const query = try lexical_relevance.prepare("");
-    const output = try renderProjectedSearch(
-        alloc,
-        .{ .query = &query, .limit = capability_retrieval.default_limit },
+    const result = try renderProjectedSearch(
+        turn.allocator(),
+        scratch.allocator(),
+        .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
         &skills,
         (context_limits.Values{}).skill_description_bytes,
         4096,
     );
-    defer alloc.free(output);
-    try std.testing.expect(std.mem.find(u8, output, "unsafe-location") == null);
+    try std.testing.expect(std.mem.find(u8, result.model_output, "\"name\":\"review\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), result.count);
+    // The check of the name that is not text builds a notice; it is built
+    // in the scratch allocator, which frees it when the search returns.
+    try std.testing.expect(scratch.requested_bytes > 0);
+}
+
+test "skill search preserves projected identities and verbatim descriptions" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "unsafe-location", .description = "Review files", .path = "/skills/TOKEN=path-secret-value", .source = .workspace_fx },
+        .{ .name = "safe", .description = "API_KEY=description-secret-value", .path = "/skills/safe/SKILL.md", .source = .workspace_fx },
+    };
+    const query = try lexical_relevance.prepare("");
+    var result = try renderProjectedSearch(
+        alloc,
+        alloc,
+        .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
+        &skills,
+        (context_limits.Values{}).skill_description_bytes,
+        4096,
+    );
+    defer result.deinit(alloc);
+    const output = result.model_output;
+    try std.testing.expect(std.mem.find(u8, output, "unsafe-location") != null);
     try std.testing.expect(std.mem.find(u8, output, "\"name\":\"safe\"") != null);
-    try std.testing.expect(std.mem.find(u8, output, "API_KEY=[redacted]") != null);
-    try std.testing.expect(std.mem.find(u8, output, "\"count\":1") != null);
+    try std.testing.expect(std.mem.find(u8, output, "API_KEY=description-secret-value") != null);
+    try std.testing.expect(std.mem.find(u8, output, "\"count\":2") != null);
     try std.testing.expect(std.mem.find(u8, output, "\"more_available\":false") != null);
+}
+
+test "skill search finds a skill copied into two folders once" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "Review a change.", .path = "/workspace/.agents/skills/review", .source = .workspace_agents },
+        .{ .name = "review", .description = "Review a change.", .path = "/home/.fx/skills/review", .source = .global_fx },
+        .{ .name = "review", .description = "Review a pull request as an exam.", .path = "/home/.agents/skills/review", .source = .global_agents },
+    };
+    const query = try lexical_relevance.prepare("review");
+    var result = try renderProjectedSearch(
+        alloc,
+        alloc,
+        .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
+        &skills,
+        (context_limits.Values{}).skill_description_bytes,
+        4096,
+    );
+    defer result.deinit(alloc);
+    const output = result.model_output;
+    try std.testing.expectEqual(@as(usize, 2), result.count);
+    try std.testing.expectEqual(@as(usize, 2), result.total_matches);
+    try std.testing.expect(std.mem.find(u8, output, "/workspace/.agents/skills/review") != null);
+    try std.testing.expect(std.mem.find(u8, output, "/home/.fx/skills/review") == null);
+    try std.testing.expect(std.mem.find(u8, output, "/home/.agents/skills/review") != null);
+}
+
+test "skill search keeps a description to 1 KiB, not the catalog's default characters" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "long", .description = text_utils.repeat("x", 300), .path = "/skills/long/SKILL.md", .source = .workspace_fx },
+    };
+    const query = try lexical_relevance.prepare("");
+    var result = try renderProjectedSearch(
+        alloc,
+        alloc,
+        .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
+        &skills,
+        (context_limits.Values{}).skill_description_bytes,
+        4096,
+    );
+    defer result.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, result.model_output, text_utils.repeat("x", 300)) != null);
 }
 
 test "skill search caps ranked entries and atomically omits byte overflow" {
@@ -296,14 +331,16 @@ test "skill search caps ranked entries and atomically omits byte overflow" {
         .{ .name = "nine", .description = "nine", .path = "/skills/nine/SKILL.md", .source = .workspace_fx },
     };
     const query = try lexical_relevance.prepare("");
-    const output = try renderProjectedSearch(
+    var result = try renderProjectedSearch(
         alloc,
-        .{ .query = &query, .limit = capability_retrieval.default_limit },
+        alloc,
+        .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
         &skills,
         (context_limits.Values{}).skill_description_bytes,
         1024,
     );
-    defer alloc.free(output);
+    defer result.deinit(alloc);
+    const output = result.model_output;
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
     defer parsed.deinit();
@@ -329,14 +366,15 @@ test "skill search projection releases every allocation failure" {
                 .{ .name = "nine", .description = "nine", .path = "/skills/nine/SKILL.md", .source = .workspace_fx },
             };
             const query = try lexical_relevance.prepare("");
-            const output = try renderProjectedSearch(
+            var result = try renderProjectedSearch(
                 alloc,
-                .{ .query = &query, .limit = capability_retrieval.default_limit },
+                alloc,
+                .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
                 &skills,
                 (context_limits.Values{}).skill_description_bytes,
                 1024,
             );
-            alloc.free(output);
+            result.deinit(alloc);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{});

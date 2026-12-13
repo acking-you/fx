@@ -7,27 +7,67 @@ pub const ToolLifecyclePhase = enum {
     terminal,
 };
 
+pub const CancellationPresentation = enum {
+    none,
+    pending,
+    tool_status,
+    replaced,
+};
+
+const TurnCancellationState = struct {
+    turn_id: u64,
+    interrupted: bool = false,
+    notice_presented: bool = false,
+    /// Whether the turn's own "Cancelled" line asks what fx can do
+    /// differently, as the cancel decided when it was kept.
+    asks: bool = true,
+};
+
 pub const ToolPresentationRecord = struct {
     id: types.ToolLifecycleId,
     entry_id: u32,
     tool_name: ?[]const u8,
     activity_kind: types.ToolActivityKind,
     captured_command: bool = false,
+    cancellation_presentation: CancellationPresentation = .none,
     phase: ToolLifecyclePhase,
     focus_seq: u64,
+
+    /// Whether the row shows the call's end: the call ended, or the cancel
+    /// key showed it cancelled. A shown end never changes, so a late start,
+    /// progress, or name leaves the row as it is.
+    pub fn showsEnd(self: ToolPresentationRecord) bool {
+        return self.phase == .terminal or self.cancellation_presentation == .tool_status;
+    }
 };
 
 pub const ActivityProjection = union(enum) {
     pub const Tone = enum {
         thinking,
+        /// The thinking row's bullet, color, and blink with a still label,
+        /// for a status that is not the thinking row itself.
+        live,
         neutral,
         warning,
         success,
         danger,
+
+        /// Whether a row in this tone blinks its bullet, so fx keeps drawing
+        /// frames for as long as it shows, even when its label never changes.
+        pub fn blinks(tone: Tone) bool {
+            return switch (tone) {
+                .thinking, .live => true,
+                .neutral, .warning, .success, .danger => false,
+            };
+        }
     };
 
     pub const TurnThinking = struct {
         label: []const u8,
+        /// Shown in place of `label` when the row is narrower than it, so a
+        /// status that ends with an action never loses the action to
+        /// clipping.
+        short_label: ?[]const u8 = null,
         tone: Tone = .thinking,
     };
 
@@ -137,6 +177,11 @@ pub const ToolActivityState = struct {
     records: RecordMap = .empty,
     batch_finalized_turn_watermark: ?u64 = null,
     finalized_turn_watermark: u64 = 0,
+    turn_cancellation: ?TurnCancellationState = null,
+    /// The last turn whose cancel the transcript shows, on a cancelled row or
+    /// on the turn's own line. It outlives the turn's records, which the
+    /// turn's committed end removes.
+    cancel_shown_turn_id: u64 = 0,
     next_focus_seq: u64 = 0,
 
     pub fn deinit(self: *ToolActivityState, alloc: std.mem.Allocator) void {
@@ -178,6 +223,98 @@ pub const ToolActivityState = struct {
             if (record_ptr.phase != .terminal) count += 1;
         }
         return count;
+    }
+
+    pub fn needsTurnCancellationNoticeAfterTerminal(
+        self: *const ToolActivityState,
+        id: types.ToolLifecycleId,
+    ) bool {
+        const cancellation = self.turn_cancellation orelse return false;
+        if (cancellation.turn_id != id.turn_id or
+            !cancellation.interrupted or
+            cancellation.notice_presented)
+        {
+            return false;
+        }
+        const settling = self.record(id) orelse return false;
+        switch (settling.cancellation_presentation) {
+            .none => return false,
+            .pending, .tool_status, .replaced => {},
+        }
+        var iterator = self.records.valueIterator();
+        while (iterator.next()) |record_ptr| {
+            if (record_ptr.id.turn_id != id.turn_id or
+                std.mem.eql(u8, record_ptr.id.call_id, id.call_id))
+            {
+                continue;
+            }
+            switch (record_ptr.cancellation_presentation) {
+                .pending, .tool_status => return false,
+                .none, .replaced => {},
+            }
+        }
+        return true;
+    }
+
+    pub fn needsTurnCancellationNoticeAfterTurnFinished(
+        self: *const ToolActivityState,
+        turn_id: u64,
+    ) bool {
+        const cancellation = self.turn_cancellation orelse return false;
+        if (cancellation.turn_id != turn_id or cancellation.notice_presented) {
+            return false;
+        }
+        var iterator = self.records.valueIterator();
+        while (iterator.next()) |record_ptr| {
+            if (record_ptr.id.turn_id != turn_id) continue;
+            switch (record_ptr.cancellation_presentation) {
+                .pending, .tool_status => return false,
+                .none, .replaced => {},
+            }
+        }
+        return true;
+    }
+
+    pub fn markTurnCancellationPresented(
+        self: *ToolActivityState,
+        turn_id: u64,
+        asks: bool,
+    ) void {
+        self.turn_cancellation = .{ .turn_id = turn_id, .asks = asks };
+    }
+
+    /// Whether the line the turn's end writes for its cancel asks what fx
+    /// can do differently. A turn with no kept cancel asks, as before.
+    pub fn turnCancellationAsks(self: *const ToolActivityState, turn_id: u64) bool {
+        const cancellation = self.turn_cancellation orelse return true;
+        return cancellation.turn_id != turn_id or cancellation.asks;
+    }
+
+    pub fn markTurnInterrupted(
+        self: *ToolActivityState,
+        turn_id: u64,
+    ) void {
+        if (self.turn_cancellation) |*cancellation| {
+            if (cancellation.turn_id == turn_id) cancellation.interrupted = true;
+        }
+    }
+
+    pub fn markTurnCancellationNoticePresented(
+        self: *ToolActivityState,
+        turn_id: u64,
+    ) void {
+        if (self.turn_cancellation) |*cancellation| {
+            if (cancellation.turn_id == turn_id) cancellation.notice_presented = true;
+        }
+        self.noteCancelShown(turn_id);
+    }
+
+    pub fn noteCancelShown(self: *ToolActivityState, turn_id: u64) void {
+        self.cancel_shown_turn_id = turn_id;
+    }
+
+    pub fn cancelShown(self: *const ToolActivityState, turn_id: u64) bool {
+        return turn_id != 0 and self.cancel_shown_turn_id == turn_id;
     }
 
     pub fn focusedRecord(
@@ -231,6 +368,10 @@ pub const ToolActivityState = struct {
             .entry_id = entry_id,
             .tool_name = tool_name,
             .activity_kind = activity_kind,
+            .cancellation_presentation = if (self.turn_cancellation) |cancellation|
+                if (cancellation.turn_id == id.turn_id) .pending else .none
+            else
+                .none,
             .phase = phase,
             .focus_seq = focus_seq,
         }, .{});

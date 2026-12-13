@@ -1,5 +1,6 @@
 const std = @import("std");
 const question_prompt = @import("../agent/question_prompt.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const edit_contract = @import("../input/editor_state.zig");
 const gesture_state = @import("../input/gesture_state.zig");
@@ -8,15 +9,15 @@ const input_limit_rejection = @import("../input/input_limit_rejection.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const question_freeform_layout = @import("../../ui/footer/question_freeform_layout.zig");
 const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
-const input_queue_runtime = @import("input_queue_runtime.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
 
 pub fn QuestionRuntime(comptime App: type) type {
     return struct {
+        const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         const interrupt = input_interrupt_runtime.InterruptRuntime(App);
-        const queue_rt = input_queue_runtime.Runtime(App);
 
-        pub fn handleQuestionAction(app: *App, action: question_prompt.Action) !bool {
-            return switch (try handleQuestionActionWithLimit(app, action, null)) {
+        pub fn handleQuestionAction(app: *App, agent: *AppAgent, action: question_prompt.Action) !bool {
+            return switch (try handleQuestionActionWithLimit(app, agent, action, null)) {
                 .consumed => true,
                 .ignored => false,
                 .limit_exceeded => unreachable,
@@ -25,21 +26,23 @@ pub fn QuestionRuntime(comptime App: type) type {
 
         pub fn handleQuestionActionBounded(
             app: *App,
+            agent: *AppAgent,
             action: question_prompt.Action,
             max_len: usize,
         ) !edit_contract.ByteResult {
-            return handleQuestionActionWithLimit(app, action, max_len);
+            return handleQuestionActionWithLimit(app, agent, action, max_len);
         }
 
         fn handleQuestionActionWithLimit(
             app: *App,
+            agent: *AppAgent,
             action: question_prompt.Action,
             max_len: ?usize,
         ) !edit_contract.ByteResult {
             const event = if (max_len) |limit|
-                try app.question_prompt.applyBounded(app.alloc, action, limit)
+                try agent.question_prompt.applyBounded(app.alloc, action, limit)
             else
-                try app.question_prompt.apply(app.alloc, action);
+                try agent.question_prompt.apply(app.alloc, action);
             switch (event) {
                 .none => return if (questionActionConsumesNoop(action)) .consumed else .ignored,
                 .redraw, .decision => {
@@ -47,123 +50,150 @@ pub fn QuestionRuntime(comptime App: type) type {
                     return .consumed;
                 },
                 .all_decided => {
-                    try submitQuestionBatch(app);
+                    try submitQuestionBatch(app, agent);
                     return .consumed;
                 },
                 .cancelled => {
-                    try cancelQuestionPrompt(app);
+                    try cancelQuestionPrompt(app, agent);
                     return .consumed;
                 },
                 .limit_exceeded => return .limit_exceeded,
             }
         }
 
-        pub fn cancelQuestionPrompt(app: *App) !void {
-            const route_recovery = isRouteRecoveryPrompt(app);
-            interrupt.traceInterruptRequested(app, "input_question");
-            if (!route_recovery) {
-                if (comptime @hasField(App, "queued_prompt_review")) {
-                    _ = queue_rt.requestCancelAndOpen(app);
-                } else {
-                    app.worker.requestCancel();
-                }
+        pub fn cancelQuestionPrompt(app: *App, agent: *AppAgent) !void {
+            if (comptime @hasDecl(App, "answerLentQuestion")) {
+                if (try app.answerLentQuestion(cancelQuestionPrompt)) return;
             }
-            app.pacer.clear(app.alloc);
-            if (!route_recovery) try finalizeQuestionTranscript(app, true);
-            try app.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null);
-            app.question_prompt.discard(app.alloc, "cancelled");
+            const route_recovery = isRouteRecoveryPrompt(agent);
+            interrupt.traceInterruptRequested(app, agent, "input_question");
+            if (!route_recovery) {
+                if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
+                _ = interrupt.cancelShownTurn(agent, .kept_in_log, interrupt.cancelQuestion(app));
+            }
+            app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
+            if (!route_recovery) try finalizeQuestionTranscript(app, agent, true);
+            try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
+            agent.question_prompt.discard(app.alloc, "cancelled");
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
             const gesture_transition = gesture_state.disarmEscapeClear(
                 app.input_runtime.gestures,
             );
             app.input_runtime.gestures = gesture_transition.next;
-            app.stopStream();
+            app.stopStream(agent);
             app.shell.render_requests.request(.modal);
         }
 
-        pub fn submitQuestionBatch(app: *App) !void {
+        pub fn submitQuestionBatch(app: *App, agent: *AppAgent) !void {
+            if (comptime @hasDecl(App, "answerLentQuestion")) {
+                if (try app.answerLentQuestion(submitQuestionBatch)) return;
+            }
+            if (comptime @hasDecl(App, "screenAgentId")) {
+                debug_trace.eventf("host", "question_answered", .{}, "agent={s} screen={s}", .{
+                    app.subagentIdOf(agent) orelse "main",
+                    app.screenAgentId(),
+                });
+            }
             var labels: std.ArrayList([]const u8) = .empty;
             defer labels.deinit(app.alloc);
-            try labels.ensureTotalCapacity(app.alloc, app.question_prompt.entries.items.len);
-            for (app.question_prompt.entries.items) |entry| {
+            try labels.ensureTotalCapacity(app.alloc, agent.question_prompt.entries.items.len);
+            for (agent.question_prompt.entries.items) |entry| {
                 labels.appendAssumeCapacity(entry.answer.?);
             }
 
-            if (!isRouteRecoveryPrompt(app)) {
-                try finalizeQuestionTranscript(app, false);
+            if (!isRouteRecoveryPrompt(agent)) {
+                try finalizeQuestionTranscript(app, agent, false);
             }
-            try app.worker.submitQuestionBatchAnswer(std.heap.c_allocator, labels.items);
-            app.question_prompt.resetAfterSubmission(app.alloc);
+            try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, labels.items, null);
+            agent.question_prompt.resetAfterSubmission(app.alloc);
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
             app.shell.render_requests.request(.modal);
+        }
+
+        pub fn submitExternalAnswers(app: *App, agent: *AppAgent, answers: []const []const u8) !bool {
+            if (!agent.question_prompt.isActive()) return false;
+            if (answers.len != agent.question_prompt.entries.items.len) return false;
+            for (agent.question_prompt.entries.items, answers) |*entry, answer_text| {
+                entry.confirmed_freeform_buffer.clearRetainingCapacity();
+                try entry.confirmed_freeform_buffer.appendSlice(app.alloc, answer_text);
+                entry.answer = entry.confirmed_freeform_buffer.items;
+            }
+            try submitQuestionBatch(app, agent);
+            return true;
         }
 
         pub fn rerenderQuestionBlock(app: *App) !void {
             app.shell.render_requests.request(.modal);
         }
 
-        fn isRouteRecoveryPrompt(app: *App) bool {
-            const Worker = @TypeOf(app.worker);
+        fn isRouteRecoveryPrompt(agent: *AppAgent) bool {
+            const Worker = @TypeOf(agent.worker);
             if (comptime @hasDecl(Worker, "pendingQuestionBatchSource")) {
-                return app.worker.pendingQuestionBatchSource() == worker_runtime.QuestionPromptSource.route_recovery;
+                return agent.worker.pendingQuestionBatchSource() == worker_runtime.QuestionPromptSource.route_recovery;
             }
             return false;
         }
 
-        fn finalizeQuestionTranscript(app: *App, cancelled: bool) !void {
-            const text = try question_ui.composeQuestionResolutions(
-                app.alloc,
-                &app.question_prompt,
-                cancelled,
-                app.shell.layout.cols,
-            );
-            defer app.alloc.free(text);
-            try appendQuestionResolution(app, text, cancelled);
-        }
-
-        fn appendQuestionResolution(app: *App, body: []const u8, cancelled: bool) !void {
-            _ = if (cancelled)
-                try app.appendReplaceableTranscriptLineClassified(body, .question_resolution)
-            else
-                try app.appendReplaceableTranscriptLine(body);
+        fn finalizeQuestionTranscript(app: *App, agent: *AppAgent, cancelled: bool) !void {
+            // A turn whose session keeps the cancel's mark says "Cancelling…"
+            // until the mark is synced; the worker's tick then says
+            // "Cancelled" (D108, `tests/tla/recovery/Resume.tla`
+            // ShownCancelKept).
+            if (cancelled and comptime @hasField(AppAgent, "cancel_notice")) {
+                if (interrupt.cancelMarkDue(agent)) {
+                    const text = try question_ui.composeCancelResolution(app.alloc, "Cancelling\u{2026}");
+                    defer app.alloc.free(text);
+                    _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+                    agent.cancel_notice = .{ .turn_id = agent.worker.activeTurnId(), .shown_on = .question };
+                    app.shell.render_requests.request(.modal);
+                    return;
+                }
+            }
+            if (cancelled) {
+                const text = try question_ui.composeQuestionResolutions(
+                    app.alloc,
+                    &agent.question_prompt,
+                    true,
+                    app.shell.layout.cols,
+                );
+                defer app.alloc.free(text);
+                _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+            } else {
+                // The transcript keeps the answers, not rows, so the block
+                // re-wraps when the terminal is resized.
+                const answers = try question_ui.resolvedAnswers(app.alloc, &agent.question_prompt);
+                defer app.alloc.free(answers);
+                _ = try app.appendQuestionAnswers(answers);
+            }
             app.shell.render_requests.request(.modal);
         }
 
         pub fn routeQuestionEscapeAction(
             app: *App,
+            agent: *AppAgent,
             action: input_action.Action,
             question_action: ?question_prompt.Action,
         ) !void {
             app.input_runtime.vertical_navigation.reset();
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
             if (question_action) |typed| {
-                if (try handleQuestionAction(app, typed)) return;
+                if (try handleQuestionAction(app, agent, typed)) return;
             }
-            if (app.question_prompt.isFreeformSelected()) {
+            if (agent.question_prompt.isFreeformSelected()) {
                 switch (action) {
                     .cursor_up => {
                         // At the top of the freeform draft, Up leaves the
                         // slot and resumes option navigation.
-                        if (!moveFreeformCursorVertical(app, .up)) {
-                            app.question_prompt.moveChoice(-1);
+                        if (!moveFreeformCursorVertical(app, agent, .up)) {
+                            agent.question_prompt.moveChoice(-1);
                         }
                         try rerenderQuestionBlock(app);
                         return;
                     },
                     .cursor_down => {
-                        if (!moveFreeformCursorVertical(app, .down)) {
-                            app.question_prompt.moveChoice(1);
+                        if (!moveFreeformCursorVertical(app, agent, .down)) {
+                            agent.question_prompt.moveChoice(1);
                         }
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
-                    .history_up => {
-                        app.question_prompt.moveChoice(-1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
-                    .history_down => {
-                        app.question_prompt.moveChoice(1);
                         try rerenderQuestionBlock(app);
                         return;
                     },
@@ -172,16 +202,16 @@ pub fn QuestionRuntime(comptime App: type) type {
             }
 
             switch (action) {
-                .history_up, .cursor_up => {
-                    app.question_prompt.moveChoice(-1);
+                .cursor_up => {
+                    agent.question_prompt.moveChoice(-1);
                     try rerenderQuestionBlock(app);
                 },
-                .history_down, .cursor_down => {
-                    app.question_prompt.moveChoice(1);
+                .cursor_down => {
+                    agent.question_prompt.moveChoice(1);
                     try rerenderQuestionBlock(app);
                 },
                 .cursor_left, .word_left => {
-                    switch (app.question_prompt.retreatToPrevious()) {
+                    switch (agent.question_prompt.retreatToPrevious()) {
                         .redraw => try rerenderQuestionBlock(app),
                         else => {},
                     }
@@ -195,9 +225,10 @@ pub fn QuestionRuntime(comptime App: type) type {
 
         fn moveFreeformCursorVertical(
             app: *App,
+            agent: *AppAgent,
             direction: question_freeform_layout.Direction,
         ) bool {
-            const view = app.question_prompt.freeformCursorView() orelse return false;
+            const view = agent.question_prompt.freeformCursorView() orelse return false;
             const movement = question_freeform_layout.moveCursor(
                 view.buffer,
                 view.cursor,
@@ -208,7 +239,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                 direction,
                 view.preferred_column,
             );
-            app.question_prompt.applyFreeformCursorMove(
+            agent.question_prompt.applyFreeformCursorMove(
                 movement.cursor,
                 movement.preferred_column,
             );
