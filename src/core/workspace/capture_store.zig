@@ -4296,6 +4296,7 @@ test "capture store: repository-local filters or attributes make a capture not c
 }
 
 test "capture store: a folder that cannot be read fails the capture instead of dropping its files" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (std.c.getuid() == 0) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

@@ -316,6 +316,7 @@ fn setReadWriteForTest(ptr: [*]u8, len: usize) bool {
 }
 
 test "__pgso_inflate_once_ro runs post-inflate hook once under 8 threads and marks page read-only" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const page_size = std.heap.pageSize();
     const raw_len: usize = 2048;

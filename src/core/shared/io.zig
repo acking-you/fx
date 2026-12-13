@@ -1163,6 +1163,7 @@ test "read-only opens accept a file that a concurrent atomic replacement unlinks
 }
 
 test "read-only regular file policy accepts hardlinks while durable policy rejects" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2906,6 +2907,7 @@ test "cloneEnvironMap copies installed raw environment state" {
 }
 
 test "libc environment lookups follow a host that grows the environment" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !builtin.link_libc) return error.SkipZigTest;
     const libc = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;

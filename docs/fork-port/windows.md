@@ -92,3 +92,37 @@ fx exe on Windows; each fails closed or falls back to an existing path.
   `supports_resize_signal`. `fx ask`'s Ctrl+C cancel was already off there
   upstream (`supports_headless_interrupt`).
 - **Clipboard file copy**: stays macOS-only, as upstream.
+- **HTTPS through a proxy (CONNECT tunnels)** (`shared/net_proxy.zig`): not
+  on Windows, as upstream (`net_connect.tunnels_supported` is Linux/macOS
+  only); a tunnel fails with `ProxyConnectFailed`. The CONNECT reply wait
+  (`ByteWait.wait`) fails closed there, so the reply-head parser and its
+  tests still build.
+
+## Tests on Windows
+
+`zig build test -Doptimize=ReleaseSafe -Dtarget=x86_64-windows` compiles every
+test binary; the run step then stops only because a Linux host cannot spawn a
+Windows `.exe` ("unable to spawn foreign binary"). None has been run on
+Windows.
+
+- Tests that drive pipes, ptys, fifos, signals, process groups, termios,
+  `poll(2)` on sockets, POSIX fds, uids, hard links, `setenv` or `mprotect`
+  return `error.SkipZigTest` on Windows
+  (`if (builtin.target.os.tag == .windows) return error.SkipZigTest;`). None
+  is deleted, and POSIX behaviour is unchanged. Where a test-only helper is
+  the POSIX part (`gateway/client.zig` `UnpooledOpenFixture.lateConnection`,
+  `tools/web/http_fetch.zig` `pipeBackedTlsBoundaryReader`), the helper
+  returns `error.SkipZigTest` there, so every test that calls it skips.
+  Some skips are broad (for example the coordinator tests in
+  `app/app_render_runtime.zig`, whose fixtures write frames to `/dev/null`
+  or a pipe); they can be narrowed once someone can run tests on Windows.
+- Test HTTP servers (`shared/testing_listener.zig`) accept on Windows by
+  racing a blocking accept against a watch over their stop flag
+  (`select_watch`, as `auth/browser_callback.zig` does), since `poll(2)`
+  cannot wait on the listener there. This needs a concurrent `std.Io`; a
+  fixture on a single-threaded backend would fail with
+  `ConcurrencyUnavailable` there.
+- Test fixtures that reset a connection with `SO_LINGER`
+  (`gateway/client.zig` `LoopbackGatewayFixture`,
+  `gateway/xai_grok_models.zig` `CatalogBodyFixture`) close it plainly on
+  Windows.
