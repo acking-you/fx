@@ -5,6 +5,7 @@
 //! no lock, and writes no trace.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const process_group = @import("process_group.zig");
 const signal_disposition = @import("signal_disposition.zig");
 
@@ -64,6 +65,7 @@ pub fn restoreExitSignals(signals: []const std.posix.SIG) void {
 }
 
 test "installExitSignals leaves a signal that starts ignored, and restoreExitSignals keeps it ignored" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const ignore_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.IGN },
         .mask = std.posix.sigemptyset(),
@@ -85,6 +87,7 @@ test "installExitSignals leaves a signal that starts ignored, and restoreExitSig
 }
 
 test "installExitSignals replaces a default signal, and restoreExitSignals gives the default back" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),

@@ -3411,6 +3411,7 @@ test "a history page keeps each turn's replay frames only while it makes that tu
 }
 
 test "ACP load and resume of a session another open holds are busy at once and name the holder's PID" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

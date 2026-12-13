@@ -14,6 +14,7 @@
 //! brings the machine back after a `powerLoss`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const perm_mode = @import("file_mode.zig");
 const Io = std.Io;
 const storage = @import("storage.zig");
@@ -158,6 +159,8 @@ pub const Fault = struct {
     pub fn mutate(f: *Fault) bool {
         const step = f.steps.fetchAdd(1, .monotonic) + 1;
         if (f.kill_at_step) |n| if (step == n) {
+            // Windows has no SIGKILL; the process ends at once just the same.
+            if (comptime builtin.target.os.tag == .windows) std.process.exit(137);
             std.posix.kill(std.c.getpid(), .KILL) catch {};
         };
         if (f.power_at_step) |n| if (step == n) {
@@ -206,8 +209,7 @@ pub const Fault = struct {
         }
         const st = file.handle.stat(s.io) catch return error.Io;
         if (f.find(st.inode) != null) return;
-        const fd = std.c.dup(file.handle.handle);
-        if (fd < 0) return error.Io;
+        const fd = dupHandle(file.handle.handle) orelse return error.Io;
         const dup: Io.File = .{ .handle = fd, .flags = file.handle.flags };
         f.files.append(f.gpa, .{ .inode = st.inode, .dup = dup, .synced = st.size }) catch {
             dup.close(f.io);
@@ -378,6 +380,7 @@ pub fn flipBit(io: Io, dir: storage.Dir, name: []const u8, offset: u64, bit: u3)
 const testing = std.testing;
 
 test "a power loss never loses a synced byte" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var seed: u64 = 0;
     while (seed < 200) : (seed += 1) {
@@ -545,3 +548,27 @@ test "flipBit changes exactly one bit" {
     defer testing.allocator.free(after);
     try testing.expectEqualStrings("AC", after);
 }
+
+/// A second handle on the open file `handle`, or null.
+fn dupHandle(handle: std.posix.fd_t) ?std.posix.fd_t {
+    if (comptime builtin.target.os.tag == .windows) {
+        const process = std.os.windows.GetCurrentProcess();
+        var out: std.os.windows.HANDLE = undefined;
+        if (DuplicateHandle(process, handle, process, &out, 0, .FALSE, duplicate_same_access) == .FALSE) return null;
+        return out;
+    }
+    const fd = std.c.dup(handle);
+    return if (fd < 0) null else fd;
+}
+
+const duplicate_same_access: u32 = 0x2;
+
+extern "kernel32" fn DuplicateHandle(
+    source_process: std.os.windows.HANDLE,
+    source: std.os.windows.HANDLE,
+    target_process: std.os.windows.HANDLE,
+    target: *std.os.windows.HANDLE,
+    access: u32,
+    inherit: std.os.windows.BOOL,
+    options: u32,
+) callconv(.winapi) std.os.windows.BOOL;

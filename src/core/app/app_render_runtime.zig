@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -4123,6 +4124,7 @@ test "occupiedTranscriptRowsWithPendingTail preserves pending card rows past tra
 }
 
 test "pending prompt at an occupied band bottom preserves the summary through adoption" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4248,6 +4250,7 @@ fn findGridRow(alloc: std.mem.Allocator, physical: *vt_emulator.Grid, needle: []
 }
 
 test "pending prompt on a full screen is visible before adoption and keeps its row" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5322,6 +5325,7 @@ const WakeKeepingTestApp = struct {
 };
 
 test "the transcript's input check leaves a resize wake for the event loop" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (stdin_pipe) |fd| {

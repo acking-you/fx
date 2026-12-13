@@ -24520,6 +24520,7 @@ test "forkSession copies finished turns, marks title once, leaves source untouch
 }
 
 test "holderPid names the process that has a session open, and is null when it cannot say" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = io_mod.getIo();

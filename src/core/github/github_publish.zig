@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
@@ -266,6 +267,7 @@ test "publish returns fallback for non-zero exit without stderr" {
 }
 
 test "publish reports a gh that a signal ended as a failure" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const stdout = try std.testing.allocator.dupe(u8, "https://github.com/o/r/pull/1\n");
     const stderr = try std.testing.allocator.dupe(u8, "");
 

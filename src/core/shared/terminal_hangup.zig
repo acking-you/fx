@@ -236,6 +236,7 @@ pub fn lineReadGone(fd: std.posix.fd_t, interface_err: anyerror, reader_err: ?an
 }
 
 test "a line read that failed with EIO in the file reader is gone when its descriptor is closed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);
@@ -244,6 +245,7 @@ test "a line read that failed with EIO in the file reader is gone when its descr
 }
 
 test "a line read that failed with another error in the file reader is not gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);

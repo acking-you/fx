@@ -1,6 +1,7 @@
 //! Front door for the flight recorder. Outside code imports only this file.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const perm_mode = @import("file_mode.zig");
 const testing = std.testing;
 
@@ -451,6 +452,7 @@ test "cap writes the summary before unlinking oldest sealed segment and never re
 }
 
 test "segment with nonzero in-flight count is not sealed until count is zero" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1366,6 +1368,7 @@ fn writeSealedSegment(dir: std.Io.Dir, instance: u64, index: u64, payload: []con
 }
 
 test "200 instances that each left one sealed segment are evicted in batches, and the summary stays small" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const payload = "0123456789abcdef0123456789abcdef";
@@ -1541,6 +1544,7 @@ test "an empty directory at gaps.json stays while a directory blocks its tempora
 }
 
 test "a summary the pass cannot open for a permission reason fails the pass closed, and the file is kept" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var written: gaps.Summary = .{ .unreadable_summaries = 1 };
@@ -1602,6 +1606,7 @@ fn startIntoState(folder: std.Io.Dir, io: std.Io) void {
 }
 
 test "a FIFO named gaps.json does not stop the recorder from starting, and the first tick replaces it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try test_support.makeFifo(tmp.dir, gaps.file_name);
@@ -1656,6 +1661,7 @@ fn evictIntoState(folder: std.Io.Dir, io: std.Io) void {
 }
 
 test "links, sockets, and directories named like segments stay untouched through eviction" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);

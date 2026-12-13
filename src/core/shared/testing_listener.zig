@@ -1,6 +1,7 @@
 //! Accepting on a test server's listener so its thread can always be stopped.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const net_connect = @import("net_connect.zig");
 
@@ -437,6 +438,7 @@ test "a waiting accept ends at the stop when another thread takes the connection
 }
 
 test "a waiting accept reports a connection that is gone, with the accept error" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var backend: std.Io.Threaded = .init_single_threaded;
     const zio = backend.io();
     var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
@@ -466,6 +468,7 @@ test "the report of a gone connection names the port, the poll result and the ac
 }
 
 test "a stream the waiting accept returns blocks and is closed on exec" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The listener does not block, and macOS gives an accepted socket the
     // listener's file status flags.
     var backend: std.Io.Threaded = .init_single_threaded;

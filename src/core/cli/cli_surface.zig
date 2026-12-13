@@ -1384,6 +1384,7 @@ test "a command whose output reader went away reports that, however the write fa
 }
 
 test "writeFdAll reports WriteFailed rather than BrokenPipe on a non-tty unwritable fd" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(fds[0]);
     _ = std.c.close(fds[1]);
@@ -1447,6 +1448,7 @@ const PipeDrain = struct {
 };
 
 test "writeFdAll sends 1 MiB through a non-blocking pipe that a reader drains, every byte in order" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
     defer _ = std.c.close(fds[0]);

@@ -4,6 +4,7 @@
 //! is no longer needed.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const configured_provider = @import("../config/configured_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -594,6 +595,7 @@ test "the background child check refuses a pid file that names no one process" {
 }
 
 test "the background child check asks ps about the pid it read, so leading zeros do not make a live process look gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     // This test's own process stays alive for the whole check.

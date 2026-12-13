@@ -2067,6 +2067,7 @@ fn monotonicMillis() i64 {
 }
 
 test "once a close saved, web_fetch's own connect holds before it connects, and connects only when the hold ends" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const io = std.testing.io;
     close_latch.resetForTest();
@@ -3053,6 +3054,7 @@ test "web_fetch response parser ignores pending bytes beyond content length" {
 }
 
 test "web_fetch TLS encrypted transport buffers satisfy stdlib minimums" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var reader: TlsDeadlineReader = undefined;
     reader.init(-1, .{});
     try std.testing.expect(reader.interface.buffer.len >= std.crypto.tls.Client.min_buffer_len);
@@ -3887,6 +3889,7 @@ fn expectAndTraceTlsTruncation(
 }
 
 test "web_fetch transport traces stable stages and redact sensitive values" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3998,6 +4001,7 @@ const ScriptedDialer = struct {
 };
 
 test "web_fetch admitted dialing preserves order and one shared deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fds: [2]std.c.fd_t = undefined;
     if (std.c.pipe(&fds) != 0) return error.PipeFailed;
     defer closeFd(fds[1]);
@@ -4025,6 +4029,7 @@ test "web_fetch admitted dialing preserves order and one shared deadline" {
 }
 
 test "web_fetch admitted dialing stops on control and local resource failures" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const addresses = [_]IpAddress{
         try ip("93.184.216.34", 443),
         try ip("93.184.216.35", 443),
@@ -4140,6 +4145,7 @@ const ScriptedPoller = struct {
 };
 
 test "web_fetch poll events preserve requested readiness and hangup semantics" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try classifyPollEvents(-1, posix.POLL.IN, posix.POLL.IN | posix.POLL.HUP);
     try classifyPollEvents(-1, posix.POLL.IN, posix.POLL.IN | posix.POLL.ERR);
     try classifyPollEvents(-1, posix.POLL.OUT, posix.POLL.OUT | posix.POLL.HUP);
@@ -4165,6 +4171,7 @@ test "web_fetch poll events preserve requested readiness and hangup semantics" {
 }
 
 test "web_fetch injected poll failures and arguments remain exact" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var interrupted = ScriptedPoller{
         .result = .interrupted_once,
         .revents = posix.POLL.IN,
@@ -4216,6 +4223,7 @@ const PollSignalStorm = struct {
 };
 
 test "web_fetch poll deadline is not extended by interrupted syscalls" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const action: posix.Sigaction = .{
         .handler = .{ .handler = noOpSignalHandler },
         .mask = posix.sigemptyset(),
@@ -4318,6 +4326,7 @@ const InterruptingRead = struct {
 };
 
 test "web_fetch interrupted socket read rechecks cancellation before retry" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var cancel_flag: std.atomic.Value(bool) = .init(false);
     var poller = ScriptedPoller{ .revents = posix.POLL.IN };
     var read = InterruptingRead{ .cancel_flag = &cancel_flag };
@@ -4386,6 +4395,7 @@ test "web_fetch deadline adapters retain invalid descriptor causes" {
 }
 
 test "web_fetch sockets are close-on-exec and non-blocking from the start" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     for ([_]posix.sa_family_t{ posix.AF.INET, posix.AF.INET6 }) |family| {
         const fd = openSocket(family) catch |err| switch (err) {
             error.AddressFamilyUnsupported => continue,
@@ -4403,6 +4413,7 @@ test "web_fetch sockets are close-on-exec and non-blocking from the start" {
 }
 
 test "web_fetch closed peer write returns a cause without terminating process" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var sockets: [2]std.c.fd_t = undefined;
     if (std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &sockets) != 0)
         return error.SocketPairFailed;

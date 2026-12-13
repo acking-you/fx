@@ -980,6 +980,7 @@ fn testClient() std.http.Client {
 }
 
 test "once a close saved, a request holds before it connects, and connects only when the hold ends" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const io = std.testing.io;
     close_latch.resetForTest();

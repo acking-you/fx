@@ -6551,10 +6551,12 @@ test "start in flight, steered: a sync that names a forgotten terminal indexes i
 }
 
 test "start in flight: a sync during a start that waits for exit does not double its output" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try caseWideWindow(exit_wait_mode);
 }
 
 test "start in flight, steered: a sync during a start that waits for exit does not double its output" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try caseWideWindow(steered_mode);
 }
 

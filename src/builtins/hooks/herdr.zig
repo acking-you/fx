@@ -343,6 +343,7 @@ fn writeClearAuthority(w: *std.Io.Writer, id: u64, pane_id: []const u8) !void {
 }
 
 test "waiting for herdr's reply ends at its line, at a close, or at the deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime host_target.is_wasm) return;
     var handles: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
@@ -368,6 +369,7 @@ test "waiting for herdr's reply ends at its line, at a close, or at the deadline
 }
 
 test "waiting for herdr's reply keeps its deadline while signals interrupt it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime host_target.is_wasm) return;
     var handles: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;

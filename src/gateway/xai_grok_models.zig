@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const grok_session = @import("../core/auth/grok_session.zig");
@@ -850,6 +851,7 @@ const CatalogBodyFixture = struct {
 };
 
 test "Grok catalog fixture cleanup joins without a client" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try CatalogBodyFixture.init("{}");
     defer fixture.deinit();
     try fixture.start();
@@ -958,6 +960,7 @@ test "Grok catalog fetch and parser enforce body and model-count bounds" {
 }
 
 test "Grok catalog adapter rejects oversized subscription bodies but tolerates unavailable enrichment" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const oversized_subscription = try buildCatalogJson(alloc, 1, 8, max_catalog_bytes + 1);
     defer alloc.free(oversized_subscription);

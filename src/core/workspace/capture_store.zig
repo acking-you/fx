@@ -4945,6 +4945,7 @@ test "capture store: a gitdir file into another checkout's separate git director
 }
 
 test "capture store: a user's index that is a pipe is rebuilt from HEAD, never opened" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!builtin.link_libc) return error.SkipZigTest;
     defer {
         test_hooks.first_capture_budget_ms_override = null;
@@ -4973,6 +4974,7 @@ test "capture store: a user's index that is a pipe is rebuilt from HEAD, never o
 }
 
 test "capture store: a linked worktree's gitdir record that is a pipe is never opened" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!builtin.link_libc) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

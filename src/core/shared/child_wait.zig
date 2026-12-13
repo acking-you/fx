@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const debug_trace = @import("debug_trace.zig");
 const windows_process = @import("windows_process.zig");
@@ -231,18 +232,22 @@ test "waitWithDeadline returns the exit status of a finished child" {
 }
 
 test "waitWithDeadline classifies an interrupted waitpid as a retry" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(WaitStep.retry, classifyWaitpid(7, -1, .INTR));
 }
 
 test "waitWithDeadline classifies a waitpid with no exited child as still running" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(WaitStep.still_running, classifyWaitpid(7, 0, .SUCCESS));
 }
 
 test "waitWithDeadline classifies the waited pid as exited" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(WaitStep.exited, classifyWaitpid(7, 7, .SUCCESS));
 }
 
 test "waitWithDeadline classifies other waitpid errors and other pids as failed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(WaitStep.failed, classifyWaitpid(7, -1, .CHILD));
     try std.testing.expectEqual(WaitStep.failed, classifyWaitpid(7, 3, .SUCCESS));
 }
@@ -275,6 +280,7 @@ fn testChild(pid: std.posix.pid_t) std.process.Child {
 }
 
 test "waitWithDeadline retries an EINTR waitpid, then returns the exit status" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var child = testChild(7);
     var fake = FakeWaitpid{
         .replies = &.{
@@ -294,6 +300,7 @@ test "waitWithDeadline retries an EINTR waitpid, then returns the exit status" {
 }
 
 test "waitWithDeadline keeps a child that is still running after an EINTR" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var child = testChild(7);
     var fake = FakeWaitpid{
         .replies = &.{
@@ -307,6 +314,7 @@ test "waitWithDeadline keeps a child that is still running after an EINTR" {
 }
 
 test "waitWithDeadline fails on a waitpid error that is not EINTR" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var child = testChild(7);
     var fake = FakeWaitpid{
         .replies = &.{.{ .waited = -1, .err = .CHILD }},
@@ -316,6 +324,7 @@ test "waitWithDeadline fails on a waitpid error that is not EINTR" {
 }
 
 test "a blocking reap that a signal interrupted waits again until the child is reaped" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = FakeWaitpid{ .replies = &.{
         .{ .waited = -1, .err = .INTR },
         .{ .waited = 7, .err = .SUCCESS },

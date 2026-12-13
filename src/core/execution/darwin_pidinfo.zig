@@ -3,6 +3,7 @@
 //! only when the call returned 0 or less, so a value that an earlier call left
 //! behind is never taken for this call's.
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// `PROC_PIDTBSDINFO`, the flavor that fills a `BsdInfo`.
 pub const bsd_info_flavor: c_int = 3;
@@ -146,6 +147,7 @@ const FakeRaw = struct {
 };
 
 test "FXC-2261: read clears stale errno before proc_pidinfo and handles out-of-range errno" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var info: BsdInfo = undefined;
     const bytes = std.mem.asBytes(&info);
 
@@ -185,6 +187,7 @@ test "FXC-2261: read clears stale errno before proc_pidinfo and handles out-of-r
 }
 
 test "FXC-2261: readFd clears stale errno before proc_pidfdinfo and handles out-of-range errno" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var info: BsdInfo = undefined;
     const bytes = std.mem.asBytes(&info);
 

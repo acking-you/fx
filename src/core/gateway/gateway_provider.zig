@@ -1447,6 +1447,7 @@ test "a catalog load started early for another provider is left when that provid
 }
 
 test "a catalog load writes to its owner's wake file when it ends, and is taken without a wait" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });

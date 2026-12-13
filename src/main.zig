@@ -5456,6 +5456,7 @@ test "lightweight local commands do not request early threaded io" {
 }
 
 test "process io connects through a reachable address while fx tasks hold every async slot" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // This test builds the process Io from processIoOptions instead of using
     // std.testing.io, because those options are what it checks. Only name
     // lookup and the unreachable address are faked. std's HostName.connect,
@@ -5636,6 +5637,7 @@ test "inside tmux, a report read right after a frame set fx's background is drop
 }
 
 test "a switch held by a paste or the probe reads the terminal's background before a frame gives it the theme's" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // From #5367's gate (F1): the held switch's frame gave the terminal
     // holly's background, so the read after the hold found fx's own color,
     // asked nothing, and the switch settled on a guess. A light terminal that
@@ -12281,6 +12283,7 @@ fn flushFrameForTest(app: *App) !void {
 }
 
 test "main's waiting row holds its place until the turn a subagent's message starts shows" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

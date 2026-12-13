@@ -1645,6 +1645,7 @@ test "FXC-2150: darwinGroupMemberIsLive treats EPERM and running as live and ESR
 }
 
 test "FXC-2260: darwinProcessGroupLiveMemberCount treats full buffer with dead slots as live" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeLibproc = struct {
         var list_bytes: c_int = 0;
         var list_pids: [64]c_int = @splat(0);
@@ -1919,6 +1920,7 @@ test "Linux proc helpers treat missing process data as vanished" {
 }
 
 test "process-group exclusion preserves the captured command grace" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(shouldSignalProcess(41, null));
     try std.testing.expect(!shouldSignalProcess(41, 41));
     try std.testing.expect(shouldSignalProcess(42, 41));
@@ -1941,6 +1943,7 @@ test "stale process identities cannot become traversal roots" {
 }
 
 test "child admission binds the observed process to its expected parent" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const snapshot = ProcessSnapshot{
         .identity = .{ .linux_start_ticks = 42 },
         .parent_pid = 17,
@@ -1965,6 +1968,7 @@ test "macOS lineage identity matches only the same unique process" {
 }
 
 test "checked signal delivery distinguishes vanished stale and failed targets" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeEffects = struct {
         fn capture(_: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
             return switch (pid) {
@@ -2018,6 +2022,7 @@ test "checked signal delivery distinguishes vanished stale and failed targets" {
 }
 
 test "checked signal delivery keeps vanished stale and excluded targets complete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeEffects = struct {
         fn capture(_: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
             if (pid == 21) return error.ProcessNotFound;
@@ -2163,6 +2168,7 @@ test "a listing finds every child of a process with more children than one read 
 }
 
 test "a scan skips a child it cannot read and still tracks its sibling" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
 
@@ -2175,6 +2181,7 @@ test "a scan skips a child it cannot read and still tracks its sibling" {
 }
 
 test "a scan does not say incomplete for a child that ended" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
 
@@ -2185,6 +2192,7 @@ test "a scan does not say incomplete for a child that ended" {
 }
 
 test "a signal pass reaches the readable child, never the unreadable one, and reports complete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const effects = UnreadableProcessEffects;
     effects.reset();
     var tracker = Tracker{ .alloc = std.testing.allocator };
@@ -2201,6 +2209,7 @@ test "a signal pass reaches the readable child, never the unreadable one, and re
 }
 
 test "a signal pass after a scan that skipped nothing is complete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const effects = UnreadableProcessEffects;
     effects.reset();
     var tracker = Tracker{ .alloc = std.testing.allocator };
@@ -2214,6 +2223,7 @@ test "a signal pass after a scan that skipped nothing is complete" {
 }
 
 test "a refresh whose root cannot be read succeeds and says incomplete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
 
@@ -2224,6 +2234,7 @@ test "a refresh whose root cannot be read succeeds and says incomplete" {
 }
 
 test "a refresh finds a tracked parent that can no longer be read and says incomplete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
     try tracker.processes.append(std.testing.allocator, .{
@@ -2238,6 +2249,7 @@ test "a refresh finds a tracked parent that can no longer be read and says incom
 }
 
 test "a refresh whose root and tracked parents ended says complete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
     try tracker.processes.append(std.testing.allocator, .{
@@ -2251,6 +2263,7 @@ test "a refresh whose root and tracked parents ended says complete" {
 }
 
 test "a refresh whose root cannot be read scans the lineage through the effects" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     UnreadableProcessEffects.reset();
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
@@ -2304,6 +2317,7 @@ const ManyPids = struct {
 };
 
 test "a macOS pid list reserves its size once, so its appends never regrow it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     ManyPids.total = 2000;
     var counted = CountingAllocator{ .child = std.testing.allocator };
     var out: std.ArrayList(std.posix.pid_t) = .empty;
@@ -2376,6 +2390,7 @@ const LineageEffects = struct {
 };
 
 test "a lineage scan on a platform without one reads no list and captures nothing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     LineageEffects.reset();
     LineageEffects.supported = false;
     LineageEffects.listed = &.{ 30, 31 };
@@ -2390,6 +2405,7 @@ test "a lineage scan on a platform without one reads no list and captures nothin
 }
 
 test "a lineage scan returns out-of-memory from its pid list" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     LineageEffects.reset();
     LineageEffects.list_error = error.OutOfMemory;
     var tracker = Tracker{ .alloc = std.testing.allocator };
@@ -2402,6 +2418,7 @@ test "a lineage scan returns out-of-memory from its pid list" {
 }
 
 test "a lineage scan treats any other pid-list failure as no lineage to find" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     LineageEffects.reset();
     LineageEffects.list_error = error.ProcessTreeInspectionFailed;
     LineageEffects.entries = &.{.{
@@ -2418,6 +2435,7 @@ test "a lineage scan treats any other pid-list failure as no lineage to find" {
 }
 
 test "a lineage scan keeps finding parents until no new process joins" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     LineageEffects.reset();
     // Listed child first: 32 can join only after 31, and 31 only after 30.
     LineageEffects.listed = &.{ 32, 31, 30 };
@@ -2479,6 +2497,7 @@ const RoutedChildrenEffects = struct {
 };
 
 test "a refresh reads a readable root's children through the effects" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
     tracker.macos_child_buffer = try std.testing.allocator.alloc(std.posix.pid_t, 8);
@@ -2491,6 +2510,7 @@ test "a refresh reads a readable root's children through the effects" {
 }
 
 test "a parent that cannot be read does not match and the scan says incomplete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
 
@@ -2500,6 +2520,7 @@ test "a parent that cannot be read does not match and the scan says incomplete" 
 }
 
 test "a parent that ended does not match and the scan stays complete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
 
@@ -2509,6 +2530,7 @@ test "a parent that ended does not match and the scan stays complete" {
 }
 
 test "natural completion detaches only processes that left the command session" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const command_session: std.posix.pid_t = 500;
     try std.testing.expectEqual(
         CompletionStanding.attached,
@@ -2529,6 +2551,7 @@ test "natural completion detaches only processes that left the command session" 
 }
 
 test "natural completion stops attached processes and keeps detached daemons" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeEffects = struct {
         var pids: [16]std.posix.pid_t = undefined;
         var signals: [16]std.posix.SIG = undefined;
@@ -2610,6 +2633,7 @@ test "natural completion stops attached processes and keeps detached daemons" {
 }
 
 test "a kill stops every tracked process before killing any" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeEffects = struct {
         var pids: [16]std.posix.pid_t = undefined;
         var signals: [16]std.posix.SIG = undefined;
@@ -2707,6 +2731,7 @@ fn testStillRunning(pid: std.posix.pid_t) anyerror!bool {
 }
 
 test "the stop wait counts a root whose stop has not landed, as it counts the processes it lists" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = Tracker{ .alloc = std.testing.allocator };
     defer tracker.deinit();
     // A wait of 0 ms looks once, so a process that still runs is counted
@@ -2724,6 +2749,7 @@ test "the stop wait counts a root whose stop has not landed, as it counts the pr
 }
 
 test "a kill resumes the processes it stopped but did not kill" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeEffects = struct {
         var session_reads: usize = 0;
         var group_reads: usize = 0;
@@ -2864,6 +2890,7 @@ test "signalAllChecked says incomplete for a tracked process that macOS does not
 }
 
 test "natural completion keeps an unreadable process attached and reports it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeEffects = struct {
         var sent_count: usize = 0;
 
@@ -3086,6 +3113,7 @@ const FakeSessionTable = struct {
 };
 
 test "ending a session kills its members and nothing else" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     // The leader 200 and its members 201 and 202 share a session. Another
@@ -3109,6 +3137,7 @@ test "ending a session kills its members and nothing else" {
 }
 
 test "ending a session looks again for a member that starts while the kill runs" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3127,6 +3156,7 @@ test "ending a session looks again for a member that starts while the kill runs"
 }
 
 test "ending a session stops looking after a bounded number of passes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3143,6 +3173,7 @@ test "ending a session stops looking after a bounded number of passes" {
 }
 
 test "ending a session says incomplete for a member whose identity cannot be read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3168,6 +3199,7 @@ test "ending a session says incomplete for a member whose identity cannot be rea
 }
 
 test "ending a session does not say incomplete for a member that vanished" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3183,6 +3215,7 @@ test "ending a session does not say incomplete for a member that vanished" {
 }
 
 test "ending a session says incomplete for a process whose session cannot be read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3209,6 +3242,7 @@ test "ending a session says incomplete for a process whose session cannot be rea
 }
 
 test "ending a session does not say incomplete for a process whose session read finds it gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3223,6 +3257,7 @@ test "ending a session does not say incomplete for a process whose session read 
 }
 
 test "ending a session says incomplete when the session of a process cannot be read a second time" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3237,6 +3272,7 @@ test "ending a session says incomplete when the session of a process cannot be r
 }
 
 test "ending a session refuses the session this process belongs to unless it leads it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.own_session = .{ .found = 200 };
@@ -3270,6 +3306,7 @@ test "ending a session refuses the session this process belongs to unless it lea
 }
 
 test "ending a session never signals a pid that another process took over after it was read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3287,6 +3324,7 @@ test "ending a session never signals a pid that another process took over after 
 }
 
 test "a session is empty only when no live member is left" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     // The leader, this process, init, a process of another session and a
@@ -3309,6 +3347,7 @@ test "a session is empty only when no live member is left" {
 }
 
 test "a session with a member whose session cannot be read is not empty" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3322,6 +3361,7 @@ test "a session with a member whose session cannot be read is not empty" {
 }
 
 test "a session is read twice before it counts as empty" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const table = FakeSessionTable;
     table.reset();
     table.add(200, 200, false);
@@ -3656,6 +3696,7 @@ fn checkTrackedProcessAliveWith(
 }
 
 test "checkTrackedProcessAlive distinguishes identity mismatch and transient read errors" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeEffects = struct {
         fn capture(_: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
             return switch (pid) {
@@ -4159,6 +4200,7 @@ const ScriptedLibproc = struct {
 };
 
 test "a proc_pidinfo read denied with EPERM is a process that cannot be read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     ScriptedLibproc.reset();
     ScriptedLibproc.unique = .{ .failed = .PERM };
     try std.testing.expectError(
@@ -4175,6 +4217,7 @@ test "a proc_pidinfo read denied with EPERM is a process that cannot be read" {
 }
 
 test "a proc_pidinfo read that finds no process is a process that is gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     ScriptedLibproc.reset();
     ScriptedLibproc.unique = .{ .failed = .SRCH };
     try std.testing.expectError(
@@ -4191,6 +4234,7 @@ test "a proc_pidinfo read that finds no process is a process that is gone" {
 }
 
 test "a proc_pidinfo read that fails another way or comes back short cannot be read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     ScriptedLibproc.reset();
     ScriptedLibproc.bsd = .{ .failed = .NOMEM };
     try std.testing.expectError(
@@ -4240,6 +4284,7 @@ const ErrnoScriptedLibproc = struct {
 };
 
 test "a proc_pidinfo zero return does not read an errno left by an earlier call" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     ErrnoLibproc.reset();
     ErrnoLibproc.errno = @backingInt(std.c.E.SRCH);
     var buffer: [8]u8 = undefined;
@@ -4250,6 +4295,7 @@ test "a proc_pidinfo zero return does not read an errno left by an earlier call"
 }
 
 test "FXC-2431: a proc_pidinfo negative return reads its errno, so ESRCH means the process is gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     ErrnoLibproc.reset();
     ErrnoLibproc.len_after_call = -1;
     ErrnoLibproc.code_after_call = @backingInt(std.c.E.SRCH);
@@ -4269,6 +4315,7 @@ test "FXC-2431: a proc_pidinfo negative return reads its errno, so ESRCH means t
 }
 
 test "a proc_pidinfo errno outside the range of the error enum is unknown, not a trap" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     for ([_]c_int{ 70000, -1 }) |code| {
         ErrnoLibproc.reset();
         ErrnoLibproc.code_after_call = code;
@@ -4309,6 +4356,7 @@ const PipeFdLibproc = struct {
 };
 
 test "a zero proc_pidfdinfo does not read an errno left by an earlier call" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     PipeFdLibproc.reset();
     PipeFdLibproc.errno = @backingInt(std.c.E.SRCH);
     try std.testing.expectError(
@@ -4318,6 +4366,7 @@ test "a zero proc_pidfdinfo does not read an errno left by an earlier call" {
 }
 
 test "a zero proc_pidfdinfo that reports ESRCH is a process that is gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     PipeFdLibproc.reset();
     PipeFdLibproc.code_after_call = @backingInt(std.c.E.SRCH);
     try std.testing.expectError(
@@ -4327,6 +4376,7 @@ test "a zero proc_pidfdinfo that reports ESRCH is a process that is gone" {
 }
 
 test "a zero proc_pidfdinfo that reports another errno is a pipe that cannot be read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     PipeFdLibproc.reset();
     PipeFdLibproc.code_after_call = @backingInt(std.c.E.BADF);
     try std.testing.expectError(
@@ -4336,6 +4386,7 @@ test "a zero proc_pidfdinfo that reports another errno is a pipe that cannot be 
 }
 
 test "FXC-2495: a negative proc_pidfdinfo that reports ESRCH is a process that is gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     PipeFdLibproc.reset();
     PipeFdLibproc.len_after_call = -1;
     PipeFdLibproc.code_after_call = @backingInt(std.c.E.SRCH);
@@ -4346,6 +4397,7 @@ test "FXC-2495: a negative proc_pidfdinfo that reports ESRCH is a process that i
 }
 
 test "FXC-2495: a negative proc_pidfdinfo that reports EPERM is a pipe that cannot be read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     PipeFdLibproc.reset();
     PipeFdLibproc.len_after_call = -1;
     PipeFdLibproc.code_after_call = @backingInt(std.c.E.PERM);
@@ -4356,6 +4408,7 @@ test "FXC-2495: a negative proc_pidfdinfo that reports EPERM is a pipe that cann
 }
 
 test "a proc_pidinfo read that fills both flavors gives a snapshot" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     ScriptedLibproc.reset();
     const snapshot = try captureMacOSSnapshotWith(ScriptedLibproc, 7);
     try std.testing.expectEqual(Identity{ .macos_unique_id = 0 }, snapshot.identity);
@@ -4363,6 +4416,7 @@ test "a proc_pidinfo read that fills both flavors gives a snapshot" {
 }
 
 test "a process that is gone counts as stopped and one that cannot be read does not" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     ScriptedLibproc.reset();
     ScriptedLibproc.bsd = .{ .failed = .SRCH };
     try std.testing.expect(try macOSProcessIsStoppedWith(ScriptedLibproc, 7));
@@ -4535,6 +4589,7 @@ test "tracked identity distinguishes process instances" {
 }
 
 test "zombie snapshots are terminal process state" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const live = ProcessSnapshot{
         .identity = .{ .linux_start_ticks = 1 },
         .parent_pid = 1,
@@ -4564,6 +4619,7 @@ const FakeReapWaiter = struct {
 };
 
 test "reapExitedChildren reaps only an exited child, never the root or the target, and drops it at once" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tracker = try Tracker.init(alloc);
     defer tracker.deinit();
@@ -4773,6 +4829,7 @@ test "activity sample grows for a busy or writing child and stays flat for a sle
 }
 
 test "parseLinuxStat handles process names with closing parens and spaces" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const stat = "42 ((a) b c)) S 7 42 42 0 -1 4194304 1 0 0 0 11 22 0 0 20 0 1 0 98765 0 0";
     const parsed = try parseLinuxStat(stat);
     try std.testing.expectEqual(@as(std.posix.pid_t, 7), parsed.parent_pid);
@@ -4789,6 +4846,7 @@ test "parseLinuxStat handles process names with closing parens and spaces" {
 }
 
 test "parseLinuxStat counts a process its parent is reaping as exited, and a stopped one as alive" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // From #5297's deep review: the kernel shows X for a moment after Z while
     // the parent reaps the zombie, and the stat read only Z as exited, so a
     // check right after a Z saw the process alive again.
@@ -4812,6 +4870,7 @@ test "parseLinuxStat counts a process its parent is reaping as exited, and a sto
 }
 
 test "parseLinuxStat rejects short lines and missing close paren" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectError(error.ProcessIdentityUnavailable, parseLinuxStat(""));
     try std.testing.expectError(error.ProcessIdentityUnavailable, parseLinuxStat("42 (proc S 7 42"));
     try std.testing.expectError(
@@ -4821,6 +4880,7 @@ test "parseLinuxStat rejects short lines and missing close paren" {
 }
 
 test "parseLinuxStat rejects invalid required numbers and zeros invalid cpu ticks" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectError(
         error.ProcessIdentityUnavailable,
         parseLinuxStat("42 (proc) S not_a_pid 42 42 0 -1 0 0 0 0 0 11 22 0 0 20 0 1 0 98765"),
@@ -5035,6 +5095,7 @@ test "Linux sampleActivity keeps unreaped zombie child CPU with a busy sibling" 
 }
 
 test "FXC-2312 T1: pruneMacOSExitedAt keeps exited parent and cooldown state when Effects.list fails with ProcessTreeInspectionFailed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -5109,6 +5170,7 @@ test "FXC-2312 T1: pruneMacOSExitedAt keeps exited parent and cooldown state whe
 }
 
 test "FXC-2312 T2: PID reuse over an exited parent keeps tombstone macos_unique_id and appends new entry" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
 
     const FakeEffects = struct {
@@ -5204,6 +5266,7 @@ test "FXC-2312 T2: PID reuse over an exited parent keeps tombstone macos_unique_
 }
 
 test "FXC-2312 T3: stopProcessesWith and signalProcessesOnceWith skip exited entries without capturing or marking incomplete" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
 
     const FakeEffects = struct {
@@ -5258,6 +5321,7 @@ test "FXC-2312 T3: stopProcessesWith and signalProcessesOnceWith skip exited ent
 }
 
 test "FXC-2437: a reused pid over an unmarked macOS entry keeps the old unique id for the next scan in trackChildWith" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
 
     const FakeEffects = struct {
@@ -5293,6 +5357,7 @@ test "FXC-2437: a reused pid over an unmarked macOS entry keeps the old unique i
 }
 
 test "FXC-2437: a reused pid over an unmarked macOS entry keeps the old unique id for the next scan in trackLineageProcessWith" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
 
     const FakeEffects = struct {
@@ -5328,6 +5393,7 @@ test "FXC-2437: a reused pid over an unmarked macOS entry keeps the old unique i
 }
 
 test "FXC-2437: a shared pid keeps its exited tombstone until a scan, and a kill reaches the live entry once" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const own_pid = std.c.getpid();
     const real = try captureSnapshot(alloc, own_pid);
@@ -5406,6 +5472,7 @@ test "FXC-2437: a shared pid keeps its exited tombstone until a scan, and a kill
 }
 
 test "FXC-2510: a refresh that marks an exit keeps the flag, so the next prune scans before dropping the exited parent" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const live_pid = std.c.getpid();
     const live_real = try captureSnapshot(alloc, live_pid);
@@ -5481,6 +5548,7 @@ test "FXC-2510: a refresh that marks an exit keeps the flag, so the next prune s
 }
 
 test "FXC-2510: a reuse during a prune's lineage scan keeps the exited entry until a later scan adopts its child" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const live_pid = std.c.getpid();
     const live_real = try captureSnapshot(alloc, live_pid);
@@ -5564,6 +5632,7 @@ test "FXC-2510: a reuse during a prune's lineage scan keeps the exited entry unt
 }
 
 test "FXC-2565: a live entry that a lineage scan marks exited is kept with the flag set until a later scan drops it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const own_pid = std.c.getpid();
     const real = try captureSnapshot(alloc, own_pid);
@@ -5616,6 +5685,7 @@ test "FXC-2565: a live entry that a lineage scan marks exited is kept with the f
 }
 
 test "FXC-2565: an allocation failure for the exited snapshot keeps every entry and the cooldown state until a later prune" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const CountingScan = struct {
         var calls: usize = 0;
 
@@ -5665,6 +5735,7 @@ test "FXC-2565: an allocation failure for the exited snapshot keeps every entry 
 }
 
 test "FXC-2565: exited entries that were already scanned are compacted without a lineage scan or cooldown change" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const own_pid = std.c.getpid();
     const real = try captureSnapshot(alloc, own_pid);

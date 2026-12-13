@@ -644,6 +644,7 @@ test "bytes the terminal still owes go out before the next write" {
 }
 
 test "a frame waits while a busy terminal has not taken the bytes it owes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeShell = struct { stdout_file: std.Io.File, terminal_owed: OwedBytes = .{} };
 
     const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
@@ -693,6 +694,7 @@ test "a frame waits while a busy terminal has not taken the bytes it owes" {
 }
 
 test "a terminal that went away while busy counts as ready, so its write ends fx" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const FakeShell = struct { stdout_file: std.Io.File, terminal_owed: OwedBytes = .{} };
 
     const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });

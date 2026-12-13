@@ -627,6 +627,7 @@ fn keepAcrossExec(fd: i32) error{SystemResources}!void {
 }
 
 test "a relaunch keeps only the key pipe's read end across the exec" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fds: [2]std.c.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
     defer for (fds) |fd| {
@@ -1436,6 +1437,7 @@ const TestApp = struct {
 };
 
 test "app entry returns after handled CLI success without initializing app" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.handled_success);
     defer capture.deinit();
@@ -1471,6 +1473,7 @@ test "app entry returns after handled CLI success without initializing app" {
 }
 
 test "app entry exits after handled CLI failure" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.handled_failure);
     defer capture.deinit();
@@ -1585,6 +1588,7 @@ test "app entry writes exact resume handoff after interactive teardown" {
 // The exit no longer holds SIGINT ignored: in the app, its close handler cuts the exit, as a third Ctrl+C does
 // (`tests/tla/tui_close/TuiClose.tla` KeyExit).
 test "app entry leaves SIGINT to its handler during the exit, so a Ctrl+C then reaches it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var original_action: std.posix.Sigaction = undefined;
     const test_action: std.posix.Sigaction = .{

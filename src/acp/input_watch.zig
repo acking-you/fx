@@ -370,6 +370,7 @@ fn awaitOwnEnd(watch: *Watch) void {
 }
 
 test "the end of the input ends the wait, and the reader still returns each line read during it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -403,6 +404,7 @@ test "the end of the input ends the wait, and the reader still returns each line
 }
 
 test "an input that cannot be polled stops the watch before it reads, and the reader takes the input after the wait" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;

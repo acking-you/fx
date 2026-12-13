@@ -6066,6 +6066,7 @@ test "timeout source is distinct from cancellation" {
 }
 
 test "foreground force cleanup preserves the supervisor" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const mask = foregroundSupervisorSignalMask();
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
     try std.testing.expect(std.posix.sigismember(&mask, foreground_session_force_signal));
@@ -6237,6 +6238,7 @@ test "forced termination settlement expires only after its deadline" {
 }
 
 test "nonterminal child terms remain indeterminate" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(
         command_contract.CommandStatus.indeterminate,
         commandStatusFromTerm(.{ .unknown = 0 }),

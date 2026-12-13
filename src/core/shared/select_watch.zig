@@ -184,6 +184,7 @@ test "a failed start after the watch ends the watch" {
 }
 
 test "finish after the operation wins sends no cancellation signal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try skipWithoutSignals();
     SignalCounter.install();
     const result = raceRounds(std.testing.io, 200, .finish);
@@ -193,6 +194,7 @@ test "finish after the operation wins sends no cancellation signal" {
 }
 
 test "cancelling a running watch signals its worker thread" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The pattern `finish` replaces. If this stops signalling, the test above
     // no longer proves anything.
     try skipWithoutSignals();

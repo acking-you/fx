@@ -5,6 +5,7 @@
 //! for its group, it would be `kill(-1, sig)`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// The process id in `text`, without the whitespace around it, when it names one process.
 pub fn parse(text: []const u8) error{NotOneProcess}!std.posix.pid_t {
@@ -26,6 +27,7 @@ pub fn group(leader: std.posix.pid_t) error{NotOneProcess}!std.posix.pid_t {
 }
 
 test "a reported pid counts only when it names one process" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(std.posix.pid_t, 2), try parse("2"));
     try std.testing.expectEqual(@as(std.posix.pid_t, 4242), try parse("4242"));
     try std.testing.expectEqual(@as(std.posix.pid_t, 4242), try parse(" 4242\r\n"));
@@ -38,6 +40,7 @@ test "a reported pid counts only when it names one process" {
 }
 
 test "a group target is the negated leader, only for a leader that names one group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(std.posix.pid_t, -2), try group(2));
     try std.testing.expectEqual(@as(std.posix.pid_t, -4242), try group(4242));
     const max = std.math.maxInt(std.posix.pid_t);
@@ -48,6 +51,7 @@ test "a group target is the negated leader, only for a leader that names one gro
 }
 
 test "check passes a pid only when it is above 1" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(std.posix.pid_t, 2), try check(2));
     const max = std.math.maxInt(std.posix.pid_t);
     try std.testing.expectEqual(@as(std.posix.pid_t, max), try check(max));

@@ -1681,6 +1681,7 @@ fn testReadKey(fd: i32, timeout_ms: i64) !Key {
 }
 
 test "the key reads once from its fd as 64 hex digits, and the fd is closed after" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const hex = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF";
     const good = try writeKeySocket(hex ++ "\n", true);
     const key = try testReadKey(good[0], 1000);
@@ -1708,6 +1709,7 @@ test "the key reads once from its fd as 64 hex digits, and the fd is closed afte
 }
 
 test "an upgrade relaunch hands the same key, the counts, and the seen ids to the next fx through one close-on-exec socket" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var state: State = .{ .key = testKey(0x33), .wait_seq = 7 };
     defer state.seen.deinit(alloc);

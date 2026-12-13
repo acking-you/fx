@@ -1044,6 +1044,7 @@ test "enableRawMode preserves carriage return input" {
 }
 
 test "pollInput reports a revoked or closed descriptor as closed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
@@ -1081,6 +1082,7 @@ fn testByteWaits(fd: std.posix.fd_t) !bool {
 }
 
 test "the startup cursor query reads a reply that waited past its deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -1093,6 +1095,7 @@ test "the startup cursor query reads a reply that waited past its deadline" {
 }
 
 test "the startup cursor query ends at its deadline when nothing waits" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -1319,6 +1322,7 @@ test "inputWaiting and peekInput leave the resize wake for pollInput" {
 }
 
 test "inputWaiting finds nothing to read on a closed descriptor, and peekInput reports it closed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});

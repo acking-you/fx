@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -6486,6 +6487,7 @@ test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out
 }
 
 test "initialize sent again after a cancel in its catalog wait frees what the first try set and the sign-in before it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -6889,6 +6891,7 @@ const new_session_line_2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/n
 const new_session_line_3 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"mcpServers\":[]}}";
 
 test "ACP initialize answers before a slow Keychain read of the fx login ends, and session/new waits for it and gets that login" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
@@ -6917,6 +6920,7 @@ const prompt_params = ",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]";
 const load_params = ",\"mcpServers\":[]";
 
 test "ACP session/load sent at once after initialize answers before a slow Keychain read ends, and the first prompt waits for that read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture: HeldKeychainFixture = undefined;
@@ -7007,6 +7011,7 @@ test "the Keychain read wakes the ACP request loop with one byte on its pipe whe
 }
 
 test "with no request after initialize, the ACP request loop takes the fx login when the Keychain read ends and starts the catalog load" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const oauth_session = HeldKeychainFixture.oauth_session;
     const alloc = std.testing.allocator;
@@ -8646,6 +8651,7 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
 }
 
 test "ACP setConfigOption model on a provider with its own catalog answers cancelled, and changes nothing, when EOF ends its catalog wait" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;

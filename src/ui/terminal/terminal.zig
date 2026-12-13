@@ -372,6 +372,7 @@ test "terminalInputGone returns true on a closed TestPty and false on an open Te
 }
 
 test "terminalGone and terminalInputGone are false for a pipe whose writer closed" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);
@@ -391,6 +392,7 @@ test "terminalGone and terminalInputGone are false for a regular file" {
 }
 
 test "a descriptor that was closed is gone, without a crash" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);
@@ -408,6 +410,7 @@ test "terminalInputGone is false for /dev/zero, a character device that is not a
 }
 
 test "requireTerminals calls pipes and character devices that are not terminals not a terminal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     defer _ = std.c.close(pipe[1]);
@@ -517,6 +520,7 @@ test "terminalHungUp is true only for a pty whose master closed" {
 }
 
 test "terminalHungUp is false for a closed descriptor, and returns at once for /dev/zero" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);
@@ -533,6 +537,7 @@ test "terminalHungUp is false for a closed descriptor, and returns at once for /
 }
 
 test "queryLayout on a closed descriptor reports an unreadable size, not a hang-up" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);

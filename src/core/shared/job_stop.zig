@@ -49,6 +49,7 @@ pub fn trace(comptime scope: []const u8, reason: StopDiscard) void {
 }
 
 test "a stop is forecast discarded only when SIGTSTP is ignored or fx's group leads its session" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(?StopDiscard, .ignored), likelyDiscarded(true, 41, 7));
     try std.testing.expectEqual(@as(?StopDiscard, .ignored), likelyDiscarded(true, 7, 7));
     try std.testing.expectEqual(@as(?StopDiscard, .process_group_leads_session), likelyDiscarded(false, 7, 7));

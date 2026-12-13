@@ -1054,6 +1054,7 @@ fn saveWithoutPath() void {
 }
 
 test "crash panic says on stderr when its save fails, and says nothing when a save is skipped" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     defer handling.store(false, .seq_cst);
     handling.store(false, .seq_cst);
     var tmp = std.testing.tmpDir(.{});

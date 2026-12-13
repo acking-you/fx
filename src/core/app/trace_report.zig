@@ -9394,6 +9394,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
 }
 
 test "the process snapshot holds at the process door once a close saved" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const ProcessRead = struct {
         fn run() void {
             // Only whether the start held counts; ps may be missing.

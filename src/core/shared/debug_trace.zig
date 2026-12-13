@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
@@ -1513,6 +1514,7 @@ test "trace log refuses a symlink to a FIFO without blocking" {
 }
 
 test "trace log refuses a FIFO that has a reader open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

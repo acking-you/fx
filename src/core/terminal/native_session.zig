@@ -580,6 +580,7 @@ fn launcherStatusToTerm(raw_status: u32) std.process.Child.Term {
 }
 
 test "launcher wait status classifies terminal results before stops" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(
         std.process.Child.Term{ .exited = 23 },
         launcherStatusToTerm(23 << 8),
@@ -3956,6 +3957,7 @@ test "terminal signaling accepts a process group that exited during descendant d
 }
 
 test "a terminal signal whose scan skipped an unreadable process still completes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tracker = try process_tree.Tracker.init(std.testing.allocator);
     defer tracker.deinit();
     tracker.scan_incomplete = true;
@@ -4753,6 +4755,7 @@ test "write payload encoding preserves text paste keys and controls" {
 }
 
 test "terminal outcomes preserve exact exit and signal status" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(
         contracts.ReturnOutcome{ .exited = 23 },
         outcomeFromTerm(.{ .exited = 23 }).?,
@@ -5671,6 +5674,7 @@ test "malformed raw fallback durably replaces an invalid checkpoint with corrupt
 }
 
 test "exit close ends live sessions within the grace bound and refuses new starts" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
@@ -5744,6 +5748,7 @@ test "exit close ends live sessions within the grace bound and refuses new start
 }
 
 test "exit close skips sessions that already ended" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
@@ -5800,6 +5805,7 @@ fn recordSleepAsExitTreeForTest(session: *Session, io: std.Io) !std.process.Chil
 }
 
 test "a second hang-up for exit keeps the process tree the first one recorded" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -5877,6 +5883,7 @@ const SecondCloser = struct {
 };
 
 test "a second closer waits for the first before it uses the exit process tree" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -6387,6 +6394,7 @@ const InFlightProbe = struct {
 };
 
 test "start in flight: a start that cannot reserve a slot leaves nothing in flight" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!isSupported()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestDurableFixture.init(alloc);
@@ -7053,10 +7061,12 @@ test "a tree signal traces why it stopped after it read the terminal's process t
 }
 
 test "a process group signal traces why it did not signal the terminal's group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipTraces(group_step);
 }
 
 test "a process signal traces why it did not signal the terminal's child" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipTraces(process_step);
 }
 
@@ -7069,10 +7079,12 @@ test "a tree signal that stops after it read the tree sends nothing" {
 }
 
 test "a process group signal reaches the terminal's group only when its identity matches" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipSendsNothing(group_step);
 }
 
 test "a process signal reaches the terminal's child only when its identity matches" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSkipSendsNothing(process_step);
 }
 

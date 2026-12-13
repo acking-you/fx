@@ -1425,6 +1425,7 @@ fn handlerOf(sig: std.posix.SIG) ?std.posix.Sigaction.handler_fn {
 const on_stop_handler: ?std.posix.Sigaction.handler_fn = onStop;
 
 test "SIGINT and SIGHUP start the stop as SIGTERM does, and the stop exits 128 plus the signal (V10)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const Case = struct { sig: std.posix.SIG, code: u8 };
     for ([_]Case{ .{ .sig = .TERM, .code = 143 }, .{ .sig = .INT, .code = 130 }, .{ .sig = .HUP, .code = 129 } }) |case| {
         const saved = startStopSignalsForTest(std.posix.SIG.DFL);
@@ -1445,6 +1446,7 @@ test "SIGINT and SIGHUP start the stop as SIGTERM does, and the stop exits 128 p
 }
 
 test "a SIGINT or SIGHUP that the runner's parent ignored stays ignored, and SIGTERM still stops the run (V10)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const saved = startStopSignalsForTest(std.posix.SIG.IGN);
     defer restoreStopSignalsForTest(saved);
     installStopHandler();
@@ -1582,6 +1584,7 @@ fn expectSigintStops(stall: Stall) !void {
 }
 
 test "a SIGINT while the exec streams sends kill 15, then 9, cuts the stream, and exits 130 within the grace (V10, R2.4)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectSigintStops(.exec_stream);
 }
 

@@ -5848,12 +5848,14 @@ fn sleeperArgv(script: *[256]u8, pid_path: []const u8) ![3][]const u8 {
 }
 
 test "a bounded child reports whether it exited 0" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(try runBoundedChild(&.{ "/bin/sh", "-c", "exit 0" }, .{}));
     try std.testing.expect(!try runBoundedChild(&.{ "/bin/sh", "-c", "exit 3" }, .{}));
     try std.testing.expect(!try runBoundedChild(&.{ "/bin/sh", "-c", "kill -9 $$" }, .{}));
 }
 
 test "a bounded child runs until its deadline tick and is killed and reaped at it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");

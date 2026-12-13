@@ -5328,6 +5328,7 @@ const FakeEnterInput = struct {
 };
 
 test "waiting for Enter with a huge timeout does not overflow its slice" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(std.math.maxInt(u64)));
     try std.testing.expectEqual(@as(usize, 0), FakeEnterInput.reads);
@@ -5381,6 +5382,7 @@ test "a typed line is Enter" {
 }
 
 test "a wait that times out reads nothing and sleeps nothing more" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     FakeEnterInput.reset();
     FakeEnterInput.ready = 0;
     try std.testing.expectEqual(false, try FakeEnterInput.waitForEnter(100));
@@ -5464,6 +5466,7 @@ test "team picker on a file whose last choice has no newline reads that choice" 
 }
 
 test "team picker reads a pipe as one stream, so a line buffered past the first is not lost" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
@@ -5481,6 +5484,7 @@ test "team picker reads a pipe as one stream, so a line buffered past the first 
 }
 
 test "team picker on a pipe with an invalid line then end of input takes the default, as an empty line does" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
@@ -5498,6 +5502,7 @@ test "team picker on a pipe with an invalid line then end of input takes the def
 }
 
 test "team picker on a pipe whose last choice has no newline reads that choice" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };

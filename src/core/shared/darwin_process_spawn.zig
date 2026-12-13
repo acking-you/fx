@@ -514,6 +514,7 @@ test "Darwin spawn resolves argv through parent PATH and replaces the child envi
 }
 
 test "Darwin explicit inherited descriptor avoids low user descriptors" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     for ([_]std.posix.fd_t{
         0,
@@ -556,6 +557,7 @@ test "Darwin explicit inherited descriptor avoids low user descriptors" {
 }
 
 test "Darwin inherited descriptor survives Bash script execution" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const pipe = try create_pipe(false);
     defer close_pipe(pipe);
@@ -685,6 +687,7 @@ test "Darwin spawn preserves inherit ignore file and close stdio modes" {
 }
 
 test "Darwin spawn reports launch errors and preserves wait and kill" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const missing_before = try child_pid_snapshot();
     try std.testing.expectError(error.FileNotFound, std.process.spawn(io, .{
@@ -724,6 +727,7 @@ test "Darwin spawn reports launch errors and preserves wait and kill" {
 extern "c" fn getpgid(pid: std.posix.pid_t) std.posix.pid_t;
 
 test "Darwin spawn creates and joins a pipeline process group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const alloc = std.testing.allocator;
     var producer = try std.process.spawn(io, .{
@@ -819,6 +823,7 @@ test "parallel Darwin spawns isolate descriptors and each output reaches EOF" {
 }
 
 test "Darwin spawn partial setup failure closes every parent descriptor" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const before = open_fd_snapshot();
     const children_before = try child_pid_snapshot();
@@ -837,6 +842,7 @@ test "Darwin spawn partial setup failure closes every parent descriptor" {
 }
 
 test "Darwin spawn partial setup failure leaves no child behind" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = try darwin_io();
     const before = try child_pid_snapshot();
     try std.testing.expectError(error.FileNotFound, std.process.spawn(io, .{

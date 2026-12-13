@@ -501,6 +501,7 @@ const Acceptor = struct {
 };
 
 test "connect reaches a local listener and returns a blocking socket" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const address = loopback(0);
     var server = try address.listen(io, .{});
@@ -596,6 +597,7 @@ test "a tunnel socket no connect took is closed by dropTunnel" {
 }
 
 test "connect reports a port nobody listens on as refused" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const address = loopback(0);
     var server = try address.listen(io, .{});
@@ -606,6 +608,7 @@ test "connect reports a port nobody listens on as refused" {
 }
 
 test "a connect errno that std has no name for is kept for os_errors" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     unexpected_errno = 0;
     try testing.expectEqual(error.Unexpected, connectError(.HOSTDOWN));
     try testing.expectEqual(@as(u16, @backingInt(posix.E.HOSTDOWN)), unexpected_errno);
@@ -618,6 +621,7 @@ test "a connect socket error outside the errno range is Unexpected" {
 }
 
 test "a connect that SIGIO interrupts while it waits still connects" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const pair = try StalledPair.open();
     defer pair.close();
@@ -662,6 +666,7 @@ test "a connect that SIGIO interrupts while it waits still connects" {
 }
 
 test "connects on worker threads all succeed while another thread sends SIGIO" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const address = loopback(0);
     var server = try address.listen(io, .{ .kernel_backlog = 128 });
@@ -723,6 +728,7 @@ test "connects on worker threads all succeed while another thread sends SIGIO" {
 }
 
 test "waiting for a connect ends promptly when its task is canceled" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     const pair = try StalledPair.open();
     defer pair.close();
@@ -792,6 +798,7 @@ fn expectFailureClosesSocket(comptime start: anytype, expected: anyerror, addres
 }
 
 test "a refused connect closes its socket" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     // macOS reports the refusal through SO_ERROR after EINPROGRESS; Linux may
     // report it from connect itself. Both end in the cleanup of `connectWith`.
     const io = testing.io;
@@ -802,6 +809,7 @@ test "a refused connect closes its socket" {
 }
 
 test "a connect that fails at once closes its socket" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const address = loopback(9);
     try expectFailureClosesSocket(failAtOnceStart, error.NetworkUnreachable, &address);
 }
@@ -811,6 +819,7 @@ fn holdConnect(io: std.Io, address: net.IpAddress) net.IpAddress.ConnectError!ne
 }
 
 test "a cancel while a connect waits closes its socket and ends within 100 ms" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     // A cancel that landed before `holdStart` ran would otherwise check the descriptor of an earlier test.
     started_fd.store(-1, .release);
@@ -851,6 +860,7 @@ fn traceWhileCancelRequested(io: std.Io) error{Canceled}!void {
 }
 
 test "a trace line does not swallow the cancel that a connect is waiting for" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

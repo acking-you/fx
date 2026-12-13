@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const toolbox = @import("../tooling/toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
@@ -7399,6 +7400,7 @@ test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0"
 }
 
 test "FXC-2444: readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const piped = try promptFromPipeForTest(alloc, "piped prompt\n", 64);
     defer alloc.free(piped);
@@ -7415,6 +7417,7 @@ test "FXC-2444: readPromptFromFile reads a piped prompt and keeps the exact reso
 }
 
 test "stdin prompt resource limit accepts exact bytes and rejects one over without a partial prompt" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const exact = try promptFromPipeForTest(alloc, "12345678", 8);
     defer alloc.free(exact);
@@ -12156,6 +12159,7 @@ test "a hang-up closes the subagent tree and traces whether a queued prompt was 
 }
 
 test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and preserves open-file write errors" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("../shared/test_pty.zig");
     try std.testing.expectEqual(@as(anyerror, error.OutputReaderGone), classifyRealOutputError(-1, error.BrokenPipe, error.OutputWriteFailed));
 
@@ -12757,6 +12761,7 @@ fn testProcessQueuedPromptPermissionDeniedWhenInterrupted(
 }
 
 test "NonInteractivePermissionRequired skips flushUnclosedStreamToolEnds when interrupt requested" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     headless_interrupt.cancel_requested.store(false, .seq_cst);
     defer headless_interrupt.cancel_requested.store(false, .seq_cst);

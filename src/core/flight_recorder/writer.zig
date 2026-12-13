@@ -940,6 +940,7 @@ test "a switched-away segment stays unsealed while in_flight is nonzero" {
 }
 
 test "the reservation that takes the last count a segment can hold leaves its offset exact" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const seg = try segment.Segment.create(testing.allocator, tmp.dir, testing.io, 0x7001, 0, 4096, 0, false);

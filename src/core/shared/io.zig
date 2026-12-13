@@ -2441,6 +2441,7 @@ test "terminal attributes of a regular file report not a terminal" {
 }
 
 test "terminal attributes of a closed descriptor are an error, not a panic" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "plain", .{});
@@ -2851,6 +2852,7 @@ test "cloneEnvironMap owns an independent copy of map environment state" {
 }
 
 test "cloneEnvironMap copies installed block environment state" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const previous_map = global_environ;
     const previous_block = global_environ_block;
     const previous_raw = global_raw_environ;
@@ -3134,6 +3136,7 @@ test "copyFileAtomic copies through temp file and cleans up" {
 }
 
 test "FXC-2533: copyFileAtomic refuses a FIFO source at once instead of waiting for a writer" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3717,6 +3720,7 @@ test "FXC-2444: readFileToEnd returns an empty file under a positive cap" {
 }
 
 test "FXC-2444: readFileToEnd reads an unseekable pipe after its write end closes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };

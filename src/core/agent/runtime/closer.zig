@@ -697,6 +697,7 @@ const Claimer = struct {
 };
 
 test "claimExit and claimClose hold once a close signal was taken, before the closer's save began" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     for ([_]Claimer.Claim{ .exit, .hang_up, .end_of_input, .begin_exit }) |claim| {
         resetAll();
         defer resetAll();
@@ -727,6 +728,7 @@ test "a close signal after the host claimed its exit ends fx by that signal at o
 fn testFinish(_: std.posix.SIG) callconv(.c) void {}
 
 test "installAll hands the closer each close signal, leaves one that starts ignored, and restore gives each back" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const at_default: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),
@@ -761,6 +763,7 @@ test "installAll hands the closer each close signal, leaves one that starts igno
 }
 
 test "a close signal after a close that fx started itself changes nothing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     for ([_]?std.posix.SIG{ null, .HUP }) |close| {
         resetAll();
         defer resetAll();
@@ -775,6 +778,7 @@ test "a close signal after a close that fx started itself changes nothing" {
 }
 
 test "a close signal during the host's exit cuts it: the closer saves, runs the exit's finish, and ends fx by the signal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetAll();
     defer resetAll();
     try std.testing.expect(start(TestFinish.finish));
@@ -797,6 +801,7 @@ test "a close signal during the host's exit cuts it: the closer saves, runs the 
 }
 
 test "the closer cuts a host's exit at its deadline: it saves, then ends fx as a finished exit does" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetAll();
     defer resetAll();
     try std.testing.expect(start(TestFinish.finish));

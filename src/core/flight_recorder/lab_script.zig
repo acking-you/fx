@@ -2,6 +2,7 @@
 //! Reads JSONL actions from stdin and prints one JSONL observation per action to stdout.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const fr = @import("flight_recorder.zig");
 const lab = @import("lab.zig");
@@ -507,6 +508,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
 }
 
 test "a burst whose payload cannot hold its header is refused, not run" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // The session closes its own handle, so it gets a second one and `tmp` closes the first.

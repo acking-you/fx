@@ -515,6 +515,7 @@ test "native clipboard selects the platform command" {
 }
 
 test "native clipboard accepts only a successful exit" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(copySucceeded(.{ .exited = 0 }));
     try std.testing.expect(!copySucceeded(.{ .exited = 1 }));
     try std.testing.expect(!copySucceeded(.{ .signal = .TERM }));
@@ -523,6 +524,7 @@ test "native clipboard accepts only a successful exit" {
 }
 
 test "native clipboard copy kills a command that outlives its deadline" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -550,6 +552,7 @@ test "native clipboard copy kills a command that outlives its deadline" {
 const one_mebibyte_bytes: usize = 1024 * 1024;
 
 test "native clipboard copy bounds a write that the helper never reads" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -579,6 +582,7 @@ test "native clipboard copy bounds a write that the helper never reads" {
 }
 
 test "native clipboard copy keeps its deadline while signals interrupt the wait for room" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const text = try alloc.alloc(u8, one_mebibyte_bytes);
     defer alloc.free(text);
@@ -602,6 +606,7 @@ test "native clipboard copy keeps its deadline while signals interrupt the wait 
 }
 
 test "native clipboard copy writes a large text in full to a helper that reads it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -622,6 +627,7 @@ test "native clipboard copy writes a large text in full to a helper that reads i
 }
 
 test "native clipboard copy fails at once when the helper exits without reading" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const text = try alloc.alloc(u8, one_mebibyte_bytes);
     defer alloc.free(text);

@@ -4,6 +4,7 @@
 //! the top-level CLI dispatch.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
@@ -1214,6 +1215,7 @@ test "argsContainJson uses cli_flags and skips --golden values and operands afte
 }
 
 test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving real file errors" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const test_pty = @import("../shared/test_pty.zig");
     try testing.expectEqual(@as(anyerror, error.OutputReaderGone), ProcessOutput.classifyWriteError(-1, error.BrokenPipe));
 

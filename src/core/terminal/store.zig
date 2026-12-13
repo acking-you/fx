@@ -7725,6 +7725,7 @@ test "cancellation persistence failure preserves the lease for a clean retry" {
 }
 
 test "human owner takeover proof is narrow and excludes agent writes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestStoreFixture.init(alloc, test_options());
     defer fixture.deinit();
@@ -7794,6 +7795,7 @@ test "human owner takeover proof is narrow and excludes agent writes" {
 }
 
 test "human takeover lease is reclaimable only after its fx process owner is gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const Match = struct {
         var result: process_identity.TokenMatch = .matched;
 

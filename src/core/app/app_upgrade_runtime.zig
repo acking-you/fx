@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const doctor_areas = @import("../cli/doctor_areas.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -1180,6 +1181,7 @@ const WakeKeepingUpgradeTestApp = struct {
 };
 
 test "app_upgrade_runtime's typed-input check leaves a resize wake for the event loop" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (stdin_pipe) |fd| {

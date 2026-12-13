@@ -12,6 +12,7 @@
 //! terminal session (`process_group.zig`, `darwin_process_spawn.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// The signals that close, cancel, or suspend a program, which every child
 /// fx starts gets at their default.
@@ -51,6 +52,7 @@ fn testAction(handler: ?std.posix.Sigaction.handler_fn) std.posix.Sigaction {
 }
 
 test "installUnlessIgnored leaves each close signal that starts ignored, and returns nothing to put back" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const ignored = testAction(std.posix.SIG.IGN);
     const handled = testAction(testHandler);
     for ([_]std.posix.SIG{ .INT, .TERM, .HUP, .TSTP }) |sig| {
@@ -67,6 +69,7 @@ test "installUnlessIgnored leaves each close signal that starts ignored, and ret
 }
 
 test "installUnlessIgnored takes a signal at its default or with another handler, and returns what it replaced" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const handled = testAction(testHandler);
     for ([_]?std.posix.Sigaction.handler_fn{ std.posix.SIG.DFL, testHandlerOther }) |start| {
         const starting = testAction(start);

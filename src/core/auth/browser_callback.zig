@@ -823,6 +823,7 @@ const HeldPreconnectProbe = struct {
 };
 
 test "an idle callback connection keeps its deadline while signals interrupt the wait" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var handles: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
     defer for (handles) |fd| {
@@ -973,10 +974,12 @@ fn expectResetPreconnectSurvives(hold_ms: u64) !void {
 }
 
 test "browser callback survives a reset preconnect before the redirect" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectResetPreconnectSurvives(100);
 }
 
 test "browser callback survives a reset queued before accept" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectResetPreconnectSurvives(0);
 }
 

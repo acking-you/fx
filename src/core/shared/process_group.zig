@@ -791,6 +791,7 @@ fn recordListing(pid: std.posix.pid_t) void {
 }
 
 test "a run lists its group and takes a default ending signal while it runs, then gives both back" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const default = actionOf(std.posix.SIG.DFL);
     var saved_int: std.posix.Sigaction = undefined;
     std.posix.sigaction(.INT, &default, &saved_int);
@@ -822,6 +823,7 @@ test "a run lists its group and takes a default ending signal while it runs, the
 }
 
 test "stopAll kills a listed group, waits for its run to leave, and keeps later runs from starting" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const Stopper = struct {
         fn run(abort: *std.atomic.Value(bool)) void {
             // Waits for the run to list its group; the test's 10 s limit ends a
@@ -904,6 +906,7 @@ fn expectKilled(io: std.Io, child: *std.process.Child) !void {
 }
 
 test "a child in fx's own process group is stopped by its pid, never by group" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     // Spawned with no group of its own, as std.process.run spawns: it runs in
     // the test's own process group.
@@ -923,6 +926,7 @@ test "a child in fx's own process group is stopped by its pid, never by group" {
 }
 
 test "a supervisor is listed for its force request" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var supervisor = try spawn(io, sleeperOptions(null), .{ .supervisor = true });
     defer release(supervisor.slot);
@@ -938,6 +942,7 @@ fn expectEndedBy(io: std.Io, child: *std.process.Child, expected: std.posix.SIG)
 }
 
 test "a start once fx's end began spawns nothing" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     defer resetStopForTest();
     stopAll();
     try std.testing.expectError(error.Canceled, spawn(std.testing.io, sleeperOptions(0), .{}));
@@ -949,6 +954,7 @@ fn closeAtSlot() void {
 }
 
 test "a child listed after a close's save is stopped at once, and release unlists it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     close_latch.resetForTest();
     defer close_latch.resetForTest();
@@ -971,6 +977,7 @@ fn holdAtSlot() void {
 }
 
 test "a close's pass counts a start that took its slot, which then cannot outlive it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     slot_taken.store(false, .seq_cst);
     slot_go.store(false, .seq_cst);
@@ -1061,6 +1068,7 @@ fn countTerminalStop() void {
 }
 
 test "no signal from fx reaches a terminal's launcher, and the pass runs the terminal's own stop" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     terminal_stops.store(0, .seq_cst);
     setTerminalStop(countTerminalStop);
@@ -1119,6 +1127,7 @@ test "no child starts once a close saved" {
 }
 
 test "a full list refuses a start before it spawns" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var filled: [capacity]Slot = undefined;
     const count = fillForTest(&filled);
     defer for (filled[0..count]) |slot| release(slot);
@@ -1127,6 +1136,7 @@ test "a full list refuses a start before it spawns" {
 }
 
 test "every child the door starts gets the close signals at their default, and fx keeps those it ignores" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const signals = signal_disposition.child_default_signals;
     const ignored = actionOf(std.posix.SIG.IGN);

@@ -2,6 +2,7 @@
 //! full-disk tests (`tests/tla/drivers/flight_recorder/`). Not part of `fx`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const perm_mode = @import("file_mode.zig");
 const testing = std.testing;
 const fr = @import("flight_recorder.zig");
@@ -474,6 +475,7 @@ test "summarizeThread collapses contiguous runs and counts unique indexes" {
 }
 
 test "lab emit and read round trip preserves all indexes" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 

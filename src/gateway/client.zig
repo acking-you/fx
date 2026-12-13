@@ -11945,6 +11945,7 @@ test "TLS setup does not retry after delivery when no certainty sink is provided
 }
 
 test "direct gateway cancellation before admission opens no connection" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture = try LoopbackGatewayFixture.init(.success, 0);
     defer fixture.deinit();
     try fixture.start();
@@ -12044,6 +12045,7 @@ test "cancellable gateway JSON request closes a held response head" {
 }
 
 test "cancellable gateway JSON request times out a held response head" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const zio = io_mod.getIo();
     var fixture = try LoopbackGatewayFixture.init(.response_head_stall, 2000);
     defer fixture.deinit();

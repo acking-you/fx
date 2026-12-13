@@ -529,6 +529,7 @@ test "a name is a regular file only when stat says so, whatever kind the entry r
 }
 
 test "a file over the size bound is refused before it is read" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(testing.io, "big.seg", .{

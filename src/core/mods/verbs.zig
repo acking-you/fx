@@ -2,6 +2,7 @@
 //! and format output through this module (`RULES.md` R1.4, R4.6).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
 const settings_messages = @import("../cli/settings_messages.zig");
@@ -154,6 +155,7 @@ fn confirmFromPipeText(text: []const u8) anyerror!bool {
 }
 
 test "a [y/N] answer from a pipe: y confirms, any other line declines, and end of input declines" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(try confirmFromPipeText("y\n"));
     try std.testing.expect(try confirmFromPipeText("Y\r\n"));
     try std.testing.expect(!try confirmFromPipeText("no\n"));

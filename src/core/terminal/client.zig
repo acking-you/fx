@@ -1635,6 +1635,7 @@ const LaunchSignal = struct {
 };
 
 test "in-process registry starts writes to and stops a real terminal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1797,6 +1798,7 @@ test "a terminal stopped by close, or ended by fx's exit, sends its end notice o
 }
 
 test "a terminal's end notice goes when its command ends, though a child it left holds the terminal open" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1848,6 +1850,7 @@ test "a stop's end notice goes before the terminal ends, and the terminal's end 
 }
 
 test "cancelling a start after its terminal launched closes that terminal" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2038,6 +2041,7 @@ fn idleStart(fixture: *LiveTerminalFixture, retain_in_flight: bool) contracts.Ac
 }
 
 test "start in flight: a start keeps its mark for a caller that asks, until the caller ends it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2161,6 +2165,7 @@ test "zsh terminal commands keep words that start with = literal" {
 }
 
 test "closing owned terminals for exit leaves no orphan and records them ended" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2191,6 +2196,7 @@ test "closing owned terminals for exit leaves no orphan and records them ended" 
 }
 
 test "a close ends the terminals of every runtime and records them ended" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2835,6 +2841,7 @@ fn landRootLate(root: std.posix.pid_t) void {
 }
 
 test "killing a terminal waits for its root's stop to land, also when nothing runs under the root" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -3012,6 +3019,7 @@ fn expectExitEndsLateChild(output: OutputEnds, late_child: LateChild) !void {
 }
 
 test "a launcher is collected as soon as its terminal ends with nothing left in its session" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -3037,6 +3045,7 @@ test "a launcher is collected as soon as its terminal ends with nothing left in 
 }
 
 test "closing a terminal collects the launcher that was kept for its session" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -3081,6 +3090,7 @@ test "closing a terminal collects the launcher that was kept for its session" {
 }
 
 test "closing owned terminals for exit ends a launcher that still waits to release its command" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -3104,10 +3114,12 @@ test "closing owned terminals for exit ends a launcher that still waits to relea
 }
 
 test "a terminal whose shell ends while its release is held reports how it ended" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectEndsWhileReleaseIsHeld(.shell_only);
 }
 
 test "a terminal whose shell and helper both end while its release is held reports how it ended" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     try expectEndsWhileReleaseIsHeld(.whole_group);
 }
 
@@ -3143,6 +3155,7 @@ fn expectEndsWhileReleaseIsHeld(ended: EndedProcesses) !void {
 }
 
 test "closing owned terminals for exit leaves a setsid program and another runtime's terminal running" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
