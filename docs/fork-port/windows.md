@@ -126,3 +126,45 @@ Windows.
   (`gateway/client.zig` `LoopbackGatewayFixture`,
   `gateway/xai_grok_models.zig` `CatalogBodyFixture`) close it plainly on
   Windows.
+
+## Verification (2026-12-13, at the commit that adds this section)
+
+All of these pass: `zig build`, `zig build libfx -Doptimize=ReleaseFast`,
+`zig build -Dwasm-surface=core -Doptimize=ReleaseSmall`,
+`zig build -Dwasm-surface=term -Doptimize=ReleaseSmall`,
+`zig build -Dnapi-surface=core`, `zig build -Dtarget=aarch64-macos`,
+`zig build -Dtarget=x86_64-macos`, `zig build -Dtarget=aarch64-linux`,
+`zig build libfx -Doptimize=ReleaseFast -Dtarget=x86_64-windows-msvc`,
+`zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-windows`,
+`zig fmt --check src/`. `zig build test -Doptimize=ReleaseSafe
+-Dtarget=x86_64-windows` compiles all 10 test binaries (its 10 failures are
+"unable to spawn foreign binary"). Its compile needs most of this machine's
+15 GB: run it alone, not beside another build.
+
+The Linux `zig build test -Doptimize=ReleaseSafe` (run as root) fails every
+test in the upstream baseline's list, plus these, each of which fails the
+same way when run alone at 9e763041e, the commit before the Windows port, so
+none comes from this branch:
+
+- `acp.server` "ACP prompt's Token Pass wait ends as soon as session/cancel
+  arrives..." and "...as soon as the client's input ends...": hang (one
+  thread spins in `sched_yield`); the full run only goes on once the test
+  process is killed.
+- `core.app.app_session_runtime` "a resumed cancelled command row has the
+  live row's command metadata, for its short form": panics on a null value.
+- `acp.history_pages` "a load without history pages sends what fx sent
+  before pages, line for line", `acp.prompt` "ACP unanswered approval,
+  approve path, direct call, and nested toolbox keep identical session
+  grants" and "B2118 T3: live_authority != null never merges main
+  session.session_grants", `core.agent.runtime.tool_presentation`
+  "read_tool_result rows name the earlier call whose output they read",
+  `core.subagent.agent_adapter` "a yielded command that prints after its
+  subagent's run returns never reaches the run's context",
+  `core.tooling.tool_presentation` "a started command's row reads the call's
+  own command, and a call that acts on a session names the session",
+  `ui.transcript.tool_group_projection` "a toolbox open of a skill counts as
+  a skill in its group's header": a shell call's row reads "shell" where the
+  test expects its command.
+- `core.tooling.command_policy` "command notes read a deep nest of su -c,
+  sudo, and doas on a 1 MiB stack" aborts, as it does in the upstream
+  baseline run.
