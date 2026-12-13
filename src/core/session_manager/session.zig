@@ -870,11 +870,18 @@ pub const Session = struct {
             .file => |from| try copyBlobFrom(env, file, from.file, from.len),
         };
         s.sync(file) catch |io_err| return storage.ioFault(io_err);
-        s.closeFile(file);
-        file_open = false;
+        // fork(byok): Windows marks a blob read-only through its handle,
+        // once it has its name (`Storage.sealReadOnly`), so the handle stays
+        // open over the rename there.
+        const seal_after_rename = comptime builtin.target.os.tag == .windows;
+        if (!seal_after_rename) {
+            s.closeFile(file);
+            file_open = false;
+        }
         if (known == null) if (s.stat(dir, &hash)) |_| return hash else |_| {};
         s.rename(dir, name, dir, &hash) catch |io_err| return storage.ioFault(io_err);
         renamed = true;
+        if (seal_after_rename) s.sealReadOnly(file);
         s.syncDir(dir) catch |io_err| return storage.ioFault(io_err);
         return hash;
     }
@@ -1373,6 +1380,7 @@ fn copyBlob(env: *const Env, source: storage.Dir, target: storage.Dir, name: []c
     defer s.closeFile(to);
     s.writeAt(to, bytes, 0) catch |io_err| return storage.ioFault(io_err);
     s.sync(to) catch |io_err| return storage.ioFault(io_err);
+    s.sealReadOnly(to);
 }
 
 /// Whether a line records work in the session: a turn's start or end, or an

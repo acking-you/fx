@@ -1208,8 +1208,8 @@ const api_tests = struct {
         defer root.close(io);
         var folder = try root.openDir(io, id, .{});
         defer folder.close(io);
-        try folder.setFilePermissions(io, "log.jsonl", perm_mode.permissionsFromMode(0o400), .{});
-        defer folder.setFilePermissions(io, "log.jsonl", perm_mode.permissionsFromMode(0o600), .{}) catch {};
+        try storage.setFileModeForTest(io, folder, "log.jsonl", 0o400);
+        defer storage.setFileModeForTest(io, folder, "log.jsonl", 0o600) catch {};
         try testing.expectError(error.AccessDenied, f.manager.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app }));
     }
 

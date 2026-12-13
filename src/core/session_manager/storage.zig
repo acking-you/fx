@@ -174,9 +174,22 @@ pub const Storage = struct {
     }
 
     /// As `createFile`, but `0400`: the returned handle still writes the new
-    /// file, and nothing can open it for writing afterwards (D49).
+    /// file, and nothing can open it for writing afterwards (D49). On
+    /// Windows the file is read-only only once `sealReadOnly` marks it.
     pub fn createReadOnlyFile(s: Storage, dir: Dir, name: []const u8) Error!File {
         return s.createFileMode(dir, name, blob_mode);
+    }
+
+    /// fork(byok): Windows has no mode to create a file with; a file is
+    /// read-only by its attribute, which is set here through the handle
+    /// `createReadOnlyFile` returned (which still writes it). A read-only
+    /// file cannot be renamed there (the rename opens it for writing), so a
+    /// caller that renames the file seals it after the rename. Best effort,
+    /// as the mode is a guard, not part of the blob. Elsewhere the create
+    /// already made the file `0400`, and this does nothing.
+    pub fn sealReadOnly(s: Storage, file: File) void {
+        if (comptime builtin.target.os.tag != .windows) return;
+        file.handle.setPermissions(s.io, perm_mode.permissionsFromMode(blob_mode)) catch {};
     }
 
     fn createFileMode(s: Storage, dir: Dir, name: []const u8, mode: std.posix.mode_t) Error!File {
@@ -366,7 +379,10 @@ pub const Storage = struct {
     pub fn writeLockPid(s: Storage, file: File, pid: i64) void {
         if (pid <= 0) return;
         var buf: [lock_pid_max_bytes]u8 = undefined;
-        const text = std.mem.print(&buf, "{d}\n", .{pid}) catch return;
+        // fork(byok): on Windows the lock covers the file's first byte, and
+        // no other handle may read a locked byte, so the PID starts after a
+        // space there (`lock_pid_offset`).
+        const text = std.mem.print(&buf, "{s}{d}\n", .{ " "[0..lock_pid_offset], pid }) catch return;
         file.handle.writePositionalAll(s.io, text, 0) catch return;
         file.handle.setLength(s.io, text.len) catch return;
     }
@@ -382,7 +398,7 @@ pub const Storage = struct {
         var buf: [lock_pid_max_bytes]u8 = undefined;
         var done: usize = 0;
         while (done < buf.len) {
-            const n = file.handle.readPositional(s.io, &.{buf[done..]}, done) catch return null;
+            const n = file.handle.readPositional(s.io, &.{buf[done..]}, lock_pid_offset + done) catch return null;
             if (n == 0) break;
             done += n;
         }
@@ -407,7 +423,9 @@ pub const Storage = struct {
         try s.mutate();
         assertComponent(old_name);
         assertComponent(new_name);
-        Io.Dir.hardLink(old_dir.handle, old_name, new_dir.handle, new_name, s.io, .{
+        if (comptime builtin.target.os.tag == .windows) {
+            try windowsHardLink(old_dir, old_name, new_dir, new_name);
+        } else Io.Dir.hardLink(old_dir.handle, old_name, new_dir.handle, new_name, s.io, .{
             .follow_symlinks = false,
         }) catch |err| return translate(err);
         if (hooks) if (s.fault) |f| try f.noteCreate(s, new_dir, new_name);
@@ -460,9 +478,111 @@ pub const Storage = struct {
     }
 };
 
+/// fork(byok): a hard link on Windows, which `std.Io.Dir.hardLink` does not
+/// make there: the existing file gets the new name through
+/// `FileLinkInformation`, as `CreateHardLinkW` does.
+fn windowsHardLink(old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: []const u8) Error!void {
+    const w = std.os.windows;
+    const handle = try windowsOpenAttributes(old_dir.handle, old_name);
+    defer w.CloseHandle(handle);
+    var new_w: [max_component_wide]u16 = undefined;
+    const new_len = std.unicode.wtf8ToWtf16Le(&new_w, new_name) catch return error.Io;
+    var info: w.FILE.RENAME_INFORMATION = .init(.{
+        .RootDirectory = new_dir.handle.handle,
+        .FileName = new_w[0..new_len],
+    });
+    const buffer = info.toBuffer();
+    var io_status_block: w.IO_STATUS_BLOCK = undefined;
+    return switch (w.ntdll.NtSetInformationFile(handle, &io_status_block, buffer.ptr, @intCast(buffer.len), .Link)) {
+        .SUCCESS => {},
+        .OBJECT_NAME_COLLISION => error.AlreadyExists,
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => error.NotFound,
+        .ACCESS_DENIED => error.Refused,
+        .DISK_FULL => error.NoSpace,
+        else => error.Io,
+    };
+}
+
+/// The longest name component, in UTF-16 units, that the Windows helpers take.
+const max_component_wide = 256;
+
+/// Windows: opens the regular file `name` in `dir` for its attributes only,
+/// never through a reparse point. Its attributes can then change, and it
+/// can take another name, even when it is read-only. The caller closes it.
+fn windowsOpenAttributes(dir: Io.Dir, name: []const u8) Error!std.os.windows.HANDLE {
+    const w = std.os.windows;
+    var name_w: [max_component_wide:0]u16 = undefined;
+    const len = std.unicode.wtf8ToWtf16Le(&name_w, name) catch return error.Io;
+    name_w[len] = 0;
+    const name_string: w.UNICODE_STRING = .init(name_w[0..len :0]);
+    const attr: w.OBJECT.ATTRIBUTES = .{
+        .RootDirectory = dir.handle,
+        .ObjectName = @constCast(&name_string),
+    };
+    var handle: w.HANDLE = undefined;
+    var io_status_block: w.IO_STATUS_BLOCK = undefined;
+    return switch (w.ntdll.NtCreateFile(
+        &handle,
+        .{
+            .SPECIFIC = .{ .FILE = .{ .READ_ATTRIBUTES = true, .WRITE_ATTRIBUTES = true } },
+            .STANDARD = .{ .SYNCHRONIZE = true },
+        },
+        &attr,
+        &io_status_block,
+        null,
+        .{},
+        .VALID_FLAGS,
+        .OPEN,
+        .{
+            .NON_DIRECTORY_FILE = true,
+            .IO = .SYNCHRONOUS_NONALERT,
+            .OPEN_REPARSE_POINT = true,
+        },
+        null,
+        0,
+    )) {
+        .SUCCESS => handle,
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => error.NotFound,
+        .ACCESS_DENIED, .FILE_IS_A_DIRECTORY => error.Refused,
+        else => error.Io,
+    };
+}
+
+/// Tests only: gives the file `name` in `dir` the mode `mode`, or on
+/// Windows, where a file is only read-only or not, the read-only attribute
+/// when `mode` lets no one write. `std.Io.Dir.setFilePermissions` has no
+/// Windows version.
+pub fn setFileModeForTest(io: Io, dir: Io.Dir, name: []const u8, mode: std.posix.mode_t) !void {
+    if (comptime builtin.target.os.tag != .windows) {
+        return dir.setFilePermissions(io, name, perm_mode.permissionsFromMode(mode), .{ .follow_symlinks = false });
+    }
+    const w = std.os.windows;
+    const handle = try windowsOpenAttributes(dir, name);
+    defer w.CloseHandle(handle);
+    var info: w.FILE.BASIC_INFORMATION = .{
+        .CreationTime = 0,
+        .LastAccessTime = 0,
+        .LastWriteTime = 0,
+        .ChangeTime = 0,
+        // Zero would leave the attributes as they are, so a writable file
+        // is NORMAL, which must stand alone.
+        .FileAttributes = if (mode & 0o222 == 0) .{ .READONLY = true } else .{ .NORMAL = true },
+    };
+    var io_status_block: w.IO_STATUS_BLOCK = undefined;
+    switch (w.ntdll.NtSetInformationFile(handle, &io_status_block, &info, @sizeOf(w.FILE.BASIC_INFORMATION), .Basic)) {
+        .SUCCESS => {},
+        else => return error.Io,
+    }
+}
+
 /// Bytes read from a lock file to find its writer's PID. A signed 64-bit
 /// number has at most 19 digits, so this leaves room for the newline.
 const lock_pid_max_bytes: usize = 32;
+
+/// Where the PID starts in a lock file. A Windows lock is a byte-range lock
+/// on the first byte (`std.Io.File.tryLock`), which no other handle can
+/// read while it is held, so the PID follows a space there.
+const lock_pid_offset: usize = if (builtin.target.os.tag == .windows) 1 else 0;
 
 /// The PID a lock file's writer recorded: digits only, with surrounding
 /// whitespace allowed, naming a positive process. Anything else is null.
@@ -645,6 +765,8 @@ test "an I/O failure keeps its OS cause, and only unknown ones become Io (D29)" 
 }
 
 test "folders are 0700 and files are 0600" {
+    // Windows has no mode bits: a folder reads as any writable entry, 0o600.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const s: Storage = .{ .io = testing.io };
@@ -742,6 +864,7 @@ test "a read-only file is written through its own handle and opens read-only onl
     const file = try s.createReadOnlyFile(root, "blob");
     try s.writeAt(file, "body", 0);
     try s.sync(file);
+    s.sealReadOnly(file);
     s.closeFile(file);
     try testing.expectEqual(@as(std.posix.mode_t, blob_mode), (try s.stat(root, "blob")).mode);
     try testing.expectError(error.Refused, s.openFile(root, "blob", .read_write));
@@ -753,6 +876,8 @@ test "a read-only file is written through its own handle and opens read-only onl
 }
 
 test "openRoot creates the root 0700 and refuses a symlinked root" {
+    // Windows has no mode bits, and making a symlink there needs a privilege.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = testing.io;
@@ -782,6 +907,9 @@ test "openRoot creates the root 0700 and refuses a symlinked root" {
 }
 
 test "symlinks under the root are refused" {
+    // Making a symlink on Windows needs a privilege, and an open there that
+    // does not follow one opens the link itself (a reparse point).
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = testing.io;
@@ -906,7 +1034,7 @@ test "a lock file records its writer's PID, a shorter one replaces it, and a cle
     s.writeLockPid(lock, 1234567);
     try testing.expectEqual(@as(?i64, 1234567), s.readLockPid(lock));
     s.writeLockPid(lock, 42);
-    try testing.expectEqual(@as(u64, 3), try s.length(lock));
+    try testing.expectEqual(@as(u64, lock_pid_offset + 3), try s.length(lock));
     try testing.expectEqual(@as(?i64, 42), s.readLockPid(lock));
 
     s.writeLockPid(lock, 0);
