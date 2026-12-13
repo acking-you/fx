@@ -49,6 +49,13 @@ token", "Grok Build parser", "provider setup JSON never contains credentials",
 "provider setup poll does not expose the completion transition as idle",
 "snapshot round trips, rejects tampering", "device OAuth".
 
+Added by the fork for the v2 session store: "ACP session/remove deletes the
+session it just prompted" (delete of the active session right after a turn,
+and Busy while another open holds a session) and "ACP load and resume of a
+session another open holds are busy at once" (the lock file names its
+holder's PID). The Windows job also runs the store's own tests, `zig build
+test-session-manager`, with and without its fault hooks.
+
 Dropped because no test of that name exists in this tree (byok's Windows code
 they tested was not carried over, see `windows.md`): "resolver builds Windows
 command invocations", "Windows shell discovery prefers Git Bash installations
@@ -68,13 +75,12 @@ preparation and cancellation", "recovery markers are idempotent and clear
 durably", "cloneEnvironMap converts the native Windows environment to WTF-8",
 "native hosts still load project instruction files".
 
-Not run on Windows: the v2 session store's own tests (`zig build
-test-session-manager`). The store came from upstream after byok and was never
-ported to Windows; a trial run on windows-2025 failed 129 of its 621 tests
-(read-only blobs, folder renames and deletes with open handles, mode-bit
-checks, fault-injection traces). libfx's native smoke covers the path a
-prompt takes there: create, publish (the staged folder's handles close for
-the rename on Windows), append and reopen.
+The v2 session store's own tests (`zig build test-session-manager`) run on
+Windows. The store came from upstream after byok; a first trial run on
+windows-2025 failed 129 of its 621 tests (folder renames and deletes with
+open handles, lock PIDs, read-only blobs, mode-bit checks, fault-injection
+traces). `windows.md` lists what the port changed and the tests that skip
+there.
 
 byok's Windows smoke test also ran `fx setup --json` and the ACP
 `fx/provider/setup/*` methods; `fx setup` is removed upstream and ACP needs a

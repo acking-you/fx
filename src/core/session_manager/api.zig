@@ -3566,7 +3566,9 @@ const api_tests = struct {
         const st = try file.stat(io);
         file.close(io);
         try testing.expectEqualStrings("%PDF-1.7 a download", buffer[0..len]);
-        try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), perm_mode.permissionsMode(st.permissions) & 0o777);
+        // Windows: `stat` reports no read-only attribute, so only the open
+        // for writing below shows the blob is read-only there.
+        if (builtin.target.os.tag != .windows) try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), perm_mode.permissionsMode(st.permissions) & 0o777);
         try testing.expectError(error.AccessDenied, std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write }));
 
         // A fork's hard link is the same read-only file under the fork's folder.
@@ -3578,7 +3580,8 @@ const api_tests = struct {
         defer gpa.free(fork_path);
         try testing.expect(std.mem.find(u8, fork_path, fork_id) != null);
         const fork_st = try std.Io.Dir.cwd().statFile(io, fork_path, .{});
-        try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), perm_mode.permissionsMode(fork_st.permissions) & 0o777);
+        if (builtin.target.os.tag != .windows) try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), perm_mode.permissionsMode(fork_st.permissions) & 0o777);
+        try testing.expectError(error.AccessDenied, std.Io.Dir.openFileAbsolute(io, fork_path, .{ .mode = .read_write }));
 
         // Only a well-formed hash this session holds has a path.
         try testing.expectError(error.NotFound, m.blobPath(gpa, id, &@as([64]u8, @splat('b'))));
@@ -3631,7 +3634,10 @@ const api_tests = struct {
         while (try names.next(io)) |entry| {
             try testing.expect(schema.validBlobHash(entry.name));
             const st = try blobs.statFile(io, entry.name, .{});
-            try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), perm_mode.permissionsMode(st.permissions) & 0o777);
+            // Windows: `stat` reports no read-only attribute; an open for
+            // writing shows it.
+            if (builtin.target.os.tag != .windows) try testing.expectEqual(@as(std.posix.mode_t, storage.blob_mode), perm_mode.permissionsMode(st.permissions) & 0o777);
+            try testing.expectError(error.AccessDenied, blobs.openFile(io, entry.name, .{ .mode = .read_write }));
             count += 1;
         }
         try testing.expectEqual(@as(usize, 2), count);

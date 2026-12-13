@@ -406,9 +406,19 @@ fn join(gpa: std.mem.Allocator, parent: []const u8, name: []const u8) storage.Er
 /// A read-only blob (D49) is made writable for the flip and then restored.
 pub fn flipBit(io: Io, dir: storage.Dir, name: []const u8, offset: u64, bit: u3) !void {
     const before = try dir.handle.statFile(io, name, .{ .follow_symlinks = false });
-    const read_only = perm_mode.permissionsMode(before.permissions) & 0o200 == 0;
+    // Windows: `statFile` reports no read-only attribute, so an open for
+    // writing tells.
+    const read_only = if (comptime builtin.target.os.tag == .windows) blk: {
+        const probe = dir.handle.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false }) catch |err| switch (err) {
+            error.AccessDenied => break :blk true,
+            else => |e| return e,
+        };
+        probe.close(io);
+        break :blk false;
+    } else perm_mode.permissionsMode(before.permissions) & 0o200 == 0;
+    const mode_before = if (comptime builtin.target.os.tag == .windows) storage.blob_mode else perm_mode.permissionsMode(before.permissions) & 0o777;
     if (read_only) try storage.setFileModeForTest(io, dir.handle, name, storage.file_mode);
-    defer if (read_only) storage.setFileModeForTest(io, dir.handle, name, perm_mode.permissionsMode(before.permissions) & 0o777) catch {};
+    defer if (read_only) storage.setFileModeForTest(io, dir.handle, name, mode_before) catch {};
     var file = try dir.handle.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false });
     defer file.close(io);
     var byte: [1]u8 = undefined;
@@ -423,7 +433,6 @@ pub fn flipBit(io: Io, dir: storage.Dir, name: []const u8, offset: u64, bit: u3)
 const testing = std.testing;
 
 test "a power loss never loses a synced byte" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var seed: u64 = 0;
     while (seed < 200) : (seed += 1) {

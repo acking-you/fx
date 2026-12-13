@@ -44,6 +44,45 @@ checked by reading, not by running on Windows.
 | Command line and environment (`main.zig`) | `argv`/`envp` | the PEB's UTF-16 command line and environment block (as byok), so non-ASCII arguments survive |
 | Login shell (`terminal/shell_resolver.zig`) | the passwd entry's shell | Git Bash's `bash.exe`, found under Program Files (and `ProgramW6432`, `ProgramFiles(x86)`), `%LOCALAPPDATA%\Programs\Git`, or next to a Git found on `PATH` (only a directory holding Git's own `git.exe` counts, so WSL's `System32\bash.exe` is never picked). Shell names match without regard to case and with `.exe`. Without Git Bash there is no login shell and shell commands fail with fx's usual missing-shell error. byok also drove cmd and PowerShell; this port does not, because upstream's shell layer now writes POSIX shell scripts (environment snapshots, bootstrap, zsh/bash preludes) that neither can run. |
 
+## The v2 session store (`core/session_manager`)
+
+Windows will not rename or remove a folder while any handle to it or to a
+file inside it is open, keeps a lock as a byte-range lock that other handles
+cannot read through, and has no mode bits. The store does this there:
+
+| What | POSIX | Windows |
+|---|---|---|
+| Publish (`stage`, first turn, fork, import) | rename `.tmp/{id}` into place with the log, lock and folder open | the staged folder's handles close for the rename and open again in place (the log is synced, so its counts hold) |
+| Delete (`trashSession`) | rename the session to `.trash/{id}` while holding its lock | the lock (and folder) close just before the rename; a session another open holds still answers Busy, and an open that slips in between makes the rename fail rather than move a session in use |
+| Lock file PID (`writeLockPid`, `readLockPid`) | the PID at byte 0 | the PID after a space: the lock covers byte 0, which no other handle may read while it is held, so `lockStatus` and Busy answers could not name the holder |
+| Read-only blobs (D49) | created `0400` | created writable, then marked read-only through their own handle (`Storage.sealReadOnly`) once they have their name; a read-only file cannot be renamed there (std's rename opens it for writing). Deletes ignore the attribute. |
+| Fork blob links (D6) | `linkat` | `FileLinkInformation` on the existing file (`Storage.link`), as `CreateHardLinkW` does; std's `hardLink` is unsupported there |
+| Folder sync (`syncDir`) | `fsync` the folder | nothing (NTFS journals names; a folder opened for reading cannot be flushed) |
+| Fault injector (`-Dhooks`, tests only) | a duplicate handle per written file, for a later power loss to cut | the file's path, moved along with renames: a duplicate handle would keep every session folder from being renamed. A power loss that undoes a rename while the process still holds that folder open cannot undo it there, so the name stays, as if durable. |
+
+Session store tests that skip on Windows, and why:
+
+- `storage` "folders are 0700 and files are 0600": Windows has no mode bits
+  (any writable entry reads as 0o600).
+- `storage` "openRoot creates the root 0700 and refuses a symlinked root":
+  mode bits, and making a symlink there needs a privilege.
+- `storage` "symlinks under the root are refused": making a symlink needs a
+  privilege, and an open that does not follow one opens the link itself (a
+  reparse point) instead of failing.
+- `storage` "a FIFO opens as Refused ...", "a Unix socket opens as Refused
+  ...", "a failed open keeps its cause: EROFS ...": FIFOs, Unix sockets and
+  errno values are POSIX.
+- `session` "Lifecycle trace: planted bug, rename before the log sync": the
+  planted rename runs while the staged folder's log is open, which Windows
+  refuses, so the bug cannot happen there.
+
+Checks narrowed on Windows: std's `stat` reports no read-only attribute
+there, so the blob tests (D44, D49, `storage` "a read-only file is written
+through its own handle ...") check a blob's mode only on POSIX and check on
+every platform that it cannot be opened for writing. The tests make a file
+read-only with `storage.setFileModeForTest` (std has no
+`Dir.setFilePermissions` on Windows).
+
 ## Stubs and no-ops, and why
 
 Each of these has no Windows meaning, or is not reachable from libfx / the

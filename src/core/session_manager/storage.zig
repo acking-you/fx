@@ -866,7 +866,9 @@ test "a read-only file is written through its own handle and opens read-only onl
     try s.sync(file);
     s.sealReadOnly(file);
     s.closeFile(file);
-    try testing.expectEqual(@as(std.posix.mode_t, blob_mode), (try s.stat(root, "blob")).mode);
+    // Windows: `stat` reports no read-only attribute; the refused open for
+    // writing below shows it.
+    if (builtin.target.os.tag != .windows) try testing.expectEqual(@as(std.posix.mode_t, blob_mode), (try s.stat(root, "blob")).mode);
     try testing.expectError(error.Refused, s.openFile(root, "blob", .read_write));
     const again = try s.openFile(root, "blob", .read_only);
     defer s.closeFile(again);

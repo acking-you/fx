@@ -7044,6 +7044,9 @@ const session_model_tests = struct {
     }
 
     test "Lifecycle trace: planted bug, rename before the log sync" {
+        // The planted rename runs while the staged folder's log is open,
+        // which Windows refuses (AccessDenied), so the bug cannot happen there.
+        if (builtin.target.os.tag == .windows) return error.SkipZigTest;
         try runLifecycleTrace("planted-rename_before_fsync", .rename_before_fsync, false);
     }
 
