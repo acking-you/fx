@@ -3105,6 +3105,37 @@ const LocalAddressWatch = struct {
 const cancel_watcher_poll_ms: i64 = 10;
 
 const GatewayCancelWatcher = struct {
+    /// Fork (byok) change: the request owner keeps the stream alive until this
+    /// watcher joins. A directional shutdown on Windows does not complete a
+    /// receive already pending in AFD, so there the connection is aborted,
+    /// which wakes a silent stream.
+    fn interruptStream(stream: std.Io.net.Stream) void {
+        const io = io_mod.getIo();
+        if (comptime builtin.os.tag == .windows) {
+            const windows = std.os.windows;
+            const info: windows.AFD.PARTIAL_DISCONNECT_INFO = .{
+                .DisconnectMode = .{ .ABORTIVE = true },
+                .Timeout = -1,
+            };
+            const result = io.operate(.{ .device_io_control = .{
+                .file = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } },
+                .code = windows.IOCTL.AFD.PARTIAL_DISCONNECT,
+                .in = std.mem.asBytes(&info),
+            } }) catch |err| {
+                debug_trace.logf("stream", "connection interruption failed: {s}", .{@errorName(err)});
+                return;
+            };
+            const status = result.device_io_control.u.Status;
+            if (status != .SUCCESS) {
+                debug_trace.logf("stream", "connection interruption status: 0x{x}", .{@backingInt(status)});
+            }
+        } else {
+            stream.shutdown(io, .both) catch |err| {
+                debug_trace.logf("stream", "connection interruption failed: {s}", .{@errorName(err)});
+            };
+        }
+    }
+
     fn run(
         done: *std.Io.Event,
         cancel_flag: *std.atomic.Value(bool),
@@ -3120,32 +3151,32 @@ const GatewayCancelWatcher = struct {
         while (!done.isSet()) {
             if (cancel_flag.load(.seq_cst)) {
                 if (connected_watch == null or connected_watch.?.win(.cancelled)) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    interruptStream(stream);
                 }
                 return;
             }
             if (address_watch.gone(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake))) {
                 if (connected_watch == null or connected_watch.?.win(.address_gone)) {
                     debug_trace.logf("gateway", "event=local_address_gone dropped=connection reason=the network changed under it", .{});
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    interruptStream(stream);
                 }
                 return;
             }
             if (deadline) |limit| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    interruptStream(stream);
                     return;
                 }
             }
             if (connected_watch) |watch| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (watch.response_head_expired(now) and watch.win_response_head_timeout()) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    interruptStream(stream);
                     return;
                 }
                 if (watch.stream_stall_expired(now) and watch.win_stall_timeout()) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    interruptStream(stream);
                     return;
                 }
                 if (watch.phase.load(.seq_cst) == .completed) return;
