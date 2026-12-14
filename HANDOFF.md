@@ -287,7 +287,8 @@
     scopedAsync does. exec_command/write_stdin are no longer offered while a sandbox policy is loaded
     (`Options.sandbox_execution`, set from the `runner` variant), so bash-first mode does not apply
     there either. The embedded input queue holds one 8 MiB frame plus its newline, and fx.h says to
-    write again on FX_BACKPRESSURE; infx retries such a write for up to 30 s (infx a634491).
+    write again on FX_BACKPRESSURE; infx retries such a write (infx a634491, later 332d7df and the
+    round-4 change below).
   - kept as byok designed it: a pair saved by `configure_provider` wins over the runtime config's
     api_key/base URL (byok_binding.zig's header, docs/fork-port/provider.md). infx's README and
     Builder docs now say so (infx 7df0b55). This was the round-1 open question.
@@ -299,8 +300,13 @@
     returns FX_INVALID_ARGUMENT ("FrameTooLarge") and fx.h says so.
   - fixed in infx (332d7df): its 30-s retry slept while holding the active-turn lock (a dropped
     prompt's cancel could stall the reader and be lost) and on Tokio worker threads. One writer
-    thread now writes every frame in order; requests await their write's result, and the guard
-    releases the lock before it queues the cancel.
+    thread now writes every frame in order, and requests await their write's result.
+- Stage 7, review round 4 (2026-12-14, fresh reviewer on round 3's changes, the whole 0.0.22 range
+  and the release workflow, which it expects to succeed). Nothing high or medium; fixed in infx:
+  the guard again queues the cancel while it holds the turn slot (releasing it first let a next
+  prompt on the same session be cancelled); a control request's 60 s cover the write wait; the
+  writer retries a frame until fx takes it or closes, so a reply nobody waits on isn't dropped.
+  The changelog's writeStdin line now names `fx/unifiedExec/writeStdin`.
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

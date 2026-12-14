@@ -9,7 +9,7 @@
 ### Fixes
 
 - libfx waits for the host to read output instead of ending the runtime, and passes a frame larger than its queue on in pieces.
-- A `write_stdin` result is cut to the same preview size as `exec_command` output.
+- An `fx/unifiedExec/writeStdin` result (infx `Session::write_stdin`) is cut to the same preview size as `exec_command` output.
 - `exec_command` is refused while the sandbox policy is on, instead of running outside it, and the model is no longer offered `exec_command` or `write_stdin` under a sandbox policy.
 - libfx's input queue holds a full 8 MiB frame and its newline, and a write longer than that gets `FX_INVALID_ARGUMENT` instead of `FX_BACKPRESSURE` forever.
 - An embedded runtime also leaves out the host's `AI_GATEWAY_*`, `VERCEL_*`, `GEMINI_*`, `GOOGLE_*`, `XAI_*` and `OPENROUTER_*` variables unless it inherits the provider environment.
