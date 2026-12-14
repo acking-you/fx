@@ -10,7 +10,7 @@ byok's release, which runs only on `byok`.
 | Workflow | Trigger | What it does |
 |---|---|---|
 | `ci.yml` | push to any branch but `main`/`byok`, pull request, manual | see below |
-| `native-libraries.yml` | `workflow_call` (CI and Release) | `scripts/package-native.py` on a runner of each infx target: builds `libfx_core` (`zig build libfx -Dcpu=baseline -Dembedded-strip=true`), links `scripts/native-smoke.c` against it, runs it and `scripts/smoke-native-cancel.py` (a cancel of a silent stream through the C ABI against a loopback fake), and packages `fx-native-<target>.tar.gz` + `.sha256` with a manifest (the archives infx pins) |
+| `native-libraries.yml` | `workflow_call` (CI; a release gets it through its call of CI) | `scripts/package-native.py` on a runner of each infx target: builds `libfx_core` (`zig build libfx -Dcpu=baseline -Dembedded-strip=true`), links `scripts/native-smoke.c` against it, runs it and `scripts/smoke-native-cancel.py` (a cancel of a silent stream through the C ABI against a loopback fake), and packages `fx-native-<target>.tar.gz` + `.sha256` with a manifest (the archives infx pins) |
 | `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64, builds the native libraries, tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
 
 `ci.yml` jobs:
