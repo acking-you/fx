@@ -11,7 +11,7 @@ byok's release, which runs only on `byok`.
 |---|---|---|
 | `ci.yml` | push to any branch but `main`/`byok`, pull request, manual, `workflow_call` from `release.yml` | see below; a push or pull request runs only what its change needs (below) |
 | `native-libraries.yml` | `workflow_call` (CI, with a `matrix` input naming the targets; a release gets all five through its call of CI) | `scripts/package-native.py` on a runner of each infx target: builds `libfx_core` (`zig build libfx -Dcpu=baseline -Dembedded-strip=true`), links `scripts/native-smoke.c` against it, runs it and `scripts/smoke-native-cancel.py` (a cancel of a silent stream through the C ABI against a loopback fake), and packages `fx-native-<target>.tar.gz` + `.sha256` with a manifest (the archives infx pins) |
-| `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, runs the full CI suite and, beside it rather than after it, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64; the native libraries come from the CI suite. Once both pass, it tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
+| `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, runs the full CI suite and, beside it rather than after it, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64 (kept as run artifacts for one day, since they are built before the tests pass); the native libraries come from the CI suite. Once both pass, it tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
 
 `ci.yml` jobs:
 
@@ -57,28 +57,38 @@ The **Scope** job (`scripts/ci_scope.py`) compares the commit with a base
 and turns the changed paths into the jobs above:
 
 - Base: for a pull request, its base commit. For a push, the newest commit of
-  the branch whose `ci.yml` run passed and that the pushed commit descends
+  the branch whose `ci.yml` push run passed and that the pushed commit descends
   from (so a run checks what changed since the last green one), else
   `byok`'s tip (a tree diff, which needs no shared history).
-- `docs/`, `examples/`, top-level `LICENSE`/`.git*` and Markdown outside
+- `byok`'s tip or a pull request's base counts only when CI passed on that
+  very commit: a push or manual `ci.yml` run, or a release run whose suite
+  ran in full (its `tests / CI result` job has a passed "Full suite passed"
+  step). `byok` runs no CI of its own on a push, so after a merge that was
+  not a fast-forward, or a commit pushed straight to `byok`, the next branch
+  run checks everything.
+- `docs/`, `examples/`, top-level `LICENSE`/`.gitignore` and Markdown outside
   `src/`, `tests/` and `include/`: nothing runs.
-- `src/`, `tests/`: format checks, Linux unit tests (both arches), cross
-  builds, WASM/N-API, Linux native libraries and the benchmarks build.
+- `src/`, `tests/`, `benchmarks/` (whose tests run in `zig build test`):
+  format checks, Linux unit tests (both arches), cross builds of fx and of
+  libfx (Windows MSVC and macOS), WASM/N-API, Linux native libraries and the
+  benchmarks build.
   - macOS unit tests and the macOS native libraries are added when upstream's
     `scripts/detect-macos-need.sh` says the change reaches macOS code
     (`scripts/zig_platform_code.py`: a changed line inside a macOS or Linux
     branch, a macOS API, or a test of a macOS-only file). The cross builds
     still compile both macOS targets for every code change.
   - The Windows job and the Windows native library are added when the change
-    touches the session store (`src/core/session_manager/`), a file holding
-    a test from `scripts/windows-ci-tests.txt`, or Windows or Linux code
+    touches the session store (`src/core/session_manager/` and its trace and
+    fuzz corpora), code the job's `fx.exe` CLI and ACP smoke runs (`src/main.zig`,
+    `src/acp/`, `src/core/auth/`, `src/core/execution/`, `src/core/shared/`),
+    a file holding a test from `scripts/windows-ci-tests.txt`, or Windows or Linux code
     (`zig_platform_code.py --platform windows`, the same rules with Windows
     names: `.windows` branches, `std.os.windows`, names that say Windows,
     files named for Windows).
 - `include/`, `scripts/package-native.py`, `native-smoke.c`,
   `smoke-native-cancel.py`: the native libraries for all five targets.
-- `benchmarks/`: the benchmarks build. `scripts/tests/`: the CI script tests.
-  Other `scripts/`: the format and source checks.
+- `scripts/tests/`: the CI script tests. Other `scripts/`: the format and
+  source checks.
 - Everything runs for a change to `.github/`, `build.zig`, `build.zig.zon`,
   the other build files, `scripts/ci_scope.py` and the scripts it relies on,
   `scripts/unit_test_shards.py`, `scripts/smoke-binary.sh`,

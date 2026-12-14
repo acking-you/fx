@@ -342,8 +342,19 @@ others take 1-3; every job saves its whole Zig cache each run (up to 1.6 GB).
   (`scripts/unit_test_weights.json`; shard 0 starts with 240 s for its extra tests).
   `release.yml` builds beside the CI suite instead of after it; publishing still waits for both.
   Zig caches left alone: save/restore take seconds, and fx rebuilds whole on any source change.
-- Next: infx (incremental CI, and move to fx 0.0.22 once its release assets exist); then review
-  rounds and the merge into `byok`.
+  Run 49349635369 (full): Linux shards 9.5-12.8 min (were 8-27).
+- infx (branch `ci/incremental`): pins fx v0.0.22 and runs incremental CI the same way.
+- Review round 1 fixes: release.yml's `tests` job grants `actions: read` (a called workflow cannot
+  ask for more than its caller; without it every release would be refused at start);
+  `benchmarks/` counts as code (`zig build test` runs its tests); byok's tip or a pull request's
+  base is a base only when CI passed on that commit (`verified_green`), else everything runs;
+  same-repository pull requests run again (incrementally, from their base); the cross jobs also
+  build libfx for Windows MSVC and arm64 macOS (~4 min, Debug); the Windows job also runs for
+  `src/main.zig`, `src/acp/`, `src/core/{auth,execution,shared}/` and the session store's trace
+  and fuzz corpora; `.gitattributes` runs everything; release build artifacts kept one day.
+- Next: more review rounds, then merge into `byok`. After that (same task, user's ask
+  2026-12-14): find out whether splitting fx into separate Zig compile units speeds builds
+  ("crate first"), restructure if it does, and trim AGENTS.md.
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

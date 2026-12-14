@@ -65,9 +65,14 @@ jobs:
   # true) passes before anything is tagged or published. The release builds
   # below run beside it, not after it, so a release takes as long as the
   # longer of the two; the release job needs both.
+  # ci.yml's scope job reads earlier runs (actions: read), and a called
+  # workflow can ask for no more than its caller grants.
   tests:
     needs: check-version
     if: needs.check-version.outputs.needed == 'true'
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/ci.yml
 
   build-linux:
@@ -109,6 +114,9 @@ jobs:
           path: |
             fx-${{ matrix.name }}.tar.gz
             fx-${{ matrix.name }}.tar.gz.sha256
+          # Only the release job below reads these; a build whose tests fail
+          # should not stay downloadable for long.
+          retention-days: 1
 
   build-macos-x86_64:
     needs: check-version
@@ -151,6 +159,9 @@ jobs:
           path: |
             fx-macos-x86_64.tar.gz
             fx-macos-x86_64.tar.gz.sha256
+          # Only the release job below reads these; a build whose tests fail
+          # should not stay downloadable for long.
+          retention-days: 1
 
   build-macos-arm64:
     needs: check-version
@@ -193,6 +204,9 @@ jobs:
           path: |
             fx-macos-aarch64.tar.gz
             fx-macos-aarch64.tar.gz.sha256
+          # Only the release job below reads these; a build whose tests fail
+          # should not stay downloadable for long.
+          retention-days: 1
 
   build-windows-x86_64:
     needs: check-version
@@ -228,6 +242,9 @@ jobs:
           path: |
             fx-windows-x86_64.zip
             fx-windows-x86_64.zip.sha256
+          # Only the release job below reads these; a build whose tests fail
+          # should not stay downloadable for long.
+          retention-days: 1
 
   release:
     # fork(byok): ci.yml (the tests job) already builds libfx for each infx

@@ -8,24 +8,29 @@ full suite still guards every release.
 
 Which change a run checks:
 
-- a pull request: the change from the pull request's base commit;
-- a push: the change since the newest commit of the same branch that a whole
-  CI run passed on and that the pushed commit descends from (GitHub's compare
-  API decides), so a push after a cancelled or failed run still checks what
-  that run did not; with no such commit, the change from byok's tip, which the
-  release's full run passed. A commit's tree is compared with the base's
-  tree, so no history needs fetching.
+- a push: the change since the newest commit of the same branch that a CI
+  push run passed on and that the pushed commit descends from (GitHub's
+  compare API decides), so a push after a cancelled or failed run still
+  checks what that run did not; with no such commit, the change from byok's
+  tip;
+- a pull request: the change from the pull request's base commit (GitHub
+  tests the merge of the two).
 
-When the base cannot be found or read, everything runs.
+byok's tip and a pull request's base count as a base only when CI is known
+to have passed on that very commit: a push or manual run of ci.yml, or a
+release run whose suite ran in full (see `verified_green`). byok itself runs
+no CI on a push, so a merge into it that was not a fast-forward, or a commit
+pushed to it directly, leaves its tip unchecked, and the next run checks
+everything. A commit's tree is compared with the base's tree, so no history
+needs fetching. When the base cannot be found or read, everything runs.
 
 What each changed path needs (the first match wins, see `classify`):
 
 - docs/, Markdown files outside src/ and tests/, LICENSE, examples/: nothing;
 - CI itself (.github/, this script and its helpers, build.zig and the other
   build files, the smoke and shard scripts): everything;
-- src/, tests/, include/: the Zig code jobs; the native libraries for
-  include/ and the C ABI's smoke;
-- benchmarks/: the benchmark build only;
+- src/, tests/, benchmarks/ (whose tests run in the unit suite): the Zig
+  code jobs; include/ and the C ABI's smoke scripts: the native libraries;
 - scripts/tests/: the CI script tests only; other scripts: the source checks.
 - any other path: everything.
 
@@ -33,9 +38,10 @@ macOS runs when scripts/detect-macos-need.sh finds a change that can behave
 differently there. Windows runs when a changed Zig line is Windows or Linux
 code (scripts/zig_platform_code.py --platform windows), or the change touches
 the session store or a file that holds a test the Windows job runs
-(scripts/windows-ci-tests.txt). The cross builds of every release target run
-for every Zig change, so a change that does not run macOS or Windows still
-has to compile there.
+(scripts/windows-ci-tests.txt), or code that the Windows job's CLI and ACP
+smoke runs (`WINDOWS_PATHS`). The cross builds of every release target, fx
+and libfx both, run for every Zig change, so a change that does not run
+macOS or Windows still has to compile there.
 
 Usage: python3 -m scripts.ci_scope  (in a GitHub Actions job)
 
@@ -62,6 +68,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BRANCH = "byok"
 WORKFLOW_FILE = "ci.yml"
 WINDOWS_TESTS = "scripts/windows-ci-tests.txt"
+RELEASE_FILE = "release.yml"
+# The job and step of a full suite inside a release run (release.yml calls
+# ci.yml as its `tests` job).
+RELEASE_RESULT_JOB = "tests / CI result"
+FULL_SUITE_STEP = "Full suite passed"
 # How many green runs of the branch to try as the base, newest first.
 GREEN_CANDIDATES = 10
 GIT_SECONDS = 120
@@ -113,7 +124,21 @@ NATIVE_PATHS = (
     "scripts/smoke-native-cancel.py",
 )
 INERT_PREFIXES = ("docs/", "examples/")
-INERT_FILES = frozenset({"LICENSE", ".gitignore", ".gitattributes"})
+INERT_FILES = frozenset({"LICENSE", ".gitignore"})
+# Code whose change runs the Windows job even without a Windows line: the
+# session store (the job runs its tests and its trace and fuzz corpora), and
+# what the job's fx.exe CLI and ACP smoke runs, much of which differs on
+# Windows only inside Zig's standard library (paths, processes, files).
+WINDOWS_PATHS = (
+    "src/core/session_manager/",
+    "tests/tla/session_manager/",
+    "tests/fuzz/",
+    "src/main.zig",
+    "src/acp/",
+    "src/core/auth/",
+    "src/core/execution/",
+    "src/core/shared/",
+)
 
 
 @dataclass
@@ -176,8 +201,8 @@ def _matches(path: str, patterns: tuple[str, ...]) -> bool:
 
 
 def classify(path: str) -> str:
-    """The kind of change a path is: full, inert, code, native, benchmarks,
-    scripts, or checks."""
+    """The kind of change a path is: full, inert, code, native, scripts, or
+    checks."""
     if _matches(path, FULL_PATHS):
         return "full"
     if path in INERT_FILES or path.startswith(INERT_PREFIXES):
@@ -186,10 +211,8 @@ def classify(path: str) -> str:
         return "inert"
     if _matches(path, NATIVE_PATHS):
         return "native"
-    if path.startswith(("src/", "tests/")):
+    if path.startswith(("src/", "tests/", "benchmarks/")):
         return "code"
-    if path.startswith("benchmarks/"):
-        return "benchmarks"
     if path.startswith("scripts/tests/") or path == "scripts/unit_test_times.py":
         return "scripts"
     if path.startswith("scripts/"):
@@ -233,8 +256,6 @@ def decide(changed: list[str], macos_needed: bool, windows_reasons: list[str], s
         elif kind == "native":
             scope.need("checks", f"{path}: libfx packaging changed")
             scope.need("native", f"{path}: libfx packaging changed")
-        elif kind == "benchmarks":
-            scope.need("benchmarks", f"{path}: benchmark changed")
         elif kind == "scripts":
             scope.need("scripts", f"{path}: CI script test changed")
         elif kind == "checks":
@@ -272,7 +293,11 @@ SHA = re.compile(r"\A[0-9a-f]{40}\Z")
 def last_green(repository: str, branch: str, head: str) -> str | None:
     """The head commit of the newest CI run of `branch` that passed and that
     `head` descends from, other than `head` itself."""
-    query = urllib.parse.urlencode({"branch": branch, "status": "success", "per_page": GREEN_CANDIDATES})
+    # Only push runs: a pull request run tests the merge with its base, not
+    # the branch's own commit.
+    query = urllib.parse.urlencode(
+        {"branch": branch, "event": "push", "status": "success", "per_page": GREEN_CANDIDATES}
+    )
     runs = api(f"/repos/{repository}/actions/workflows/{WORKFLOW_FILE}/runs?{query}")
     seen: set[str] = set()
     for run in runs.get("workflow_runs", []):
@@ -286,12 +311,32 @@ def last_green(repository: str, branch: str, head: str) -> str | None:
     return None
 
 
+def verified_green(repository: str, sha: str) -> bool:
+    """Whether CI passed on commit `sha` itself: a push or manual run of
+    ci.yml, or a release run whose suite ran in full. (A pull request run
+    tests a merge commit, so it does not count.)"""
+    query = urllib.parse.urlencode({"head_sha": sha, "status": "success", "per_page": GREEN_CANDIDATES})
+    runs = api(f"/repos/{repository}/actions/workflows/{WORKFLOW_FILE}/runs?{query}")
+    if any(run.get("event") in ("push", "workflow_dispatch") for run in runs.get("workflow_runs", [])):
+        return True
+    runs = api(f"/repos/{repository}/actions/workflows/{RELEASE_FILE}/runs?{query}")
+    for run in runs.get("workflow_runs", []):
+        jobs = api(f"/repos/{repository}/actions/runs/{int(run['id'])}/jobs?per_page=100")
+        for job in jobs.get("jobs", []):
+            if job.get("name") == RELEASE_RESULT_JOB and job.get("conclusion") == "success":
+                if any(step.get("name") == FULL_SUITE_STEP and step.get("conclusion") == "success" for step in job.get("steps", [])):
+                    return True
+    return False
+
+
 def find_base(event_name: str, event: dict, repository: str, ref_name: str, head: str) -> tuple[str, str]:
     """The base commit and why it was picked."""
     if event_name == "pull_request":
         sha = event.get("pull_request", {}).get("base", {}).get("sha", "")
         if not SHA.match(sha):
             raise RuntimeError("the pull_request event has no base sha")
+        if not verified_green(repository, sha):
+            raise RuntimeError(f"CI has not passed on the pull request's base {sha[:12]}")
         return sha, "the pull request's base"
     try:
         green = last_green(repository, ref_name, head)
@@ -304,6 +349,8 @@ def find_base(event_name: str, event: dict, repository: str, ref_name: str, head
     sha = branch.get("commit", {}).get("sha", "")
     if not SHA.match(sha):
         raise RuntimeError(f"cannot read {DEFAULT_BRANCH}'s tip")
+    if not verified_green(repository, sha):
+        raise RuntimeError(f"CI has not passed on {DEFAULT_BRANCH}'s tip {sha[:12]}")
     return sha, f"{DEFAULT_BRANCH}'s tip (no earlier passing run of {ref_name})"
 
 
@@ -334,8 +381,8 @@ def windows_reasons(base: str, head: str, changed: list[str]) -> list[str]:
     reasons = []
     tests = windows_test_files()
     for path in changed:
-        if path.startswith("src/core/session_manager/"):
-            reasons.append(f"{path}: the Windows job runs the session store's tests")
+        if _matches(path, WINDOWS_PATHS):
+            reasons.append(f"{path}: the Windows job's tests or smoke run this code")
         elif path in tests:
             reasons.append(f"{path}: holds a test the Windows job runs ({WINDOWS_TESTS})")
     zig = [path for path in changed if path.endswith(".zig")]
@@ -383,9 +430,9 @@ def run() -> Scope:
     if event_name not in ("push", "pull_request"):
         scope.everything(f"a {event_name or 'manual'} run checks everything")
         return scope
-    head = git("rev-parse", "HEAD").strip()
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        head = git("rev-parse", "HEAD").strip()
         base, base_reason = find_base(event_name, event, os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_REF_NAME", ""), head)
         changed = changed_paths(base, head)
         scope.base = base

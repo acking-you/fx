@@ -241,6 +241,11 @@ jobs:
           - aarch64-macos
           - x86_64-macos
           - aarch64-linux
+        include:
+          - target: x86_64-windows
+            libfx: x86_64-windows-msvc
+          - target: aarch64-macos
+            libfx: aarch64-macos.13.0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -252,6 +257,13 @@ jobs:
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
+
+      # libfx (the C ABI kernel infx links) builds with other options than
+      # the fx binary, and for Windows with the MSVC ABI, so a change that
+      # skips the native library job still has to compile it here.
+      - name: Build libfx
+        if: matrix.libfx != ''
+        run: zig build libfx -Dtarget=${{ matrix.libfx }} -Dcpu=baseline --prefix zig-out/libfx
 
       - name: Report binary size
         run: |
@@ -323,7 +335,8 @@ jobs:
 
   # One check that says whether the run passed: every job either passed or
   # was not needed. Its "Full suite passed" step runs only in a run that
-  # checked everything, which release.yml looks for.
+  # checked everything; scripts/ci_scope.py looks for it in release runs
+  # to tell whether byok's tip passed the whole suite.
   result:
     name: CI result
     needs: [scope, checks, unit, windows, cross, native-libraries, sdk, benchmarks, scripts]
