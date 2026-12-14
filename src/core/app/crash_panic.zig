@@ -120,7 +120,13 @@ const ImageRange = struct {
     extent: usize,
 };
 
-extern const __ehdr_start: u8;
+/// The linker's symbol for the ELF header of the main executable. Weak, so a
+/// link that does not define it (Zig's incremental ELF linker, under
+/// `zig build --watch -fincremental`) leaves it null, and the crash handler
+/// then reports no image range. fork(byok)
+fn elfHeaderStart() ?*const u8 {
+    return @extern(?*const u8, .{ .name = "__ehdr_start", .linkage = .weak });
+}
 
 var cached_image_base: std.atomic.Value(usize) = .init(0);
 var cached_image_extent: std.atomic.Value(usize) = .init(0);
@@ -172,7 +178,7 @@ fn computeMachoImageRange() ?ImageRange {
 }
 
 fn computeElfImageRange() ?ImageRange {
-    const base = @intFromPtr(&__ehdr_start);
+    const base = @intFromPtr(elfHeaderStart() orelse return null);
     const base_bytes: [*]const u8 = @ptrFromInt(base);
     const ehdr = std.mem.bytesToValue(std.elf.ElfN.Ehdr, base_bytes[0..@sizeOf(std.elf.ElfN.Ehdr)]);
     if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return null;

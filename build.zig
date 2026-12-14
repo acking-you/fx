@@ -133,6 +133,10 @@ pub fn build(b: *std.Build) void {
     _ = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
     attachColdBlobs(b, watcher_check.root_module);
     watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
+    // fork(byok): an expected compile error does not survive incremental
+    // compilation's rebuilds (`zig build --watch -fincremental` reports the
+    // check as failed), so this check always compiles from scratch.
+    watcher_check.incremental = false;
     const watcher_check_step = b.step("check-single-threaded-watcher", "Check that a single-threaded build refuses the gateway's cancel watcher");
     watcher_check_step.dependOn(&watcher_check.step);
 

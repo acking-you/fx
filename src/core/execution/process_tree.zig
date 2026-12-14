@@ -4773,18 +4773,24 @@ test "activity sample grows for a busy or writing child and stays flat for a sle
     try std.testing.expectEqual(@as(usize, 1), try sleepy.stdout.?.readStreaming(io, &.{&ready}));
     var sleepy_tracker = try Tracker.init(std.testing.allocator);
     defer sleepy_tracker.deinit();
-    // Wait until exec + dyld finish and two consecutive samples match before taking s1.
+    // Wait until exec + dyld finish before taking s1: the samples must stay
+    // equal for 200 ms. fork(byok): two back-to-back equal samples were not
+    // enough on a loaded CI runner, where the shell could still be
+    // descheduled before `exec sleep` and spend a clock tick after s1.
     var s1 = sleepy_tracker.sampleActivity(sleepy.id.?, true);
     var settled = false;
-    const settle_deadline_ms = io_mod.milliTimestamp() + 2_000;
+    var stable_since_ms = io_mod.milliTimestamp();
+    const settle_deadline_ms = stable_since_ms + 10_000;
     while (io_mod.milliTimestamp() < settle_deadline_ms) {
         const next = sleepy_tracker.sampleActivity(sleepy.id.?, true);
-        if (std.meta.eql(s1, next)) {
+        const now_ms = io_mod.milliTimestamp();
+        if (!std.meta.eql(s1, next)) {
             s1 = next;
+            stable_since_ms = now_ms;
+        } else if (now_ms - stable_since_ms >= 200) {
             settled = true;
             break;
         }
-        s1 = next;
         std.Thread.yield() catch std.atomic.spinLoopHint();
     }
     try std.testing.expect(settled);
