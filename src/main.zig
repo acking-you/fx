@@ -19642,6 +19642,13 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             defer app.skills.items = &.{};
             const label = try alloc.print("{t} closed by {t}, Esc hid the list first: {}", .{ case.menu, case.exit, esc_hid_list });
             defer alloc.free(label);
+            // fork(byok): a catalog fetched just now for this access, so the
+            // model picker's revalidation starts no live fetch (R7.3). A
+            // fetch's detached open job outlives the App and the test, and
+            // has crashed the test runner's teardown on linux-aarch64.
+            app.model_cache.state = .ready;
+            app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+            app.model_cache.last_attempt_ms = model_catalog.clockMs();
 
             try sendTerminalBytes(&app, "use $de");
             try expectSkillListNamed(&app, label, "use ".len);
@@ -19651,6 +19658,7 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
             }
 
             try openDraftAsideMenu(&app, child, case.menu, label);
+            try std.testing.expect(app.model_cache.thread == null);
             try closeDraftAsideMenu(&app, case.exit);
 
             const want_composer = try alloc.print("{s}: composer \"use $de\", draft set aside false", .{label});

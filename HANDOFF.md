@@ -307,6 +307,16 @@
   prompt on the same session be cancelled); a control request's 60 s cover the write wait; the
   writer retries a frame until fx takes it or closes, so a reply nobody waits on isn't dropped.
   The changelog's writeStdin line now names `fx/unifiedExec/writeStdin`.
+- Stage 7, review rounds 5 to 7 (2026-12-14). fx: nothing new in the code. infx (7b5f7e9, 658d153,
+  be2fb4a): a prompt sent right after a dropped one waits up to 30 s for fx to end the dropped turn
+  instead of failing "Prompt already in progress"; guard, reader and writer agree on the turn slot
+  (lock order `active` then `pending`), so a turn fx already answered, or a prompt fx never got, frees
+  its slot; an ACP peer's cancel stays behind its prompt. Round 7 found nothing significant.
+- CI: "every menu that sets a $ draft aside…" crashed linux-aarch64 unit shard 2 three times (also
+  before these rounds). Cause (reproduced on x86_64 by forcing the network path): its Ctrl+P cases
+  opened the model picker, whose revalidation started a live catalog fetch; the fetch's detached open
+  job outlived the test and touched std.testing.io during the runner's teardown. Upstream issue; the
+  test now marks the catalog fresh first, as upstream 8eaf4d0f6 did for the fork test.
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
