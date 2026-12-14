@@ -253,6 +253,22 @@
     once when a hooks config exists; Windows storage helpers check the UTF-16 length (256);
     device_oauth requires https verification_uri except loopback; SHA-pin actions in publishing
     workflows; then infx MAX_FRAME (1 MiB, crates/infx/src/runtime.rs:18) raised to what fx can emit.
+  - done since (2026-12-14): release changes above (c41f1257a); device verification page https unless
+    loopback; Windows storage UTF-16 length check; fx_last_error on every non-zero return (be9cbcad3);
+    scopedAsync runs a task it can't wrap at once, inside the scope (300b48b22); a profile with
+    `experimental.hooks: true` gets one warning note (`retired_hooks`) at startup and in `fx doctor`;
+    embedded runtimes also drop AI_GATEWAY_*, VERCEL_*, GEMINI_*, GOOGLE_*, XAI_*, OPENROUTER_* (proxy
+    variables stay); every action in ci.yml and native-libraries.yml pinned by SHA. infx (local commit
+    abd6f59, pushed with the next pin): sends frames up to 8 MiB (fx's read limit), reads up to 64 MiB.
+  - not changed, with reason: `experimental.monitor` stays, because the monitor tool is still in this
+    build and the switch is how it is offered. Google sign-in secret: a build without it already says
+    "This build has no Google client secret…"; a fork must not reuse fx's Google client, so the
+    workflows pass no secret until the owner registers a client of their own.
+  - deferred: owner-only DACL on Windows credential files (files under the user profile are already
+    limited to the user, SYSTEM and Administrators; a custom infx `home` elsewhere is the host's choice);
+    explicit runtime config vs a saved gateway-auth.json binding (both look up per profile base_url;
+    settle precedence in round 2); Windows cmd.exe quoting (std's argv quoting would need a raw command
+    line; documented that Windows needs Git Bash).
   - lower, document or decide later: Windows trashSession unlock-before-rename window; Windows terminal
     hang-up never detected; fx could derive the revoke URL from a loopback issuer override.
   - won't fix, owner's decision (2026-12-14, "保持 byok 原样"): web_fetch fetches any host (private,
