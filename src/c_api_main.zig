@@ -20,6 +20,17 @@ fn fail(err: anyerror) c_int {
     };
 }
 
+/// fork(byok): code 1, a null or empty argument. It sets the message too, so
+/// `fx_last_error` never shows an earlier call's error after it.
+fn invalid() c_int {
+    return invalidBecause("InvalidArgument");
+}
+
+fn invalidBecause(name: []const u8) c_int {
+    _ = std.mem.printSentinel(&error_buffer, "{s}", .{name}, 0) catch unreachable;
+    return 1;
+}
+
 fn unwrap(handle: *Handle) *runtime.Runtime {
     return @ptrCast(@alignCast(handle));
 }
@@ -37,27 +48,30 @@ export fn fx_last_error() callconv(.c) [*:0]const u8 {
 }
 
 export fn fx_runtime_create(config: ?[*]const u8, length: usize, output: ?*?*Handle) callconv(.c) c_int {
-    const destination = output orelse return 1;
+    const destination = output orelse return invalid();
     destination.* = null;
-    const bytes = config orelse return 1;
+    const bytes = config orelse return invalid();
     const instance = runtime.Runtime.create(std.heap.c_allocator, bytes[0..length]) catch |err| return fail(err);
     destination.* = @ptrCast(instance);
     return 0;
 }
 
 export fn fx_runtime_write(handle: ?*Handle, bytes: ?[*]const u8, length: usize) callconv(.c) c_int {
-    const instance = unwrap(handle orelse return 1);
-    const input = bytes orelse return 1;
+    const instance = unwrap(handle orelse return invalid());
+    const input = bytes orelse return invalid();
+    // fork(byok): the input queue never has room for more than its limit, so
+    // FX_BACKPRESSURE here would have a host retry the write forever.
+    if (length > instance.input.limit) return invalidBecause("FrameTooLarge");
     instance.input.write(input[0..length]) catch |err| return fail(err);
     return 0;
 }
 
 export fn fx_runtime_read(handle: ?*Handle, buffer: ?[*]u8, capacity: usize, written: ?*usize) callconv(.c) c_int {
-    const result = written orelse return 1;
+    const result = written orelse return invalid();
     result.* = 0;
-    const instance = unwrap(handle orelse return 1);
-    const destination = buffer orelse return 1;
-    if (capacity == 0) return 1;
+    const instance = unwrap(handle orelse return invalid());
+    const destination = buffer orelse return invalid();
+    if (capacity == 0) return invalid();
     result.* = instance.output.read(destination[0..capacity]) catch |err| return fail(err);
     return 0;
 }

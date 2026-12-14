@@ -3423,8 +3423,14 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
     if (comptime host_target.is_wasm) return null;
     const active = input.sandbox_policy orelse return null;
     const tool = registeredTool(input, call.name) orelse return null;
-    // fork(byok): Unified Exec always runs here; no placement can refuse it.
-    if (tool.executor_kind == .exec_command) return null;
+    // fork(byok): Unified Exec runs only on this machine; it has no sandbox
+    // placement. While the sandbox policy is on (or its config is invalid),
+    // running it here would silently bypass the policy, so it is refused.
+    if (tool.executor_kind == .exec_command) {
+        const texts = try execCommandSandboxRefusal(arena, active);
+        traceRefusal("admission", texts.display orelse texts.model);
+        return texts;
+    }
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const command = try tool_args.requiredStringArg(args, "command");
     const fields: RunFields = .{
@@ -3438,6 +3444,23 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
     const refusal = try shellRunRefusalTexts(arena, active, input.workspace_root, command, fields, tool.captured_command_host == .native);
     if (refusal) |texts| traceRefusal("admission", texts.display orelse texts.model);
     return refusal;
+}
+
+/// fork(byok): `exec_command` runs on this machine only. The refusal it gets
+/// while `experimental.sandbox_execution` is on, naming the config problem when
+/// the sandbox config is invalid.
+pub const exec_command_sandbox_text = refusal_prefix ++
+    "exec_command runs only on this machine, and experimental.sandbox_execution is on, " ++
+    "so fx does not run commands outside the sandbox. Turn off experimental.sandbox_execution " ++
+    "to run commands on this machine.";
+
+fn execCommandSandboxRefusal(arena: Allocator, sandbox: *const sandbox_policy.Policy) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    if (sandbox.loaded == .invalid) return model_context_encoding.formatModelAndDisplay(
+        arena,
+        "{s}{f}{s}",
+        .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
+    );
+    return .{ .model = try arena.dupe(u8, exec_command_sandbox_text) };
 }
 
 /// The request a run's `runner` names. Decode has already refused any other value.
@@ -13143,6 +13166,47 @@ test "command admission reports invalid workdir with default cwd recovery" {
         }
     }
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
+}
+
+test "fork(byok): exec_command is refused before any permission step while the sandbox policy is on" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    input.permission_prompter = recording.prompter();
+    const call: ToolCall = .{ .id = "exec-sandbox", .name = "exec_command", .arguments_json = "{\"cmd\":\"ls\"}" };
+
+    // Policy on, no config file: still refused, never run on the host.
+    const on = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example", null);
+    defer on.destroy();
+    input.sandbox_policy = on;
+    for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+        const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+        try std.testing.expectEqualStrings(exec_command_sandbox_text, outcome.tool_failure orelse return error.TestExpectedRefusal);
+        try std.testing.expect(outcome.execution_authority == null);
+    }
+
+    // An invalid config names the problem and how to fix it.
+    const invalid = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"rules\":7}");
+    defer invalid.destroy();
+    input.sandbox_policy = invalid;
+    const outcome = try requestPermissionOutcome(input, arena, call, .yolo, &.{});
+    const failure = outcome.tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.startsWith(u8, failure, refusal_prefix));
+    try std.testing.expect(std.mem.endsWith(u8, failure, invalid_config_suffix));
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+
+    // Policy off: exec_command goes through the ordinary permission steps.
+    input.sandbox_policy = null;
+    const off = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expect(off.tool_failure == null);
 }
 
 test "command admission default cwd recovery still requires permission" {

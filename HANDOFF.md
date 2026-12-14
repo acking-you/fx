@@ -234,6 +234,92 @@
   `zig build test-session-manager` (585 of 621 pass, 36 skip; skips listed in docs/fork-port/windows.md)
   and two ACP session tests. Version 0.0.21 for the next byok release.
 
+- byok 46c8d5562 released as `v0.0.21` (run 49099237769). infx branch `zig-0.17.1-fx-rebuild` pins it
+  (afafea2, also redirects the ChatGPT revoke URL in its auth tests): infx CI run 49103387280 all green.
+
+- Stage 6, review round 1 (2026-12-13, reviewer read 511ac2ffa..46c8d5562 and the infx branch; nothing
+  confirmed by tests). Fixes go on branch `wip/review-1` (from c191e5f0b, same tree as byok):
+  - done: exec_command refused while the sandbox policy is on (2f0490a8b); libfx output waits for the
+    host instead of ending the runtime, oversize frames pass in pieces (ed39cccad, CI 49105669942 green);
+    writeStdin result cut to the preview size (be7318f87, CI pending).
+  - to do, in this order: release.yml tags only after the changelog check and the GitHub release, and
+    runs ci.yml (workflow_call) first; explicit runtime api_key/base URL vs a saved gateway-auth.json
+    binding (follow byok 0dccefca, else config wins); Windows cmd.exe fallback quoting (`/D /S /C "<cmd>"`)
+    and the ExecRequest/decoder default shell mismatch; owner-only DACL for credential files on Windows;
+    embedded runtime env isolation also strips AI_GATEWAY_*, VERCEL_OIDC_TOKEN, GEMINI_*, GOOGLE_*, XAI_*
+    (keep proxy vars); pass secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET in release/native-libraries and say
+    clearly when a build has no Google sign-in; fx_last_error set/cleared on every non-zero return;
+    environment_scope scopedAsync fails instead of running unscoped; drop `experimental.monitor`, warn
+    once when a hooks config exists; Windows storage helpers check the UTF-16 length (256);
+    device_oauth requires https verification_uri except loopback; SHA-pin actions in publishing
+    workflows; then infx MAX_FRAME (1 MiB, crates/infx/src/runtime.rs:18) raised to what fx can emit.
+  - done since (2026-12-14): release changes above (c41f1257a); device verification page https unless
+    loopback; Windows storage UTF-16 length check; fx_last_error on every non-zero return (be9cbcad3);
+    scopedAsync runs a task it can't wrap at once, inside the scope (300b48b22); a profile with
+    `experimental.hooks: true` gets one warning note (`retired_hooks`) at startup and in `fx doctor`;
+    embedded runtimes also drop AI_GATEWAY_*, VERCEL_*, GEMINI_*, GOOGLE_*, XAI_*, OPENROUTER_* (proxy
+    variables stay); every action in ci.yml and native-libraries.yml pinned by SHA. infx (local commit
+    abd6f59, pushed with the next pin): sends frames up to 8 MiB (fx's read limit), reads up to 64 MiB.
+  - not changed, with reason: `experimental.monitor` stays, because the monitor tool is still in this
+    build and the switch is how it is offered. Google sign-in secret: a build without it already says
+    "This build has no Google client secret…"; a fork must not reuse fx's Google client, so the
+    workflows pass no secret until the owner registers a client of their own.
+  - deferred: owner-only DACL on Windows credential files (files under the user profile are already
+    limited to the user, SYSTEM and Administrators; a custom infx `home` elsewhere is the host's choice);
+    explicit runtime config vs a saved gateway-auth.json binding (both look up per profile base_url;
+    settle precedence in round 2); Windows cmd.exe quoting (std's argv quoting would need a raw command
+    line; documented that Windows needs Git Bash).
+  - lower, document or decide later: Windows trashSession unlock-before-rename window; Windows terminal
+    hang-up never detected; fx could derive the revoke URL from a loopback issuer override.
+  - won't fix, owner's decision (2026-12-14, "保持 byok 原样"): web_fetch fetches any host (private,
+    metadata) with no permission review, as byok did.
+  Then a fresh reviewer for round 2.
+
+- Round 1 closed at 4f2859d2c (version 0.0.22, CI run 49274358159 all 28 jobs green). The owner's
+  instruction (2026-12-14): keep running review rounds and fixing without asking between them; once a
+  round finds nothing, merge into byok (that releases), then move infx to it.
+
+- Stage 7, review round 2 (2026-12-14, fresh reviewer on c191e5f0b..4f2859d2c, the fork code and the
+  infx branch). Five findings:
+  - fixed: release.yml called native-libraries.yml itself and through ci.yml, so the second call
+    uploaded the same `fx-native-*` names and failed; the release now takes them from the CI call
+    (749b08a36). scopedGroupAsync ran a task it couldn't wrap unscoped; it now runs it inline as
+    scopedAsync does. exec_command/write_stdin are no longer offered while a sandbox policy is loaded
+    (`Options.sandbox_execution`, set from the `runner` variant), so bash-first mode does not apply
+    there either. The embedded input queue holds one 8 MiB frame plus its newline, and fx.h says to
+    write again on FX_BACKPRESSURE; infx retries such a write (infx a634491, later 332d7df and the
+    round-4 change below).
+  - kept as byok designed it: a pair saved by `configure_provider` wins over the runtime config's
+    api_key/base URL (byok_binding.zig's header, docs/fork-port/provider.md). infx's README and
+    Builder docs now say so (infx 7df0b55). This was the round-1 open question.
+- Stage 7, review round 3 (2026-12-14, fresh reviewer on 4f2859d2c..f3d35837f, infx abd6f59..a634491,
+  and a second sweep of provider_control, libfx_steering, auth, unified exec, web tools, Windows
+  storage and infx's runtime/acp/session/tool). It confirmed every round-2 fix and found three low
+  items, all only when fx's input queue is full:
+  - fixed: a write longer than the input queue got FX_BACKPRESSURE forever; fx_runtime_write now
+    returns FX_INVALID_ARGUMENT ("FrameTooLarge") and fx.h says so.
+  - fixed in infx (332d7df): its 30-s retry slept while holding the active-turn lock (a dropped
+    prompt's cancel could stall the reader and be lost) and on Tokio worker threads. One writer
+    thread now writes every frame in order, and requests await their write's result.
+- Stage 7, review round 4 (2026-12-14, fresh reviewer on round 3's changes, the whole 0.0.22 range
+  and the release workflow, which it expects to succeed). Nothing high or medium; fixed in infx:
+  the guard again queues the cancel while it holds the turn slot (releasing it first let a next
+  prompt on the same session be cancelled); a control request's 60 s cover the write wait; the
+  writer retries a frame until fx takes it or closes, so a reply nobody waits on isn't dropped.
+  The changelog's writeStdin line now names `fx/unifiedExec/writeStdin`.
+- Stage 7, review rounds 5 to 7 (2026-12-14). fx: nothing new in the code. infx (7b5f7e9, 658d153,
+  be2fb4a): a prompt sent right after a dropped one waits up to 30 s for fx to end the dropped turn
+  instead of failing "Prompt already in progress"; guard, reader and writer agree on the turn slot
+  (lock order `active` then `pending`), so a turn fx already answered, or a prompt fx never got, frees
+  its slot; an ACP peer's cancel stays behind its prompt. Round 7 found one low item (be2fb4a: a
+  failed prompt write also drops its pending entry; untested, it needs a native write error).
+  Round 8 (fx d79c5f15c, infx be2fb4a) found nothing to fix.
+- CI: "every menu that sets a $ draft aside…" crashed linux-aarch64 unit shard 2 three times (also
+  before these rounds). Cause (reproduced on x86_64 by forcing the network path): its Ctrl+P cases
+  opened the model picker, whose revalidation started a live catalog fetch; the fetch's detached open
+  job outlived the test and touched std.testing.io during the runner's teardown. Upstream issue; the
+  test now marks the catalog fresh first, as upstream 8eaf4d0f6 did for the fork test.
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`

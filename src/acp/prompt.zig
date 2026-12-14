@@ -2355,15 +2355,14 @@ fn writeUnifiedExecResult(
     alloc: Allocator,
     session_id: []const u8,
     requested_process_id: u64,
+    max_output_tokens: ?u64,
     result: unified_exec_runtime.Manager.Result,
 ) !void {
-    var output: std.ArrayList(u8) = .empty;
-    defer output.deinit(alloc);
-    try output.appendSlice(alloc, result.stdout);
-    if (result.stderr.len > 0) {
-        if (output.items.len > 0) try output.append(alloc, '\n');
-        try output.appendSlice(alloc, result.stderr);
-    }
+    // fork(byok): stdout and stderr together stay within Unified Exec's
+    // preview size, so one response stays small whatever the process wrote.
+    var combined_truncated = false;
+    const output = try unified_exec_runtime.combinedPreview(alloc, result.stdout, result.stderr, max_output_tokens, &combined_truncated);
+    defer alloc.free(output);
 
     try writer.writeAll("{\"sessionId\":");
     try jsonrpc.writeJsonStr(session_id, writer);
@@ -2371,7 +2370,7 @@ fn writeUnifiedExecResult(
         requested_process_id,
         @tagName(result.status),
     });
-    try jsonrpc.writeJsonStr(output.items, writer);
+    try jsonrpc.writeJsonStr(output, writer);
     try writer.writeAll(",\"wallTimeSeconds\":");
     try writer.print("{d:.3}", .{result.wall_time_seconds});
     try writer.writeAll(",\"exitCode\":");
@@ -2381,7 +2380,7 @@ fn writeUnifiedExecResult(
     try writer.print(",\"stdoutBytes\":{d},\"stderrBytes\":{d},\"truncated\":{s}", .{
         result.stdout_bytes,
         result.stderr_bytes,
-        if (result.stdout_truncated or result.stderr_truncated) "true" else "false",
+        if (result.stdout_truncated or result.stderr_truncated or combined_truncated) "true" else "false",
     });
     if (result.command) |command| {
         try writer.writeAll(",\"command\":");
@@ -2418,7 +2417,7 @@ pub fn handleUnifiedExecWriteStdin(
 
     var response: std.Io.Writer.Allocating = .init(alloc);
     defer response.deinit();
-    try writeUnifiedExecResult(&response.writer, alloc, input.session_id, input.process_id, result);
+    try writeUnifiedExecResult(&response.writer, alloc, input.session_id, input.process_id, input.max_output_tokens, result);
     try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
 }
 
@@ -11240,6 +11239,32 @@ test "ACP Unified Exec process control rejects malformed params with fork error 
     const unknown = unifiedExecRpcError(error.UnknownProcessId);
     try std.testing.expectEqual(ErrorCode.invalid_request, unknown.code);
     try std.testing.expectEqualStrings("Unknown Unified Exec process id", unknown.message);
+}
+
+test "fork(byok): an fx/unifiedExec/writeStdin result keeps stdout and stderr within the preview size" {
+    const alloc = std.testing.allocator;
+    const limit = unified_exec_runtime.default_preview_bytes;
+    var result: unified_exec_runtime.Manager.Result = .{
+        .status = .running,
+        .stdout = try alloc.alloc(u8, limit),
+        .stderr = try alloc.alloc(u8, limit),
+        .stdout_bytes = limit,
+        .stderr_bytes = limit,
+        .stdout_truncated = false,
+        .stderr_truncated = false,
+    };
+    defer result.deinit(alloc);
+    @memset(result.stdout, 'o');
+    @memset(result.stderr, 'e');
+    var response: std.Io.Writer.Allocating = .init(alloc);
+    defer response.deinit();
+    try writeUnifiedExecResult(&response.writer, alloc, "session_1", 3, 1_000_000, result);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.writer.buffered(), .{});
+    defer parsed.deinit();
+    const output = parsed.value.object.get("output").?.string;
+    try std.testing.expect(output.len <= limit + "\n[... output truncated ...]\n".len);
+    try std.testing.expect(parsed.value.object.get("truncated").?.bool);
+    try std.testing.expectEqual(@as(i64, @intCast(limit)), parsed.value.object.get("stdoutBytes").?.integer);
 }
 
 test "ACP process status text lists each live Unified Exec process" {

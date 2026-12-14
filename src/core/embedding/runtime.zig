@@ -27,6 +27,10 @@ const builtin_tools = @import("../../builtins/tools.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
 
 const queue_limit = 8 * 1024 * 1024;
+/// fork(byok): input takes one whole frame the ACP reader accepts
+/// (`jsonrpc.Reader.frame_resource_byte_limit`) with its newline; a host that
+/// gets code 4 (Backpressure) writes the frame again once fx has read.
+const input_queue_limit = jsonrpc.Reader.frame_resource_byte_limit + 1;
 const max_config_bytes = 1024 * 1024;
 const max_environment_entries = 256;
 const max_host_tools = 128;
@@ -164,7 +168,7 @@ pub const Runtime = struct {
             .permission = permission,
             .environment = environment,
             .tools_json = tools_json,
-            .input = byte_queue.Queue.init(allocator, queue_limit),
+            .input = byte_queue.Queue.init(allocator, input_queue_limit),
             .output = byte_queue.Queue.init(allocator, queue_limit),
         };
         // The worker and every thread it starts read `environment`.
@@ -183,6 +187,8 @@ pub const Runtime = struct {
     pub fn destroy(self: *Runtime) void {
         const allocator = self.allocator;
         self.input.abort();
+        // fork(byok): a worker waiting for output room (`writeWait`) ends too.
+        self.output.abort();
         if (self.thread) |thread| thread.join();
         // A thread fx left running, such as a connect that never returned,
         // keeps its own reference.
@@ -260,9 +266,12 @@ pub const Runtime = struct {
         return self.input.read(buffer) catch 0;
     }
 
+    /// fork(byok): output waits for the host to read (backpressure), and a
+    /// frame larger than the queue limit goes through in pieces. Only a
+    /// closed queue or a failed allocation ends the runtime.
     fn writeOutput(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
         const self: *Runtime = @ptrCast(@alignCast(raw.?));
-        self.output.write(bytes) catch |err| {
+        self.output.writeWait(bytes) catch |err| {
             self.exit_code.store(1, .release);
             self.input.abort();
             self.output.close();
@@ -273,7 +282,17 @@ pub const Runtime = struct {
 
 /// The host's variables that pick or reach a provider. A runtime leaves them
 /// out unless its config asks for them, so it reads only its own.
-const provider_prefixes = [_][]const u8{ "FX_", "OPENAI_", "GROK_", "CODEX_" };
+/// fork(byok): the gateway, Vercel, Gemini/Google, xAI and OpenRouter names
+/// too, so a host's own keys never sign a runtime in. Proxy variables stay.
+const provider_prefixes = [_][]const u8{
+    "FX_",     "OPENAI_", "GROK_",   "CODEX_", "AI_GATEWAY_",
+    "VERCEL_", "GEMINI_", "GOOGLE_", "XAI_",   "OPENROUTER_",
+};
+
+fn isProviderVariable(name: []const u8) bool {
+    for (provider_prefixes) |prefix| if (std.mem.startsWith(u8, name, prefix)) return true;
+    return false;
+}
 
 /// Fixture variables older SDK tests set, under the names fx reads.
 const environment_aliases = [_]struct { []const u8, []const u8 }{
@@ -291,10 +310,7 @@ fn runtimeEnvironment(allocator: std.mem.Allocator, config: Config) !std.process
         defer names.deinit(allocator);
         var iterator = environment.iterator();
         while (iterator.next()) |entry| {
-            for (provider_prefixes) |prefix| if (std.mem.startsWith(u8, entry.key_ptr.*, prefix)) {
-                try names.append(allocator, entry.key_ptr.*);
-                break;
-            };
+            if (isProviderVariable(entry.key_ptr.*)) try names.append(allocator, entry.key_ptr.*);
         }
         // `swapRemove` frees the key, so the names are copied first.
         var copied: usize = 0;
@@ -448,6 +464,16 @@ test "fork(byok): embedded host tools become host_tool_runtime entries that need
     try std.testing.expectEqual(@as(usize, 1), set.read_only_tool_names.len);
     try std.testing.expectEqualStrings("sku", host_runtime.dynamic_tools[0].input_schema.object.get("properties").?.object.keys()[0]);
     try std.testing.expect(try hostToolsJson(alloc, &.{}) == null);
+}
+
+test "fork(byok): an embedded runtime drops the host's provider variables and keeps its proxy" {
+    for ([_][]const u8{
+        "FX_PROVIDER",        "OPENAI_API_KEY", "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN",
+        "VERCEL_TOKEN",       "GEMINI_API_KEY", "GOOGLE_API_KEY",     "XAI_API_KEY",
+        "OPENROUTER_API_KEY", "CODEX_HOME",     "GROK_API_KEY",
+    }) |name| try std.testing.expect(isProviderVariable(name));
+    for ([_][]const u8{ "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "PATH", "HOME" }) |name|
+        try std.testing.expect(!isProviderVariable(name));
 }
 
 test "embedded environment keeps its own provider settings and maps fixture names" {

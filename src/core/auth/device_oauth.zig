@@ -264,8 +264,29 @@ fn positiveInteger(root: std.json.Value, name: []const u8, default: ?i64) !i64 {
 fn validateVerificationUri(value: []const u8) !void {
     for (value) |byte| if (byte < 0x21 or byte == 0x7f) return error.InvalidDeviceVerificationUri;
     const uri = std.Uri.parse(value) catch return error.InvalidDeviceVerificationUri;
-    if (uri.host == null or uri.user != null or uri.password != null or
-        (!std.mem.eql(u8, uri.scheme, "https") and !std.mem.eql(u8, uri.scheme, "http"))) return error.InvalidDeviceVerificationUri;
+    if (uri.host == null or uri.user != null or uri.password != null) return error.InvalidDeviceVerificationUri;
+    if (std.mem.eql(u8, uri.scheme, "https")) return;
+    // fork(byok): a page the user is sent to sign in stays on https; only a
+    // loopback host (the tests' local fixtures) may use http.
+    if (!std.mem.eql(u8, uri.scheme, "http")) return error.InvalidDeviceVerificationUri;
+    var host_buffer: [256]u8 = undefined;
+    const host = uri.host.?.toRaw(&host_buffer) catch return error.InvalidDeviceVerificationUri;
+    if (!isLoopbackHost(host)) return error.InvalidDeviceVerificationUri;
+}
+
+fn isLoopbackHost(host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "[::1]")) return true;
+    const ip4 = std.Io.net.Ip4Address.parse(host, 0) catch return false;
+    return ip4.bytes[0] == 127;
+}
+
+test "fork(byok): a device verification page is https unless it is a loopback fixture" {
+    try validateVerificationUri("https://accounts.example/device");
+    try validateVerificationUri("http://127.0.0.1:4100/device");
+    try validateVerificationUri("http://localhost:4100/device");
+    try std.testing.expectError(error.InvalidDeviceVerificationUri, validateVerificationUri("http://accounts.example/device"));
+    try std.testing.expectError(error.InvalidDeviceVerificationUri, validateVerificationUri("http://127.example/device"));
+    try std.testing.expectError(error.InvalidDeviceVerificationUri, validateVerificationUri("ftp://accounts.example/device"));
 }
 
 fn parseTokens(alloc: Allocator, bytes: []const u8) !oauth.TokenSet {

@@ -1,8 +1,9 @@
 name: Release
 
 # byok's release: a push to byok whose src/version.zig names a version with no
-# tag yet builds fx for each platform and libfx for each infx target
-# (native-libraries.yml), tags the commit and publishes a GitHub Release. It
+# tag runs the CI suite (ci.yml, which also builds libfx for each infx target
+# through native-libraries.yml), builds fx for each platform, tags the commit
+# and publishes a GitHub Release. It
 # never runs from any other branch; docs/fork-port/ci.md.
 
 on:
@@ -47,8 +48,26 @@ jobs:
             echo "Tag ${TAG} missing, release needed"
           fi
 
-  build-linux:
+      # fork(byok): checked before anything is built or tagged, so a missing
+      # entry stops the release instead of leaving a tag with no release.
+      - name: Check changelog entry
+        if: steps.check.outputs.needed == 'true'
+        run: |
+          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > /tmp/release-notes.md
+          LINES=$(wc -l < /tmp/release-notes.md | tr -d ' ')
+          if [ "$LINES" -lt 2 ]; then
+            echo "::error::No release notes between <!-- release:start --> and <!-- release:end --> in CHANGELOG.md"
+            exit 1
+          fi
+
+  # fork(byok): the whole CI suite (ci.yml) passes before a release builds.
+  tests:
     needs: check-version
+    if: needs.check-version.outputs.needed == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  build-linux:
+    needs: [check-version, tests]
     if: needs.check-version.outputs.needed == 'true'
     name: Build ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -88,7 +107,7 @@ jobs:
             fx-${{ matrix.name }}.tar.gz.sha256
 
   build-macos-x86_64:
-    needs: check-version
+    needs: [check-version, tests]
     if: needs.check-version.outputs.needed == 'true'
     name: Build macos-x86_64
     runs-on: macos-15-intel
@@ -130,7 +149,7 @@ jobs:
             fx-macos-x86_64.tar.gz.sha256
 
   build-macos-arm64:
-    needs: check-version
+    needs: [check-version, tests]
     if: needs.check-version.outputs.needed == 'true'
     name: Build macos-aarch64
     runs-on: macos-15
@@ -172,7 +191,7 @@ jobs:
             fx-macos-aarch64.tar.gz.sha256
 
   build-windows-x86_64:
-    needs: check-version
+    needs: [check-version, tests]
     if: needs.check-version.outputs.needed == 'true'
     name: Build windows-x86_64
     runs-on: windows-2025
@@ -206,13 +225,11 @@ jobs:
             fx-windows-x86_64.zip
             fx-windows-x86_64.zip.sha256
 
-  native-libraries:
-    needs: check-version
-    if: needs.check-version.outputs.needed == 'true'
-    uses: ./.github/workflows/native-libraries.yml
-
   release:
-    needs: [check-version, build-linux, build-macos-x86_64, build-macos-arm64, build-windows-x86_64, native-libraries]
+    # fork(byok): ci.yml (the tests job) already builds libfx for each infx
+    # target through native-libraries.yml and uploads fx-native-<target> in
+    # this run; a second call would upload the same names and fail.
+    needs: [check-version, tests, build-linux, build-macos-x86_64, build-macos-arm64, build-windows-x86_64]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -225,15 +242,6 @@ jobs:
         with:
           pattern: fx-*
           merge-multiple: true
-
-      - name: Create git tag
-        env:
-          RELEASE_TAG: ${{ needs.check-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          git tag -- "$RELEASE_TAG"
-          git push origin "refs/tags/${RELEASE_TAG}"
 
       - name: Extract changelog entry
         run: |
@@ -249,6 +257,9 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.check-version.outputs.version }}
+          # fork(byok): the release creates its tag on this commit, so a tag
+          # exists only with a published release.
+          target_commitish: ${{ github.sha }}
           body_path: /tmp/release-notes.md
           files: |
             fx-*.tar.gz

@@ -1526,6 +1526,71 @@ const HeadTailBuffer = struct {
     }
 };
 
+/// fork(byok): the preview Unified Exec gives by default: `max_output_tokens`
+/// left out, 10,000 tokens at 4 bytes each.
+pub const default_preview_bytes: usize = maxOutputBytes(null);
+
+/// fork(byok): stdout and stderr joined as the model sees them (stdout, a
+/// newline, stderr), cut to `max_output_tokens`' preview size and never past
+/// `default_preview_bytes`. A cut keeps the head and the tail around the same
+/// marker the streams use. `truncated` is set when bytes were left out.
+pub fn combinedPreview(
+    alloc: Allocator,
+    stdout: []const u8,
+    stderr: []const u8,
+    max_output_tokens: ?u64,
+    truncated: *bool,
+) ![]u8 {
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(alloc);
+    try combined.appendSlice(alloc, stdout);
+    if (stderr.len > 0) {
+        if (combined.items.len > 0) try combined.append(alloc, '\n');
+        try combined.appendSlice(alloc, stderr);
+    }
+    const limit = @max(@as(usize, 1), @min(default_preview_bytes, maxOutputBytes(max_output_tokens)));
+    if (combined.items.len <= limit) {
+        truncated.* = false;
+        return combined.toOwnedSlice(alloc);
+    }
+    truncated.* = true;
+    const marker = "\n[... output truncated ...]\n";
+    const head = utf8SafeHead(combined.items, limit / 2);
+    const tail = utf8SafeTail(combined.items, limit - limit / 2);
+    const bytes = try alloc.alloc(u8, head.len + marker.len + tail.len);
+    @memcpy(bytes[0..head.len], head);
+    @memcpy(bytes[head.len..][0..marker.len], marker);
+    @memcpy(bytes[head.len + marker.len ..], tail);
+    return bytes;
+}
+
+test "fork(byok): a combined preview stays within the default preview size" {
+    const alloc = std.testing.allocator;
+    var truncated = false;
+    const small = try combinedPreview(alloc, "out", "err", null, &truncated);
+    defer alloc.free(small);
+    try std.testing.expectEqualStrings("out\nerr", small);
+    try std.testing.expect(!truncated);
+
+    const big_out = try alloc.alloc(u8, default_preview_bytes);
+    defer alloc.free(big_out);
+    @memset(big_out, 'o');
+    const big_err = try alloc.alloc(u8, default_preview_bytes);
+    defer alloc.free(big_err);
+    @memset(big_err, 'e');
+    // A larger request is held to the default preview size.
+    const capped = try combinedPreview(alloc, big_out, big_err, 1_000_000, &truncated);
+    defer alloc.free(capped);
+    try std.testing.expect(truncated);
+    try std.testing.expect(capped.len <= default_preview_bytes + "\n[... output truncated ...]\n".len);
+    try std.testing.expect(std.mem.startsWith(u8, capped, "ooo"));
+    try std.testing.expect(std.mem.endsWith(u8, capped, "eee"));
+    // A smaller request is honoured.
+    const smaller = try combinedPreview(alloc, big_out, "", 10, &truncated);
+    defer alloc.free(smaller);
+    try std.testing.expect(smaller.len <= 40 + "\n[... output truncated ...]\n".len);
+}
+
 fn maxOutputBytes(max_output_tokens: ?u64) usize {
     const tokens = max_output_tokens orelse 10_000;
     const bytes = std.math.mul(usize, std.math.cast(usize, tokens) orelse output_limit, 4) catch output_limit;

@@ -114,9 +114,13 @@ fn scopedAsync(
     start: ResultStart,
 ) ?*std.Io.AnyFuture {
     const environment = active orelse return original_vtable.async(userdata, result, result_alignment, context, context_alignment, start);
-    // Without room for the envelope the task runs unscoped, as it did before.
-    const envelope = PackedContext.init(environment, start, context, context_alignment) orelse
-        return original_vtable.async(userdata, result, result_alignment, context, context_alignment, start);
+    // fork(byok): without room for the envelope the task runs here, at once,
+    // on this thread, which is inside the scope; it never runs unscoped.
+    // `async` returning null means the result is already written.
+    const envelope = PackedContext.init(environment, start, context, context_alignment) orelse {
+        start(context.ptr, result.ptr);
+        return null;
+    };
     defer envelope.deinit();
     return original_vtable.async(userdata, result, result_alignment, envelope.bytes, envelope.alignment, runResultTask);
 }
@@ -147,8 +151,10 @@ fn scopedGroupAsync(
     start: GroupStart,
 ) void {
     const environment = active orelse return original_vtable.groupAsync(userdata, group, context, context_alignment, start);
+    // fork(byok): as in `scopedAsync`, a task the scope can't wrap runs here,
+    // inside the scope, as std's `noGroupAsync` runs one.
     const envelope = PackedContext.init(environment, start, context, context_alignment) orelse
-        return original_vtable.groupAsync(userdata, group, context, context_alignment, start);
+        return start(context.ptr);
     defer envelope.deinit();
     original_vtable.groupAsync(userdata, group, envelope.bytes, envelope.alignment, runGroupTask);
 }

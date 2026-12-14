@@ -35,6 +35,11 @@ pub const Options = struct {
     /// `web.run`, hosted Responses search, or local execution) instead of
     /// the Vercel gateway's provider advertisement.
     web_search_function: bool = false,
+    /// fork(byok): a sandbox policy is loaded (valid or not). Admission then
+    /// refuses every `exec_command` call (`tool_admission.commandCallRefusal`),
+    /// so Unified Exec is not offered, and bash-first mode does not apply.
+    /// `shell_projection` sets it from its `runner` variant.
+    sandbox_execution: bool = false,
 
     pub fn bashFirstEffective(self: Options) bool {
         return self.bash_first.resolve(self.permission_mode);
@@ -608,7 +613,7 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
     // fork(byok): Unified Exec needs a host that spawns processes.
     if ((tool.executor_kind == .exec_command or tool.executor_kind == .write_stdin) and
-        !unifiedExecSupported()) return false;
+        (!unifiedExecSupported() or options.sandbox_execution)) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
     if (std.mem.eql(u8, tool.name, "web_search") and !options.web_search_available) return false;
@@ -1155,6 +1160,16 @@ test "bash-first auto follows the permission mode in the projection" {
     var ask_on = try buildTestExecProjection(std.testing.allocator, .{ .permission_mode = .ask, .bash_first = .on });
     defer ask_on.deinit(std.testing.allocator);
     try expectNotContainsName(ask_on.advertised_names, "grep_files");
+}
+
+test "fork(byok): a sandbox policy takes exec_command away and leaves bash-first off" {
+    var projection = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .on, .sandbox_execution = true });
+    defer projection.deinit(std.testing.allocator);
+    try expectNotContainsName(projection.advertised_names, "exec_command");
+    try expectContainsName(projection.advertised_names, "grep_files");
+    try expectContainsName(projection.advertised_names, "glob_files");
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "Bash-first mode") == null);
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "default shell for exec_command") == null);
 }
 
 test "bash-first is inert when the tool set has no exec_command" {

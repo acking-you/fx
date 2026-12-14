@@ -21,9 +21,10 @@ pub fn buildModelToolProjection(
     registry: mode_registry.Registry,
     tool_set: tool_set_contract.ToolSet,
     mode_id: []const u8,
-    options: tool_projection.Options,
+    base_options: tool_projection.Options,
     variant: ShellVariant,
 ) !tool_projection.EffectiveToolProjection {
+    const options = withSandbox(base_options, variant);
     const tools = (try swappedTools(alloc, tool_set, variant)) orelse
         return registry.buildModelToolProjection(alloc, tool_set, mode_id, options);
     defer alloc.free(tools);
@@ -35,13 +36,22 @@ pub fn buildModelToolProjection(
 pub fn buildModelToolProjectionForSet(
     alloc: std.mem.Allocator,
     tool_set: tool_set_contract.ToolSet,
-    options: tool_projection.Options,
+    base_options: tool_projection.Options,
     variant: ShellVariant,
 ) !tool_projection.EffectiveToolProjection {
+    const options = withSandbox(base_options, variant);
     const tools = (try swappedTools(alloc, tool_set, variant)) orelse
         return tool_projection.buildModelToolProjectionForSet(alloc, tool_set, options);
     defer alloc.free(tools);
     return tool_projection.buildModelToolProjectionForSet(alloc, withTools(tool_set, tools), options);
+}
+
+/// fork(byok): a surface with a sandbox policy offers no Unified Exec
+/// (`tool_projection.Options.sandbox_execution`).
+fn withSandbox(options: tool_projection.Options, variant: ShellVariant) tool_projection.Options {
+    var copy = options;
+    copy.sandbox_execution = copy.sandbox_execution or variant.runner;
+    return copy;
 }
 
 /// A copy of the tool list with its `shell` tool replaced. Null when the
@@ -95,7 +105,7 @@ test "the default variant is the plain projection, and the shell variants change
 
     var direct = try modes.registry.buildModelToolProjection(alloc, tool_set, "auto", .{});
     defer direct.deinit(alloc);
-    inline for (.{ ShellVariant{}, ShellVariant{ .runner = true }, ShellVariant{ .process_only = true, .runner = true } }) |variant| {
+    inline for (.{ ShellVariant{}, ShellVariant{ .process_only = true } }) |variant| {
         var plain = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, variant);
         defer plain.deinit(alloc);
         try std.testing.expectEqual(direct.advertised_functions.len, plain.advertised_functions.len);
@@ -108,5 +118,15 @@ test "the default variant is the plain projection, and the shell variants change
         }
         try std.testing.expect(functionNamed(plain, "shell") == null);
         try std.testing.expect(functionNamed(plain, "exec_command") != null);
+    }
+    // fork(byok): with a sandbox policy (`runner`) Unified Exec is not offered,
+    // so bash-first mode is off and the discovery tools come back.
+    inline for (.{ ShellVariant{ .runner = true }, ShellVariant{ .process_only = true, .runner = true } }) |variant| {
+        var sandboxed = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{}, variant);
+        defer sandboxed.deinit(alloc);
+        try std.testing.expect(functionNamed(sandboxed, "shell") == null);
+        try std.testing.expect(functionNamed(sandboxed, "exec_command") == null);
+        try std.testing.expect(functionNamed(sandboxed, "write_stdin") == null);
+        try std.testing.expect(functionNamed(sandboxed, "grep_files") != null);
     }
 }
