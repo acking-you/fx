@@ -122,6 +122,9 @@ pub const Settings = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, profile-only: offer the monitor tool.
     experimental_monitor: ?bool = null,
+    /// fork(byok): `experimental.hooks` is true in this layer. This fork has
+    /// no hooks, so loading reports it once instead of ignoring it silently.
+    retired_hooks_on: bool = false,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,
     /// Owned absolute directories whose contents symlinked skills may resolve
@@ -274,6 +277,9 @@ pub const ConfigDiagnosticCause = enum {
     mod_provider_problem,
     unsupported_proxy,
     refused_gateway_base_url,
+    /// fork(byok): a settings file turns on `experimental.hooks`, which this
+    /// build no longer has.
+    retired_hooks,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -290,7 +296,7 @@ pub const ConfigDiagnostic = struct {
     /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
     pub fn isWarning(self: ConfigDiagnostic) bool {
         return switch (self.cause) {
-            .refused_gateway_base_url, .unsupported_proxy => true,
+            .refused_gateway_base_url, .unsupported_proxy, .retired_hooks => true,
             else => false,
         };
     }
@@ -300,6 +306,7 @@ pub const ConfigDiagnostic = struct {
         return switch (self.cause) {
             .private_state_permissions_tightened => profile_paths.displayText("Other users could write to ~/.fx, so fx took that access away. " ++
                 "If you didn't write ~/.fx/settings.json yourself, check it."),
+            .retired_hooks => retired_hooks_note,
             else => self.message,
         };
     }
@@ -320,6 +327,10 @@ pub const ConfigDiagnostic = struct {
         self.* = undefined;
     }
 };
+
+/// fork(byok): the note for `.retired_hooks`.
+pub const retired_hooks_note = "experimental.hooks is on in settings.json, but this fx has no hooks, so no hook file runs. " ++
+    "Remove experimental.hooks.";
 
 /// The diagnostic cause that records a refused `FX_*` override.
 fn refusedCause(override: types.RefusedEnvOverride) ConfigDiagnosticCause {
@@ -1572,6 +1583,9 @@ fn mergeDetailedSettingsLayer(
         if (incoming.providers) |providers| {
             try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
         }
+        if (incoming.retired_hooks_on and !hasDiagnostic(state.diagnostics.items, .retired_hooks)) {
+            try state.diagnostics.append(alloc, .{ .layer = diagnostic_layer, .cause = .retired_hooks });
+        }
         if (incoming.takeShortcutProblem()) |key| {
             errdefer alloc.free(key);
             try state.diagnostics.append(alloc, .{
@@ -1598,6 +1612,13 @@ fn mergeDetailedSettingsLayer(
             .cause = diagnosticCauseForParseError(err),
         });
     }
+}
+
+fn hasDiagnostic(diagnostics: []const ConfigDiagnostic, cause: ConfigDiagnosticCause) bool {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.cause == cause) return true;
+    }
+    return false;
 }
 
 fn appendProviderWarnings(
@@ -2669,6 +2690,10 @@ fn parseProfileOnlyFields(
             if (experimental_value.object.get("sandbox_execution")) |value| {
                 if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
                 settings.experimental_sandbox_execution = value.bool;
+            }
+            // fork(byok): hooks are gone; remember that a layer still asks for them.
+            if (experimental_value.object.get("hooks")) |value| {
+                if (value == .bool and value.bool) settings.retired_hooks_on = true;
             }
             // The browser build has no monitor tool, so it reads no such setting.
             if (comptime !host_target.is_wasm) {

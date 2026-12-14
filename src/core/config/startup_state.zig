@@ -1687,6 +1687,52 @@ test "loadStartupState diagnoses the retired fuzzy skill setting" {
     try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.retired_skill_match_fuzzy, state.config_diagnostics[0].cause);
 }
 
+test "fork(byok): loadStartupState warns once that hooks are gone when a profile still turns them on" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"hooks\":true}}");
+
+    var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    var state = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    defer state.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
+    const diagnostic = state.config_diagnostics[0];
+    try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.retired_hooks, diagnostic.cause);
+    try std.testing.expect(diagnostic.isWarning());
+    try std.testing.expectEqualStrings(config_runtime.retired_hooks_note, diagnostic.note().?);
+}
+
+test "fork(byok): hooks turned off in a profile load with no warning" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"hooks\":false}}");
+
+    var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    var state = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    defer state.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), state.config_diagnostics.len);
+}
+
 test "credential onboarding can be skipped independently from Keychain" {
     var env = try TestEnv.install(std.testing.allocator, &.{
         .{ .key = "FX_TEST_SKIP_ONBOARDING", .value = "1" },
