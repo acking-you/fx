@@ -67,7 +67,9 @@ and turns the changed paths into the jobs above:
   not a fast-forward, or a commit pushed straight to `byok`, the next branch
   run checks everything.
 - `docs/`, `examples/`, top-level `LICENSE`/`.gitignore` and Markdown outside
-  `src/`, `tests/` and `include/`: nothing runs.
+  `src/`, `tests/` and `include/`: only the format and source checks job
+  runs (a few minutes), since its public-surface audit scans every tracked
+  file.
 - `src/`, `tests/`, `benchmarks/` (whose tests run in `zig build test`):
   format checks, Linux unit tests (both arches), cross builds of fx and of
   libfx (Windows MSVC and macOS), WASM/N-API, Linux native libraries and the

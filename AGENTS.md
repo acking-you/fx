@@ -15,6 +15,8 @@ This fork is used as an embedded SDK (libfx and its C ABI), and two features wer
 * MCP is intentionally unsupported in this fork; do not reintroduce its configuration, transports, tools, menus, or authentication. ACP `session/new`, `session/load`, and `session/resume` accept only an empty `mcpServers`, `mcpCapabilities` are all `false`, and a mod manifest's `mcp` key is read and ignored.
 * User-configurable hooks are intentionally unsupported in this fork; do not reintroduce hook files, hook settings, hook processes, the `/hooks` menu, `fx hook` verbs, or folder trust for them. `experimental.hooks` in settings is read and ignored. The internal event hooks (`src/core/hooks/`, `src/builtins/hooks/`, `src/acp/libfx_hooks.zig`, and the `hooks` build option) are not user hooks and stay.
 
+For agent work on fx, install the fx development skills from [fazxes/fxstack](https://github.com/fazxes/fxstack): copy its skill and tool folders into your agent's skills folder (for fx, `~/.fx/skills/`), and start each task with the `factory` skill.
+
 ## Build and test
 
 fx is written in **Zig 0.17.1**. There is no Node.js runtime and no JavaScript build step for the binary; the suites under `tests/` use Bun and are separate.

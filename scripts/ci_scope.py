@@ -248,6 +248,8 @@ def decide(changed: list[str], macos_needed: bool, windows_reasons: list[str], s
             scope.everything(f"{path}: CI or the build changed")
             return scope
         if kind == "inert":
+            # check-public-surface.sh scans every tracked file, docs too.
+            scope.need("checks", f"{path}: public-surface audit")
             continue
         if kind == "code":
             scope.need("checks", f"{path}: code changed")

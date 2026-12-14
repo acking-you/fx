@@ -370,7 +370,10 @@ others take 1-3; every job saves its whole Zig cache each run (up to 1.6 GB).
   and every deprecated API call replaced.
 - infx: `runtime.rs` split into `runtime/{mod,builder,transport}.rs`; AGENTS.md gained crate-first
   rules.
-- Next: review round 2+, then merge into `byok` (fast-forward; no version change, so no release).
+- Review round 2 fixes: docs and other inert changes run the checks job (its public-surface
+  audit scans every tracked file); CONTRIBUTING/skill links point to docs/agents/; the fxstack
+  line is back in AGENTS.md. infx: main's tip or a PR base is a base only when CI passed on it.
+- Next: review round 3+, then merge into `byok` (fast-forward; no version change, so no release).
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

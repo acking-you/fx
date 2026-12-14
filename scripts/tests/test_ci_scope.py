@@ -69,11 +69,12 @@ class ClassifyTest(unittest.TestCase):
 
 
 class DecideTest(unittest.TestCase):
-    def test_docs_only_runs_nothing(self):
+    def test_docs_only_runs_only_the_checks(self):
+        # check-public-surface.sh scans every tracked file, docs included.
         scope = scope_for(["docs/a.md", "README.md"])
         self.assertEqual(
             {key: value for key, value in scope.outputs().items() if value == "true"},
-            {},
+            {"checks": "true"},
         )
         self.assertEqual(json.loads(scope.outputs()["unit_platforms"]), [])
 
@@ -100,7 +101,7 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(len(json.loads(out["native_matrix"])["include"]), 5)
 
     def test_platform_detectors_need_code(self):
-        # The detectors only run for code; a stray answer for a docs change runs nothing.
+        # The detectors only run for code; a stray answer for a docs change adds no platform.
         scope = scope_for(["docs/a.md"], macos=True, windows=["x"])
         self.assertFalse(scope.macos or scope.windows)
 
