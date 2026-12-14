@@ -275,6 +275,23 @@
     metadata) with no permission review, as byok did.
   Then a fresh reviewer for round 2.
 
+- Round 1 closed at 4f2859d2c (version 0.0.22, CI run 49274358159 all 28 jobs green). The owner's
+  instruction (2026-12-14): keep running review rounds and fixing without asking between them; once a
+  round finds nothing, merge into byok (that releases), then move infx to it.
+
+- Stage 7, review round 2 (2026-12-14, fresh reviewer on c191e5f0b..4f2859d2c, the fork code and the
+  infx branch). Five findings:
+  - fixed: release.yml called native-libraries.yml itself and through ci.yml, so the second call
+    uploaded the same `fx-native-*` names and failed; the release now takes them from the CI call
+    (749b08a36). scopedGroupAsync ran a task it couldn't wrap unscoped; it now runs it inline as
+    scopedAsync does. exec_command/write_stdin are no longer offered while a sandbox policy is loaded
+    (`Options.sandbox_execution`, set from the `runner` variant), so bash-first mode does not apply
+    there either. The embedded input queue holds one 8 MiB frame plus its newline, and fx.h says to
+    write again on FX_BACKPRESSURE; infx retries such a write for up to 30 s (infx a634491).
+  - kept as byok designed it: a pair saved by `configure_provider` wins over the runtime config's
+    api_key/base URL (byok_binding.zig's header, docs/fork-port/provider.md). infx's README and
+    Builder docs now say so (infx 7df0b55). This was the round-1 open question.
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`
