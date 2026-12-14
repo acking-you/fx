@@ -1,0 +1,189 @@
+# CodeMode: call any tool from bash (design)
+
+fork(byok). Status: design, 2026-12-14. Nothing below is built yet; each stage at the end
+says what lands when.
+
+## The ask
+
+The owner wants a bash-first CodeMode, on by default: from a command that `exec_command`
+runs, the model can call every built-in tool of the session, and every custom tool a libfx
+host registers (infx's host tools), and the result goes to the command's standard output.
+MCP stays removed: fx is a library, and an MCP server is one custom tool away.
+
+Why bash and not a JS/TS sandbox: models write bash well, the shell is already there, and it
+composes with pipes, `jq`, loops, files and git. Upstream reached the same conclusion for its
+`fx mcp call` ("code mode for bash"; `tests/tla/mcp_call/design/GOAL.md` in vercel-labs/fx
+lists a JS/TS sandbox as a non-goal).
+
+What it buys:
+
+* A large result goes to a file or a pipe instead of into the model's context. A direct call's
+  result is cut to 64 KiB and anything over 16 KiB becomes a 4 KiB preview plus a
+  `read_tool_result` handle (`tool_result_limits.zig`, `session/result_store.zig`). Through
+  bash the command gets the whole result, and the model sees only what the command prints.
+* Loops and fan-out in one turn: `for f in $(rg -l TODO); do fxtool read_file ...; done`.
+* Composition with host tools: an infx host tool's output can be filtered with `jq` before the
+  model sees it.
+
+## What the model sees
+
+One command on `PATH` inside every `exec_command` process, `fxtool`:
+
+```
+fxtool list                      # the tools this agent may call, one line each
+fxtool help read_file            # description and JSON schema of one tool
+fxtool read_file '{"path":"src/main.zig"}'
+fxtool web_fetch - < args.json   # arguments from standard input
+fxtool info                      # session, agent, limits, protocol version
+```
+
+* Standard output carries only the tool's result text, whole, up to 16 MiB. A larger result
+  is refused as `too_large` and none of it is printed, so a redirect never holds a cut result.
+* Standard error carries errors and, when standard output is not a terminal, one line that
+  describes the result's size and JSON shape (upstream's `shapeSummary`), so the model can
+  filter a file without reading it first.
+* Exit codes (upstream's table): 0 ok, 1 failed or connection lost, 2 usage, 3 no session to
+  reach (outside fx, the command already ended, another protocol version), 4 busy (nothing
+  ran), 5 permission denied (nothing ran), 6 the tool returned an error, 7 result too large.
+
+The model is told in the `exec_command` guidance, next to the default-shell and bash-first
+sentences (`tool_projection.zig`), in about three lines: what `fxtool` does, `list`/`help`,
+and to use it for large or filtered results and loops, and a direct tool call for a small
+answer.
+
+Name: `fxtool`, not `fx`. A libfx host such as infx has no `fx` binary, and an `fx` shim on
+`PATH` would shadow a user's real fx CLI inside commands.
+
+## Which tools
+
+Every tool in the calling agent's active tool set (`tool_call_presentation.activeToolSet`
+in ACP, the app's set in the TUI), native and host, including tools that bash-first mode hides
+from the model (`glob_files`, `grep_files`), except those that make no sense from a command:
+
+| Excluded | Why |
+|---|---|
+| `exec_command`, `write_stdin` | the command already is a shell; recursion |
+| `toolbox` | model-side indirection; `fxtool list`/`help` replace it |
+| `read_tool_result` | reads handles of the model's own context |
+| `subagent`, `ask_user_question` | need the turn's UI and transcript; later stage if wanted |
+| `vision` | returns an image, which has no text form for stdout |
+
+The set is defined once (`code_mode` front door, `callable(tool)`), read by `list`, `help` and
+the call path.
+
+## Permissions: no way around them
+
+A bridge call gets exactly the check a direct call by the same agent would get at that moment:
+
+* The bridge asks `tool_admission.requestPermissionOutcome` with the owning agent's
+  `tool_runtime.Context` (mode, rules, grants, session grants, root user intent for auto review),
+  through a variant of `tool_runtime.checkNestedCall` that keeps the outcome's
+  `execution_authority`, then runs `tool_runtime.executeToolCallAuthorized` with it. There is no
+  other path to a tool (upstream's law L4: `authorize` is the only way to `call`).
+* A prompt pauses the command until the user answers, in the surface's usual way: TUI prompt,
+  ACP `session/request_permission` (so libfx and infx hosts answer it like any other), or a
+  subagent's parent. An "always" answer is the same grant a direct call would store.
+* `web_fetch` keeps the fork's rule (no review, owner's decision 2026-12-14).
+* A subagent's command acts with that subagent's identity and limits.
+* When no one can answer now (a background command between turns, where the surface prompts
+  only inside a turn), the request waits up to 2 minutes for a turn of its agent, then fails
+  with exit 3 and a reason (upstream's `needs_turn`). Stage 3 finds which surfaces need this.
+
+Only processes holding a token in force reach the bridge: each `exec_command` gets a fresh
+32-byte token in its environment, revoked when the command ends (`Manager.stopAndJoin`, which
+every end path passes). Children of the command inherit it while the command runs. The socket
+lives in a private folder (0700, socket 0600).
+
+## Transport
+
+Port upstream's bridge, generalised from MCP tools to any tool:
+
+* `src/core/tool_bridge/` (new module, front door `tool_bridge.zig`, boundary check):
+  * `core.zig`: upstream's pure state machine, nearly unchanged (it is MCP-agnostic, std only):
+    admission order (closed, unauthorized, version, busy), FIFO queue, 16 calls in flight, 64
+    requests in all, at most one call and one reply per request, cleanup when a client, command
+    or agent goes away, every dropped reply logged with its id. Unit tests come with it; the
+    TLA+ model stays upstream's (the fork does not run TLC in CI, `docs/fork-port/ci.md`).
+  * `wire.zig`: one JSON request line per connection, one length-framed reply.
+    `{"v":1,"token":"<hex>","op":"call","tool":"read_file","arguments":{...}}`, plus `list`,
+    `help`, `info`. Reply `{"v":1,"status":"ok","bytes":N}\n<N bytes>`.
+  * `bridge.zig`: the socket server and each command's registration, run as owned `std.Io`
+    tasks (R3.9; no detached threads), started lazily at the first `exec_command` (R2.2), stopped
+    with the process. Stale socket folders of dead processes are swept (upstream `sweep.zig`).
+  * `capability.zig`: what an agent lends the bridge: `authorize`, `call`, `lookup` built from
+    the agent's state at each request.
+* Environment: `child_env.zig` owns the new names `FX_TOOL_SOCKET` and `FX_TOOL_TOKEN`.
+  Unified Exec gains an environment per command (`ExecRequest.environment`, used by both the
+  pipe and the pty spawn), built from the scoped environment plus `child_env.apply` plus the two
+  bridge variables and a `PATH` prepend of the helper's folder. As a side effect `exec_command`
+  children get `FX_SESSION_ID`/`FX_AGENT` as `run_command` children already do.
+
+## The `fxtool` helper
+
+fx is also a library, so the client cannot be `fx` itself (in libfx `self_exe` is the host's
+program). The client is a small separate executable:
+
+* `src/tool_client_main.zig`, std-only plus the shared `wire.zig`, built for the same target as
+  the artifact that embeds it (`ReleaseSmall`, target size well under 200 KB) and embedded with
+  `addAnonymousImport` into the fx executable and `libfx_core`.
+* At the bridge's first start fx writes it once to `<bridge folder>/bin/fxtool` (0700). Writing
+  is skipped when an identical file is there. Mach-O output from the Zig linker is ad-hoc signed,
+  so it runs on arm64 macOS.
+* The napi and wasm surfaces have no Unified Exec, so they embed nothing.
+
+## Platforms
+
+Linux and macOS first. Windows has AF_UNIX sockets since Windows 10 1803, but fx has no
+Windows socket code yet and commands there run under Git Bash; CodeMode is off on Windows,
+with a reason in `fxtool`'s absence and in `fx doctor`, until a later stage adds it. With a
+sandbox policy loaded `exec_command` is not offered, so CodeMode does not apply either.
+
+## On by default, and how to turn it off
+
+`types.CodeModePreference` `auto|on|off`, default `auto`: on wherever `exec_command` is
+advertised on a supported platform. Switches, one per surface, all landing in the same
+preference:
+
+* settings: `code_mode` (`auto`, `on`, `off`) in `settings.json`;
+* TUI: `/code-mode [on|off|auto]` (as `/bash-first`);
+* ACP: `fx/toolMode/set {"codeMode": ...}`, session config option `code_mode`,
+  `_meta.fx.toolModes.codeMode` in `initialize`;
+* libfx runtime config (`fx_runtime_create`): `code_mode` boolean, default true.
+
+Off means: no bridge variables in commands, no `fxtool` on `PATH`, no model guidance, and the
+bridge refuses that agent's requests.
+
+## What shows up for the user and the host
+
+Each bridge call gets its own row, linked to the `exec_command` call that ran it: in ACP a
+`tool_call` update (title `fxtool read_file src/main.zig`, the tool's kind, `rawInput` up to
+16 KiB, status) with `_meta.fx.parentToolCallId`; in the TUI a row in the exec card's group.
+The session log keeps one item per ended call (tool, status), never the arguments or result,
+so a resumed session shows the rows. infx sees its own host tool calls arrive through the usual
+`_infx/tool/call`, so its custom tools work from bash with no infx change.
+
+## Tests
+
+* `core.zig`: upstream's unit tests (admission order, queue order, cleanup, at most once).
+* `wire.zig`: request and reply parsing, limits, fuzz seed.
+* `bridge.zig`: real sockets with a fake capability: happy path, forged token, revoked token
+  after the command ended, denial, a prompt that waits, client that leaves mid-call,
+  `too_large`, busy queue.
+* Unified Exec: a command's environment carries the token and `PATH`; a second command gets
+  another token; the token stops working when the command ends.
+* End to end: `fx ask` against the fake gateway, where the model runs
+  `fxtool read_file ... | wc -c`; ACP with a permission prompt answered by the client; infx: a
+  host tool called through `fxtool` from a command.
+
+## Stages
+
+1. This design.
+2. `tool_bridge` core and wire, the `fxtool` helper, its build and embedding, unit tests.
+3. Bridge server, Unified Exec environment, ACP capability (covers libfx and infx), model
+   guidance, the switches; ACP and `fx ask` end to end.
+4. TUI capability and rows, session log item, `fx doctor` line.
+5. infx: `code_mode` builder option, docs, a host-tool-from-bash test; pin the new fx.
+6. Windows, if wanted.
+
+Each stage: commit, push, note in `HANDOFF.md`. Then review rounds until one finds nothing,
+then merge into `byok` with a version bump (that releases) and move infx to it.

@@ -419,3 +419,10 @@ zig build test            # -Dtest-filter=<name> for a subset
 infx against a local libfx: put `libfx_core.a` and `fx.h` in a dir laid out as
 `crates/infx-sys/build.rs` expects, then
 `INFX_FX_LIB_DIR=<dir> cargo test --workspace --no-default-features --exclude 'infx-native-*'`.
+
+## CodeMode: call any tool from bash (2026-12-14, branch `feat/code-mode`)
+Owner's ask: a bash-first CodeMode, on by default, where a command run by exec_command can call
+every built-in tool and every host tool; MCP stays removed. Design: `docs/fork-port/code-mode.md`
+(upstream's `fx mcp call` bridge generalised to any tool, a small embedded `fxtool` client because
+libfx hosts have no `fx` binary, same admission as a direct call, per-command tokens).
+- Stage 1 (this commit): design only.
