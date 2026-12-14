@@ -9,6 +9,8 @@ name: CI
 
 on:
   workflow_dispatch:
+  # release.yml runs this suite before it builds or tags anything.
+  workflow_call:
   pull_request:
   push:
     branches-ignore:
