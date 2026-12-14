@@ -255,8 +255,8 @@
     workflows; then infx MAX_FRAME (1 MiB, crates/infx/src/runtime.rs:18) raised to what fx can emit.
   - lower, document or decide later: Windows trashSession unlock-before-rename window; Windows terminal
     hang-up never detected; fx could derive the revoke URL from a loopback issuer override.
-  - owner's decision, not changed: web_fetch fetches any host (private, metadata) with no permission
-    review, as byok did.
+  - won't fix, owner's decision (2026-12-14, "保持 byok 原样"): web_fetch fetches any host (private,
+    metadata) with no permission review, as byok did.
   Then a fresh reviewer for round 2.
 
 ## Remaining steps, in order
