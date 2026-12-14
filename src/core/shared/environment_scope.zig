@@ -151,8 +151,10 @@ fn scopedGroupAsync(
     start: GroupStart,
 ) void {
     const environment = active orelse return original_vtable.groupAsync(userdata, group, context, context_alignment, start);
+    // fork(byok): as in `scopedAsync`, a task the scope can't wrap runs here,
+    // inside the scope, as std's `noGroupAsync` runs one.
     const envelope = PackedContext.init(environment, start, context, context_alignment) orelse
-        return original_vtable.groupAsync(userdata, group, context, context_alignment, start);
+        return start(context.ptr);
     defer envelope.deinit();
     original_vtable.groupAsync(userdata, group, envelope.bytes, envelope.alignment, runGroupTask);
 }
