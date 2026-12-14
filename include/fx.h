@@ -20,7 +20,10 @@ enum fx_status {
  * writes into caller-owned memory and blocks until data or EOF is available.
  * Close is idempotent and wakes the control reader. Destroy joins the worker;
  * the host must finish all concurrent read/write calls before destruction.
- * Calls never use stdin/stdout or change the host's environment or cwd. */
+ * Calls never use stdin/stdout or change the host's environment or cwd.
+ * Write takes all of its bytes or none: FX_BACKPRESSURE means the input
+ * queue (one 8 MiB frame and its newline) has no room yet, so write the
+ * same bytes again once fx has read. */
 uint32_t fx_abi_version(void);
 const char *fx_revision(void);
 /* Thread-local error text, valid until the next failing call on that thread. */

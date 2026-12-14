@@ -27,6 +27,10 @@ const builtin_tools = @import("../../builtins/tools.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
 
 const queue_limit = 8 * 1024 * 1024;
+/// fork(byok): input takes one whole frame the ACP reader accepts
+/// (`jsonrpc.Reader.frame_resource_byte_limit`) with its newline; a host that
+/// gets code 4 (Backpressure) writes the frame again once fx has read.
+const input_queue_limit = jsonrpc.Reader.frame_resource_byte_limit + 1;
 const max_config_bytes = 1024 * 1024;
 const max_environment_entries = 256;
 const max_host_tools = 128;
@@ -164,7 +168,7 @@ pub const Runtime = struct {
             .permission = permission,
             .environment = environment,
             .tools_json = tools_json,
-            .input = byte_queue.Queue.init(allocator, queue_limit),
+            .input = byte_queue.Queue.init(allocator, input_queue_limit),
             .output = byte_queue.Queue.init(allocator, queue_limit),
         };
         // The worker and every thread it starts read `environment`.
