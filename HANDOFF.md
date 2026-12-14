@@ -311,7 +311,9 @@
   be2fb4a): a prompt sent right after a dropped one waits up to 30 s for fx to end the dropped turn
   instead of failing "Prompt already in progress"; guard, reader and writer agree on the turn slot
   (lock order `active` then `pending`), so a turn fx already answered, or a prompt fx never got, frees
-  its slot; an ACP peer's cancel stays behind its prompt. Round 7 found nothing significant.
+  its slot; an ACP peer's cancel stays behind its prompt. Round 7 found one low item (be2fb4a: a
+  failed prompt write also drops its pending entry; untested, it needs a native write error).
+  Round 8 (fx d79c5f15c, infx be2fb4a) found nothing to fix.
 - CI: "every menu that sets a $ draft aside…" crashed linux-aarch64 unit shard 2 three times (also
   before these rounds). Cause (reproduced on x86_64 by forcing the network path): its Ctrl+P cases
   opened the model picker, whose revalidation started a live catalog fetch; the fetch's detached open
