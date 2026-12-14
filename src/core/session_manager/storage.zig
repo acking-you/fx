@@ -485,6 +485,8 @@ fn windowsHardLink(old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: [
     const w = std.os.windows;
     const handle = try windowsOpenAttributes(old_dir.handle, old_name);
     defer w.CloseHandle(handle);
+    // A name never takes more UTF-16 units than it has bytes.
+    if (new_name.len > max_component_wide) return error.Refused;
     var new_w: [max_component_wide]u16 = undefined;
     const new_len = std.unicode.wtf8ToWtf16Le(&new_w, new_name) catch return error.Io;
     var info: w.FILE.RENAME_INFORMATION = .init(.{
@@ -511,6 +513,8 @@ const max_component_wide = 256;
 /// can take another name, even when it is read-only. The caller closes it.
 fn windowsOpenAttributes(dir: Io.Dir, name: []const u8) Error!std.os.windows.HANDLE {
     const w = std.os.windows;
+    // A name never takes more UTF-16 units than it has bytes.
+    if (name.len > max_component_wide) return error.Refused;
     var name_w: [max_component_wide:0]u16 = undefined;
     const len = std.unicode.wtf8ToWtf16Le(&name_w, name) catch return error.Io;
     name_w[len] = 0;
