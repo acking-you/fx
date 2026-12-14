@@ -1,8 +1,29 @@
 # fx
 
-## 0.0.21
+## 0.0.22
 
 <!-- release:start -->
+
+**fx is safer to embed: libfx no longer ends a runtime when the host reads slowly, and an embedded runtime keeps to its own keys.**
+
+### Fixes
+
+- libfx waits for the host to read output instead of ending the runtime, and passes a frame larger than its queue on in pieces.
+- A `write_stdin` result is cut to the same preview size as `exec_command` output.
+- `exec_command` is refused while the sandbox policy is on, instead of running outside it.
+- An embedded runtime also leaves out the host's `AI_GATEWAY_*`, `VERCEL_*`, `GEMINI_*`, `GOOGLE_*`, `XAI_*` and `OPENROUTER_*` variables unless it inherits the provider environment.
+- When memory runs short, a task an embedded runtime starts still runs with that runtime's environment.
+- Device sign-in accepts only an https verification page, or http on a loopback address.
+- Every libfx call that fails sets `fx_last_error`.
+- A profile that still turns on `experimental.hooks` gets a warning that this fx has no hooks.
+
+### Release
+
+- A release builds only after the whole CI suite passes, and the GitHub release creates its tag on the released commit.
+
+<!-- release:end -->
+
+## 0.0.21
 
 **On Windows, fx can now delete saved sessions, and its session store passes its own test suite there.**
 
@@ -11,8 +32,6 @@
 - Removing a saved session (`session/remove`) works on Windows, also for the session that was just prompted.
 - A session that another fx holds reports that fx's process ID on Windows too.
 - Saved attachments stay read-only on Windows, and copying a session links them instead of failing.
-
-<!-- release:end -->
 
 ## 0.0.20
 
