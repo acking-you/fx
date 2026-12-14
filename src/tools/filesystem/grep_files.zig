@@ -866,7 +866,7 @@ test "grep_files clips a long match line at a whole UTF-8 character" {
 }
 
 test "FXC-2428: context read of a match swapped for a FIFO returns no context without hanging" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -890,7 +890,7 @@ test "FXC-2428: context read of a match swapped for a FIFO returns no context wi
 }
 
 test "FXC-2533: context_lines shows the lines around a match in a workspace symlink to a regular file" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -914,7 +914,7 @@ test "FXC-2533: context_lines shows the lines around a match in a workspace syml
 }
 
 test "FXC-2533: a symlink to a FIFO gives no context lines and does not hang" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

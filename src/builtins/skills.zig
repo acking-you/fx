@@ -1786,7 +1786,7 @@ test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
 }
 
 test "FXC-2591: installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

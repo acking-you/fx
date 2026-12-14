@@ -3970,7 +3970,7 @@ test "FXC-2533: git info refuses a FIFO commondir or config at once" {
 }
 
 test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3999,7 +3999,7 @@ test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of wait
 }
 
 test "FXC-2591: a rules file that is itself a FIFO is omitted at once" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

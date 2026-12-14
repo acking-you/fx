@@ -84,7 +84,7 @@ const User32 = struct {
     fn load() ?User32 {
         const module = LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral("user32.dll")) orelse return null;
         var api: User32 = undefined;
-        inline for (comptime std.meta.fieldNames(User32)) |name| {
+        inline for (@typeInfo(User32).@"struct".field_names) |name| {
             const proc = GetProcAddress(module, name) orelse return null;
             @field(api, name) = @ptrCast(proc);
         }

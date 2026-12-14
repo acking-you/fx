@@ -343,8 +343,7 @@ const AcpCommandOutputPreview = struct {
         if (overflow > 0) {
             var drop = overflow;
             while (drop < self.bytes.items.len and isUtf8Continuation(self.bytes.items[drop])) : (drop += 1) {}
-            std.mem.copyForwards(
-                u8,
+            @memmove(
                 self.bytes.items[0 .. self.bytes.items.len - drop],
                 self.bytes.items[drop..],
             );

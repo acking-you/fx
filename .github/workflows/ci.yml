@@ -89,9 +89,19 @@ jobs:
         run: zig fmt --check src/ build.zig build_test_env.zig build_cold_blobs.zig
 
       - name: Audit public surface
+        run: ./scripts/check-public-surface.sh
+
+      # The module boundaries AGENTS.md and docs/agents/architecture.md
+      # describe, the test sleep budget, and Zig declarations 0.17 deprecates.
+      - name: Check module boundaries and source rules
         run: |
-          ./scripts/check-public-surface.sh
-          ./scripts/check-indexer-boundary.sh
+          for check in scripts/check-*-boundary.sh scripts/check-unused-imports.sh; do
+            echo "::group::$check"
+            bash "$check"
+            echo "::endgroup::"
+          done
+          python3 -m scripts.check_test_sleeps
+          python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
 
       - name: Check that every unit test is in exactly one shard
         run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"

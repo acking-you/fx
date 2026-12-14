@@ -11,7 +11,6 @@
 //! standalone (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
-const perm_mode = @import("../shared/file_mode.zig");
 const manifest = @import("manifest.zig");
 
 pub const default_lock_deadline_ms: u64 = 2_000;
@@ -603,3 +602,24 @@ test "pin retries when cleanup removes resolved folder before lock (ModUse no-ch
     try std.testing.expectEqualStrings("0000000000000002", &p.token);
     try std.testing.expectEqualSlices(Step, &.{ .resolved, .locked, .retry, .resolved, .locked, .checked }, ctx.steps.items);
 }
+
+/// The permission helpers of src/core/shared/file_mode.zig, copied: the mod
+/// store builds standalone for its TLA+ labs, so store.zig, pins.zig, and
+/// manifest.zig import only std, builtin, and each other
+/// (scripts/check-mods-store-boundary.sh). fork(byok)
+pub const perm_mode = struct {
+    const builtin = @import("builtin");
+
+    pub fn permissionsFromMode(mode: u32) std.Io.File.Permissions {
+        if (comptime builtin.target.os.tag == .windows) {
+            const attributes: std.os.windows.FILE.ATTRIBUTE = .{ .READONLY = mode & 0o222 == 0 };
+            return @fromBackingInt(@intCast(@as(std.os.windows.DWORD, @bitCast(attributes))));
+        }
+        return std.Io.File.Permissions.fromMode(@intCast(mode));
+    }
+
+    pub fn permissionsMode(permissions: std.Io.File.Permissions) u32 {
+        if (comptime builtin.target.os.tag == .windows) return if (permissions.toAttributes().READONLY) 0o400 else 0o600;
+        return @intCast(permissions.toMode());
+    }
+};

@@ -792,7 +792,7 @@ fn prepareNoopFixture(
 }
 
 test "2090_U2: prepared no-op target replaced with FIFO returns stale without hanging" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const io_mod = @import("../shared/io.zig");
     const fifo_c = struct {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -882,7 +882,7 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
 }
 
 test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with No changes" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const io_mod = @import("../shared/io.zig");
 
     const alloc = std.testing.allocator;

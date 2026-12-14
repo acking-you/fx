@@ -131,7 +131,7 @@ pub fn sleepMs(ms: u32) void {
     Sleep(ms);
 }
 
-const winapi = if (is_windows) std.builtin.CallingConvention.winapi else std.builtin.CallingConvention.c;
+const winapi = if (is_windows) std.lang.CallingConvention.winapi else std.lang.CallingConvention.c;
 const HANDLE = if (is_windows) windows.HANDLE else *anyopaque;
 const DWORD = u32;
 const BOOL = if (is_windows) windows.BOOL else c_int;

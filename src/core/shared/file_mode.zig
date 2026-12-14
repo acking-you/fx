@@ -1,6 +1,7 @@
 //! POSIX-style file permission helpers that also build for Windows. Kept free
-//! of imports beyond std so any module can use it; the session manager and the
-//! flight recorder lab are separate modules and carry their own copy.
+//! of imports beyond std so any module can use it; the session manager, the
+//! flight recorder lab, and the mod store (src/core/mods/pins.zig) build
+//! standalone and carry their own copy.
 const std = @import("std");
 const builtin = @import("builtin");
 

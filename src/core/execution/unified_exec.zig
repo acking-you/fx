@@ -1489,7 +1489,7 @@ const HeadTailBuffer = struct {
         if (self.tail.items.len + tail_input.len > tail_limit) {
             const drop = self.tail.items.len + tail_input.len - tail_limit;
             const keep = self.tail.items.len -| drop;
-            std.mem.copyForwards(u8, self.tail.items[0..keep], self.tail.items[drop..]);
+            @memmove(self.tail.items[0..keep], self.tail.items[drop..]);
             self.tail.items.len = keep;
         }
         try self.tail.appendSlice(alloc, tail_input);

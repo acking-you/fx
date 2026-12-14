@@ -116,8 +116,7 @@ fn createManagedCommandArtifact(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
 ) !CommandArtifact {
-    const stem = try std.fmt.allocPrint(
-        alloc,
+    const stem = try alloc.print(
         "{s}{d}-{d}",
         .{
             command_artifact_file_prefix,
@@ -192,8 +191,7 @@ fn createManagedCommandArtifact(
 fn createCommandArtifactInDir(alloc: Allocator, dir: []const u8) !CommandArtifact {
     try config_runtime.makeAbsolutePath(dir);
 
-    const stem = try std.fmt.allocPrint(
-        alloc,
+    const stem = try alloc.print(
         "{s}{d}-{d}",
         .{ command_artifact_file_prefix, io_mod.milliTimestamp(), io_mod.nanoTimestamp() },
     );
@@ -229,18 +227,18 @@ fn artifactName(
     stem: []const u8,
     suffix: []const u8,
 ) ![]u8 {
-    return std.fmt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
+    return alloc.print("{s}{s}", .{ stem, suffix });
 }
 
 fn artifactPath(alloc: Allocator, dir: []const u8, stem: []const u8, suffix: []const u8) ![]u8 {
-    const name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
+    const name = try alloc.print("{s}{s}", .{ stem, suffix });
     defer alloc.free(name);
     return std.Io.Dir.path.join(alloc, &.{ dir, name });
 }
 
 fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
     const temp_root = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const pid_text = try std.fmt.allocPrint(alloc, "{d}", .{currentProcessId()});
+    const pid_text = try alloc.print("{d}", .{currentProcessId()});
     defer alloc.free(pid_text);
     return std.Io.Dir.path.join(alloc, &.{ temp_root, command_artifact_fallback_dir_name, pid_text });
 }

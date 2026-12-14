@@ -347,7 +347,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
 /// fork(byok): what the person reads when `Result.fallback_reason` is set.
 /// The caller owns the returned text.
 pub fn summaryFallbackNotice(alloc: Allocator, reason: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(alloc, "Context compacted with a bounded local fallback after the active model failed ({s}). Recent conversation evidence was kept.", .{reason});
+    return alloc.print("Context compacted with a bounded local fallback after the active model failed ({s}). Recent conversation evidence was kept.", .{reason});
 }
 
 /// The result of a compaction that replaces the part of `history` before

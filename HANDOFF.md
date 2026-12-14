@@ -352,9 +352,25 @@ others take 1-3; every job saves its whole Zig cache each run (up to 1.6 GB).
   build libfx for Windows MSVC and arm64 macOS (~4 min, Debug); the Windows job also runs for
   `src/main.zig`, `src/acp/`, `src/core/{auth,execution,shared}/` and the session store's trace
   and fuzz corpora; `.gitattributes` runs everything; release build artifacts kept one day.
-- Next: more review rounds, then merge into `byok`. After that (same task, user's ask
-  2026-12-14): find out whether splitting fx into separate Zig compile units speeds builds
-  ("crate first"), restructure if it does, and trim AGENTS.md.
+- `zig build --watch -fincremental` now builds fx: `crash_panic.zig` reads `__ehdr_start` through a
+  weak extern, and the single-threaded watcher check skips incremental. A one-line edit rebuilds
+  in ~0.1 s instead of ~50 s. The aarch64-flaky `process_tree` activity test waits for 200 ms of
+  steady samples.
+- "Crate first" (owner's ask 2026-12-14): Zig compiles the whole import graph of a binary as one
+  unit and caches it by every reachable file, so splitting fx into more binaries or modules makes
+  builds slower, not faster (8 test binaries = 2.1x compile CPU; a median commit invalidates 99%
+  of them; the import graph has a 256-file cycle). Not restructured; the fast loop is
+  `--watch -fincremental` plus `-Dtest-filter`. Written up in AGENTS.md "Modules, files, and
+  functions".
+- AGENTS.md trimmed from 609 to ~105 lines; details moved to `docs/agents/` (architecture,
+  config-and-permissions, zig, testing, upstream-process). The CI `checks` job now runs every
+  `scripts/check-*-boundary.sh`, the unused-imports check, the test-sleep baseline and the
+  deprecated-API check; the fork's violations were fixed (mods store keeps its own copy of the
+  file-mode helpers; Unified Exec's thread starts and process spawn are registered exceptions)
+  and every deprecated API call replaced.
+- infx: `runtime.rs` split into `runtime/{mod,builder,transport}.rs`; AGENTS.md gained crate-first
+  rules.
+- Next: review round 2+, then merge into `byok` (fast-forward; no version change, so no release).
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

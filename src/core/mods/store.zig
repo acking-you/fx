@@ -12,9 +12,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const perm_mode = @import("../shared/file_mode.zig");
 const manifest = @import("manifest.zig");
 pub const pins = @import("pins.zig");
+const perm_mode = pins.perm_mode;
 
 pub const default_lock_deadline_ms: u64 = 2_000;
 pub const max_copy_files: usize = 4096;

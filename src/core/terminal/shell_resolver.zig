@@ -74,7 +74,7 @@ fn nativePathExists(_: ?*anyopaque, path: []const u8) bool {
 fn candidateInto(buffer: []u8, root: []const u8, suffix: []const u8, probe: PathProbe) ?[]const u8 {
     const trimmed_root = std.mem.trimEnd(u8, root, "\\/");
     if (trimmed_root.len == 0) return null;
-    const candidate = std.fmt.bufPrint(buffer, "{s}\\{s}", .{ trimmed_root, suffix }) catch return null;
+    const candidate = std.mem.print(buffer, "{s}\\{s}", .{ trimmed_root, suffix }) catch return null;
     return if (probe.exists(candidate)) candidate else null;
 }
 

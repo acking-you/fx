@@ -1,7 +1,7 @@
 """Fail CI when a module's code crosses its boundary.
 
-Each module boundary in AGENTS.md is one rule below, written as data, and
-scripts/check-<name>-boundary.sh runs this check for it:
+Each module boundary in docs/agents/architecture.md is one rule below,
+written as data, and scripts/check-<name>-boundary.sh runs this check for it:
 
     python3 -B -m scripts.check_boundaries NAME...
 
@@ -408,6 +408,10 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/builtins/gateway/typesafe_permission_reviewer.zig", "start"),
     ("src/builtins/skills.zig", "copyFileRace"),
     ("src/core/agent/runtime/closer.zig", "start"),
+    # fork(byok): the Windows closer's thread, ported with the Windows build.
+    ("src/core/agent/runtime/closer.zig", "startWindows"),
+    # fork(byok): Unified Exec's reader and waiter threads, ported from byok.
+    ("src/core/execution/unified_exec.zig", "start"),
     ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
     ("src/core/agent/runtime/request_recovery.zig", "heldWhenCloseComesFirst"),
     ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
@@ -697,6 +701,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 ("src/core/app/app_entry_runtime.zig", "replaceProcessDefault", "an exec of fx itself, which starts no child"),
                 ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap", "runs in the foreground supervisor's own process, not fx's"),
                 ("src/core/terminal/native_session.zig", "runLauncher", "runs in the terminal launcher's own process, not fx's"),
+                # fork(byok): Unified Exec, ported from byok, starts its command
+                # itself; it should move to the door's spawn.
+                ("src/core/execution/unified_exec.zig", "createProcess", "byok's Unified Exec, ported before the door; to move to process_group.spawn"),
             ),
         ),
     ),
