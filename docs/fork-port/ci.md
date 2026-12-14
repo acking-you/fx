@@ -11,7 +11,7 @@ byok's release, which runs only on `byok`.
 |---|---|---|
 | `ci.yml` | push to any branch but `main`/`byok`, pull request, manual, `workflow_call` from `release.yml` | see below; a push or pull request runs only what its change needs (below) |
 | `native-libraries.yml` | `workflow_call` (CI, with a `matrix` input naming the targets; a release gets all five through its call of CI) | `scripts/package-native.py` on a runner of each infx target: builds `libfx_core` (`zig build libfx -Dcpu=baseline -Dembedded-strip=true`), links `scripts/native-smoke.c` against it, runs it and `scripts/smoke-native-cancel.py` (a cancel of a silent stream through the C ABI against a loopback fake), and packages `fx-native-<target>.tar.gz` + `.sha256` with a manifest (the archives infx pins) |
-| `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64, builds the native libraries, tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
+| `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, runs the full CI suite and, beside it rather than after it, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64; the native libraries come from the CI suite. Once both pass, it tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
 
 `ci.yml` jobs:
 
@@ -24,7 +24,15 @@ byok's release, which runs only on `byok`.
   `--test-timeout 10m`. Linux installs zsh and tmux as upstream did. Shard 0
   then runs `scripts/smoke-binary.sh` on the fx binary the tests installed
   (the unit tests depend on the install step), which the separate Build jobs
-  did before.
+  did before. The fork deals the test groups to the shards by weight rather
+  than by number of tests: each test counts a share of compile time, each
+  group adds the seconds its tests took to run (`scripts/unit_test_weights.json`,
+  measured with `scripts/unit_test_times.py`, whose header says how), and
+  shard 0 starts with the time of its extra session manager and fuzz seed
+  tests. Before, one shard held both slow groups (`core/workspace`,
+  `ui/resize_tests`) and ran 7 to 11 minutes of tests against 1 to 3 for
+  the others. Measure again when a shard's test time drifts well past the
+  others'.
 - **Windows (windows-2025)**: `zig fmt --check src/`, ReleaseSafe build, the
   Windows runtime tests byok ran that still exist (one filter a line in
   `scripts/windows-ci-tests.txt`, below), and a CLI + ACP `initialize` smoke
@@ -37,7 +45,8 @@ byok's release, which runs only on `byok`.
   `-Dnapi-surface=core`.
 - **Benchmarks build**: `zig build bench-file-index bench-grep`.
 - **CI script tests**: `scripts/tests/test_ci_scope.py` (the scope rules,
-  the job wiring of `ci.yml` and the Windows platform detector).
+  the job wiring of `ci.yml` and the Windows platform detector) and
+  `scripts/tests/test_unit_test_weights.py` (the weighted shards).
 - **CI result**: one job that passes when every other job passed or was not
   needed. Its step "Full suite passed" runs only in a run that ran
   everything.
@@ -165,6 +174,12 @@ runs on both pushes and pull requests), `bench.yml`, `binary-size.yml` and
 `pgso-macos-arm64.yml` (same reasons as above), `publish-libfx.yml` (above).
 
 ## Notes
+
+- Zig caches: every job restores and saves its Zig cache through
+  `mlugg/setup-zig` (a few seconds each way). fx compiles as one unit, so a
+  changed source file rebuilds fx and its tests whatever the cache holds; the
+  cache mostly saves the Zig download and the small dependencies. It was
+  left as it was.
 
 - A push to `byok` releases the version in `src/version.zig` when no tag has
   it yet: `v0.0.20` was the first release of the rebuilt tree, `v0.0.21` adds

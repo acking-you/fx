@@ -22,7 +22,10 @@ not, such as U+2028.
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
 same shard, because a filter is a substring match and cannot be anchored. It
-then deals the groups to the shards, largest first, by their number of tests.
+then deals the groups to the shards, largest first, by their weight: a share
+of compile time for each test, plus the seconds the group's tests took to run
+in scripts/unit_test_weights.json (fork(byok): measured with
+scripts/unit_test_times.py; a group missing from it counts its tests only).
 The split comes from the source tree on every run, so a new folder needs no
 list entry, and every named test belongs to exactly one shard.
 
@@ -37,6 +40,7 @@ from __future__ import annotations
 import pathlib
 import re
 import sys
+import json
 from collections import defaultdict
 
 from scripts import zig_facts, zig_text
@@ -47,6 +51,15 @@ SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 IMPORTS_FILE = "unit_test_files.zig"
+WEIGHTS_FILE = REPO_ROOT / "scripts" / "unit_test_weights.json"
+# fork(byok): the compile time a test adds to its shard, in the seconds the
+# weights file uses. A shard compiles about 5,000 tests in 5 to 11 minutes on
+# CI's runners, part of which every shard pays whatever it holds.
+TEST_SECONDS = 0.05
+# fork(byok): shard 0 runs `zig build test`, which also compiles and runs the
+# session manager's tests (twice) and the fuzz seed tests; on CI that took
+# about four minutes more than a shard of the same fx tests.
+SHARD_ZERO_SECONDS = 240.0
 
 # Builds that are separate from fx's own test binary and that CI shard 0's
 # `zig build test` runs unconditionally (`test_step.dependOn(...)` in build.zig).
@@ -242,14 +255,32 @@ def test_name_prefix(namespace: str) -> str:
     return namespace.replace("/", ".") + ".test."
 
 
-def plan(files: dict[str, int], count: int) -> list[list[str]]:
+def load_weights(path: pathlib.Path = WEIGHTS_FILE) -> dict[str, float]:
+    """The seconds each group's tests took to run, from the weights file; an
+    empty map when there is no file."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    seconds = data.get("seconds") if isinstance(data, dict) else None
+    if not isinstance(seconds, dict) or not all(
+        isinstance(group, str) and isinstance(value, (int, float)) and value >= 0 for group, value in seconds.items()
+    ):
+        raise ValueError(f"{path}: \"seconds\" must map each group to a number of seconds")
+    return {group: float(value) for group, value in seconds.items()}
+
+
+def plan(files: dict[str, int], count: int, seconds: dict[str, float] | None = None) -> list[list[str]]:
     """Deals the groups of `files` into `count` shards, each a sorted list of
-    groups."""
+    groups. Without `seconds`, a group weighs its number of tests."""
     if count < 1:
         raise ValueError("the shard count must be at least 1")
-    sizes: dict[str, int] = defaultdict(int)
+    sizes: dict[str, float] = defaultdict(float)
     for namespace, tests in files.items():
-        sizes[group_of(namespace)] += tests
+        sizes[group_of(namespace)] += tests * TEST_SECONDS if seconds is not None else tests
+    if seconds is not None:
+        for group in sizes:
+            sizes[group] += seconds.get(group, 0.0)
     parent = {group: group for group in sizes}
 
     def root(group: str) -> str:
@@ -273,7 +304,9 @@ def plan(files: dict[str, int], count: int) -> list[list[str]]:
         key=lambda members: (-sum(sizes[g] for g in members), sorted(members)),
     )
     shards: list[list[str]] = [[] for _ in range(count)]
-    totals = [0] * count
+    totals = [0.0] * count
+    if seconds is not None:
+        totals[0] = SHARD_ZERO_SECONDS
     for members in ordered:
         target = totals.index(min(totals))
         shards[target].extend(members)
@@ -281,19 +314,24 @@ def plan(files: dict[str, int], count: int) -> list[list[str]]:
     return [sorted(shard) for shard in shards]
 
 
-def filters(files: dict[str, int], index: int, count: int) -> list[str]:
+def filters(files: dict[str, int], index: int, count: int, seconds: dict[str, float] | None = None) -> list[str]:
     if count < 1:
         raise ValueError("the shard count must be at least 1")
     if not 0 <= index < count:
         raise ValueError(f"the shard index must be from 0 to {count - 1}")
-    return [filter_of(group) for group in plan(files, count)[index]]
+    return [filter_of(group) for group in plan(files, count, seconds)[index]]
 
 
-def problems(files: dict[str, int], count: int, names: dict[str, list[str]] | None = None) -> list[str]:
+def problems(
+    files: dict[str, int],
+    count: int,
+    names: dict[str, list[str]] | None = None,
+    seconds: dict[str, float] | None = None,
+) -> list[str]:
     """Lists every test that no shard or more than one shard selects, and every
     shard with no tests. Without `names`, it checks each file's test name
     prefix only."""
-    shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count)]
+    shard_filters = [[filter_of(g) for g in shard] for shard in plan(files, count, seconds)]
     non_empty = [(i, shard) for i, shard in enumerate(shard_filters) if shard]
     found = []
     for namespace in files:
@@ -527,7 +565,7 @@ def main(argv: list[str]) -> int:
 
 def run(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "filters":
-        for value in filters(test_files(), int(argv[2]), int(argv[3])):
+        for value in filters(test_files(), int(argv[2]), int(argv[3]), load_weights()):
             print(f"-Dtest-filter={value}")
         return 0
     if len(argv) == 3 and argv[1] == "check":
@@ -539,7 +577,12 @@ def run(argv: list[str]) -> int:
         except zig_facts.FactsError as error:
             show_error("error", error)
             return 2
-        found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names)
+        try:
+            seconds = load_weights()
+        except (ValueError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        found = line_breaks + imports_problems(SRC, files) + outside + problems(files, int(argv[2]), names, seconds)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)

@@ -334,9 +334,16 @@ others take 1-3; every job saves its whole Zig cache each run (up to 1.6 GB).
   aggregates; its "Full suite passed" step marks full runs. Tests: `scripts/tests/test_ci_scope.py`.
   Simulated on the last 25 byok commits: docs-only commits run nothing; most code commits
   skip macOS and Windows.
-- Next stages: rebalance unit shards by measured time; save Zig caches only from `byok` (or
-  fewer keys); let `release.yml` skip re-running CI when the same commit already passed a full
-  run; then infx (incremental CI, and move to fx 0.0.22 once its release assets exist).
+  First run (49338346428, a full run since CI changed): 28 min wall, all green.
+- Stage 2: measured every unit test locally (`scripts/unit_test_times.py`, ~12 min for 19,854
+  tests on 4 cores). Shard 2's slowness was one stress test in
+  `core/workspace/tool_call_metrics.zig` (199 s; per-thread calls cut 12,500 -> 1,250, now 17 s,
+  rings still wrap 100+ times) and `ui/resize_tests` (115 s). Shards are now dealt by weight
+  (`scripts/unit_test_weights.json`; shard 0 starts with 240 s for its extra tests).
+  `release.yml` builds beside the CI suite instead of after it; publishing still waits for both.
+  Zig caches left alone: save/restore take seconds, and fx rebuilds whole on any source change.
+- Next: infx (incremental CI, and move to fx 0.0.22 once its release assets exist); then review
+  rounds and the merge into `byok`.
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

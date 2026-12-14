@@ -1,8 +1,9 @@
 name: Release
 
 # byok's release: a push to byok whose src/version.zig names a version with no
-# tag runs the CI suite (ci.yml, which also builds libfx for each infx target
-# through native-libraries.yml), builds fx for each platform, tags the commit
+# tag runs the full CI suite (ci.yml, which also builds libfx for each infx
+# target through native-libraries.yml) and, beside it, builds fx for each
+# platform; once both pass it tags the commit
 # and publishes a GitHub Release. It
 # never runs from any other branch; docs/fork-port/ci.md.
 
@@ -60,14 +61,17 @@ jobs:
             exit 1
           fi
 
-  # fork(byok): the whole CI suite (ci.yml) passes before a release builds.
+  # fork(byok): the whole CI suite (ci.yml, every job: `full` defaults to
+  # true) passes before anything is tagged or published. The release builds
+  # below run beside it, not after it, so a release takes as long as the
+  # longer of the two; the release job needs both.
   tests:
     needs: check-version
     if: needs.check-version.outputs.needed == 'true'
     uses: ./.github/workflows/ci.yml
 
   build-linux:
-    needs: [check-version, tests]
+    needs: check-version
     if: needs.check-version.outputs.needed == 'true'
     name: Build ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -107,7 +111,7 @@ jobs:
             fx-${{ matrix.name }}.tar.gz.sha256
 
   build-macos-x86_64:
-    needs: [check-version, tests]
+    needs: check-version
     if: needs.check-version.outputs.needed == 'true'
     name: Build macos-x86_64
     runs-on: macos-15-intel
@@ -149,7 +153,7 @@ jobs:
             fx-macos-x86_64.tar.gz.sha256
 
   build-macos-arm64:
-    needs: [check-version, tests]
+    needs: check-version
     if: needs.check-version.outputs.needed == 'true'
     name: Build macos-aarch64
     runs-on: macos-15
@@ -191,7 +195,7 @@ jobs:
             fx-macos-aarch64.tar.gz.sha256
 
   build-windows-x86_64:
-    needs: [check-version, tests]
+    needs: check-version
     if: needs.check-version.outputs.needed == 'true'
     name: Build windows-x86_64
     runs-on: windows-2025

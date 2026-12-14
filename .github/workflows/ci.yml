@@ -318,8 +318,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Test the CI scope and platform detectors
-        run: python3 -m unittest -v scripts.tests.test_ci_scope
+      - name: Test the CI scope, platform detectors and shard weights
+        run: python3 -m unittest -v scripts.tests.test_ci_scope scripts.tests.test_unit_test_weights
 
   # One check that says whether the run passed: every job either passed or
   # was not needed. Its "Full suite passed" step runs only in a run that

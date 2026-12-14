@@ -190,7 +190,7 @@ def classify(path: str) -> str:
         return "code"
     if path.startswith("benchmarks/"):
         return "benchmarks"
-    if path.startswith("scripts/tests/"):
+    if path.startswith("scripts/tests/") or path == "scripts/unit_test_times.py":
         return "scripts"
     if path.startswith("scripts/"):
         return "checks"

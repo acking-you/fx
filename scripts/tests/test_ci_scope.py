@@ -41,6 +41,7 @@ class ClassifyTest(unittest.TestCase):
             "scripts/package-native.py": "native",
             "benchmarks/grep_bench.zig": "benchmarks",
             "scripts/tests/test_ci_scope.py": "scripts",
+            "scripts/unit_test_times.py": "scripts",
             "scripts/check-public-surface.sh": "checks",
             ".github/workflows/ci.yml": "full",
             ".github/workflows/release.yml": "full",

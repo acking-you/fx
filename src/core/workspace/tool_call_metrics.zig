@@ -807,7 +807,10 @@ test "records from many threads keep both rings bounded and in order" {
     defer resetForTest();
 
     const thread_count = 8;
-    const per_thread = 12_500;
+    // fork(byok): 1,250 calls a thread still wrap the window ring 150 times
+    // and the failure ring over 100 times; 12,500 made this one test take
+    // over three minutes of a CI shard.
+    const per_thread = 1_250;
     // A 1 MiB value: every failed call copies its head and tail.
     const big = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(big);
