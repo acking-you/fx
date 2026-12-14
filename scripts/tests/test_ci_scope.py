@@ -100,6 +100,10 @@ class DecideTest(unittest.TestCase):
         self.assertIn("macos-aarch64", [p["name"] for p in json.loads(out["unit_platforms"])])
         self.assertEqual(len(json.loads(out["native_matrix"])["include"]), 5)
 
+    def test_script_tests_also_run_the_checks(self):
+        out = scope_for(["scripts/tests/test_ci_scope.py"]).outputs()
+        self.assertEqual({key for key, value in out.items() if value == "true"}, {"scripts", "checks"})
+
     def test_platform_detectors_need_code(self):
         # The detectors only run for code; a stray answer for a docs change adds no platform.
         scope = scope_for(["docs/a.md"], macos=True, windows=["x"])

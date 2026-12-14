@@ -52,6 +52,7 @@ If you cannot run the binary, say so and ask the user to verify. When a user say
 * No emojis in code, output, or docs (Unicode symbols are fine). In docs, never write `--` as a dash.
 * CLI flags use kebab-case (`--no-save`), never camelCase.
 * Never commit home-directory paths, team IDs, or personal slugs; `scripts/check-public-surface.sh` rejects them. Use `/Users/example/` in fixtures.
+* A change to user-facing behavior updates, in the same change, the `--help` text (command specs in `src/builtins/commands.zig`), `sdk/README.md` when libfx's public behavior or setup changes, and `CONTRIBUTING.md` when build steps or collaboration rules change. Document only behavior that exists.
 * Mark code that exists only in this fork with a `fork(byok)` comment, so an upstream sync can tell it apart.
 * Write prose (docs, commit messages, PR text) with the `technical-writer` skill (`.fx/skills/technical-writer/SKILL.md`), and Zig with the `zig` skill (`.fx/skills/zig/SKILL.md`). This file wins where they differ.
 

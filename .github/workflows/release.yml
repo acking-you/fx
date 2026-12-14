@@ -114,9 +114,9 @@ jobs:
           path: |
             fx-${{ matrix.name }}.tar.gz
             fx-${{ matrix.name }}.tar.gz.sha256
-          # Only the release job below reads these; a build whose tests fail
-          # should not stay downloadable for long.
-          retention-days: 1
+          # Only the release job below reads these. Builds run beside the
+          # tests, so a re-run of failed tests reuses them: keep them a week.
+          retention-days: 7
 
   build-macos-x86_64:
     needs: check-version
@@ -159,9 +159,9 @@ jobs:
           path: |
             fx-macos-x86_64.tar.gz
             fx-macos-x86_64.tar.gz.sha256
-          # Only the release job below reads these; a build whose tests fail
-          # should not stay downloadable for long.
-          retention-days: 1
+          # Only the release job below reads these. Builds run beside the
+          # tests, so a re-run of failed tests reuses them: keep them a week.
+          retention-days: 7
 
   build-macos-arm64:
     needs: check-version
@@ -204,9 +204,9 @@ jobs:
           path: |
             fx-macos-aarch64.tar.gz
             fx-macos-aarch64.tar.gz.sha256
-          # Only the release job below reads these; a build whose tests fail
-          # should not stay downloadable for long.
-          retention-days: 1
+          # Only the release job below reads these. Builds run beside the
+          # tests, so a re-run of failed tests reuses them: keep them a week.
+          retention-days: 7
 
   build-windows-x86_64:
     needs: check-version
@@ -242,9 +242,9 @@ jobs:
           path: |
             fx-windows-x86_64.zip
             fx-windows-x86_64.zip.sha256
-          # Only the release job below reads these; a build whose tests fail
-          # should not stay downloadable for long.
-          retention-days: 1
+          # Only the release job below reads these. Builds run beside the
+          # tests, so a re-run of failed tests reuses them: keep them a week.
+          retention-days: 7
 
   release:
     # fork(byok): ci.yml (the tests job) already builds libfx for each infx
@@ -263,6 +263,20 @@ jobs:
         with:
           pattern: fx-*
           merge-multiple: true
+
+      # fork(byok): the builds run beside the tests, so a late re-run of the
+      # tests can find their artifacts expired; never publish without them.
+      - name: Check every fx archive is here
+        run: |
+          for file in fx-linux-x86_64.tar.gz fx-linux-aarch64.tar.gz fx-macos-x86_64.tar.gz \
+                      fx-macos-aarch64.tar.gz fx-windows-x86_64.zip; do
+            for want in "$file" "$file.sha256"; do
+              if [ ! -f "$want" ]; then
+                echo "::error::$want is missing; re-run the whole workflow"
+                exit 1
+              fi
+            done
+          done
 
       - name: Extract changelog entry
         run: |

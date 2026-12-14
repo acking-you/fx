@@ -373,7 +373,12 @@ others take 1-3; every job saves its whole Zig cache each run (up to 1.6 GB).
 - Review round 2 fixes: docs and other inert changes run the checks job (its public-surface
   audit scans every tracked file); CONTRIBUTING/skill links point to docs/agents/; the fxstack
   line is back in AGENTS.md. infx: main's tip or a PR base is a base only when CI passed on it.
-- Next: review round 3+, then merge into `byok` (fast-forward; no version change, so no release).
+- Review round 3 fixes: release build artifacts kept a week, and the release job checks all
+  five fx archives are there before it publishes (a late re-run of failed tests could otherwise
+  publish without them); `scripts/tests/` changes also run the checks job; the docs rule
+  (`--help`, `sdk/README.md`, `CONTRIBUTING.md`) is back in AGENTS.md; references to moved
+  AGENTS.md sections fixed; unit_test_shards' usage text back under 2 KB.
+- Next: review round 4+, then merge into `byok` (fast-forward; no version change, so no release).
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

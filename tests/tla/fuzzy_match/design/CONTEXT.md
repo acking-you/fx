@@ -39,7 +39,7 @@ Every column except the last two comes from the current code. Rows 1 and 2 add t
 - Queries are at most 256 bytes in every menu that stores one (`model_cache_runtime.zig:197`, `skill_runtime.zig:1433`, `app_session_runtime.zig:458`). Session titles and previews are at most 240 bytes each (`src/core/session/session_display_metadata.zig:13`, `:15`).
 - Every matcher in scope folds only ASCII case today: `text_utils.containsIgnoreCase` (`src/core/shared/text_utils.zig:5`), `std.ascii.findIgnoreCase`, and `std.ascii.startsWithIgnoreCase`.
 - No surface saves a match. The engine's answer lives for one call.
-- Nothing runs at startup, so the 2 ms startup budget (`AGENTS.md`, Benchmarks) is unaffected.
+- Nothing runs at startup, so the 2 ms startup budget (`docs/agents/testing.md`, Benchmarks) is unaffected.
 
 ## Constraints
 

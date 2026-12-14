@@ -69,7 +69,7 @@ The default model is `spacexai/grok-4.7` (`src/builtins/gateway.zig:43`).
 ## Constraints
 
 - Zig 0.17, standard library only. The core imports nothing but `std`.
-- The decision runs once per model request, never at startup. The startup budget is 2 ms per CLI path (`AGENTS.md`, Benchmarks).
+- The decision runs once per model request, never at startup. The startup budget is 2 ms per CLI path (`docs/agents/testing.md`, Benchmarks).
 - Permission handling is unchanged. Images from permission-denied results never leave the process (`vercel_protocol.zig:691-704`).
 - libfx has two surfaces, native and WebAssembly, that share this Zig code. Both must pass `sdk/tests/test-agent-images.mjs`.
 - The model never changes within a turn: `gateway_model` is always `job.model` (`orchestrator.zig:7273`, `:7300`).

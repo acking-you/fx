@@ -22,10 +22,8 @@ not, such as U+2028.
 The script groups the test files by folder, gives each group the filter of its
 path, and keeps groups whose filters can match each other's test names in the
 same shard, because a filter is a substring match and cannot be anchored. It
-then deals the groups to the shards, largest first, by their weight: a share
-of compile time for each test, plus the seconds the group's tests took to run
-in scripts/unit_test_weights.json (fork(byok): measured with
-scripts/unit_test_times.py; a group missing from it counts its tests only).
+then deals the groups to the shards, largest first, by weight (fork(byok):
+WEIGHTS_FILE, below).
 The split comes from the source tree on every run, so a new folder needs no
 list entry, and every named test belongs to exactly one shard.
 
@@ -51,6 +49,9 @@ SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 IMPORTS_FILE = "unit_test_files.zig"
+# fork(byok): a group's weight is a share of compile time for each test plus
+# the seconds its tests took to run in this file (measured with
+# scripts/unit_test_times.py; a group missing from it counts its tests only).
 WEIGHTS_FILE = REPO_ROOT / "scripts" / "unit_test_weights.json"
 # fork(byok): the compile time a test adds to its shard, in the seconds the
 # weights file uses. A shard compiles about 5,000 tests in 5 to 11 minutes on

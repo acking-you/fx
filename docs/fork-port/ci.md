@@ -11,7 +11,7 @@ byok's release, which runs only on `byok`.
 |---|---|---|
 | `ci.yml` | push to any branch but `main`/`byok`, pull request, manual, `workflow_call` from `release.yml` | see below; a push or pull request runs only what its change needs (below) |
 | `native-libraries.yml` | `workflow_call` (CI, with a `matrix` input naming the targets; a release gets all five through its call of CI) | `scripts/package-native.py` on a runner of each infx target: builds `libfx_core` (`zig build libfx -Dcpu=baseline -Dembedded-strip=true`), links `scripts/native-smoke.c` against it, runs it and `scripts/smoke-native-cancel.py` (a cancel of a silent stream through the C ABI against a loopback fake), and packages `fx-native-<target>.tar.gz` + `.sha256` with a manifest (the archives infx pins) |
-| `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, runs the full CI suite and, beside it rather than after it, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64 (kept as run artifacts for one day, since they are built before the tests pass); the native libraries come from the CI suite. Once both pass, it tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
+| `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, runs the full CI suite and, beside it rather than after it, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64 (kept as run artifacts for a week, and the release job checks all five archives are there before it publishes); the native libraries come from the CI suite. Once both pass, it tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
 
 `ci.yml` jobs:
 
@@ -89,7 +89,8 @@ and turns the changed paths into the jobs above:
     files named for Windows).
 - `include/`, `scripts/package-native.py`, `native-smoke.c`,
   `smoke-native-cancel.py`: the native libraries for all five targets.
-- `scripts/tests/`: the CI script tests. Other `scripts/`: the format and
+- `scripts/tests/`: the CI script tests and the format and source checks
+  (its audit scans every file). Other `scripts/`: the format and
   source checks.
 - Everything runs for a change to `.github/`, `build.zig`, `build.zig.zon`,
   the other build files, `scripts/ci_scope.py` and the scripts it relies on,

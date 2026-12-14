@@ -84,7 +84,7 @@ live session as a whole.
 - **`-c` returns to the session the interactive app last worked in (D104).**
   `fx ask` and ACP runs never change it.
 - **Portability.** Sessions are global and portable, and each tracks
-  `workspace_root` (fx `AGENTS.md`, Configuration and State).
+  `workspace_root` (fx `docs/agents/config-and-permissions.md`, Configuration and State).
 - **Children.** Child sessions stay out of discovery and cannot be resumed
   directly. The parent collects a child's result by work id.
 - **What survives resume.** Preferences, title, permissions, usage and the

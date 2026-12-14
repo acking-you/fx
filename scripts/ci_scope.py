@@ -26,12 +26,14 @@ needs fetching. When the base cannot be found or read, everything runs.
 
 What each changed path needs (the first match wins, see `classify`):
 
-- docs/, Markdown files outside src/ and tests/, LICENSE, examples/: nothing;
+- docs/, Markdown files outside src/ and tests/, LICENSE, examples/: the
+  source checks only (the public-surface audit scans every tracked file);
 - CI itself (.github/, this script and its helpers, build.zig and the other
   build files, the smoke and shard scripts): everything;
 - src/, tests/, benchmarks/ (whose tests run in the unit suite): the Zig
   code jobs; include/ and the C ABI's smoke scripts: the native libraries;
-- scripts/tests/: the CI script tests only; other scripts: the source checks.
+- scripts/tests/: the CI script tests and the source checks; other scripts:
+  the source checks.
 - any other path: everything.
 
 macOS runs when scripts/detect-macos-need.sh finds a change that can behave
@@ -260,6 +262,7 @@ def decide(changed: list[str], macos_needed: bool, windows_reasons: list[str], s
             scope.need("native", f"{path}: libfx packaging changed")
         elif kind == "scripts":
             scope.need("scripts", f"{path}: CI script test changed")
+            scope.need("checks", f"{path}: public-surface audit")
         elif kind == "checks":
             scope.need("checks", f"{path}: script changed")
     if scope.code and macos_needed:
