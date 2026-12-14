@@ -9,8 +9,8 @@ byok's release, which runs only on `byok`.
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `ci.yml` | push to any branch but `main`/`byok`, pull request, manual | see below |
-| `native-libraries.yml` | `workflow_call` (CI; a release gets it through its call of CI) | `scripts/package-native.py` on a runner of each infx target: builds `libfx_core` (`zig build libfx -Dcpu=baseline -Dembedded-strip=true`), links `scripts/native-smoke.c` against it, runs it and `scripts/smoke-native-cancel.py` (a cancel of a silent stream through the C ABI against a loopback fake), and packages `fx-native-<target>.tar.gz` + `.sha256` with a manifest (the archives infx pins) |
+| `ci.yml` | push to any branch but `main`/`byok`, pull request, manual, `workflow_call` from `release.yml` | see below; a push or pull request runs only what its change needs (below) |
+| `native-libraries.yml` | `workflow_call` (CI, with a `matrix` input naming the targets; a release gets all five through its call of CI) | `scripts/package-native.py` on a runner of each infx target: builds `libfx_core` (`zig build libfx -Dcpu=baseline -Dembedded-strip=true`), links `scripts/native-smoke.c` against it, runs it and `scripts/smoke-native-cancel.py` (a cancel of a silent stream through the C ABI against a loopback fake), and packages `fx-native-<target>.tar.gz` + `.sha256` with a manifest (the archives infx pins) |
 | `release.yml` | push to `byok` (and manual, but its first job only passes on `refs/heads/byok`) | byok's release unchanged in behaviour: when the version in `src/version.zig` has no `v<version>` tag, builds fx for linux x86_64/aarch64, macOS x86_64/arm64 (signed by `scripts/sign-macos-release.sh`: Developer ID + notarization when the `apple-signing` secrets are set, otherwise an ad-hoc signature) and windows x86_64, builds the native libraries, tags the commit and publishes a GitHub Release with the `<!-- release:start -->` CHANGELOG entry |
 
 `ci.yml` jobs:
@@ -18,15 +18,17 @@ byok's release, which runs only on `byok`.
 - **Format and source checks**: `zig fmt --check` (src and the build files),
   `check-public-surface.sh`, `check-indexer-boundary.sh`, and
   `unit_test_shards check` (every named test in exactly one shard).
-- **Build (ReleaseSafe)** on linux-x86_64, linux-aarch64, macos-aarch64, then
-  `scripts/smoke-binary.sh` on the fresh binary.
 - **Unit tests (ReleaseSafe)** on linux-x86_64, linux-aarch64 and
   macos-aarch64, four shards each (`scripts/unit_test_shards.py`, as upstream;
   shard 0 runs `zig build test`, the others `zig build test-fx`), with
-  `--test-timeout 10m`. Linux installs zsh and tmux as upstream did.
+  `--test-timeout 10m`. Linux installs zsh and tmux as upstream did. Shard 0
+  then runs `scripts/smoke-binary.sh` on the fx binary the tests installed
+  (the unit tests depend on the install step), which the separate Build jobs
+  did before.
 - **Windows (windows-2025)**: `zig fmt --check src/`, ReleaseSafe build, the
-  Windows runtime tests byok ran that still exist (filters below), and a CLI +
-  ACP `initialize` smoke test.
+  Windows runtime tests byok ran that still exist (one filter a line in
+  `scripts/windows-ci-tests.txt`, below), and a CLI + ACP `initialize` smoke
+  test.
 - **Cross build**: x86_64-windows, aarch64-macos, x86_64-macos,
   aarch64-linux (ReleaseSafe).
 - **Native libraries**: `native-libraries.yml` for x86_64/aarch64 linux-gnu,
@@ -34,6 +36,51 @@ byok's release, which runs only on `byok`.
 - **WASM and N-API builds**: `-Dwasm-surface=core` and `term` (ReleaseSmall),
   `-Dnapi-surface=core`.
 - **Benchmarks build**: `zig build bench-file-index bench-grep`.
+- **CI script tests**: `scripts/tests/test_ci_scope.py` (the scope rules,
+  the job wiring of `ci.yml` and the Windows platform detector).
+- **CI result**: one job that passes when every other job passed or was not
+  needed. Its step "Full suite passed" runs only in a run that ran
+  everything.
+
+### Which jobs a change runs
+
+The **Scope** job (`scripts/ci_scope.py`) compares the commit with a base
+and turns the changed paths into the jobs above:
+
+- Base: for a pull request, its base commit. For a push, the newest commit of
+  the branch whose `ci.yml` run passed and that the pushed commit descends
+  from (so a run checks what changed since the last green one), else
+  `byok`'s tip (a tree diff, which needs no shared history).
+- `docs/`, `examples/`, top-level `LICENSE`/`.git*` and Markdown outside
+  `src/`, `tests/` and `include/`: nothing runs.
+- `src/`, `tests/`: format checks, Linux unit tests (both arches), cross
+  builds, WASM/N-API, Linux native libraries and the benchmarks build.
+  - macOS unit tests and the macOS native libraries are added when upstream's
+    `scripts/detect-macos-need.sh` says the change reaches macOS code
+    (`scripts/zig_platform_code.py`: a changed line inside a macOS or Linux
+    branch, a macOS API, or a test of a macOS-only file). The cross builds
+    still compile both macOS targets for every code change.
+  - The Windows job and the Windows native library are added when the change
+    touches the session store (`src/core/session_manager/`), a file holding
+    a test from `scripts/windows-ci-tests.txt`, or Windows or Linux code
+    (`zig_platform_code.py --platform windows`, the same rules with Windows
+    names: `.windows` branches, `std.os.windows`, names that say Windows,
+    files named for Windows).
+- `include/`, `scripts/package-native.py`, `native-smoke.c`,
+  `smoke-native-cancel.py`: the native libraries for all five targets.
+- `benchmarks/`: the benchmarks build. `scripts/tests/`: the CI script tests.
+  Other `scripts/`: the format and source checks.
+- Everything runs for a change to `.github/`, `build.zig`, `build.zig.zon`,
+  the other build files, `scripts/ci_scope.py` and the scripts it relies on,
+  `scripts/unit_test_shards.py`, `scripts/smoke-binary.sh`,
+  `scripts/windows-ci-tests.txt`, and any path the rules above do not name.
+- Everything also runs for a manual run, a call from `release.yml`
+  (`full: true`), and whenever the base cannot be read (the job says why in
+  its summary).
+
+The job summary lists the base, the changed paths and why each job runs.
+To run everything on a branch, start CI by hand (Actions > CI > Run
+workflow).
 
 ### Windows test filters
 
@@ -105,7 +152,7 @@ Upstream workflows (vercel-labs/fx) removed from this tree:
 | `binary-size.yml` | size comparison against upstream's main and PGSO estimates; the fork's cross build reports sizes in the job summary instead |
 | `examples.yml` | builds upstream's `examples/` against the npm SDK |
 | `fuzz.yml`, `fuzz-debug-search.yml` | nightly/PR fuzzing (long-running); the fuzz seed corpora still run as unit tests in shard 0 |
-| `macos.yml`, `macos-label.yml`, `macos-e2e.yml` | upstream's label-gated macOS jobs; the fork's CI always runs the macOS build and unit tests. macOS E2E dropped with the other E2E |
+| `macos.yml`, `macos-label.yml`, `macos-e2e.yml` | upstream's label-gated macOS jobs; the fork's CI runs the macOS unit tests when `detect-macos-need.sh` asks for them (above) and always in a full run. macOS E2E dropped with the other E2E |
 | `tla-configured-provider.yml`, `tla-mods.yml` | TLA+ models (TLC download); not part of the fork's gate |
 | `tsan.yml` | Thread Sanitizer build of the whole suite (needs a separate LLVM toolchain setup and ~2 h) |
 

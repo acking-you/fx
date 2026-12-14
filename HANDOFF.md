@@ -320,6 +320,24 @@
   job outlived the test and touched std.testing.io during the runner's teardown. Upstream issue; the
   test now marks the catalog fresh first, as upstream 8eaf4d0f6 did for the fork test.
 
+## CI/CD speed-up (2026-12-14, branch `ci/incremental`)
+Owner's ask: make CI fast enough to iterate, like liftgate, running only what a change needs.
+Owner's rules for this work: stages, commit + push + note here after each; review rounds until
+clean, then merge into `byok`; keep a way to run the full suite; keep release working.
+Baseline (run 49323704736): 28 jobs, 40 min wall; the slowest path is a macOS unit shard
+(14 min queued + 26 min); unit shard 2 takes 7-11 min of test time on every platform while the
+others take 1-3; every job saves its whole Zig cache each run (up to 1.6 GB).
+- Stage 1 (this commit): `scripts/ci_scope.py` + Scope job pick the jobs from the change
+  (docs/fork-port/ci.md, "Which jobs a change runs"). Build jobs folded into unit shard 0.
+  Windows filters moved to `scripts/windows-ci-tests.txt`. `zig_platform_code.py` gained
+  `--platform windows`. `native-libraries.yml` takes a `matrix` input. A "CI result" job
+  aggregates; its "Full suite passed" step marks full runs. Tests: `scripts/tests/test_ci_scope.py`.
+  Simulated on the last 25 byok commits: docs-only commits run nothing; most code commits
+  skip macOS and Windows.
+- Next stages: rebalance unit shards by measured time; save Zig caches only from `byok` (or
+  fewer keys); let `release.yml` skip re-running CI when the same commit already passed a full
+  run; then infx (incremental CI, and move to fx 0.0.22 once its release assets exist).
+
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.
 2. Port Unified Exec + tool mode + host tools + web tools: `docs/fork-port/exec-tools.md`

@@ -1,16 +1,26 @@
 name: CI
 
-# The fork's gate, modelled on byok's ci.yml and full-ci.yml: every push to a
-# branch other than main and byok, and every pull request, builds and tests
-# fx on Linux, macOS and Windows, cross-compiles the release targets, builds
-# libfx for every infx target, and builds the WASM, N-API and benchmark
+# The fork's gate, modelled on byok's ci.yml and full-ci.yml: it builds and
+# tests fx on Linux, macOS and Windows, cross-compiles the release targets,
+# builds libfx for every infx target, and builds the WASM, N-API and benchmark
 # artifacts. Nothing here needs a secret or a live model.
 # docs/fork-port/ci.md lists what upstream ran that the fork does not.
+#
+# A push to a branch other than main and byok, or a pull request, runs only
+# the jobs its change needs (scripts/ci_scope.py, docs/fork-port/ci.md): the
+# change since the branch's last commit that CI passed, or since byok. A run
+# by hand (Actions > CI > Run workflow), a run from release.yml, and a change
+# to CI or to the build run everything.
 
 on:
   workflow_dispatch:
   # release.yml runs this suite before it builds or tags anything.
   workflow_call:
+    inputs:
+      full:
+        description: Run every job, whatever the change
+        type: boolean
+        default: true
   pull_request:
   push:
     branches-ignore:
@@ -29,8 +39,41 @@ env:
   UNIT_SHARD_COUNT: 4
 
 jobs:
+  scope:
+    name: Scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Lists this branch's earlier CI runs to find the last one that passed.
+      actions: read
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+      checks: ${{ steps.scope.outputs.checks }}
+      code: ${{ steps.scope.outputs.code }}
+      macos: ${{ steps.scope.outputs.macos }}
+      windows: ${{ steps.scope.outputs.windows }}
+      native: ${{ steps.scope.outputs.native }}
+      native_matrix: ${{ steps.scope.outputs.native_matrix }}
+      unit_platforms: ${{ steps.scope.outputs.unit_platforms }}
+      benchmarks: ${{ steps.scope.outputs.benchmarks }}
+      scripts: ${{ steps.scope.outputs.scripts }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The Windows detector reads Zig through scripts/zig_platform_code.py,
+      # which needs no Zig; detect-macos-need.sh needs jq, which the runner has.
+      - name: Decide which jobs the change needs
+        id: scope
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_SCOPE_FULL: ${{ inputs.full && 'release.yml runs the full suite' || '' }}
+        run: python3 -m scripts.ci_scope
+
   checks:
     name: Format and source checks
+    needs: scope
+    if: needs.scope.outputs.checks == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -53,52 +96,21 @@ jobs:
       - name: Check that every unit test is in exactly one shard
         run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
 
-  build:
-    name: Build (ReleaseSafe, ${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux-x86_64
-            runner: ubuntu-24.04
-          - name: linux-aarch64
-            runner: ubuntu-24.04-arm
-          - name: macos-aarch64
-            runner: macos-15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Setup Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: "0.17.1"
-          cache-key: ci-build-${{ matrix.name }}
-
-      - name: Build
-        run: zig build -Doptimize=ReleaseSafe
-
-      - name: Smoke test fresh binary
-        run: scripts/smoke-binary.sh zig-out/bin/fx
-
   # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
   # by test name, and each shard compiles only its own tests. The first shard
   # also runs the session manager, fuzz seed and benchmark tests.
+  # Shard 0 also smoke-tests the fx binary the tests installed, which the
+  # separate build jobs did before. macOS runs only when the change needs it.
   unit:
     name: Unit tests (ReleaseSafe, ${{ matrix.platform.name }}, shard ${{ matrix.shard }})
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - name: linux-x86_64
-            runner: ubuntu-24.04
-          - name: linux-aarch64
-            runner: ubuntu-24.04-arm
-          - name: macos-aarch64
-            runner: macos-15
+        platform: ${{ fromJSON(needs.scope.outputs.unit_platforms) }}
         shard: [0, 1, 2, 3]
     env:
       UNIT_SHARD: ${{ matrix.shard }}
@@ -151,8 +163,14 @@ jobs:
           printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
           zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 10m
 
+      - name: Smoke test fresh binary
+        if: matrix.shard == 0
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
   windows:
     name: Windows (ReleaseSafe, windows-x86_64)
+    needs: scope
+    if: needs.scope.outputs.windows == 'true'
     runs-on: windows-2025
     timeout-minutes: 75
     steps:
@@ -179,30 +197,17 @@ jobs:
       - name: Build
         run: zig build -Doptimize=ReleaseSafe
 
-      # byok's Windows runtime tests that still exist in this tree
-      # (docs/fork-port/ci.md lists the ones that went with byok's Windows
-      # code). The rest of the suite has never run on Windows
-      # (docs/fork-port/windows.md).
+      # byok's Windows runtime tests that still exist in this tree, one
+      # filter a line in scripts/windows-ci-tests.txt (docs/fork-port/ci.md
+      # lists the ones that went with byok's Windows code). The rest of the
+      # suite has never run on Windows (docs/fork-port/windows.md).
       - name: Run Windows runtime tests
         shell: pwsh
         run: |
-          zig build test-fx -Doptimize=ReleaseSafe --summary all `
-            -Dtest-filter="model tool projection identifies the actual default command shell" `
-            -Dtest-filter="browser callback survives a reset queued before accept" `
-            -Dtest-filter="unified exec returns short commands synchronously" `
-            -Dtest-filter="unified exec Windows resolver runs commands through installed Git Bash" `
-            -Dtest-filter="unified exec keeps long process addressable and polls output" `
-            -Dtest-filter="unified exec writes interactive input without blocking the caller" `
-            -Dtest-filter="unified exec activates the observer before a direct write can fail" `
-            -Dtest-filter="unified exec manager cleanup terminates a still-running process group" `
-            -Dtest-filter="Codex CLI parser validates the account bound to the access token" `
-            -Dtest-filter="Grok Build parser" `
-            -Dtest-filter="provider setup JSON never contains credentials" `
-            -Dtest-filter="provider setup poll does not expose the completion transition as idle" `
-            -Dtest-filter="snapshot round trips, rejects tampering" `
-            -Dtest-filter="device OAuth" `
-            -Dtest-filter="ACP session/remove deletes the session it just prompted" `
-            -Dtest-filter="ACP load and resume of a session another open holds are busy at once"
+          $filters = @(Get-Content scripts/windows-ci-tests.txt | Where-Object { $_ -and -not $_.StartsWith("#") } | ForEach-Object { "-Dtest-filter=$_" })
+          if ($filters.Count -eq 0) { throw "scripts/windows-ci-tests.txt names no test" }
+          zig build test-fx -Doptimize=ReleaseSafe --summary all @filters
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test CLI and ACP
         shell: pwsh
@@ -224,6 +229,8 @@ jobs:
 
   cross:
     name: Cross build (${{ matrix.target }})
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -254,10 +261,16 @@ jobs:
           echo "${{ matrix.target }}: $bytes bytes" | tee -a "$GITHUB_STEP_SUMMARY"
 
   native-libraries:
+    needs: scope
+    if: needs.scope.outputs.native == 'true'
     uses: ./.github/workflows/native-libraries.yml
+    with:
+      matrix: ${{ needs.scope.outputs.native_matrix }}
 
   sdk:
     name: WASM and N-API builds
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -280,6 +293,8 @@ jobs:
 
   benchmarks:
     name: Benchmarks build
+    needs: scope
+    if: needs.scope.outputs.benchmarks == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -293,3 +308,46 @@ jobs:
 
       - name: Build benchmarks
         run: zig build bench-file-index bench-grep -Doptimize=ReleaseFast
+
+  scripts:
+    name: CI script tests
+    needs: scope
+    if: needs.scope.outputs.scripts == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Test the CI scope and platform detectors
+        run: python3 -m unittest -v scripts.tests.test_ci_scope
+
+  # One check that says whether the run passed: every job either passed or
+  # was not needed. Its "Full suite passed" step runs only in a run that
+  # checked everything, which release.yml looks for.
+  result:
+    name: CI result
+    needs: [scope, checks, unit, windows, cross, native-libraries, sdk, benchmarks, scripts]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check every needed job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          results = {name: job["result"] for name, job in json.loads(os.environ["RESULTS"]).items()}
+          for name, result in sorted(results.items()):
+              print(f"{name}: {result}")
+          bad = [name for name, result in results.items() if result not in ("success", "skipped")]
+          if results.get("scope") != "success":
+              bad.append("scope")
+          if bad:
+              print("::error::Jobs did not pass: " + ", ".join(sorted(set(bad))))
+              sys.exit(1)
+          PY
+
+      - name: Full suite passed
+        if: needs.scope.outputs.full == 'true'
+        run: echo "Every job ran and passed."

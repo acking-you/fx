@@ -1,0 +1,21 @@
+# The fx unit tests the Windows CI job runs (`zig build test-fx -Dtest-filter=...`,
+# one filter a line), besides the session store's own tests. They are byok's
+# Windows runtime tests that still exist in this tree; the rest of the suite
+# has never run on Windows (docs/fork-port/windows.md). scripts/ci_scope.py
+# runs the Windows job when a file that holds one of them changes.
+model tool projection identifies the actual default command shell
+browser callback survives a reset queued before accept
+unified exec returns short commands synchronously
+unified exec Windows resolver runs commands through installed Git Bash
+unified exec keeps long process addressable and polls output
+unified exec writes interactive input without blocking the caller
+unified exec activates the observer before a direct write can fail
+unified exec manager cleanup terminates a still-running process group
+Codex CLI parser validates the account bound to the access token
+Grok Build parser
+provider setup JSON never contains credentials
+provider setup poll does not expose the completion transition as idle
+snapshot round trips, rejects tampering
+device OAuth
+ACP session/remove deletes the session it just prompted
+ACP load and resume of a session another open holds are busy at once

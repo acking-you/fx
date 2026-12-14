@@ -1,4 +1,5 @@
-"""Decide which changed Zig files hold changed macOS, BSD, or Linux code.
+"""Decide which changed Zig files hold changed macOS, BSD, or Linux code, or,
+with `--platform windows`, changed Windows or Linux code.
 
 `scripts/detect-macos-need.sh` runs this with the change's two revisions and
 the changed `.zig` paths, NUL-separated, on stdin. For each path whose change
@@ -6,6 +7,17 @@ can behave differently on macOS it prints the path and the reason, each ended
 by a NUL.
 It exits non-zero when it cannot read a revision or a diff, so the detector
 fails instead of skipping macOS.
+
+fork(byok): `--platform windows` asks the same of Windows for the fork's CI
+(scripts/ci_scope.py), which tests Linux on every change: a changed line
+counts when it reads the OS in a way that can send Windows down another path
+than Linux (a comparison with `.windows` or `.linux`, a predicate other than
+isDarwin, isBSD, or isApple, or a version), uses `std.os.windows`, names a
+Windows word (`windows`, `Windows`, `win32`, `ntdll`, `kernel32`, but not the
+bare `.windows` tag, which is data), or sits in or next to such a unit, by the
+same unit rules; and a file named for Windows counts whole. A comparison only
+with macOS or BSD tags does not count, since Windows and Linux share its
+other path.
 
 A change counts when, on either side of the diff:
 
@@ -182,6 +194,51 @@ MAC_OR_LINUX_TAGS = frozenset({"macos", "ios", "linux", "freebsd", "netbsd", "op
 OS_PREDICATE_OR_VERSION = re.compile(r"\.is[A-Z]\w*\s*\(|\bversion_range\b|\.version\b")
 
 
+@dataclass(frozen=True)
+class Platform:
+    """What tells one platform's path from Linux's: the OS tags that do
+    (`counted`), the tags that leave both on one path (`other`), code that
+    always does (`direct`), whether a name token says the platform
+    (`named`), a file named for it (`only_file`), and an import of one
+    (`only_import`)."""
+
+    name: str
+    counted: frozenset[str]
+    other: frozenset[str]
+    direct: re.Pattern[str]
+    predicate: re.Pattern[str]
+    word: re.Pattern[str]
+    bare_tag: str
+    only_file: re.Pattern[str]
+    only_import: re.Pattern[str]
+
+
+MACOS = Platform(
+    "macOS",
+    MAC_OR_LINUX_TAGS,
+    OTHER_OS_TAGS,
+    DIRECT_OS_CODE,
+    OS_PREDICATE_OR_VERSION,
+    MAC_WORD,
+    ".macos",
+    OS_ONLY_FILE,
+    OS_ONLY_IMPORT,
+)
+WINDOWS = Platform(
+    "Windows",
+    frozenset({"windows", "linux"}),
+    frozenset({"macos", "ios", "tvos", "watchos", "visionos", "freebsd", "netbsd", "openbsd", "dragonfly", "wasi", "freestanding", "emscripten", "uefi", "other"}),
+    re.compile(r"\bstd\.os\.windows\b|\bisMinGW\b"),
+    re.compile(r"\.is(?!Darwin\b|BSD\b|Apple\b)[A-Z]\w*\s*\(|\bversion_range\b|\.version\b"),
+    # Case matters: `WindowSize` and `windowStart` are not Windows words.
+    re.compile(r"(?:windows|Windows|WINDOWS|win32|Win32|WIN32|ntdll|kernel32)(?![a-z])"),
+    ".windows",
+    re.compile(r"(?:^|[_.-])(?:windows|win32)(?:[_.-]|$)", re.IGNORECASE),
+    re.compile(r"(?:windows|win32)", re.IGNORECASE),
+)
+PLATFORMS = {"macos": MACOS, "windows": WINDOWS}
+
+
 @dataclass
 class OsNames:
     """How this file reads the build's OS: `builtin` and its aliases, and the
@@ -190,26 +247,28 @@ class OsNames:
 
     reads: list[re.Pattern[str]]
     derived: list[re.Pattern[str]]
+    platform: Platform = MACOS
 
     def selects(self, text: str) -> bool:
         """Whether `text` picks a path by OS in a way that tells macOS from
         Linux. Passing the OS along as data, or comparing it only with
         Windows-family tags, does not."""
-        if DIRECT_OS_CODE.search(text) or mac_named(text):
+        platform = self.platform
+        if platform.direct.search(text) or platform_named(text, platform):
             return True
         if any(pattern.search(text) for pattern in self.derived):
             return True
         if not any(pattern.search(text) for pattern in self.reads):
             return False
         tags = {match.group("tag") for match in OS_TAG.finditer(text)}
-        if tags & MAC_OR_LINUX_TAGS:
+        if tags & platform.counted:
             return True
-        if tags & OTHER_OS_TAGS:
+        if tags & platform.other:
             return False
-        return OS_PREDICATE_OR_VERSION.search(text) is not None
+        return platform.predicate.search(text) is not None
 
 
-def os_names(code: list[str], units: list[Unit], bodies: set[int]) -> OsNames:
+def os_names(code: list[str], units: list[Unit], bodies: set[int], platform: Platform = MACOS) -> OsNames:
     builtin_names = {"builtin"}
     for line in code:
         alias = re.match(r"^\s*(?:pub\s+)?const\s+(\w+)\s*=\s*builtin\s*;", line)
@@ -218,6 +277,7 @@ def os_names(code: list[str], units: list[Unit], bodies: set[int]) -> OsNames:
     names = OsNames(
         [re.compile(rf"\b{re.escape(name)}\.(?:os\b|target\.os\b|target\.is[A-Z]\w*)") for name in sorted(builtin_names)],
         [],
+        platform,
     )
     derived: set[str] = set()
     changed = True
@@ -248,10 +308,14 @@ class Analysis:
 
 
 def mac_named(text: str) -> bool:
+    return platform_named(text, MACOS)
+
+
+def platform_named(text: str, platform: Platform) -> bool:
     for token in NAMED_TOKEN.findall(text):
-        if token == ".macos":
+        if token == platform.bare_tag:
             continue
-        if MAC_WORD.search(token):
+        if platform.word.search(token):
             return True
     return False
 
@@ -272,13 +336,13 @@ def check_balanced(code: list[str]) -> None:
         raise CannotDecide("the file's brackets do not balance")
 
 
-def analyze(source: str) -> Analysis:
+def analyze(source: str, platform: Platform = MACOS) -> Analysis:
     stripped = [strip_line(line) for line in source.split("\n")]
     code = [line.code for line in stripped]
     check_balanced(code)
     units, owner = split_units(code)
     bodies = {unit.start for unit in units if FN_HEADER.match(code[unit.start]) or TEST_HEADER.match(code[unit.start])}
-    names = os_names(code, units, bodies)
+    names = os_names(code, units, bodies, platform)
     os_units = [unit for unit in units if names.selects("\n".join(unit.own))]
     os_unit_names = {unit.name for unit in os_units if unit.name}
     named_by_os = {ident for unit in os_units for line in unit.own for ident in IDENT.findall(line)}
@@ -304,8 +368,9 @@ def line_reason(analysis: Analysis, number: int) -> str | None:
         return None
     if analysis.names.selects(analysis.code[index]):
         return f"line {number} picks a path by OS"
-    if any(OS_ONLY_IMPORT.search(path) for path in analysis.imports[index]):
-        return f"line {number} imports a macOS file"
+    platform = analysis.names.platform
+    if any(platform.only_import.search(path) for path in analysis.imports[index]):
+        return f"line {number} imports a {platform.name} file"
     unit = analysis.owner[index]
     if unit is not None and unit in analysis.related:
         label = f" {unit.name}" if unit.name else ""
@@ -367,11 +432,11 @@ def show(revision: str, path: str) -> str | None:
         raise NotText from None
 
 
-def decide(base: str, head: str, path: str) -> str | None:
-    """The reason the change to `path` needs macOS, or None."""
+def decide(base: str, head: str, path: str, platform: Platform = MACOS) -> str | None:
+    """The reason the change to `path` needs `platform`, or None."""
     name = path.rsplit("/", 1)[-1]
-    if OS_ONLY_FILE.search(name.removesuffix(".zig")):
-        return "a macOS-only file"
+    if platform.only_file.search(name.removesuffix(".zig")):
+        return f"a {platform.name}-only file"
     removed, added = changed_lines(base, head, path)
     for revision, numbers in ((base, removed), (head, added)):
         try:
@@ -381,7 +446,7 @@ def decide(base: str, head: str, path: str) -> str | None:
         if source is None or not numbers:
             continue
         try:
-            analysis = analyze(source)
+            analysis = analyze(source, platform)
         except CannotDecide as error:
             return f"cannot split it into units ({error}), so every change counts"
         for number in numbers:
@@ -393,18 +458,23 @@ def decide(base: str, head: str, path: str) -> str | None:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
-        print("usage: python3 -m scripts.zig_platform_code <base> <head> < paths", file=sys.stderr)
+    args = argv[1:]
+    platform = MACOS
+    if args[:1] == ["--platform"] and len(args) >= 2 and args[1] in PLATFORMS:
+        platform = PLATFORMS[args[1]]
+        args = args[2:]
+    if len(args) != 2:
+        print("usage: python3 -m scripts.zig_platform_code [--platform macos|windows] <base> <head> < paths", file=sys.stderr)
         return 2
-    base, head = argv[1], argv[2]
+    base, head = args
     paths = [path for path in sys.stdin.buffer.read().decode("utf-8").split("\0") if path]
     try:
         for path in paths:
-            reason = decide(base, head, path)
+            reason = decide(base, head, path, platform)
             if reason:
                 sys.stdout.write(f"{path}\0{reason}\0")
     except CannotDecide as error:
-        show_error("zig_platform_code", f"{error}; the macOS check cannot decide")
+        show_error("zig_platform_code", f"{error}; the {platform.name} check cannot decide")
         return 1
     return 0
 
