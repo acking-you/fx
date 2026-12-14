@@ -291,6 +291,16 @@
   - kept as byok designed it: a pair saved by `configure_provider` wins over the runtime config's
     api_key/base URL (byok_binding.zig's header, docs/fork-port/provider.md). infx's README and
     Builder docs now say so (infx 7df0b55). This was the round-1 open question.
+- Stage 7, review round 3 (2026-12-14, fresh reviewer on 4f2859d2c..f3d35837f, infx abd6f59..a634491,
+  and a second sweep of provider_control, libfx_steering, auth, unified exec, web tools, Windows
+  storage and infx's runtime/acp/session/tool). It confirmed every round-2 fix and found three low
+  items, all only when fx's input queue is full:
+  - fixed: a write longer than the input queue got FX_BACKPRESSURE forever; fx_runtime_write now
+    returns FX_INVALID_ARGUMENT ("FrameTooLarge") and fx.h says so.
+  - fixed in infx (332d7df): its 30-s retry slept while holding the active-turn lock (a dropped
+    prompt's cancel could stall the reader and be lost) and on Tokio worker threads. One writer
+    thread now writes every frame in order; requests await their write's result, and the guard
+    releases the lock before it queues the cancel.
 
 ## Remaining steps, in order
 1. (done) Merge the two wip branches.

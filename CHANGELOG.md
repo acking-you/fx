@@ -10,16 +10,17 @@
 
 - libfx waits for the host to read output instead of ending the runtime, and passes a frame larger than its queue on in pieces.
 - A `write_stdin` result is cut to the same preview size as `exec_command` output.
-- `exec_command` is refused while the sandbox policy is on, instead of running outside it.
+- `exec_command` is refused while the sandbox policy is on, instead of running outside it, and the model is no longer offered `exec_command` or `write_stdin` under a sandbox policy.
+- libfx's input queue holds a full 8 MiB frame and its newline, and a write longer than that gets `FX_INVALID_ARGUMENT` instead of `FX_BACKPRESSURE` forever.
 - An embedded runtime also leaves out the host's `AI_GATEWAY_*`, `VERCEL_*`, `GEMINI_*`, `GOOGLE_*`, `XAI_*` and `OPENROUTER_*` variables unless it inherits the provider environment.
-- When memory runs short, a task an embedded runtime starts still runs with that runtime's environment.
+- When memory runs short, a task or task group an embedded runtime starts still runs with that runtime's environment.
 - Device sign-in accepts only an https verification page, or http on a loopback address.
 - Every libfx call that fails sets `fx_last_error`.
 - A profile that still turns on `experimental.hooks` gets a warning that this fx has no hooks.
 
 ### Release
 
-- A release builds only after the whole CI suite passes, and the GitHub release creates its tag on the released commit.
+- A release builds only after the whole CI suite passes, takes the libfx archives that CI built, and the GitHub release creates its tag on the released commit.
 
 <!-- release:end -->
 

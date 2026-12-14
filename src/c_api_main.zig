@@ -23,7 +23,11 @@ fn fail(err: anyerror) c_int {
 /// fork(byok): code 1, a null or empty argument. It sets the message too, so
 /// `fx_last_error` never shows an earlier call's error after it.
 fn invalid() c_int {
-    _ = std.mem.printSentinel(&error_buffer, "{s}", .{"InvalidArgument"}, 0) catch unreachable;
+    return invalidBecause("InvalidArgument");
+}
+
+fn invalidBecause(name: []const u8) c_int {
+    _ = std.mem.printSentinel(&error_buffer, "{s}", .{name}, 0) catch unreachable;
     return 1;
 }
 
@@ -55,6 +59,9 @@ export fn fx_runtime_create(config: ?[*]const u8, length: usize, output: ?*?*Han
 export fn fx_runtime_write(handle: ?*Handle, bytes: ?[*]const u8, length: usize) callconv(.c) c_int {
     const instance = unwrap(handle orelse return invalid());
     const input = bytes orelse return invalid();
+    // fork(byok): the input queue never has room for more than its limit, so
+    // FX_BACKPRESSURE here would have a host retry the write forever.
+    if (length > instance.input.limit) return invalidBecause("FrameTooLarge");
     instance.input.write(input[0..length]) catch |err| return fail(err);
     return 0;
 }
