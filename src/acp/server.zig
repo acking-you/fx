@@ -267,6 +267,17 @@ const PendingOutbound = struct {
 };
 
 const max_pending_outbound = 32;
+/// fork(byok): commands' `fxtool` requests leave this many outbound slots
+/// to the turn's own permission requests, host tool calls and journal
+/// flushes, which fail when none is free.
+const max_bridge_outbound = max_pending_outbound - 8;
+
+fn bridgeOutboundCountLocked(state: *ServerState) usize {
+    var count: usize = 0;
+    var pending = state.pending_outbound.valueIterator();
+    while (pending.next()) |entry| count += @intFromBool(entry.from_bridge);
+    return count;
+}
 
 /// Where an active session's provider, model, effort, Fast, and Ultrafast came from:
 /// what it saved (`.session`), the environment's (`.env`), or a change the
@@ -1735,6 +1746,7 @@ fn beginOutboundRequestFrom(state: *ServerState, kind: OutboundKind, from_bridge
     const refused = if (from_bridge and kind == .host_tool) state.outbound_closed else outboundRefusedLocked(state);
     if (refused or
         state.pending_outbound.count() >= max_pending_outbound or
+        (from_bridge and bridgeOutboundCountLocked(state) >= max_bridge_outbound) or
         state.next_outbound_request_id > @as(u64, @intCast(std.math.maxInt(i64))))
     {
         return null;
@@ -1770,6 +1782,7 @@ pub fn awaitOutboundResponse(state: *ServerState, id: u64, kind: OutboundKind) ?
 pub fn awaitBridgeOutboundResponse(state: *ServerState, id: u64, kind: OutboundKind, cancel: ?*std.atomic.Value(bool)) ?OutboundResponse {
     const io = io_mod.getIo();
     var took_back = false;
+    var io_cancelled = false;
     state.outbound_mutex.lockUncancelable(io);
     const result: ?OutboundResponse = while (true) {
         const pending = state.pending_outbound.getPtr(id) orelse break null;
@@ -1787,11 +1800,16 @@ pub fn awaitBridgeOutboundResponse(state: *ServerState, id: u64, kind: OutboundK
             .clock = .awake,
         } }) catch |err| switch (err) {
             error.Timeout => {},
-            error.Canceled => took_back = cancelOutboundRequestLocked(state, id) or took_back,
+            error.Canceled => {
+                took_back = cancelOutboundRequestLocked(state, id) or took_back;
+                io_cancelled = true;
+            },
         };
     };
     state.outbound_mutex.unlock(io);
     if (took_back) publishRequestCancellation(state, id);
+    // The task's own cancel was taken here; it stays for what runs next.
+    if (io_cancelled) io.recancel();
     return result;
 }
 
@@ -1911,9 +1929,10 @@ pub const BridgePermissionAnswer = union(enum) {
 
 /// fork(byok): `awaitPermissionDecision` for a command's `fxtool` call, which
 /// tells a question no person answered from a refusal, so the call asks
-/// again in a later turn rather than failing.
-pub fn awaitBridgePermissionDecision(state: *ServerState, id: u64) BridgePermissionAnswer {
-    var response = awaitOutboundResponse(state, id, .permission) orelse return .taken_back;
+/// again in a later turn rather than failing. A set `cancel` (the request's:
+/// its command or agent ended) takes the question back from the client.
+pub fn awaitBridgePermissionDecision(state: *ServerState, id: u64, cancel: ?*std.atomic.Value(bool)) BridgePermissionAnswer {
+    var response = awaitBridgeOutboundResponse(state, id, .permission, cancel) orelse return .taken_back;
     defer response.deinit(state.alloc);
     if (response.cancelled) return .taken_back;
     if (response.error_json != null) return .{ .decided = .deny };
@@ -8154,6 +8173,22 @@ test "fork(byok): a cancel of the turn leaves a command's fxtool requests, and t
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
     // The client heard each of the command's requests taken back.
     try std.testing.expectEqual(@as(usize, 4), capture.cancels);
+
+    // A running turn's question for a command whose request went comes down
+    // the same way, so no card waits on a person for a call that runs nothing.
+    state.active_session.?.cancel_flag.store(false, .seq_cst);
+    const withdrawn_question = beginBridgePermissionRequest(&state).?;
+    try std.testing.expect(awaitBridgePermissionDecision(&state, withdrawn_question, &stop) == .taken_back);
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+    try std.testing.expectEqual(@as(usize, 5), capture.cancels);
+
+    // Commands' requests leave slots to the turn's own requests.
+    var bridge_ids: [max_bridge_outbound]u64 = undefined;
+    for (&bridge_ids) |*id| id.* = (try beginBridgeHostToolRequest(&state)).?;
+    try std.testing.expect((try beginBridgeHostToolRequest(&state)) == null);
+    const turn_request = (try beginOutboundRequest(&state, .host_tool)).?;
+    discardOutboundRequest(&state, turn_request);
+    for (bridge_ids) |id| discardOutboundRequest(&state, id);
 
     // A closed client refuses every request.
     closeOutboundOnEof(&state);

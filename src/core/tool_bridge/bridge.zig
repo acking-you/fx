@@ -228,6 +228,10 @@ const Bridge = struct {
     /// clock's millisecond before which starts write their own instead of
     /// trying it again (`helperFor`), as one may serve later (a full disk).
     shared_helper_retry_ms: i64 = 0,
+    /// fork(byok): the awake clock's millisecond when this process last
+    /// marked the shared helper's folder used, so a bridge that runs for
+    /// weeks keeps marking it as commands register (`markSharedHelperUsed`).
+    shared_helper_marked_ms: i64 = 0,
     /// fork(byok): set once no folder fx tried could run `fxtool`, as when
     /// every temporary folder is mounted noexec. Every later `register` then
     /// fails at once, and `usable` says so, so no start spawns the probe again.
@@ -331,6 +335,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
     };
     registration.helper_dir = bridge.helper_dir_path.?;
     registration.helper_first = !bridge.helper_owned;
+    if (!bridge.helper_owned) markSharedHelperUsedDaily(io, bridge.helper_dir_path.?);
     bridge.registrations.appendAssumeCapacity(registration);
     bridge.owner_ended = false;
     _ = step(.{ .owner_added = .{ .owner = registration.owner, .token = token, .agent = @fromBackingInt(agent.id), .session = session } });
@@ -793,13 +798,21 @@ fn startInBases(io: std.Io) !void {
     const count = baseCandidates(&bases);
     var ran_nowhere = false;
     for (bases[0..count]) |base| {
+        // The helper's folder in it goes on a command's PATH, which this
+        // would split.
+        if (std.mem.findScalar(u8, base, std.fs.path.delimiter) != null) {
+            debug_trace.logf("tool-bridge", "base not used: its path holds the PATH separator base={s}", .{base});
+            continue;
+        }
         if (startIn(io, base)) |_| return else |err| switch (err) {
             error.HelperNotRunnable => {
                 ran_nowhere = true;
                 debug_trace.logf("tool-bridge", "fxtool does not run under base={s}", .{base});
             },
             error.BaseUnusable => debug_trace.logf("tool-bridge", "no private folder of this user's under base={s}", .{base}),
-            else => return err,
+            else => if (baseLocal(err)) {
+                debug_trace.logf("tool-bridge", "base not used now base={s} err={s}", .{ base, @errorName(err) });
+            } else return err,
         }
     }
     // fork(byok): bases that only held no folder of this user's (missing, or
@@ -809,6 +822,15 @@ fn startInBases(io: std.Io) !void {
     bridge.unusable.store(true, .release);
     debug_trace.logf("tool-bridge", "no folder runs fxtool; code mode is off for this process", .{});
     return error.ToolBridgeUnusable;
+}
+
+/// fork(byok): whether a start's error comes from its base's file system (a
+/// full or read-only disk, a path too long for the socket), so the next base
+/// may still serve.
+fn baseLocal(err: anyerror) bool {
+    const names = [_][]const u8{ "NoSpaceLeft", "DiskQuota", "ReadOnlyFileSystem", "AccessDenied", "PermissionDenied", "NameTooLong", "FileNotFound", "NotDir" };
+    for (names) |name| if (std.mem.eql(u8, @errorName(err), name)) return true;
+    return false;
 }
 
 /// fork(byok): whether the bridge can serve commands in this process: false
@@ -998,7 +1020,15 @@ fn userFolder(io: std.Io, buffer: []u8, shared_base: []const u8) ![]const u8 {
     var suffix: [4]u8 = undefined;
     io.random(&suffix);
     const made = fmt_rt.bufPrint(buffer, "{s}/{s}{s}", .{ shared_base, prefix, &std.fmt.bytesToHex(suffix, .lower) }) catch return error.BaseUnusable;
+    sock.createPrivateDir(gpa, io, made) catch |err| {
+        debug_trace.logf("tool-bridge", "user folder not made path={s} err={s}", .{ made, @errorName(err) });
+        return error.BaseUnusable;
+    };
     if (privateFolderAt(io, made)) return made;
+    // A file system that keeps no modes or owners: the folder just made is
+    // no more private than the plain one, so it goes, and starts do not
+    // leave one each.
+    std.Io.Dir.cwd().deleteDir(io, made) catch {};
     return error.BaseUnusable;
 }
 
@@ -1050,7 +1080,8 @@ fn helperRuns(io: std.Io, helper_path: []const u8) error{ Canceled, TooManyChild
             .timeout = .{ .duration = .{ .raw = .fromMilliseconds(probe_timeout_ms), .clock = .awake } },
         }) catch |err| switch (err) {
             error.FileBusy => {
-                if (tries >= 20) return false;
+                // Says nothing of whether the folder runs programs.
+                if (tries >= 20) return probeFailed("still busy for writing");
                 io_mod.sleep(5 * std.time.ns_per_ms);
                 continue;
             },
@@ -1168,12 +1199,24 @@ fn sharedHelper(io: std.Io) !?HelperPaths {
             continue;
         };
         defer gpa.free(root);
+        // Its folder goes on a command's PATH, which this would split.
+        if (std.mem.findScalar(u8, root, std.fs.path.delimiter) != null) {
+            debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s}: its path holds the PATH separator", .{root});
+            continue;
+        }
         if (!sweep.trustedAncestry(root)) {
             debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s}: another user can replace a folder above it", .{root});
             continue;
         }
         if (sharedHelperIn(io, root)) |paths| return paths else |err| switch (err) {
             error.Canceled, error.TooManyChildren, error.OutOfMemory => |e| return e,
+            // A probe that timed out or failed spent its wait already; a
+            // second root's probe would only add another, with the bridge's
+            // lock held, so the start goes on to its own folder.
+            error.HelperProbeFailed => {
+                debug_trace.logf("tool-bridge", "shared fxtool probe failed under root={s}; using the bridge's own folder", .{root});
+                break;
+            },
             else => debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s} err={s}", .{ root, @errorName(err) }),
         }
     }
@@ -1252,11 +1295,19 @@ const used_marker = ".used";
 
 /// Moves the folder's modification time to now, which each start does, so
 /// `pruneSharedHelpers` leaves a build in use.
+/// `markSharedHelperUsed` at most once a day, for `register`.
+fn markSharedHelperUsedDaily(io: std.Io, dir: []const u8) void {
+    const now = io_mod.awakeMilliTimestamp();
+    if (bridge.shared_helper_marked_ms != 0 and now - bridge.shared_helper_marked_ms < std.time.ms_per_day) return;
+    markSharedHelperUsed(io, dir);
+}
+
 fn markSharedHelperUsed(io: std.Io, dir: []const u8) void {
+    bridge.shared_helper_marked_ms = io_mod.awakeMilliTimestamp();
     var folder = std.Io.Dir.cwd().openDir(io, dir, .{ .follow_symlinks = false }) catch return;
     defer folder.close(io);
     folder.deleteFile(io, used_marker) catch {};
-    const marker = folder.createFile(io, used_marker, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return;
+    const marker = folder.createFile(io, used_marker, .{ .exclusive = true, .permissions = privatePermissions(0o600) }) catch return;
     marker.close(io);
     folder.deleteFile(io, used_marker) catch {};
 }
@@ -2252,6 +2303,8 @@ const Wait = enum { room, turn };
 
 /// One permission check of a request: the capability its agent opened for
 /// it, and what the check decided.
+const withdrawn_text = "The command's request ended before its check.";
+
 const Check = struct {
     /// Null when the agent could not open one; the check then denies.
     capability: ?capability_mod.Capability,
@@ -2290,6 +2343,10 @@ const Check = struct {
                 .call => |value| blk: {
                     if (ask_person) registration.prompt.lockUncancelable(io);
                     defer if (ask_person) registration.prompt.unlock(io);
+                    // A request that went while it waited for the prompt
+                    // (its command ended) asks no one: nothing reads its
+                    // answer.
+                    if (ask_person and cancel.load(.acquire)) break :blk .{ .deny = withdrawn_text };
                     break :blk capability.authorize(arena, request_id, value.tool, value.arguments_json) catch |err|
                         .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(value.tool), @errorName(err) }) catch "The permission check failed." };
                 },

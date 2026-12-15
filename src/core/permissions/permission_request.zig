@@ -40,6 +40,10 @@ pub const PermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    /// fork(byok): for a command's `fxtool` call, the request's cancel: set
+    /// once its command or agent ends, so a question shown for it comes
+    /// down and nothing waits on its answer. Not part of `eql`.
+    cancel: ?*std.atomic.Value(bool) = null,
 
     pub fn eql(a: PermissionRequest, b: PermissionRequest) bool {
         if (a.id != b.id) return false;

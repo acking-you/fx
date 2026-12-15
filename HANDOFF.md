@@ -627,3 +627,15 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   - `fxtool` reports a gone socket folder as gone, not `BridgeNotPrivate`; a shared-folder probe
     failure falls back to the bridge's own folder; a closed stdout pipe exits 0 quietly.
   - Accepted and documented: unknown tool exits 5; Linux never reports busy (connect waits).
+- Review round 8 (two reviewers; three medium, no high):
+  - ACP: a withdrawn request's question comes down (`awaitBridgePermissionDecision` polls the
+    request's cancel, carried on `PermissionRequest.cancel`); `Check.run` asks no one for a request
+    that went while it waited for the prompt.
+  - ACP: a command's host tool result is limited by `capability.max_result_bytes` (16 MiB), not the
+    turn's model limit; over that it is `too_large`.
+  - A suffixed user folder made on a file system without modes is removed, so starts don't leak one.
+  - Lows fixed: bridge requests cap at 24 outbound slots; `io.recancel()` after a taken cancel;
+    ETXTBSY is a passing probe failure; one probe failure skips the other shared roots; PATH
+    separator in a base or root skips it; base-local start errors go on to the next base; the
+    shared helper is marked used on `register` once a day.
+  - Accepted: tmp cleaners removing an old `fx-<uid>` (documented in code-mode.md).

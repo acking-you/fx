@@ -182,8 +182,20 @@ program). The client is a small separate executable:
   request back and tells the client, so a command's end or the session's end never waits on
   an answer that only the dispatch thread could read.
 * `fxtool` whose stdout reader stops reading (`fxtool list | head -1`) ends quietly with 0.
+* ACP: a command's question comes down once its request goes (its command or `fxtool` ended):
+  the card reads that nothing runs, and a request that went while waiting for the prompt asks
+  no one. Commands' requests use at most 24 of the 32 outbound slots, so the turn's own
+  questions and host tool calls keep room.
+* A host tool's result reaches a command whole up to 16 MiB, past the turn's model-facing
+  limit; a larger one is too large (exit 7).
+* A start skips a base or cache folder whose path holds the PATH separator, goes on to the next
+  base on a full or read-only disk, and stops trying shared folders after one probe failed
+  (the bridge's own folder serves), so one start waits on at most two probes.
 * Known limits: an unknown tool reads as denied (exit 5); on Linux a full listen queue makes
-  `fxtool` wait in `connect` rather than exit 4 (busy).
+  `fxtool` wait in `connect` rather than exit 4 (busy). Where no home cache folder or
+  `XDG_RUNTIME_DIR` exists, the bridge's own `fxtool` sits under `$TMPDIR/fx-<uid>`; an
+  age-based `/tmp` cleaner can remove that folder after days unused, and a program an earlier
+  command left running would then find another user's `fxtool` at that path if one made it.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

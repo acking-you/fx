@@ -125,9 +125,11 @@ pub const TurnLease = struct {
 
     /// The prompter one request's check uses, kept in `arena`: the lent one
     /// while a turn runs, and one that says no person can be asked otherwise.
-    pub fn prompter(self: *TurnLease, arena: Allocator) Allocator.Error!permission_prompter.Prompter {
+    /// `cancel` is the request's: each question carries it, so one asked
+    /// for a request that is gone comes down (`PermissionRequest.cancel`).
+    pub fn prompter(self: *TurnLease, arena: Allocator, cancel: ?*std.atomic.Value(bool)) Allocator.Error!permission_prompter.Prompter {
         const slot = try arena.create(Slot);
-        slot.* = .{ .lease = self };
+        slot.* = .{ .lease = self, .cancel = cancel };
         return .{
             .context = @ptrCast(slot),
             .request_fn = requestLeased,
@@ -159,7 +161,7 @@ pub const TurnLease = struct {
 
 const Use = struct { prompter: permission_prompter.Prompter, turn: u64 };
 
-const Slot = struct { lease: *TurnLease };
+const Slot = struct { lease: *TurnLease, cancel: ?*std.atomic.Value(bool) = null };
 
 fn requestLeased(
     raw: *anyopaque,
@@ -170,8 +172,10 @@ fn requestLeased(
     grants: ?[]const types.PermissionGrant,
 ) anyerror!permission_request.OwnedPermissionResponse {
     const slot: *Slot = @ptrCast(@alignCast(raw));
+    var asked = request;
+    if (slot.cancel) |cancel| asked.cancel = cancel;
     const use = slot.lease.enter() orelse return error.PermissionPromptUnavailable;
-    var response = use.prompter.request(alloc, request, call, review, grants) catch |err| {
+    var response = use.prompter.request(alloc, asked, call, review, grants) catch |err| {
         _ = slot.lease.leave(use);
         return err;
     };
@@ -238,7 +242,7 @@ test "fork(byok): a turn's prompter asks only while the turn runs, and a revoke 
     defer arena_state.deinit();
     var lease: TurnLease = .{};
     var fake: FakeTurn = .{ .lease = &lease, .turn = 7 };
-    const asker = try lease.prompter(arena_state.allocator());
+    const asker = try lease.prompter(arena_state.allocator(), null);
     const call: types.ToolCall = .{ .id = "fxtool-1", .name = "write_file", .arguments_json = "{}" };
     // Between turns no one can be asked.
     try std.testing.expectError(error.PermissionPromptUnavailable, asker.request(std.testing.allocator, .{ .label = "x" }, call, null, null));

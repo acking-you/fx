@@ -1944,6 +1944,22 @@ test "fork(byok): infx host tools go out as _infx/tool/call and answer output an
     }
 }
 
+test "fork(byok): a command's host tool call takes the whole result, past the turn's limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.host_tool_wire = .infx;
+    var answer: AnswerInfxToolCall = .{ .state = &state, .result_json = "{\"output\":\"0123456789abcdef\",\"is_error\":false}" };
+    state.writer = jsonrpc.Writer.initCallback(&answer, AnswerInfxToolCall.onFrame);
+    // The model's limit (12 bytes) is for the turn's own call; the bridge
+    // checks a command's result against what `fxtool` takes from one call.
+    const result = try callHostToolFrom(&state, alloc, "lookup_inventory", "call_1", "{\"sku\":\"demo\"}", 12, null, true);
+    try std.testing.expect(answer.seen);
+    try std.testing.expectEqualStrings("0123456789abcdef", result.success);
+}
+
 test "a permission request whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2107,7 +2123,11 @@ fn callHostToolFrom(
         if (cancel_flag) |flag| flag.store(true, .seq_cst);
         return error.Cancelled;
     }
-    if (infx_wire) return infxHostToolResult(state, alloc, response.error_json != null, response.result_json, max_result_bytes);
+    // fork(byok): a command takes a host tool's whole result, up to what
+    // `fxtool` takes from one call; the bridge reports a larger one as too
+    // large (exit 7). The turn's limit is for what the model reads.
+    const limit = if (from_bridge) tool_bridge_capability.max_result_bytes else @min(state.turn_settings.max_tool_result_bytes, max_result_bytes);
+    if (infx_wire) return infxHostToolResult(alloc, response.error_json != null, response.result_json, limit, from_bridge);
     if (response.error_json != null) {
         return .{ .failure = try alloc.dupe(u8, "Host tool failed") };
     }
@@ -2127,11 +2147,12 @@ fn callHostToolFrom(
         if (parsed.value.object.get("contentType")) |kind| {
             if (kind == .string and std.mem.eql(u8, kind.string, "rich")) {
                 const failed = if (parsed.value.object.get("isError")) |value| value == .bool and value.bool else false;
-                return @import("../core/tooling/tool_content.zig").parseRichResult(alloc, content.string, @min(state.turn_settings.max_tool_result_bytes, max_result_bytes), failed);
+                return @import("../core/tooling/tool_content.zig").parseRichResult(alloc, content.string, limit, failed);
             }
         }
     }
-    if (content != .string or content.string.len > @min(state.turn_settings.max_tool_result_bytes, max_result_bytes)) {
+    if (content != .string) return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
+    if (content.string.len > limit and !from_bridge) {
         return .{ .failure = try alloc.dupe(u8, "Host tool result exceeded the configured limit") };
     }
     const owned = try alloc.dupe(u8, content.string);
@@ -2145,13 +2166,14 @@ fn callHostToolFrom(
 /// fork(byok): an infx host tool answers `{"output":"…","is_error":false}`.
 /// An error reply, or a result that is missing, malformed or over the limit,
 /// reads as `Host tool request failed` (infx replaces a reply too large for
-/// its frame with an error).
+/// its frame with an error). `from_bridge`: a result over `limit` is kept
+/// whole, so the bridge reports it as too large for the command.
 fn infxHostToolResult(
-    state: *server.ServerState,
     alloc: Allocator,
     failed: bool,
     result_json: ?[]const u8,
-    max_result_bytes: usize,
+    limit: usize,
+    from_bridge: bool,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const request_failed = "Host tool request failed";
     if (failed) return .{ .failure = try alloc.dupe(u8, request_failed) };
@@ -2164,7 +2186,7 @@ fn infxHostToolResult(
     if (parsed.value != .object) return .{ .failure = try alloc.dupe(u8, request_failed) };
     const output = parsed.value.object.get("output") orelse return .{ .failure = try alloc.dupe(u8, request_failed) };
     if (output != .string) return .{ .failure = try alloc.dupe(u8, request_failed) };
-    if (output.string.len > @min(state.turn_settings.max_tool_result_bytes, max_result_bytes)) {
+    if (output.string.len > limit and !from_bridge) {
         return .{ .failure = try alloc.dupe(u8, "Host tool result exceeded the configured limit") };
     }
     const is_error = if (parsed.value.object.get("is_error")) |value| value == .bool and value.bool else false;
@@ -5139,7 +5161,7 @@ fn openToolBridge(raw: *anyopaque, arena: Allocator, opening: tool_bridge_capabi
     const grants = try types.dupePermissionGrantSlice(arena, session.session_grants);
     var tc = ctx.toolContextWithSignIn(sign_in, grants);
     tc.session_grants = grants;
-    tc.permission_prompter = try state.tool_bridge_lease.prompter(arena);
+    tc.permission_prompter = try state.tool_bridge_lease.prompter(arena, opening.cancel);
     tc.host_tool_provider = bridgeHostToolProvider(state);
     // No turn's cancel, observer, or output applies to the call.
     tc.cancel_flag = null;
@@ -5199,6 +5221,10 @@ fn askAcpPermission(
     // question open, asks again in a later turn rather than reading either
     // as the person's refusal.
     if (server.outboundClosedOrCancelled(ctx.state)) return if (bridge != null) error.PermissionPromptUnavailable else error.Cancelled;
+    // fork(byok): a request already gone (its command or agent ended) shows
+    // no question; its call runs nothing either way.
+    if (bridge != null) if (request.cancel) |cancel| if (cancel.load(.acquire))
+        return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
     if (bridge) |asker| if (!asker.lease.startQuestion(asker.turn)) return error.PermissionPromptUnavailable;
     // Until the client has the question, a turn end waits to take it back.
     var question_started = bridge != null;
@@ -5265,14 +5291,19 @@ fn askAcpPermission(
     // or answered `cancelled` once the turn was cancelled) asks again in a
     // later turn rather than reading as a refusal. A `cancelled` answer in a
     // turn that still runs is the client's refusal, so it does not ask again.
-    const answered: ?types.ToolPermissionDecision = if (bridge) |asker| switch (server.awaitBridgePermissionDecision(ctx.state, request_id)) {
+    const answered: ?types.ToolPermissionDecision = if (bridge) |asker| switch (server.awaitBridgePermissionDecision(ctx.state, request_id, request.cancel)) {
         .decided => |decision| decision,
         .taken_back => null,
         .cancelled => if (asker.lease.turnRuns(asker.turn) and !server.outboundClosedOrCancelled(ctx.state)) .deny else null,
     } else server.awaitPermissionDecision(ctx.state, request_id);
+    // fork(byok): the request went (its command or agent ended) while its
+    // question showed: whatever came back, its call runs nothing.
+    const withdrawn = bridge != null and if (request.cancel) |cancel| cancel.load(.acquire) else false;
     if (bridge) |asker| if (!had_card) {
         // A failed update costs only the card's status, as below.
-        const finished = if (answered) |decision| switch (decision) {
+        const finished = if (withdrawn)
+            ctx.sendToolCallError(tool_call_id, bridge_withdrawn_text)
+        else if (answered) |decision| switch (decision) {
             .once, .always => ctx.sendToolCallCompletedWithCommandResult(tool_call_id, "Allowed. The command's fxtool call runs.", null),
             else => ctx.sendToolCallError(tool_call_id, if (asker.lease.turnRuns(asker.turn))
                 "Refused. The command's fxtool call runs nothing."
@@ -5281,7 +5312,7 @@ fn askAcpPermission(
         } else ctx.sendToolCallError(tool_call_id, bridge_unanswered_text);
         finished catch |err| debug_trace.logf("acp", "fxtool approval card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) });
     };
-    const decision = answered orelse return error.PermissionPromptUnavailable;
+    const decision = if (withdrawn) .deny else answered orelse return error.PermissionPromptUnavailable;
     if (for_subagent and !had_card) {
         switch (decision) {
             // A failed update costs only the card's status: the answer is
@@ -5296,6 +5327,7 @@ fn askAcpPermission(
 }
 
 const bridge_unanswered_text = "The turn ended before an answer. The command's fxtool call asks again in the next turn.";
+const bridge_withdrawn_text = "The command's fxtool call ended before an answer, so nothing runs.";
 
 fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
