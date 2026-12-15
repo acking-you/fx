@@ -610,6 +610,7 @@ test {
     _ = @import("core/tooling/shell_result_notice.zig");
     _ = @import("core/tooling/tool_admission.zig");
     _ = @import("core/tooling/tool_args.zig");
+    _ = @import("core/tooling/tool_bridge_agent.zig");
     _ = @import("core/tooling/tool_content.zig");
     _ = @import("core/tooling/tool_dispatch.zig");
     _ = @import("core/tooling/tool_input_repair.zig");

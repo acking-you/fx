@@ -956,6 +956,45 @@ const NestedCheck = union(enum) {
 /// configured and saved rules, the prompt, and automatic review see exactly
 /// this call.
 fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall) !NestedCheck {
+    return switch (try checkNestedCallAuthority(ctx, arena, call)) {
+        .allow => |allowed| .{ .allow = allowed.ctx },
+        .deny => |why| .{ .deny = why },
+        .needs_person => |why| .{ .needs_person = why },
+    };
+}
+
+/// fork(byok): what `checkBridgeCall` decides. An allowed call runs in `ctx`
+/// with `authority`, the outcome's own record of what the check allowed,
+/// which `executeToolCallAuthorized` requires as a direct call's does.
+pub const BridgeCheck = union(enum) {
+    allow: struct { ctx: Context, authority: command_admission.ToolExecutionAuthority },
+    deny: []const u8,
+    needs_person: []const u8,
+};
+
+/// fork(byok): the permission check of a CodeMode call, a command's `fxtool`
+/// call of `call.name`: `checkNestedCall`, keeping the execution authority the
+/// call then runs with (`docs/fork-port/code-mode.md`).
+pub fn checkBridgeCall(ctx: Context, arena: Allocator, call: ToolCall) !BridgeCheck {
+    return switch (try checkNestedCallAuthority(ctx, arena, call)) {
+        // An allowed outcome names what it allowed; a direct call without one
+        // fails the same way (`MissingToolExecutionAuthority`).
+        .allow => |allowed| .{ .allow = .{
+            .ctx = allowed.ctx,
+            .authority = allowed.authority orelse return error.MissingToolExecutionAuthority,
+        } },
+        .deny => |why| .{ .deny = why },
+        .needs_person => |why| .{ .needs_person = why },
+    };
+}
+
+const NestedAuthority = union(enum) {
+    allow: struct { ctx: Context, authority: ?command_admission.ToolExecutionAuthority },
+    deny: []const u8,
+    needs_person: []const u8,
+};
+
+fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall) !NestedAuthority {
     var check = ctx;
     check.permission_review_turn = .{
         .observer = ctx.observer,
@@ -971,7 +1010,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall) !NestedCheck 
         if (outcome.decision == .always) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
-        return .{ .allow = check };
+        return .{ .allow = .{ .ctx = check, .authority = outcome.execution_authority } };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
@@ -2716,7 +2755,8 @@ fn testReviewTurn() permission_auto_classifier.ReviewTurnContext {
 
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 
-const TestRuntime = struct {
+/// Also used by `tool_bridge_agent.zig`'s tests.
+pub const TestRuntime = struct {
     observer: ?*observation.Observer = null,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     tool_registry: tool_dispatch.Registry = test_tool_registry,
@@ -2769,13 +2809,13 @@ const TestRuntime = struct {
     workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
 
-    fn deinit(self: *TestRuntime, alloc: Allocator) void {
+    pub fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
         self.session.deinit(alloc);
         shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     }
 
-    fn context(self: *TestRuntime) Context {
+    pub fn context(self: *TestRuntime) Context {
         return .{
             .workspace_root = self.workspace_root,
             .ignored_list_entries = self.ignored_list_entries,
