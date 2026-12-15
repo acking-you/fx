@@ -16,6 +16,7 @@ test {
     _ = @import("acp/server.zig");
     _ = @import("acp/session_pair.zig");
     _ = @import("acp/sessions.zig");
+    _ = @import("acp/tool_bridge_lease.zig");
     _ = @import("acp/tool_call_presentation.zig");
     _ = @import("acp/types.zig");
     _ = @import("acp/workspace_binding.zig");

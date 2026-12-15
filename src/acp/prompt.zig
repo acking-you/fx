@@ -40,6 +40,11 @@ const schema_types = @import("../core/tool_repair/schema_types.zig");
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
 const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
+const permission_prompter = @import("../core/permissions/permission_prompter.zig");
+// fork(byok): bash-first CodeMode, a command's `fxtool` calls.
+const tool_bridge_agent = @import("../core/tooling/tool_bridge_agent.zig");
+const tool_bridge_capability = @import("../core/tool_bridge/tool_bridge.zig").capability;
+const tool_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
@@ -84,6 +89,7 @@ const tool_runtime = @import("../core/tooling/tool_runtime.zig");
 const unified_exec_runtime = @import("../core/execution/unified_exec.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const builtin_tools = @import("../builtins/tools.zig");
+const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
 const shell_projection = @import("../builtins/shell_projection.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
     @import("../builtins/gateway.zig")
@@ -1573,7 +1579,12 @@ const AcpContext = struct {
             },
             .agent_trace = .{ .kind = .main },
         };
-        return tc;
+        // fork(byok): main's own calls lend their commands the session's
+        // agent. A subagent's run, and a bridge request's context, which has
+        // a route of its own, lend none.
+        var lent = tc;
+        if (self.route == null and toolBridgeServes(self.state)) lent.tool_bridge_agent = toolBridgeAgent(self.state);
+        return lent;
     }
 
     fn modelVisibleProjectContext(self: *const AcpContext) []const u8 {
@@ -3061,8 +3072,13 @@ const PromptExitScope = struct {
     first_grants: ?[]types.PermissionGrant = null,
     dynamic_tool_arena: ?*std.heap.ArenaAllocator = null,
     complete_title_task: bool = false,
+    /// fork(byok): the prompter this turn lent its session's commands' `fxtool`.
+    tool_bridge_turn: ?*BridgeTurnAsker = null,
 
     noinline fn release(self: *const PromptExitScope) void {
+        // fork(byok): first, since a question of the turn uses the turn's
+        // context and observer.
+        if (self.tool_bridge_turn) |asker| asker.end();
         if (self.complete_title_task and self.session.title_task != null) {
             completeAcpTitleTask(self.state, self.session);
         }
@@ -3255,6 +3271,14 @@ pub fn handlePromptWithInputId(
         if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
     }
     scope.end_observer_turn = true;
+    // fork(byok): while this request runs, a person can answer the session's
+    // commands' `fxtool` prompts in this turn.
+    var tool_bridge_turn: BridgeTurnAsker = undefined;
+    if (toolBridgeServes(state)) {
+        tool_bridge_turn = .{ .ctx = &ctx, .lease = &state.tool_bridge_lease, .turn = ctx.user_turn_id, .agent = state.tool_bridge_lease.agentId() };
+        tool_bridge_turn.start();
+        scope.tool_bridge_turn = &tool_bridge_turn;
+    }
 
     var recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null;
     scope.recovery_checkpoint = &recovery_checkpoint;
@@ -4969,26 +4993,148 @@ fn requestAcpPermission(
     _: ?[]const PermissionGrant,
 ) anyerror!permission_request.OwnedPermissionResponse {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    return askAcpPermission(ctx, alloc, request, call);
+    return askAcpPermission(ctx, alloc, request, call, null);
 }
 
-/// Asks the client, in `ctx`'s turn, whether `call` may run.
+/// fork(byok): the prompter a prompt turn lends its session's commands'
+/// `fxtool` for the turn (`tool_bridge_lease.zig`): it asks in this turn, as
+/// the turn's own prompts do, and the turn's end takes its question back.
+const BridgeTurnAsker = struct {
+    ctx: *AcpContext,
+    lease: *server.tool_bridge_lease.TurnLease,
+    turn: u64,
+    /// The session's agent in the bridge, as the turn started.
+    agent: u32,
+
+    /// The turn starts: it lends its prompter first, so the requests that
+    /// waited for a turn find it when the bridge checks them again.
+    fn start(self: *BridgeTurnAsker) void {
+        self.lease.lend(self.prompter(), self.turn);
+        tool_bridge.turnStarted(self.agent);
+    }
+
+    /// The turn ends: the bridge first learns that no turn runs, so a
+    /// question taken back waits for the next turn, and then the turn takes
+    /// its prompter and its open questions back.
+    fn end(self: *BridgeTurnAsker) void {
+        tool_bridge.turnEnded(self.agent);
+        self.lease.revoke(withdrawToolBridgeQuestions, @ptrCast(self.ctx.state));
+    }
+
+    fn prompter(self: *BridgeTurnAsker) permission_prompter.Prompter {
+        return .{
+            .observer = self.ctx.observer,
+            .context = @ptrCast(self),
+            .request_fn = requestAcpBridgePermission,
+            .retain_grant_fn = retainAcpBridgeGrant,
+            .person_answers = true,
+        };
+    }
+};
+
+fn withdrawToolBridgeQuestions(raw: *anyopaque) void {
+    server.cancelBridgePermissionRequests(@ptrCast(@alignCast(raw)));
+}
+
+/// fork(byok): whether the session's commands call its tools with `fxtool`:
+/// where the bridge exists, for a client that can be asked, with fx's own
+/// shell tool.
+fn toolBridgeServes(state: *const server.ServerState) bool {
+    if (comptime !tool_bridge.supported) return false;
+    return state.initialized and state.cfg.allowsNativeTools();
+}
+
+/// fork(byok): what the open session's agent lends its commands' `fxtool`.
+fn toolBridgeAgent(state: *server.ServerState) tool_bridge_capability.AgentCapability {
+    return .{ .context = @ptrCast(state), .id = state.tool_bridge_lease.agentId(), .open_fn = openToolBridge };
+}
+
+/// fork(byok): runs on a bridge task: builds one request's check and call
+/// from the open session as it is now, with copies of what a switch of the
+/// model or the mode frees. Its prompts go to the running prompt turn, if one
+/// runs (`tool_bridge_lease.zig`); between turns a check that needs a person
+/// waits for the next one. The session that started the command must still
+/// be the open one: a closed session's agent has ended. The host's tools are
+/// callable too, so an infx or libfx host's own tools reach a command.
+fn openToolBridge(raw: *anyopaque, arena: Allocator, opening: tool_bridge_capability.Opening) anyerror!tool_bridge_capability.Capability {
+    const state: *server.ServerState = @ptrCast(@alignCast(raw));
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    if (!state.tool_bridge_lease.isAgent(opening.agent_id)) return error.AgentEnded;
+    const session = if (state.active_session) |*active| active else return error.AgentEnded;
+    const route = try arena.create(ModelRoute);
+    route.* = try ModelRoute.take(arena, state, session);
+    const ctx = try arena.create(AcpContext);
+    ctx.* = .{
+        .alloc = state.alloc,
+        .state = state,
+        .session_id = try arena.dupe(u8, session.session_id),
+        .captured_mode = try arena.dupe(u8, session.mode),
+        .captured_permission_mode = session.permission_mode,
+        .route = route,
+    };
+    const sign_in = try ctx.toolSignInLocked(arena);
+    const grants = try types.dupePermissionGrantSlice(arena, session.session_grants);
+    var tc = ctx.toolContextWithSignIn(sign_in, grants);
+    tc.session_grants = grants;
+    tc.permission_prompter = try state.tool_bridge_lease.prompter(arena);
+    // No turn's cancel, observer, or output applies to the call.
+    tc.cancel_flag = null;
+    tc.observer = null;
+    return tool_bridge_agent.openBridgeRequest(arena, .{
+        .ctx = tc,
+        .prompt_later = true,
+        .host_tools = state.host_tools.dynamic_tools,
+    }, opening);
+}
+
+fn requestAcpBridgePermission(
+    raw: *anyopaque,
+    alloc: Allocator,
+    request: permission_request.PermissionRequest,
+    call: ToolCall,
+    _: ?*const diff_mod.FileReview,
+    _: ?[]const PermissionGrant,
+) anyerror!permission_request.OwnedPermissionResponse {
+    const asker: *BridgeTurnAsker = @ptrCast(@alignCast(raw));
+    return askAcpPermission(asker.ctx, alloc, request, call, asker);
+}
+
+fn retainAcpBridgeGrant(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+    const asker: *BridgeTurnAsker = @ptrCast(@alignCast(raw));
+    return retainAcpGrant(@ptrCast(asker.ctx), tool_name, target_path, shell_epoch);
+}
+
+/// Asks the client, in `ctx`'s turn, whether `call` may run. fork(byok):
+/// `bridge` is set for a command's `fxtool` call: its question shows only
+/// while the turn that lent `bridge` runs, under a card of its own that this
+/// finishes with the answer, since no row of the call shows in ACP.
 fn askAcpPermission(
     ctx: *AcpContext,
     alloc: Allocator,
     request: permission_request.PermissionRequest,
-    call: ToolCall,
+    asked_call: ToolCall,
+    bridge: ?*BridgeTurnAsker,
 ) anyerror!permission_request.OwnedPermissionResponse {
     var validated_arguments: std.Io.Writer.Allocating = .init(alloc);
     defer validated_arguments.deinit();
-    try writeValidatedToolArguments(alloc, &validated_arguments.writer, call.arguments_json);
+    try writeValidatedToolArguments(alloc, &validated_arguments.writer, asked_call.arguments_json);
 
     var pending_arena = std.heap.ArenaAllocator.init(alloc);
     defer pending_arena.deinit();
+    // A request asks again in each turn until one answers, so each turn's
+    // card has its own id.
+    var call = asked_call;
+    if (bridge) |asker| call.id = try pending_arena.allocator().print("{s}-turn-{d}", .{ asked_call.id, asker.turn });
 
     prompt_test_controls.pauseBeforePermissionInsert();
     if (server.outboundClosedOrCancelled(ctx.state)) return error.Cancelled;
-    const request_id = server.beginPermissionRequest(ctx.state) orelse
+    if (bridge) |asker| if (!asker.lease.startQuestion(asker.turn)) return error.PermissionPromptUnavailable;
+    // Until the client has the question, a turn end waits to take it back.
+    var question_started = bridge != null;
+    defer if (question_started) bridge.?.lease.questionShown();
+    const begun = if (bridge != null) server.beginBridgePermissionRequest(ctx.state) else server.beginPermissionRequest(ctx.state);
+    const request_id = begun orelse
         return if (server.outboundClosedOrCancelled(ctx.state))
             error.Cancelled
         else
@@ -5039,7 +5185,22 @@ fn askAcpPermission(
         "session/request_permission",
         params.writer.buffered(),
     );
+    if (question_started) {
+        question_started = false;
+        bridge.?.lease.questionShown();
+    }
     const decision = server.awaitPermissionDecision(ctx.state, request_id);
+    if (bridge) |asker| if (!had_card) {
+        // A failed update costs only the card's status, as below.
+        const finished = switch (decision) {
+            .once, .always => ctx.sendToolCallCompletedWithCommandResult(tool_call_id, "Allowed. The command's fxtool call runs.", null),
+            else => ctx.sendToolCallError(tool_call_id, if (asker.lease.turnRuns(asker.turn))
+                "Refused. The command's fxtool call runs nothing."
+            else
+                "The turn ended before an answer. The command's fxtool call asks again in the next turn."),
+        };
+        finished catch |err| debug_trace.logf("acp", "fxtool approval card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) });
+    };
     if (for_subagent and !had_card) {
         switch (decision) {
             // A failed update costs only the card's status: the answer is
@@ -11361,4 +11522,121 @@ test "fork(byok): an fx/turn/steer joins the turn at the next model step as the 
     try std.testing.expect(try takeSteeringBoundary(@ptrCast(&ctx), alloc, 1, .finalizing) == .none);
     try std.testing.expectError(error.SteeringNotActive, session.steering.enqueueDirect(alloc, "too late", null));
     try std.testing.expect(session.steering.accepting);
+}
+
+test "fork(byok): an ACP server's end collects the fxtool bridge's stop, so no task of the bridge's is left" {
+    if (comptime !tool_bridge.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var state = try initTestAcpState(arena_state.allocator(), "/tmp/workspace", .ask);
+    // The open session's command still runs after its shell call returned, as
+    // a background command's does, so the session's end at the server's end
+    // ends the bridge's last registration (`endToolBridgeAgent`).
+    const registration = try tool_bridge.register(toolBridgeAgent(&state), null, "", .{});
+    tool_bridge.unfollow(registration);
+
+    state.deinit();
+    const left = tool_bridge.closerLeftForTest();
+    // Collects what a failing end left, so the next test starts clean.
+    _ = tool_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000);
+    try std.testing.expect(!left);
+}
+
+/// fork(byok): an ACP client for the `fxtool` tests: it allows every
+/// permission request, keeping each card's id, and answers each host tool
+/// call with the call's input.
+const BridgeTestClient = struct {
+    state: *server.ServerState,
+    permission_ids: std.ArrayList([]const u8) = .empty,
+    host_calls: usize = 0,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const alloc = self.state.alloc;
+        var msg = try jsonrpc.parseMessage(alloc, frame);
+        defer jsonrpc.freeMessage(alloc, &msg);
+        const id = msg.id orelse return;
+        if (std.mem.eql(u8, msg.method, "session/request_permission")) {
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, msg.params_raw.?, .{});
+            defer parsed.deinit();
+            const card = parsed.value.object.get("toolCall").?.object.get("toolCallId").?.string;
+            try self.permission_ids.append(alloc, try alloc.dupe(u8, card));
+            server.handleClientResponse(self.state, alloc, &.{
+                .id = id,
+                .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}",
+            });
+        } else if (std.mem.eql(u8, msg.method, "libfx/tool_call")) {
+            self.host_calls += 1;
+            server.handleClientResponse(self.state, alloc, &.{ .id = id, .result_raw = "{\"content\":\"SKU A1 costs 3\"}" });
+        }
+    }
+};
+
+test "fork(byok): a session's commands reach its own and its host's tools through fxtool, and ask only in a running turn" {
+    if (comptime !tool_bridge.supported) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "FXTOOL_ACP_NOTE\n" });
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        arena,
+        \\[{"name":"lookup_sku","description":"Look up a product by SKU.","inputSchema":{"type":"object","properties":{"sku":{"type":"string"}}}}]
+    ,
+        .{},
+    );
+    var state = try initTestAcpState(arena, workspace, .ask);
+    defer state.deinit();
+    state.initialized = true;
+    state.host_tools = try host_tool_runtime.Runtime.init(std.testing.allocator, parsed.value);
+    try state.host_tools.combineWithNative(builtin_tools.advertisement_set);
+    var client: BridgeTestClient = .{ .state = &state };
+    state.writer = jsonrpc.Writer.initCallback(&client, BridgeTestClient.write);
+
+    var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1", .user_turn_id = 7 };
+    defer ctx.deinitPublishedToolCalls();
+    const agent = (try ctx.toolContext(arena)).tool_bridge_agent orelse return error.TestExpectedBridgeAgent;
+    var cancel = std.atomic.Value(bool).init(false);
+    const bridge = try agent.open(arena, .{ .agent_id = agent.id });
+
+    const listed = try bridge.lookup(arena, .{ .list = "" }, &cancel);
+    try std.testing.expect(std.mem.find(u8, listed.bytes, "read_file  ") != null);
+    try std.testing.expect(std.mem.find(u8, listed.bytes, "lookup_sku  Look up a product by SKU.\n") != null);
+
+    const read = try bridge.authorize(arena, "fxtool-1", "read_file", "{\"path\":\"note.txt\"}");
+    try std.testing.expect(read == .allow);
+    const note = try bridge.call(arena, "fxtool-1", "read_file", "{\"path\":\"note.txt\"}", read.allow, &cancel);
+    try std.testing.expectEqual(tool_bridge_capability.CallStatus.ok, note.status);
+    try std.testing.expect(std.mem.find(u8, note.bytes, "FXTOOL_ACP_NOTE") != null);
+
+    // A host tool runs on the host, as the model's own call of it does.
+    const sku = try bridge.authorize(arena, "fxtool-2", "lookup_sku", "{\"sku\":\"A1\"}");
+    try std.testing.expect(sku == .allow);
+    const priced = try bridge.call(arena, "fxtool-2", "lookup_sku", "{\"sku\":\"A1\"}", sku.allow, &cancel);
+    try std.testing.expectEqual(tool_bridge_capability.CallStatus.ok, priced.status);
+    try std.testing.expectEqualStrings("SKU A1 costs 3", priced.bytes);
+    try std.testing.expectEqual(@as(usize, 1), client.host_calls);
+
+    // A write in ask mode needs a person: between turns it waits for one,
+    // and nothing asks the client.
+    const write_args = "{\"path\":\"made.txt\",\"content\":\"x\"}";
+    try std.testing.expect((try bridge.authorize(arena, "fxtool-3", "write_file", write_args)) == .needs_turn);
+    try std.testing.expectEqual(@as(usize, 0), client.permission_ids.items.len);
+
+    // In a running turn the client is asked, on a card of the turn's own.
+    var turn: BridgeTurnAsker = .{ .ctx = &ctx, .lease = &state.tool_bridge_lease, .turn = 7, .agent = agent.id };
+    turn.start();
+    const asked = bridge.authorize(arena, "fxtool-3", "write_file", write_args);
+    turn.end();
+    try std.testing.expect((try asked) == .allow);
+    try std.testing.expectEqual(@as(usize, 1), client.permission_ids.items.len);
+    try std.testing.expectEqualStrings("fxtool-3-turn-7", client.permission_ids.items[0]);
+
+    // The session's end ends its agent: a later request opens nothing.
+    _ = state.tool_bridge_lease.endAgent();
+    try std.testing.expectError(error.AgentEnded, agent.open(arena, .{ .agent_id = agent.id }));
 }

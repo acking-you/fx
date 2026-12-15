@@ -18421,6 +18421,42 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  // fork(byok): bash-first CodeMode. A command the session runs finds
+  // `fxtool` on its PATH and calls the session's own tools through it.
+  test.skipIf(process.platform === "win32")(
+    "a session's command calls its tools through fxtool",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-fxtool-");
+      writeFileSync(join(root.workspace, "note.txt"), "ACP_FXTOOL_NOTE\n");
+      const made = join(root.workspace, "made.txt");
+      const command = `fxtool read_file '{"path":"note.txt"}' && fxtool write_file '{"path":"made.txt","content":"MADE_BY_FXTOOL"}' && fxtool no_such_tool '{}'; echo "denied=$?"`;
+      const gateway = startFakeGateway([fakeGatewayToolCall("acp_fxtool_command", "exec_command", { cmd: command }), finalText("ACP_FXTOOL_DONE")]);
+      let client: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        const { promptResult } = await runPrompt(client, "Use fxtool.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(readFileSync(made, "utf8")).toBe("MADE_BY_FXTOOL");
+        // The next request carries the command's output back to the model.
+        const answered = gateway.requests[1]!.body;
+        expect(answered).toContain("ACP_FXTOOL_NOTE");
+        expect(answered).toContain("No tool named no_such_tool can be called from a command.");
+        expect(answered).toContain("denied=5");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("acp: model catalog authentication", () => {

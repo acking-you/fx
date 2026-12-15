@@ -457,6 +457,19 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   commands fxtool" (a real run's command reads a file and lists tools through fxtool; an unknown
   tool exits 5). `core.cli.doctor_probes` test "a child still running at the deadline..." fails
   in the cloud container on byok too.
-- Next (stage 3d): ACP wiring (covers libfx and infx), modeled on upstream `mcp_call_lease.zig`:
-  a lease per prompt turn, `prompt_later=true`, host tools from `state.host_tools.dynamic_tools`;
-  then guidance text and the switches (stage 3e).
+- Stage 3d: ACP (covers libfx and infx). `src/acp/tool_bridge_lease.zig` (upstream's
+  `mcp_call_lease.zig`): each prompt turn lends its prompter to the session's commands and takes
+  it back, with any open question, at its end; between turns a check that needs a person waits.
+  `server.zig`: `tool_bridge_lease`, `from_bridge` outbound requests, `endToolBridgeAgent` at the
+  start of `destroyActiveSession`, `leaveStopForExit` in `deinit`. `prompt.zig`: main's own tool
+  context lends `toolBridgeAgent` (a subagent's or a bridge request's route lends none),
+  `BridgeTurnAsker` around the prompt turn, `openToolBridge` (route copy, the lease's prompter,
+  `prompt_later`, the host's tools from `state.host_tools.dynamic_tools`), and a bridge question
+  shows on its own card `<id>-turn-<n>`. Fix found by the e2e test: a file mutation through
+  fxtool needs a call arena apart from the result's (`tool_bridge_agent.call`). Tests: two in
+  prompt.zig (server end collects the bridge; built-in and host tools, needs_turn between turns,
+  asked in a running turn, ended agent), three lease tests, e2e `acp.test.ts` "a session's command
+  calls its tools through fxtool" (model-independent block; fake gateway models call
+  `exec_command`). Builds: default, libfx, Windows, aarch64-macos, wasm core, napi core.
+- Next (stage 3e): guidance text in `tool_projection.zig` and the switches (settings `code_mode`,
+  `/code-mode`, ACP `fx/toolMode/set`, libfx config), on by default.

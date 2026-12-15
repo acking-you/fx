@@ -183,8 +183,14 @@ fn call(
     var ctx = kept.ctx;
     ctx.cancel_flag = cancel;
     const tool_call: types.ToolCall = .{ .id = request_id, .name = tool, .arguments_json = arguments_json };
+    // A file mutation keeps the call's working memory apart from its result
+    // (`file_mutation_execution.zig` refuses one owner for both), as the
+    // agent loop does. The call's arena lives in the request's, which frees
+    // both when the request ends.
+    const call_arena = try arena.create(std.heap.ArenaAllocator);
+    call_arena.* = .init(arena);
     const result = tool_runtime.executeToolCallAuthorized(ctx, .{
-        .call_allocator = arena,
+        .call_allocator = call_arena.allocator(),
         .result_allocator = arena,
         .call = tool_call,
         .authority = kept.authority,
@@ -390,6 +396,22 @@ test "an fxtool call runs as the agent's own call, with the check's authority, a
     try testing.expect(edit_allowed == .allow);
     const edit = try bridge.call(arena, "fxtool-6", "edit_file", edit_arguments, edit_allowed.allow, &cancel);
     try testing.expectEqual(capability.CallStatus.tool_error, edit.status);
+    try testing.expect(std.mem.find(u8, edit.bytes, "owners") == null);
+
+    // A file mutation runs as a direct one does, and the file changes.
+    const write_arguments = "{\"path\":\"made.txt\",\"content\":\"made by fxtool\\n\"}";
+    const write_allowed = try bridge.authorize(arena, "fxtool-7", "write_file", write_arguments);
+    try testing.expect(write_allowed == .allow);
+    const wrote = try bridge.call(arena, "fxtool-7", "write_file", write_arguments, write_allowed.allow, &cancel);
+    try testing.expectEqual(capability.CallStatus.ok, wrote.status);
+    const change_arguments = "{\"path\":\"note.txt\",\"old_string\":\"hello\",\"new_string\":\"edited\"}";
+    const change_allowed = try bridge.authorize(arena, "fxtool-8", "edit_file", change_arguments);
+    try testing.expect(change_allowed == .allow);
+    const changed = try bridge.call(arena, "fxtool-8", "edit_file", change_arguments, change_allowed.allow, &cancel);
+    try testing.expectEqual(capability.CallStatus.ok, changed.status);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("made by fxtool\n", try tmp.dir.readFile(testing.io, "made.txt", &buf));
+    try testing.expectEqualStrings("edited from a file\n", try tmp.dir.readFile(testing.io, "note.txt", &buf));
 
     // Shells, the toolbox, and names fx does not have are refused before any check.
     for ([_][]const u8{ "shell", "toolbox", "subagent", "no_such_tool" }) |name| {

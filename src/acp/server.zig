@@ -51,6 +51,9 @@ const worker_runtime = @import("../core/agent/worker_runtime.zig");
 pub const AgentTurnSettings = worker_runtime.AgentTurnSettings;
 const terminal_client_runtime = @import("../core/terminal/client.zig");
 const subagent_tool_host = @import("../core/subagent/tool_host.zig");
+// fork(byok): bash-first CodeMode; a command calls the session's tools with `fxtool`.
+const tool_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
+pub const tool_bridge_lease = @import("tool_bridge_lease.zig");
 const subagent_reports = @import("../core/subagent/reports.zig");
 const subagent_child_state = @import("../core/subagent/child_state.zig");
 const subagent_authority = @import("../core/subagent/authority.zig");
@@ -255,6 +258,9 @@ pub const OutboundResponse = struct {
 const PendingOutbound = struct {
     kind: OutboundKind,
     response: ?OutboundResponse = null,
+    /// fork(byok): a permission request of a command's `fxtool` call, which
+    /// its turn's end takes back (`cancelBridgePermissionRequests`).
+    from_bridge: bool = false,
 };
 
 const max_pending_outbound = 32;
@@ -494,6 +500,9 @@ pub const ServerState = struct {
     /// by `subagent_authority_mutex`.
     bash_first: types.BashFirstPreference = .auto,
     subagent_authority_mutex: std.Io.Mutex = .init,
+    /// fork(byok): the open session's agent in the `fxtool` bridge, and the
+    /// prompter each prompt turn lends its commands' calls.
+    tool_bridge_lease: tool_bridge_lease.TurnLease = .{},
     skills: skill_runtime.Runtime = .{},
     /// The workspace's skills did not load: its last load failed, or could not
     /// start. The next prompt loads them itself, and stays set when that fails
@@ -592,6 +601,10 @@ pub const ServerState = struct {
         // fork(byok): after the prompt and subagents, which may poll one, and
         // after closing the session, which terminates its processes.
         self.unified_exec.deinit();
+        // fork(byok): the commands' ends and the session's end above can end
+        // the `fxtool` bridge's last command, whose own task then stops it:
+        // the server's end collects that task, and the socket goes with it.
+        if (comptime tool_bridge.supported) _ = tool_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + tool_bridge.clean_end_stop_ms);
         if (comptime !build_options.libfx) command_auth.shutdown();
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -1182,6 +1195,9 @@ fn loadSandboxPolicyOnce(state: *ServerState) void {
 
 fn destroyActiveSession(state: *ServerState) void {
     if (state.active_session == null) return;
+    // fork(byok): before anything of the session goes: a command's `fxtool`
+    // call may still use it.
+    endToolBridgeAgent(state);
     const active = if (state.active_session) |*session| session else return;
     // fork(byok): Unified Exec ids are scoped to the active ACP session.
     // Stop any yielded process before releasing the session so an old
@@ -1696,6 +1712,10 @@ pub fn outboundClosedOrCancelled(state: *ServerState) bool {
 }
 
 pub fn beginOutboundRequest(state: *ServerState, kind: OutboundKind) !?u64 {
+    return beginOutboundRequestFrom(state, kind, false);
+}
+
+fn beginOutboundRequestFrom(state: *ServerState, kind: OutboundKind, from_bridge: bool) !?u64 {
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
     defer state.outbound_mutex.unlock(io_mod.getIo());
     if (outboundRefusedLocked(state) or
@@ -1706,7 +1726,7 @@ pub fn beginOutboundRequest(state: *ServerState, kind: OutboundKind) !?u64 {
     }
     const id = state.next_outbound_request_id;
     state.next_outbound_request_id += 1;
-    try state.pending_outbound.put(state.alloc, id, .{ .kind = kind });
+    try state.pending_outbound.put(state.alloc, id, .{ .kind = kind, .from_bridge = from_bridge });
     return id;
 }
 
@@ -1824,6 +1844,41 @@ pub fn awaitPermissionDecision(state: *ServerState, id: u64) types.ToolPermissio
 
 pub fn cancelPermissionRequest(state: *ServerState, id: u64) void {
     cancelOutboundRequest(state, id);
+}
+
+/// fork(byok): `beginPermissionRequest` for a command's `fxtool` call, which
+/// the turn's end takes back with `cancelBridgePermissionRequests`.
+pub fn beginBridgePermissionRequest(state: *ServerState) ?u64 {
+    return beginOutboundRequestFrom(state, .permission, true) catch null;
+}
+
+/// fork(byok): takes back every `fxtool` permission request still open: each
+/// waiting check hears no answer, and the client is told to close each one.
+pub fn cancelBridgePermissionRequests(state: *ServerState) void {
+    var cancelled_ids: [max_pending_outbound]u64 = undefined;
+    var cancelled_count: usize = 0;
+    state.outbound_mutex.lockUncancelable(io_mod.getIo());
+    var pending = state.pending_outbound.iterator();
+    while (pending.next()) |entry| {
+        if (!entry.value_ptr.from_bridge or entry.value_ptr.response != null) continue;
+        entry.value_ptr.response = .{ .cancelled = true };
+        cancelled_ids[cancelled_count] = entry.key_ptr.*;
+        cancelled_count += 1;
+    }
+    state.outbound_cond.broadcast(io_mod.getIo());
+    state.outbound_mutex.unlock(io_mod.getIo());
+    for (cancelled_ids[0..cancelled_count]) |id| publishRequestCancellation(state, id);
+}
+
+/// fork(byok): the open session ends, and with it the agent its commands'
+/// `fxtool` calls act for. Those commands can outlive it, so the bridge lets
+/// their requests go, and this returns once none uses the session.
+fn endToolBridgeAgent(state: *ServerState) void {
+    if (comptime !tool_bridge.supported) return;
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    const id = state.tool_bridge_lease.endAgent();
+    state.subagent_authority_mutex.unlock(io_mod.getIo());
+    if (id != 0) tool_bridge.agentEnded(id);
 }
 
 fn dispatchNotification(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
