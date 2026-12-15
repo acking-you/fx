@@ -697,3 +697,15 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     one object say why.
   - Documented: socket mode follows the umask (the 0700 folder protects it), Git Bash path
     rewriting on Windows, the guard's stricter cases, stdin edge cases.
+- Review round 14 (two reviewers; one high, one medium):
+  - High fixed: `fxtool` wrote stdout and stderr with Zig's positional file writer, at offset 0,
+    so output redirected to a file overwrote what the shell wrote before it (`> f 2>&1`, loops).
+    `tool_client_main.zig` now uses `writerStreaming`; stdin is read with `readerStreaming`
+    (`io.readStreamToEndWithReaderErr`), from the shell's offset.
+  - Medium fixed: `approvalOutOfDate` compared only whether a decision waits and whether one
+    shows, so a subagent's next `fxtool` question that came as its lent one was answered was
+    never visited and stayed hidden. It now compares request ids (`awaitedPermissionRequestId`).
+  - Low fixed: a question that shows a pass after another went unanswered starts the key guard
+    (`ApprovalPrompt.withdrawn_ms`).
+  - Documented: `help` on an unknown tool exits 1, non-integer `v` reads unauthorized, closed
+    stdin reads ReadFailed.

@@ -14118,6 +14118,85 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     try std.testing.expect(app.lentApproval() == null);
 }
 
+/// Waits, on the broadcast the worker sends when a request starts to wait,
+/// until the request labeled `label` waits on a decision, for at most 5 s.
+fn waitForPendingPermission(worker: *worker_runtime.WorkerRuntime, label: []const u8) !u64 {
+    const io = io_mod.getIo();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (true) {
+        if (worker.pending_permission_waiting) if (worker.pending_permission_request_shared) |request| {
+            if (std.mem.eql(u8, request.label, label)) return request.id;
+        };
+        const left = deadline - io_mod.awakeMilliTimestamp();
+        if (left <= 0) return error.TestTimedOut;
+        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
+    }
+}
+
+test "fork(byok): a subagent's next fxtool question is lent after its lent one is answered with no pass between them" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const writer = try addTestChildAgent(&app, "writer-id");
+    writer.name = try alloc.dupe(u8, "writer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    const worker = &writer.agent.worker;
+    const Asker = struct {
+        fn run(w: *worker_runtime.WorkerRuntime, label: []const u8, out: *?types.ToolPermissionDecision) void {
+            var r = w.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null, 1, null) catch return;
+            defer r.deinit();
+            out.* = r.decision;
+        }
+    };
+    var a_dec: ?types.ToolPermissionDecision = null;
+    var b_dec: ?types.ToolPermissionDecision = null;
+    const ta = try std.Thread.spawn(.{}, Asker.run, .{ worker, "A", &a_dec });
+    const a_id = try waitForPendingPermission(worker, "A");
+    const tb = try std.Thread.spawn(.{}, Asker.run, .{ worker, "B", &b_dec });
+
+    // The writer's sync showed A; main's screen borrows it.
+    _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = a_id, .label = "A", .origin = .{ .subagent = "writer" } });
+    writer.agent.approval_prompt.any_time = true;
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == writer);
+
+    // The person answers A on main's screen (submitPermissionChoice).
+    try std.testing.expectEqual(worker_runtime.PermissionSubmissionResult.accepted, worker.submitPermissionResponse(a_id, permission_request.OwnedPermissionResponse.init(std.testing.allocator, .once, null)));
+    app.main_agent.approval_prompt.clearAfterAcceptedSubmission(alloc);
+    ta.join();
+    const b_id = try waitForPendingPermission(worker, "B");
+
+    // B waits with no pass between A's answer and its arrival. The writer
+    // must still be visited, so A's cleared prompt goes back and B is shown.
+    const Visits = struct {
+        seen: usize = 0,
+        fn record(self: *@This(), _: *App, _: *agents.Agent) anyerror!void {
+            self.seen += 1;
+        }
+    };
+    var visits: Visits = .{};
+    for (0..5) |_| {
+        try App.AgentsAppRuntime.tickChildren(&app, &visits, Visits.record);
+        App.AgentsAppRuntime.lendPrompt(&app);
+    }
+    const seen = visits.seen;
+    // Deny B before asserting, so its thread ends whatever the outcome.
+    _ = worker.denyAnyTimePermission(b_id);
+    tb.join();
+    try std.testing.expect(seen > 0);
+}
+
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };

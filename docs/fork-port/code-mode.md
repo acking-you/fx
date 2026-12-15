@@ -244,6 +244,15 @@ program). The client is a small separate executable:
   and a tool's hint on stderr may hold C1 control bytes. On Windows, Git Bash (MSYS) rewrites
   arguments that look like paths (`/x`), so pass arguments on stdin (`-`) there, or set
   `MSYS2_ARG_CONV_EXCL='*'`.
+* Review round 14 changes and limits: `fxtool` writes its output and summary at the end of what
+  the shell already wrote to a file (`{ echo x; fxtool ...; } > f`, loops, `> f 2>&1`) and reads
+  stdin from where the shell left it, as `cat` does. A hidden agent is visited when the request
+  its worker waits on differs by id from the one its prompt (or main's, while lent) shows, so a
+  command's next question is shown even when it arrives as the last is answered. A question
+  that shows within 700 ms of one that went unanswered starts the key guard, in a later pass
+  too. Still: `fxtool help` for an unknown tool exits 1 (a call exits 5); a raw request whose
+  `v` is not a plain integer is answered `unauthorized`, since the token is read first; closed
+  stdin reads as `ReadFailed`.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

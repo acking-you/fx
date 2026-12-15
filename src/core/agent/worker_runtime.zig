@@ -4940,6 +4940,9 @@ pub const WorkerRuntime = struct {
         self.pending_permission_waiting = true;
         self.pending_permission_any_time = any_time_asker != null;
         self.pending_any_time_asker = any_time_asker orelse 0;
+        // fork(byok): tells a waiter on the worker that a request now waits
+        // on a decision. The waiters already there recheck and wait on.
+        self.worker_cond.broadcast(io_mod.getIo());
 
         if (observer) |value| {
             // The observer tells whoever answers the request, such as a
@@ -5290,6 +5293,17 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.permissionRequestAwaitingDecisionLocked();
+    }
+
+    /// fork(byok): the id of the permission request that waits on the
+    /// user's decision, or null. Two requests can wait one after the other
+    /// with no moment between them (a command's `fxtool` calls), so a view
+    /// that shows the first tells them apart by id, not by whether one waits.
+    pub fn awaitedPermissionRequestId(self: *WorkerRuntime) ?u64 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.permissionRequestAwaitingDecisionLocked()) return null;
+        return self.pending_permission_request_shared.?.id;
     }
 
     pub fn hasPendingQuestionBatch(self: *WorkerRuntime) bool {

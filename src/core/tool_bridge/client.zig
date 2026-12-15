@@ -168,12 +168,13 @@ fn bridgeRuns(io: std.Io, socket_path: []const u8) bool {
     return !(live.tryLock(io, .shared) catch return true);
 }
 
-/// Reads all of `file` as the arguments text. A read that fails or ends on a
-/// revoked terminal is a hang-up, not a read error or empty arguments.
+/// Reads the rest of `file`, from where the shell left it, as the arguments
+/// text. A read that fails or ends on a revoked terminal is a hang-up, not a
+/// read error or empty arguments.
 fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
     var stdin_file = file;
     var reader_err: ?anyerror = null;
-    const text = io_mod.readFileToEndWithReaderErr(arena, &stdin_file, wire.max_request_bytes + 1, &reader_err) catch |e| switch (e) {
+    const text = io_mod.readStreamToEndWithReaderErr(arena, &stdin_file, wire.max_request_bytes + 1, &reader_err) catch |e| switch (e) {
         error.StreamTooLong => return e,
         else => {
             if (terminal_hangup.lineReadGone(file.handle, e, reader_err)) return error.TerminalHungUp;
@@ -361,6 +362,27 @@ test "FXC-2444: readStdinArguments reads a piped object and keeps the exact requ
     var over_file = try tmp.dir.openFile(io_mod.getIo(), "over.json", .{});
     defer over_file.close(io_mod.getIo());
     try std.testing.expectError(error.StreamTooLong, readStdinArguments(arena, over_file));
+}
+
+test "fork(byok): readStdinArguments starts where an earlier read left stdin, and moves it on" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written = try tmp.dir.createFile(io, "args.txt", .{});
+    try written.writeStreamingAll(io, "skip\n{\"path\":\"a.txt\"}");
+    written.close(io);
+    var file = try tmp.dir.openFile(io, "args.txt", .{});
+    defer file.close(io);
+    // A shell's `read -r line` takes the first line and leaves the offset after it.
+    var first: [5]u8 = undefined;
+    var skipper = file.readerStreaming(io, &.{});
+    try skipper.interface.readSliceAll(&first);
+    try std.testing.expectEqualStrings("{\"path\":\"a.txt\"}", try readStdinArguments(arena, file));
+    // The next reader of the same stdin finds nothing left, as after `cat`.
+    try std.testing.expectEqualStrings("", try readStdinArguments(arena, file));
 }
 
 /// Runs one `fxtool` request and returns the exit code.

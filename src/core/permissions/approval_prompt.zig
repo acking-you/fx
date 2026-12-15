@@ -72,8 +72,19 @@ pub const ApprovalPrompt = struct {
     /// was lent to this screen. A key meant for the one before never answers
     /// it (`holdsKeys`). Zero: none did.
     swapped_in_ms: i64 = 0,
+    /// fork(byok): the awake clock's millisecond when a question shown here
+    /// went with no answer from the person (its command or call ended). The
+    /// next one to show within `any_time_key_guard_ms`, even a pass later,
+    /// took its place, so it starts `swapped_in_ms`. Zero: none went.
+    withdrawn_ms: i64 = 0,
 
     pub const any_time_key_guard_ms: i64 = 700;
+
+    /// fork(byok): whether a question went unanswered from this prompt so
+    /// shortly before `now_ms` that one showing now took its place.
+    pub fn recentlyWithdrawn(self: ApprovalPrompt, now_ms: i64) bool {
+        return self.withdrawn_ms != 0 and now_ms - self.withdrawn_ms < any_time_key_guard_ms;
+    }
 
     /// fork(byok): whether a key now is dropped rather than read as an answer.
     pub fn holdsKeys(self: ApprovalPrompt, now_ms: i64) bool {
@@ -104,6 +115,10 @@ pub const ApprovalPrompt = struct {
         prompt.swapped_in_ms = 2_000;
         try std.testing.expect(prompt.holdsKeys(2_100));
         try std.testing.expect(!prompt.holdsKeys(2_000 + any_time_key_guard_ms));
+        // A question withdrawn just before counts as replaced by the next.
+        prompt.withdrawn_ms = 3_000;
+        try std.testing.expect(prompt.recentlyWithdrawn(3_100));
+        try std.testing.expect(!prompt.recentlyWithdrawn(3_000 + any_time_key_guard_ms));
     }
 
     /// Returns a borrowed immutable view of the active prompt. Every slice in

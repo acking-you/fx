@@ -1295,14 +1295,14 @@ pub fn Runtime(comptime App: type) type {
                 handOnClosedFirstCues(app);
             } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
-                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false) or
+                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, &app.main_agent.approval_prompt) or
                     toolBridgeWaits(&app.main_agent)))
             {
                 if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child) and !toolBridgeWaits(&child.agent)) continue;
+                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, if (app.approval_lender == child) &rootInstance(app, child).approval_prompt else &child.agent.approval_prompt) and !toolBridgeWaits(&child.agent)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1437,13 +1437,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether `agent`'s approval prompt no longer matches its worker: the
-        /// worker waits on a decision the prompt doesn't show, or the prompt
-        /// shows one the worker stopped waiting on. A waiting worker queues no
-        /// event, so a hidden agent is visited for this too. `lent` counts
-        /// its prompt as shown while main's screen holds it. A
-        /// `/permissions remember` prompt isn't the worker's, so it doesn't
-        /// count.
         /// fork(byok): whether a command's `fxtool` call of `agent` waits for
         /// the app to build its context, which a visit does
         /// (`serviceToolBridgeBuilds`). A hidden agent whose turns have ended
@@ -1453,10 +1446,24 @@ pub fn Runtime(comptime App: type) type {
             return agent.tool_bridge.hasPending();
         }
 
-        fn approvalOutOfDate(agent: *agents.Agent, lent: bool) bool {
-            const prompt = &agent.approval_prompt;
-            const shown = lent or (prompt.isActive() and prompt.rule_management == null);
-            return agent.worker.awaitsPermissionDecision() != shown;
+        /// Whether `agent`'s approval prompt no longer matches its worker: the
+        /// worker waits on a decision the prompt doesn't show, or the prompt
+        /// shows one the worker stopped waiting on. A waiting worker queues no
+        /// event, so a hidden agent is visited for this too. `shown` is the
+        /// prompt that holds its request: main's screen's while it is lent
+        /// there. A `/permissions remember` prompt isn't the worker's, so it
+        /// doesn't count. fork(byok): compared by request id, so a request
+        /// that takes the place of an answered or withdrawn one with no pass
+        /// between them still gets its visit (a command's next `fxtool` call).
+        fn approvalOutOfDate(agent: *agents.Agent, shown: *const @TypeOf(agent.approval_prompt)) bool {
+            const shown_id: ?u64 = if (shown.isActive() and shown.rule_management == null)
+                if (shown.request) |request| request.id else null
+            else
+                null;
+            if (comptime @hasDecl(@TypeOf(agent.worker), "awaitedPermissionRequestId")) {
+                return agent.worker.awaitedPermissionRequestId() != shown_id;
+            }
+            return agent.worker.awaitsPermissionDecision() != (shown_id != null);
         }
 
         /// Readies the subagent on screen for a turn the user starts there, as

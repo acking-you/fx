@@ -1524,9 +1524,35 @@ pub fn readFileToEndWithReaderErr(
     max_bytes: usize,
     reader_err: *?anyerror,
 ) ![]u8 {
+    return readToEndAt(alloc, file, max_bytes, reader_err, .positional);
+}
+
+/// fork(byok): `readFileToEndWithReaderErr` from the descriptor's current
+/// offset, advancing it, as `cat` does. A positional read starts at 0 and
+/// leaves the offset alone, which is wrong for a shell's stdin that an
+/// earlier `read` in the same command already moved.
+pub fn readStreamToEndWithReaderErr(
+    alloc: std.mem.Allocator,
+    file: *std.Io.File,
+    max_bytes: usize,
+    reader_err: *?anyerror,
+) ![]u8 {
+    return readToEndAt(alloc, file, max_bytes, reader_err, .streaming);
+}
+
+fn readToEndAt(
+    alloc: std.mem.Allocator,
+    file: *std.Io.File,
+    max_bytes: usize,
+    reader_err: *?anyerror,
+    mode: enum { positional, streaming },
+) ![]u8 {
     const zio = getIo();
     var read_buf: [read_chunk_bytes]u8 = undefined;
-    var r = file.reader(zio, &read_buf);
+    var r = switch (mode) {
+        .positional => file.reader(zio, &read_buf),
+        .streaming => file.readerStreaming(zio, &read_buf),
+    };
     // The reader's buffer, `read_buf`, keeps file bytes past the last step, and a file can hold a
     // secret, such as a saved login. A test hook may give the reader a buffer of its own to look at.
     defer std.crypto.secureZero(u8, r.interface.buffer);

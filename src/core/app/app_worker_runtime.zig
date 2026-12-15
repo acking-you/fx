@@ -964,14 +964,25 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(@TypeOf(snapshot), "pending_permission_any_time") and
                 @hasField(@TypeOf(agent.approval_prompt), "any_time"))
             {
+                const now_ms = io_mod.awakeMilliTimestamp();
+                // A question that goes with no answer here (an answered one
+                // is cleared before this pass) marks the time, so the next
+                // to show, this pass or a later one, counts as its
+                // replacement.
+                if (!keep_lent and approval_changed and was_approval_active and pending_request == null) {
+                    agent.approval_prompt.withdrawn_ms = now_ms;
+                }
                 if (!keep_lent and pending_request != null and agent.approval_prompt.isActive()) {
                     agent.approval_prompt.any_time = snapshot.pending_permission_any_time;
-                    if (approval_changed) agent.approval_prompt.any_time_shown_ms = io_mod.awakeMilliTimestamp();
+                    if (approval_changed) agent.approval_prompt.any_time_shown_ms = now_ms;
                     // One question took another's place unanswered (read
                     // before a lent one went back, so main's own that takes
-                    // its place counts): keys typed for the one before do
-                    // not answer this one.
-                    if (approval_changed and was_approval_active) agent.approval_prompt.swapped_in_ms = io_mod.awakeMilliTimestamp();
+                    // its place counts), in this pass or just after the one
+                    // before went: keys typed for that one do not answer
+                    // this one.
+                    if (approval_changed and (was_approval_active or agent.approval_prompt.recentlyWithdrawn(now_ms))) {
+                        agent.approval_prompt.swapped_in_ms = now_ms;
+                    }
                 }
             }
             const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and

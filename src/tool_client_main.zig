@@ -13,7 +13,7 @@ pub fn main(init: std.process.Init) u8 {
     io_mod.setEnvironMap(init.environ_map);
     return run(init) catch |err| {
         var buffer: [256]u8 = undefined;
-        var stderr = std.Io.File.stderr().writer(init.io, &buffer);
+        var stderr = std.Io.File.stderr().writerStreaming(init.io, &buffer);
         stderr.interface.print("fxtool: {s}\n", .{@errorName(err)}) catch {};
         stderr.interface.flush() catch {};
         return client.exit.failed;
@@ -27,9 +27,9 @@ fn run(init: std.process.Init) !u8 {
     for (args, argv[@min(1, argv.len)..]) |*arg, raw| arg.* = raw;
 
     var out_buffer: [64 * 1024]u8 = undefined;
-    var out = std.Io.File.stdout().writer(init.io, &out_buffer);
+    var out = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
     var err_buffer: [4096]u8 = undefined;
-    var err = std.Io.File.stderr().writer(init.io, &err_buffer);
+    var err = std.Io.File.stderr().writerStreaming(init.io, &err_buffer);
     const code = client.runArgs(arena, init.io, &out.interface, &err.interface, args) catch |e| {
         if (e == error.WriteFailed and readerLeft(out.err)) return client.exit.ok;
         return e;
