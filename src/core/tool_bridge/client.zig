@@ -126,6 +126,12 @@ const max_connect_pause_ms: u64 = 500;
 /// refused connection sent nothing, so this never sends a request twice.
 fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (sock.ConnectError || error{FxBusy})!std.Io.net.Stream {
     if (comptime !full_queue_refuses) return sock.connect(io, socket_path);
+    // fork(byok): a loopback port is the whole machine's, so once the fx that
+    // wrote a Windows endpoint file has ended, another user's program may
+    // hold its port. Only a bridge that still runs gets the token.
+    if (comptime sock.is_windows) {
+        if (!bridgeRuns(io, socket_path)) return error.ConnectionRefused;
+    }
     const started_ms = io_mod.awakeMilliTimestamp();
     var pause_ms = connect_pause_ms;
     while (true) {

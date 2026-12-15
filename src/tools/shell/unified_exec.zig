@@ -513,14 +513,21 @@ test "fork(byok): an exec_command command calls the agent's tools with fxtool, a
 test "fork(byok): on Windows a Git Bash command calls the agent's tools with fxtool.exe" {
     if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
     if (!@import("../../core/tool_bridge/tool_bridge.zig").helper.available()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // The runner's environment, as fx's own: Git Bash is found under
+    // ProgramFiles, and the bridge's folder under TEMP.
+    const io_mod = @import("../../core/shared/io.zig");
+    var environ = try std.process.Environ.createMap(std.testing.environ, alloc);
+    defer environ.deinit();
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
     var shell_buffer: [4096]u8 = undefined;
     const shell = shell_resolver.configuredOrDefaultLoginShellInto(&shell_buffer);
     if (!std.ascii.eqlIgnoreCase(std.Io.Dir.path.basename(shell), "bash.exe")) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
     var manager = unified_exec.Manager.init(alloc);
     defer manager.deinit();
     // Last: collects the stop that the registration's end starts.
-    defer _ = tool_bridge.leaveStopForExit(@import("../../core/shared/io.zig").awakeMilliTimestamp() + tool_bridge.clean_end_stop_ms);
+    defer _ = tool_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + tool_bridge.clean_end_stop_ms);
     var agent: TestBridgeAgent = .{};
     const agent_id = TestBridgeAgent.capability.nextAgentId();
     defer tool_bridge.agentEnded(agent_id);

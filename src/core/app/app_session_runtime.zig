@@ -2014,6 +2014,10 @@ pub fn Runtime(comptime App: type) type {
             // with the composer and the images it named.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "dropQueryMenuDraft")) app.input_runtime.dropQueryMenuDraft(app.alloc);
             app.terminal_input_runtime.resetEscapeDecoder();
+            // fork(byok): the chat's commands may run on (`/new`, `/clear`),
+            // but their `fxtool` calls end with it, before its approvals go,
+            // so none acts with the next chat's approvals or asks there.
+            if (comptime agents.hasAgentField(App, "tool_bridge")) agent.tool_bridge.endChat(&agent.worker);
             app_permission_runtime.Runtime(App).clearSessionGrants(app, agent);
             app.clearPendingImages(agent);
             agent.change_tracker.clear(std.heap.c_allocator);

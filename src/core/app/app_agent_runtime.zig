@@ -577,7 +577,7 @@ pub fn Runtime(comptime App: type) type {
         fn openToolBridge(raw: *anyopaque, arena: Allocator, opening: tool_bridge_capability.Opening) anyerror!tool_bridge_capability.Capability {
             const agent: *AppAgent = @ptrCast(@alignCast(raw));
             var build: agents.ToolBridgeBuild = .{ .arena = arena };
-            try agent.tool_bridge.request(&build);
+            try agent.tool_bridge.request(&build, opening.agent_id);
             if (build.failure) |err| return err;
             const built: *const tool_bridge_agent.BridgeContext = @ptrCast(@alignCast(build.result.?));
             return tool_bridge_agent.openBridgeRequest(arena, built.*, opening);
@@ -610,7 +610,7 @@ pub fn Runtime(comptime App: type) type {
                     continue;
                 }
                 const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
-                if (ownToolBridgeContext(app, agent, build.arena, ctx)) |built| {
+                if (ownToolBridgeContext(app, agent, build.arena, build.agent_id, ctx)) |built| {
                     build.result = built;
                 } else |err| {
                     debug_trace.logf("tool-bridge", "agent context not built err={s}; the call is denied", .{@errorName(err)});
@@ -627,7 +627,7 @@ pub fn Runtime(comptime App: type) type {
         /// answers on screen at once, turn or not (`toolBridgePrompter`); no
         /// turn's cancel, observer, or prompter applies, since the turn can
         /// end while the request runs.
-        fn ownToolBridgeContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_bridge_agent.BridgeContext {
+        fn ownToolBridgeContext(app: *App, agent: *AppAgent, arena: Allocator, agent_id: u32, base: tool_runtime.Context) !*tool_bridge_agent.BridgeContext {
             var ctx = base;
             ctx.model = try arena.dupe(u8, ctx.model);
             ctx.agent_settings = try ctx.agent_settings.clone(arena);
@@ -639,7 +639,7 @@ pub fn Runtime(comptime App: type) type {
             ctx.session_grants = try types.dupePermissionGrantSlice(arena, mergeLiveGrants(app, agent, arena, ctx.session_grants));
             ctx.cancel_flag = null;
             ctx.observer = null;
-            ctx.permission_prompter = toolBridgePrompter(agent);
+            ctx.permission_prompter = try toolBridgePrompter(arena, agent, agent_id);
             // The request runs on the bridge's thread, and may still run when
             // this agent's session or profile changes. So it keeps copies of
             // what the agent can replace, and none of the session's own
@@ -686,16 +686,27 @@ pub fn Runtime(comptime App: type) type {
         /// once, whether or not a turn runs, and a subagent's prompt shows
         /// on its instance's screen too, even in a run its parent started.
         /// "Allow for this session" is kept as the agent's direct call keeps
-        /// it. The agent outlives the request: its end waits for the request
-        /// (`bridge.agentEnded`).
-        fn toolBridgePrompter(agent: *AppAgent) permission_prompter.Prompter {
+        /// it, while the chat of `agent_id` is the agent's current one: a
+        /// command of a chat that ended asks nothing and keeps nothing
+        /// (`ToolBridgeBuilds.endChat`). The agent outlives the request: its
+        /// end waits for the request (`bridge.agentEnded`).
+        fn toolBridgePrompter(arena: Allocator, agent: *AppAgent, agent_id: u32) Allocator.Error!permission_prompter.Prompter {
+            const asker = try arena.create(ToolBridgeAsker);
+            asker.* = .{ .agent = agent, .agent_id = agent_id };
             return .{
-                .context = @ptrCast(agent),
+                .context = @ptrCast(asker),
                 .request_fn = requestToolBridgePermission,
                 .retain_grant_fn = retainToolBridgeGrant,
                 .person_answers = true,
             };
         }
+
+        /// A bridge request's asker: the agent, and the chat whose command
+        /// asks, by its bridge agent id. Lives in the request's arena.
+        const ToolBridgeAsker = struct {
+            agent: *AppAgent,
+            agent_id: u32,
+        };
 
         fn requestToolBridgePermission(
             raw: *anyopaque,
@@ -705,18 +716,33 @@ pub fn Runtime(comptime App: type) type {
             review: ?*const diff.FileReview,
             _: ?[]const PermissionGrant,
         ) anyerror!permission_request.OwnedPermissionResponse {
-            const agent: *AppAgent = @ptrCast(@alignCast(raw));
-            return agent.worker.requestPermissionAnyTime(alloc, request, review);
+            const asker: *ToolBridgeAsker = @ptrCast(@alignCast(raw));
+            return asker.agent.worker.requestPermissionAnyTime(alloc, request, review, asker.agent_id);
         }
 
         /// On the request's bridge thread: records the approval on the
         /// agent's instance at once, as a direct call's always approval is
         /// (`app_worker_runtime` propagateGrant), so the command's next
-        /// request and every agent of the instance read it.
+        /// request and every agent of the instance read it. Not once the
+        /// command's chat ended: the instance's approvals are the new chat's.
         fn retainToolBridgeGrant(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
-            const agent: *AppAgent = @ptrCast(@alignCast(raw));
-            try app_worker_runtime.Runtime(App).propagateGrant(app_agents_runtime.appOf(App, agent), agent, tool_name, target_path, shell_epoch);
+            const asker: *ToolBridgeAsker = @ptrCast(@alignCast(raw));
+            const grant: Grant = .{ .agent = asker.agent, .tool_name = tool_name, .target_path = target_path, .shell_epoch = shell_epoch };
+            if (!try asker.agent.tool_bridge.retainForChat(asker.agent_id, &grant, Grant.propagate)) {
+                debug_trace.logf("tool-bridge", "approval not kept: the command's chat ended agent={d}", .{asker.agent_id});
+            }
         }
+
+        const Grant = struct {
+            agent: *AppAgent,
+            tool_name: []const u8,
+            target_path: []const u8,
+            shell_epoch: u64,
+
+            fn propagate(self: *const Grant) anyerror!void {
+                try app_worker_runtime.Runtime(App).propagateGrant(app_agents_runtime.appOf(App, self.agent), self.agent, self.tool_name, self.target_path, self.shell_epoch);
+            }
+        };
 
         pub fn resolveToolActionDisplayTarget(
             app: *App,

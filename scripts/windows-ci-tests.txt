@@ -28,9 +28,10 @@ the bridge stops at once, and ends a silent client's connection with it
 a client past the most connections the bridge serves waits until one ends, then runs
 the bridge holds the lock on its live file while it runs
 a Windows start tries TEMP, then TMP
-a registered command gets fxtool's absolute path beside the socket and its token
+a registered command gets fxtool's absolute path and its token
 the build embeds the fxtool helper where the bridge runs
 a Windows endpoint file names a loopback port
 a wake makes its read end readable
 a listener accepts a client's connection
+a private folder is made once
 on Windows a Git Bash command calls the agent's tools with fxtool.exe

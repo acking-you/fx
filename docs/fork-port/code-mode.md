@@ -93,6 +93,12 @@ A bridge call gets exactly the check a direct call by the same agent would get a
 * When no one can answer now (a background command between turns, where the surface prompts
   only inside a turn), the request waits up to 2 minutes for a turn of its agent, then fails
   with exit 3 and a reason (upstream's `needs_turn`). Stage 3 finds which surfaces need this.
+  When a turn runs and still no one can be asked (an ACP client that takes no permission
+  request), the check runs again every 250 ms, and those pauses count toward the same 2 minutes,
+  after which the call is denied.
+* A call that waited for room (16 already running) checks its agent again before it runs: an
+  agent that ended, CodeMode turned off, or a mode or tool change that no longer holds the tool
+  fails the call, and nothing runs.
 
 A request's memory (the copied context with the agent's credentials, the arguments, the result)
 comes from an allocator that zeroes what it gives back.
@@ -144,12 +150,22 @@ program). The client is a small separate executable:
   the ones a killed fx left, as upstream does.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
-* At the bridge's first start fx writes it once to `<bridge folder>/bin/fxtool` (0700), after
-  the socket is listening, so a killed fx leaves a folder the next start's sweep removes. fx then
-  runs `fxtool --help` once: on a temporary folder mounted `noexec` it tries
-  `$XDG_RUNTIME_DIR`, then `/tmp`; when no folder runs it, code mode is unavailable for the
-  process and nothing is lent. Mach-O output from the Zig linker is ad-hoc signed,
-  so it runs on arm64 macOS.
+* On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the
+  helper's SHA-256>/fxtool` beside the bridge folders, so every command's `PATH` names the same
+  folder and a program a command leaves running keeps a `PATH` entry that stays. A process writes
+  and checks it once: the folder and file must be this user's with no group or other rights,
+  opened through no link, and hold this build's bytes, or fx writes them again under a new name
+  and renames it in place. The sweep never touches these folders; an old build's stays until the
+  system clears its temporary folder (one file, a few hundred KB). Where the shared folder is not
+  this user's alone, and on Windows (no owner check there), each bridge writes its own
+  `<bridge folder>/bin/fxtool` after the socket listens, removed when it stops (or by the next
+  sweep after a kill).
+* fx runs `fxtool --help` once per process (10 s at most): on a temporary folder mounted `noexec`
+  it tries `$XDG_RUNTIME_DIR`, then `/tmp`; when no folder runs it, code mode is unavailable for
+  the process and nothing is lent. A start that fails for another reason (no Winsock, no room for
+  a socket) keeps code mode off for 60 s before the next try, so commands meanwhile neither pay
+  for it nor see `fxtool`. Mach-O output from the Zig linker is ad-hoc signed, so it runs on arm64
+  macOS.
 * The napi and wasm surfaces have no Unified Exec, so they embed nothing.
 
 ## Platforms
@@ -166,8 +182,8 @@ differs:
 | Handles a command inherits | none (close-on-exec) | none (`WSA_FLAG_NO_HANDLE_INHERIT`, and accepted sockets marked so) |
 | Client (`fxtool`) | `connect(2)` to the socket | reads the file, refuses any host but `127.0.0.1`, connects through `std.Io.net` |
 | Base folders | `$TMPDIR` (or `/tmp`), `$XDG_RUNTIME_DIR`, `/tmp` | `%TEMP%`, then `%TMP%` |
-| Helper | `bin/fxtool`, mode 0700 | `bin\fxtool.exe`, found on `PATH` by Git Bash (fx runs commands with Git Bash there, `docs/fork-port/windows.md`) |
-| Private folder | mode 0700, owner checked by the sweep | the user's own temporary folder keeps other users out; no mode bits to check |
+| Helper | the shared `fx-tool-bin-<hash>/fxtool`, mode 0700 | `bin\fxtool.exe` in the bridge's folder, found on `PATH` by Git Bash (fx runs commands with Git Bash there, `docs/fork-port/windows.md`) |
+| Private folder | mode 0700, owner checked by the sweep | created with a protected DACL that grants only its owner (`D:P(A;OICI;FA;;;OW)`), so a shared `TEMP` lets no one else in |
 
 Any local program can connect to a loopback port, where only this user can reach a 0700 folder.
 The 32-byte token, which only the commands fx started get, is what admits a request on both, so
@@ -175,6 +191,18 @@ a stranger's connection is refused as `unauthorized` and the bridge's 64-connect
 request deadline bound what silent connections can hold. A full listen queue refuses a
 connection on Windows, as on macOS, so the client tries again while the live file's lock says
 fx runs.
+
+Windows notes:
+
+* A port outlives the fx that held it, and another user's program may take it. `fxtool` connects
+  only while the live file's lock says the bridge that wrote the endpoint file still runs, so a
+  stale file never sends the token to someone else's port.
+* An accepted socket is marked not inheritable right after `accept`; a command started in that
+  moment can hold a copy, which only delays the end of that one connection (replies are
+  length-framed, so nothing is lost or mixed).
+* Each admitted request holds one wake socket pair for its disconnect watch. The bridge's
+  64-request limit bounds them, and a request that cannot get one runs without the watch (its
+  client's leaving is then seen when the reply is written).
 
 The Windows code is checked by cross builds here and run by the fork CI's Windows job
 (`scripts/windows-ci-tests.txt` names the bridge tests and a Git Bash command that calls a tool
@@ -186,13 +214,18 @@ One switch, `code_mode`, on unless set off. It lends the agent's tools to its co
 where the bridge runs (Linux and macOS) and the model gets `exec_command`. Surfaces:
 
 * settings: `code_mode` (boolean) in the profile `settings.json`; `fx config set code_mode off`.
-  An agent may change it: on lends commands no permission a direct call lacks.
+  An agent runs `fx config` from its shell, so it may only turn the switch off: `fx config set
+  code_mode on` and `fx config unset code_mode` (absent means on) are refused, also as `--config`.
+  The person turns it back on with `/code-mode on` or in `settings.json`.
 * `fx ask`: follows the setting (`AskContext.code_mode`).
 * TUI: `/code-mode [on|off]` (no argument toggles it) for this session only; the setting
   decides where a new session starts. Every agent of the app lends its tools, subagents
   included. A command the agent left running may call a tool after the turn ended: a check
   that needs the person asks at once, with the composer idle, and the person's grant is kept
-  as a direct call's would be.
+  as a direct call's would be. A chat's end (`/new`, `/clear`, a resume) ends its commands'
+  calls even where the commands run on: the agent gets a new bridge id for the next chat
+  (`ToolBridgeBuilds.endChat`), so an old command's call is refused as its agent's end, never
+  asks in the next chat, and keeps no approval there.
 * ACP: `fx/toolMode/set {"codeMode": bool}` (alone or with `mode`/`bashFirst`; the result
   carries `codeMode`), session config option `code_mode` (`true`/`false`),
   `_meta.fx.toolModes.codeMode` in `initialize` where the bridge runs. Turning it on where it

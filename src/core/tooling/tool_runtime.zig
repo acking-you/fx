@@ -956,7 +956,7 @@ const NestedCheck = union(enum) {
 /// configured and saved rules, the prompt, and automatic review see exactly
 /// this call.
 fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall) !NestedCheck {
-    return switch (try checkNestedCallAuthority(ctx, arena, call)) {
+    return switch (try checkNestedCallAuthority(ctx, arena, call, .toolbox)) {
         .allow => |allowed| .{ .allow = allowed.ctx },
         .deny => |why| .{ .deny = why },
         .needs_person => |why| .{ .needs_person = why },
@@ -976,7 +976,7 @@ pub const BridgeCheck = union(enum) {
 /// call of `call.name`: `checkNestedCall`, keeping the execution authority the
 /// call then runs with (`docs/fork-port/code-mode.md`).
 pub fn checkBridgeCall(ctx: Context, arena: Allocator, call: ToolCall) !BridgeCheck {
-    return switch (try checkNestedCallAuthority(ctx, arena, call)) {
+    return switch (try checkNestedCallAuthority(ctx, arena, call, .bridge)) {
         // An allowed outcome names what it allowed; a direct call without one
         // fails the same way (`MissingToolExecutionAuthority`).
         .allow => |allowed| .{ .allow = .{
@@ -994,7 +994,11 @@ const NestedAuthority = union(enum) {
     needs_person: []const u8,
 };
 
-fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall) !NestedAuthority {
+/// Who makes a nested call: the agent's `toolbox {run}`, or, fork(byok), a
+/// command's `fxtool` call through the bridge.
+const NestedCaller = enum { toolbox, bridge };
+
+fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall, caller: NestedCaller) !NestedAuthority {
     var check = ctx;
     check.permission_review_turn = .{
         .observer = ctx.observer,
@@ -1007,7 +1011,7 @@ fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall) !Nes
     };
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
-        if (outcome.decision == .always) {
+        if (outcome.decision == .always and !(caller == .bridge and bridgeRequestEnded(ctx))) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
         return .{ .allow = .{ .ctx = check, .authority = outcome.execution_authority } };
@@ -1031,6 +1035,15 @@ fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall) !Nes
         if (outcome.auto_review_result) |result| result.rationale else null,
         outcome.auto_review_failure,
     ) };
+}
+
+/// fork(byok): whether a bridge call's request was let go while the person
+/// answered, as when its agent ended (`bridge.agentEnded` sets the request's
+/// cancel, the check's `cancel_flag`). The call never runs then, so an "Allow
+/// for this session" answer is not kept for it.
+fn bridgeRequestEnded(ctx: Context) bool {
+    const cancel = ctx.cancel_flag orelse return false;
+    return cancel.load(.acquire);
 }
 
 fn retainNestedAlwaysGrants(
@@ -8206,6 +8219,65 @@ test "the approve check refuses a name main cannot resolve" {
     );
     try std.testing.expect(refused != null);
     try expectContains(refused.?, "your parent's permissions cannot check this action");
+}
+
+test "fork(byok): a bridge call whose request ended while the person answered keeps no session approval" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    // Answers "Allow for this session"; with `ends` set, the request's agent
+    // or command ends while the person answers.
+    const Asker = struct {
+        cancel: std.atomic.Value(bool) = .init(false),
+        ends: bool = false,
+        retained: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.ends) self.cancel.store(true, .release);
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);
+        }
+
+        fn retain(raw: *anyopaque, _: []const u8, _: []const u8, _: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.retained += 1;
+        }
+    };
+
+    const tools = [_]tool_dispatch.Tool{test_builtin_tools.shell};
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .tool_registry = .{ .tools = &tools },
+        .permission_mode = .ask,
+        .interactive = true,
+    };
+    defer rt.deinit(alloc);
+    const interact_call = ToolCall{
+        .id = "fxtool-1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"sh-1\",\"chars\":\"hi\\n\"}",
+    };
+    for ([_]bool{ false, true }) |ends| {
+        var asker = Asker{ .ends = ends };
+        var ctx = rt.context();
+        ctx.cancel_flag = &asker.cancel;
+        ctx.permission_prompter = .{ .context = &asker, .request_fn = Asker.request, .retain_grant_fn = Asker.retain };
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        _ = try checkNestedCallAuthority(ctx, arena_state.allocator(), interact_call, .bridge);
+        try std.testing.expectEqual(@as(usize, if (ends) 0 else 1), asker.retained);
+    }
 }
 
 test "2019_T3: checkNestedCall with allow_always on shell interact and stop stores terminal grant" {

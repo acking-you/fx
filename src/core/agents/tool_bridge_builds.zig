@@ -31,6 +31,9 @@ pub const Build = struct {
     failure: ?anyerror = null,
     done: bool = false,
     next: ?*Build = null,
+    /// The bridge agent id the request came with (`Opening.agent_id`): the
+    /// chat whose command asks. Set by `request`.
+    agent_id: u32 = 0,
 };
 
 pub const ToolBridgeBuilds = struct {
@@ -43,7 +46,8 @@ pub const ToolBridgeBuilds = struct {
     /// The agent ended: no build waits, and none starts.
     ended: bool = false,
 
-    /// This agent's id in the bridge, the same for its whole life.
+    /// This agent's id in the bridge, the same for its chat's whole life: a
+    /// new chat of the agent gets a new one (`endChat`).
     pub fn agentId(self: *ToolBridgeBuilds) u32 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -53,12 +57,15 @@ pub const ToolBridgeBuilds = struct {
     }
 
     /// On a bridge thread: queues `build` for the app's thread and waits until
-    /// it is built, or until the agent ends.
-    pub fn request(self: *ToolBridgeBuilds, build: *Build) error{AgentEnded}!void {
+    /// it is built, or until the agent or the chat of `agent_id` ends. A
+    /// command of a chat that ended (`endChat`) is refused, so it never acts
+    /// with a later chat's approvals or asks there.
+    pub fn request(self: *ToolBridgeBuilds, build: *Build, agent_id: u32) error{AgentEnded}!void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.ended) return error.AgentEnded;
+        if (self.ended or agent_id != self.id) return error.AgentEnded;
+        build.agent_id = agent_id;
         build.next = null;
         if (self.pending) |first| {
             var last = first;
@@ -66,7 +73,10 @@ pub const ToolBridgeBuilds = struct {
             last.next = build;
         } else self.pending = build;
         if (wake_loop.load(.acquire)) |wake| wake();
-        while (!build.done and !self.ended) self.changed.waitUncancelable(io, &self.mutex);
+        // The app's thread takes and finishes a build in one pass, and ends a
+        // chat or the agent only between passes, so a build left here was
+        // never taken.
+        while (!build.done and !self.ended and self.id == agent_id) self.changed.waitUncancelable(io, &self.mutex);
         if (!build.done) {
             self.removeLocked(build);
             return error.AgentEnded;
@@ -122,6 +132,42 @@ pub const ToolBridgeBuilds = struct {
         if (comptime bridge_mod.supported) if (id != 0) bridge_mod.agentEnded(id);
     }
 
+    /// fork(byok): on the app's thread, when the agent's chat ends while the
+    /// agent goes on, as at `/new`, `/clear`, or a resume. The commands the
+    /// old chat started may still run, so its bridge agent id ends: a build
+    /// that waits, and every later request of those commands, fails with
+    /// `error.AgentEnded`, a question of theirs on `worker` is denied
+    /// (`retireAnyTimeAskers`), and the bridge lets their requests go
+    /// (`bridge.agentEnded`), which this waits for. The next chat's commands
+    /// get a new id at their first use.
+    pub fn endChat(self: *ToolBridgeBuilds, worker: anytype) void {
+        const io = io_mod.getIo();
+        const id = blk: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            const old = self.id;
+            self.id = 0;
+            self.changed.broadcast(io);
+            break :blk old;
+        };
+        if (id == 0) return;
+        if (comptime @hasDecl(@TypeOf(worker.*), "retireAnyTimeAskers")) worker.retireAnyTimeAskers(id);
+        if (comptime bridge_mod.supported) bridge_mod.agentEnded(id);
+    }
+
+    /// fork(byok): runs `retain` while the chat of `agent_id` is the agent's
+    /// current one, holding the lock so `endChat` waits for it. Returns
+    /// false, and runs nothing, for a chat that ended: an approval given for
+    /// an ended chat's command is not the new chat's.
+    pub fn retainForChat(self: *ToolBridgeBuilds, agent_id: u32, context: anytype, comptime retain: fn (@TypeOf(context)) anyerror!void) anyerror!bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.ended or agent_id != self.id) return false;
+        try retain(context);
+        return true;
+    }
+
     fn removeLocked(self: *ToolBridgeBuilds, build: *Build) void {
         var link = &self.pending;
         while (link.*) |item| {
@@ -154,7 +200,7 @@ test "fork(byok): a build waits for the app's thread, and the agent's end fails 
 
     const Requester = struct {
         fn run(target: *ToolBridgeBuilds, build: *Build, outcome: *?error{AgentEnded}) void {
-            target.request(build) catch |err| {
+            target.request(build, target.agentId()) catch |err| {
                 outcome.* = err;
                 return;
             };
@@ -191,5 +237,59 @@ test "fork(byok): a build waits for the app's thread, and the agent's end fails 
     try std.testing.expectEqual(@as(?error{AgentEnded}, error.AgentEnded), second_outcome);
     try std.testing.expectEqual(@as(?*Build, null), agent.take());
     var late: Build = .{ .arena = arena_state.allocator() };
-    try std.testing.expectError(error.AgentEnded, agent.request(&late));
+    try std.testing.expectError(error.AgentEnded, agent.request(&late, agent.agentId()));
+}
+
+test "fork(byok): a chat's end refuses its commands' builds and approvals, and the next chat gets a new id" {
+    const io = io_mod.getIo();
+    var agent: ToolBridgeBuilds = .{};
+    const old_id = agent.agentId();
+    const previous_wake = wake_loop.load(.acquire);
+    setWake(TestWake.signal);
+    defer wake_loop.store(previous_wake, .release);
+
+    const Requester = struct {
+        fn run(target: *ToolBridgeBuilds, build: *Build, id: u32, outcome: *?error{AgentEnded}) void {
+            target.request(build, id) catch |err| {
+                outcome.* = err;
+            };
+        }
+    };
+    const Worker = struct {
+        retired: u32 = 0,
+        pub fn retireAnyTimeAskers(self: *@This(), through: u32) void {
+            self.retired = through;
+        }
+    };
+    const Kept = struct {
+        count: usize = 0,
+        fn add(self: *@This()) anyerror!void {
+            self.count += 1;
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var waiting: Build = .{ .arena = arena_state.allocator() };
+    var outcome: ?error{AgentEnded} = null;
+    TestWake.queued.reset();
+    const thread = try std.Thread.spawn(.{}, Requester.run, .{ &agent, &waiting, old_id, &outcome });
+    TestWake.queued.waitUncancelable(io);
+
+    var worker: Worker = .{};
+    agent.endChat(&worker);
+    thread.join();
+    try std.testing.expectEqual(@as(?error{AgentEnded}, error.AgentEnded), outcome);
+    try std.testing.expectEqual(old_id, worker.retired);
+    try std.testing.expect(!agent.hasPending());
+
+    // The old chat's later requests and approvals are refused; the next
+    // chat's get through.
+    var late: Build = .{ .arena = arena_state.allocator() };
+    try std.testing.expectError(error.AgentEnded, agent.request(&late, old_id));
+    var kept: Kept = .{};
+    try std.testing.expect(!try agent.retainForChat(old_id, &kept, Kept.add));
+    const new_id = agent.agentId();
+    try std.testing.expect(new_id != old_id);
+    try std.testing.expect(try agent.retainForChat(new_id, &kept, Kept.add));
+    try std.testing.expectEqual(@as(usize, 1), kept.count);
 }

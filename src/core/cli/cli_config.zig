@@ -130,8 +130,8 @@ const Writable = enum {
     auto_compact_percent,
     auto_upgrade,
     cache_warming,
-    // fork(byok): turning CodeMode on lends commands no permission a direct
-    // call lacks, so an agent may change it.
+    // fork(byok): an agent may only turn CodeMode off. `code_mode` is the
+    // person's kill switch, so `change` refuses on and unset (which means on).
     code_mode,
     collapse_tool_calls,
     context,
@@ -196,6 +196,10 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         problem.* = .{ .refused = ownerHint(key) };
         return error.RefusedConfigSetting;
     };
+    if (writable == .code_mode and raisesCodeMode(options)) {
+        problem.* = .{ .refused = codeModeOnHint() };
+        return error.RefusedConfigSetting;
+    }
     if (options.action == .unset) return .{ .patch = .{ .remove = key }, .value = null };
 
     const raw = options.value.?;
@@ -277,6 +281,20 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .sandbox_team, .sandbox_project => unreachable,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
+}
+
+/// fork(byok): what the person uses to turn CodeMode on, which `fx config`
+/// refuses because an agent runs it from its shell.
+fn codeModeOnHint() []const u8 {
+    return profile_paths.displayText("it only turns it off; the person turns it on with /code-mode on in a session, or in ~/.fx/settings.json");
+}
+
+/// fork(byok): whether `options` would turn CodeMode on. Unset counts, since
+/// the setting is on when absent. A value that is no switch is left to the
+/// usual check.
+fn raisesCodeMode(options: Options) bool {
+    if (options.action == .unset) return true;
+    return parseSwitch(options.value.?) orelse false;
 }
 
 const theme_values = settings_keys.find("theme").?.description;
@@ -1175,6 +1193,34 @@ test "config set explains a bad value or a key it doesn't change" {
     }
 }
 
+test "fork(byok): fx config turns code_mode off but never on" {
+    const alloc = std.testing.allocator;
+    var problem: WriteProblem = .none;
+    const off = try changeForTest(&.{ "set", "code_mode", "off" }, &problem);
+    try std.testing.expectEqual(false, off.patch.code_mode.?);
+    try std.testing.expect(!off.value.?.bool);
+
+    const raises = [_][]const [:0]const u8{
+        &.{ "set", "code_mode", "true" },
+        &.{ "set", "code_mode", "on" },
+        &.{ "unset", "code_mode" },
+    };
+    for (raises) |args| {
+        const options = try parseForTest(args);
+        problem = .none;
+        try std.testing.expectError(error.RefusedConfigSetting, change(options, &problem));
+        const message = try formatWriteProblem(alloc, options.key.?, options.value, problem, "fx config");
+        defer alloc.free(message);
+        try std.testing.expect(std.mem.startsWith(u8, message, "can't change code_mode with fx config; it only turns it off"));
+    }
+    problem = .none;
+    try std.testing.expectError(error.InvalidConfigValue, changeForTest(&.{ "set", "code_mode", "maybe" }, &problem));
+
+    var override_problem: OverrideProblem = .none;
+    try std.testing.expect(!(try parseOverride("code_mode=off", &override_problem)).value.bool);
+    try std.testing.expectError(error.InvalidConfigOverride, parseOverride("code_mode=on", &override_problem));
+}
+
 test "--config takes key=value with the keys and checks of config set" {
     const alloc = std.testing.allocator;
     var problem: OverrideProblem = .none;
@@ -1327,7 +1373,8 @@ test "fx config set writes each key with the type the settings list gives it" {
         const kind: settings_keys.Kind = if (dot != null) .boolean else key.kind;
         var buffer: [32]u8 = undefined;
         const sample: []const u8 = switch (kind) {
-            .boolean => "true",
+            // fork(byok): false, since fx config never turns code_mode on.
+            .boolean => "false",
             .integer => try std.mem.print(&buffer, "{d}", .{key.minimum() orelse 0}),
             .string => if (key.values().len > 0) key.values()[0] else "dark",
             .string_or_null => "auto",

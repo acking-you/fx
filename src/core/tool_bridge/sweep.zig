@@ -133,14 +133,20 @@ fn leftAfter(name: []const u8, what: []const u8, err: anyerror) bool {
 /// temporary folder, which other users cannot open.
 fn ownPrivateFolder(folder: std.Io.Dir) bool {
     if (comptime builtin.target.os.tag == .windows) return true;
+    return ownPrivate(folder.handle);
+}
+
+/// fork(byok): whether the open file or folder on a POSIX system belongs to
+/// this user and grants nothing to anyone else.
+pub fn ownPrivate(handle: std.posix.fd_t) bool {
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
         var buf = std.mem.zeroes(linux.Statx);
-        if (linux.errno(linux.statx(folder.handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
+        if (linux.errno(linux.statx(handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
         return buf.uid == linux.geteuid() and buf.mode & 0o077 == 0;
     } else {
         var buf = std.mem.zeroes(std.c.Stat);
-        if (std.c.fstat(folder.handle, &buf) != 0) return false;
+        if (std.c.fstat(handle, &buf) != 0) return false;
         return buf.uid == std.c.geteuid() and buf.mode & 0o077 == 0;
     }
 }
@@ -354,4 +360,6 @@ test "a bridge folder's name is the prefix and 16 lowercase hex digits" {
     try testing.expect(!isFolderName("fx-tool-0123456789abcde"));
     try testing.expect(!isFolderName("fx-tool-0123456789abcdef0"));
     try testing.expect(!isFolderName("fx-mcq-0123456789abcdef"));
+    // fork(byok): the shared helper folder is never swept.
+    try testing.expect(!isFolderName("fx-tool-bin-0123456789abcdef"));
 }

@@ -539,3 +539,27 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   the bridge tests that run there. wine does not start in the cloud container, so the Windows run is the fork
   CI's Windows job. Platform table: `docs/fork-port/code-mode.md` Platforms. Next: more review
   rounds, then merge.
+- Stage 6 follow-ups from the fork CI (838b7244, 11c1ed95): a Windows test binary has no
+  environment of its own, so the bridge reads TEMP from `std.testing.environ` in tests
+  (`windowsEnv`); `fxtool.exe` is about 540 KB from this toolchain, so the size test allows 768 KB.
+- Review round 2 (two reviewers, 16 findings, all handled):
+  - Windows: sockets made overlapped as WSAPoll expects; `fxtool` connects only while the live
+    file's lock says the bridge that wrote the endpoint still runs (a port outlives its fx);
+    bridge folders made with an owner-only protected DACL (`sock.createPrivateDir`); accepted
+    sockets non-blocking; the inheritance window after accept and the wake pair per request are
+    documented (bounded by the 64-request limit).
+  - Shared helper: on Linux and macOS one `fx-tool-bin-<sha256 prefix>/fxtool` per user and build,
+    checked (owner, no group or other rights, no links, same bytes) and probed once per process,
+    so PATH is the same for every command and daemons keep a folder that stays. Falls back to
+    the bridge's own `bin` when that folder is not private; Windows always uses its own `bin`.
+    The probe has a 10 s limit.
+  - A start that fails for another reason turns code mode off for 60 s (`failed_until_ms`).
+  - A call that waited for room re-opens its agent and checks the tool against the mode and the
+    agent's tools before it runs (`runAfterRoomWait`, `Capability.permits`).
+  - A check that needs a person while its agent's turn runs and can ask no one pauses 250 ms
+    between checks, counted toward the turn wait, then is denied (no tight loop under ACP).
+  - `fx config` turns `code_mode` off but never on; a chat's end ends its bridge builds, denies
+    its pending question and stops stale ids; a request that ended (cancel or withdraw) keeps no
+    session approval from the answer to its question.
+  - Note: `exec_command` children get `FX_SESSION_ID`/`FX_AGENT` even with code mode off, as
+    `run_command` children do (intended).

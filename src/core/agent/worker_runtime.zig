@@ -1205,6 +1205,13 @@ pub const WorkerRuntime = struct {
     /// awaited while the worker is idle too (`requestPermissionAnyTime`).
     /// Guarded by `worker_mutex`.
     pending_permission_any_time: bool = false,
+    /// fork(byok): the bridge agent id of the chat whose command asks the
+    /// `pending_permission_any_time` question. Guarded by `worker_mutex`.
+    pending_any_time_asker: u32 = 0,
+    /// fork(byok): the commands of chats with bridge agent ids up to this one
+    /// ended with their chat (`retireAnyTimeAskers`): their questions are
+    /// denied unasked. Ids only grow. Guarded by `worker_mutex`.
+    any_time_retired_through: u32 = 0,
     question_waits: std.atomic.Value(u32) = .init(0),
     /// Set for a subagent's agent. Feedback main steered into a turn, which
     /// carries a receipt, is set aside when the turn ends without taking it,
@@ -1511,6 +1518,25 @@ pub const WorkerRuntime = struct {
                 null,
             ),
         );
+    }
+
+    /// fork(byok): the commands of the chats with bridge agent ids up to
+    /// `through` ended with their chat while the agent goes on, as at `/new`:
+    /// their question that waits is denied, and every later one is denied
+    /// unasked, so it never shows in a later chat.
+    pub fn retireAnyTimeAskers(self: *WorkerRuntime, through: u32) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.any_time_retired_through = @max(self.any_time_retired_through, through);
+        if (!self.pending_permission_any_time or !self.anyTimeAskerRetiredLocked(self.pending_any_time_asker)) return;
+        _ = self.resolvePendingPermissionLocked(
+            permission_request.OwnedPermissionResponse.init(std.heap.c_allocator, .deny, null),
+        );
+    }
+
+    fn anyTimeAskerRetiredLocked(self: *const WorkerRuntime, asker: ?u32) bool {
+        const id = asker orelse return false;
+        return id != 0 and id <= self.any_time_retired_through;
     }
 
     /// fork(byok): the person's Esc on a command's `fxtool` question
@@ -4827,19 +4853,22 @@ pub const WorkerRuntime = struct {
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
     })!permission_request.OwnedPermissionResponse {
-        return self.requestPermissionWhen(alloc, request, review, observer, false);
+        return self.requestPermissionWhen(alloc, request, review, observer, null);
     }
 
     /// fork(byok): `requestPermissionBlockingWithReview` for a command's
     /// `fxtool` call: the person is asked at once, whether or not a turn of
     /// this worker runs. A stop of the worker denies it, as it does a turn's.
+    /// `asker` is the bridge agent id of the command's chat; a chat that
+    /// ended (`retireAnyTimeAskers`) is denied without asking.
     pub fn requestPermissionAnyTime(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
         request: permission_request.PermissionRequest,
         review: ?*const diff_mod.FileReview,
+        asker: u32,
     ) permission_request.RequestCloneError!permission_request.OwnedPermissionResponse {
-        return self.requestPermissionWhen(alloc, request, review, null, true) catch |err| switch (err) {
+        return self.requestPermissionWhen(alloc, request, review, null, asker) catch |err| switch (err) {
             error.PermissionRegistrationFailed,
             error.PermissionCapacityExceeded,
             => unreachable,
@@ -4853,7 +4882,8 @@ pub const WorkerRuntime = struct {
         request: permission_request.PermissionRequest,
         review: ?*const diff_mod.FileReview,
         observer: ?PermissionRequestObserver,
-        any_time: bool,
+        /// fork(byok): a command's `fxtool` call's asker, or null for a turn's.
+        any_time_asker: ?u32,
     ) (permission_request.RequestCloneError || error{
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
@@ -4881,7 +4911,9 @@ pub const WorkerRuntime = struct {
         // one is denied, and never takes the other's place. With none asked,
         // a stopped worker's request goes on as before: it is registered,
         // and the stop denies it at once below.
-        if (self.pending_permission_waiting) {
+        // fork(byok): checked under the lock that registers it, so a chat's
+        // end never misses a question of its commands.
+        if (self.pending_permission_waiting or self.anyTimeAskerRetiredLocked(any_time_asker)) {
             shared_request.?.deinit(alloc);
             shared_request = null;
             return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
@@ -4897,7 +4929,8 @@ pub const WorkerRuntime = struct {
         }
         self.pending_permission_response = null;
         self.pending_permission_waiting = true;
-        self.pending_permission_any_time = any_time;
+        self.pending_permission_any_time = any_time_asker != null;
+        self.pending_any_time_asker = any_time_asker orelse 0;
 
         if (observer) |value| {
             // The observer tells whoever answers the request, such as a
@@ -11630,6 +11663,8 @@ const PermissionThreadState = struct {
     err: ?anyerror = null,
     /// Set when the asking thread's blocking call has returned.
     returned: std.Io.Event = .unset,
+    /// fork(byok): the bridge agent id an any-time request asks for.
+    asker: u32 = 1,
 };
 
 fn runPermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
@@ -11677,7 +11712,7 @@ fn waitForPermissionLabel(worker: *WorkerRuntime, expected: []const u8) !u64 {
 
 fn runAnyTimePermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
     defer state.returned.set(io_mod.getIo());
-    var response = runtime.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null) catch |err| {
+    var response = runtime.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null, state.asker) catch |err| {
         state.err = err;
         return;
     };
@@ -11741,6 +11776,35 @@ test "fork(byok): Esc on a command's fxtool question denies that call alone" {
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), state.decision);
     try std.testing.expect(!runtime.turn_cancel_requested.load(.seq_cst));
     try std.testing.expect(!runtime.worker_cancel_requested.load(.seq_cst));
+}
+
+test "fork(byok): a chat's end denies its commands' fxtool question and every later one, not the next chat's" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = false;
+
+    var old_chat = PermissionThreadState{ .asker = 4 };
+    const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &old_chat, &runtime, "Allow fxtool call?" });
+    _ = try waitForPermissionLabel(&runtime, "Allow fxtool call?");
+    runtime.retireAnyTimeAskers(4);
+    thread.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), old_chat.decision);
+    try std.testing.expect(!runtime.pending_permission_any_time);
+
+    // A later question of the ended chat is denied without being asked.
+    var late = PermissionThreadState{ .asker = 4 };
+    runAnyTimePermissionRequest(&late, &runtime, "Allow fxtool call?");
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), late.decision);
+    try std.testing.expect(runtime.pending_permission_request_shared == null);
+
+    // The next chat's commands are asked.
+    var next_chat = PermissionThreadState{ .asker = 5 };
+    const asking = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &next_chat, &runtime, "Allow next?" });
+    const request_id = try waitForPermissionLabel(&runtime, "Allow next?");
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    asking.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), next_chat.decision);
 }
 
 test "fork(byok): a turn's own permission request is not marked as a command's fxtool call" {

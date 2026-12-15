@@ -93,7 +93,16 @@ pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: capabi
         .authorize_fn = authorize,
         .call_fn = call,
         .lookup_fn = lookup,
+        .permits_fn = permits,
     };
+}
+
+/// fork(byok): what `authorize` checks before it asks anyone: the mode's
+/// tools and the agent's own.
+fn permits(raw: *anyopaque, tool: []const u8) bool {
+    const state: *State = @ptrCast(@alignCast(raw));
+    if (state.mode_policy) |policy| if (!policy.allows(tool) and callable(state.runtime, state.host_tools, tool) != null) return false;
+    return callableHere(state, tool) != null;
 }
 
 const State = struct {

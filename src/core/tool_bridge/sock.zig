@@ -280,7 +280,14 @@ pub const Listener = if (is_windows) struct {
             else => error.Unexpected,
         };
         // An accepted socket does not take the listener's no-inherit flag.
+        // Until this call a child that another thread starts can inherit it;
+        // replies are framed by length, so such a copy only delays the end
+        // of a connection that the bridge closes without a reply.
         _ = SetHandleInformation(socket, handle_flag_inherit, 0);
+        setNonBlocking(socket) catch {
+            closeSocket(socket);
+            return error.SystemResources;
+        };
         return .{ .socket = socket };
     }
 
@@ -308,6 +315,41 @@ pub const Listener = if (is_windows) struct {
         self.server.deinit(io);
     }
 };
+
+/// Makes `path` a new folder that only this user can use: mode 0700, or on
+/// Windows a protected access list that grants its owner alone, which every
+/// file made inside inherits. A shared `TEMP` cannot then let another user
+/// swap the endpoint file or `fxtool.exe`.
+pub fn createPrivateDir(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+    if (comptime !is_windows) return std.Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
+    const module = LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral("advapi32.dll")) orelse return error.Unexpected;
+    const convert: *const ConvertSddl = @ptrCast(@alignCast(GetProcAddress(module, "ConvertStringSecurityDescriptorToSecurityDescriptorW") orelse return error.Unexpected));
+    var descriptor: ?*anyopaque = null;
+    // Protected (P), so nothing from the parent is inherited; full access
+    // (FA) for the object's owner (OW), passed to files and folders inside.
+    if (convert(std.unicode.utf8ToUtf16LeStringLiteral("D:P(A;OICI;FA;;;OW)"), 1, &descriptor, null) == 0) return error.Unexpected;
+    defer _ = LocalFree(descriptor);
+    const wide = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, path);
+    defer gpa.free(wide);
+    var attributes: SecurityAttributes = .{ .descriptor = descriptor };
+    if (CreateDirectoryW(wide.ptr, &attributes) != 0) return;
+    return switch (GetLastError()) {
+        183 => error.PathAlreadyExists,
+        2, 3 => error.FileNotFound,
+        5 => error.AccessDenied,
+        else => error.Unexpected,
+    };
+}
+
+const ConvertSddl = fn ([*:0]const u16, u32, *?*anyopaque, ?*u32) callconv(.winapi) i32;
+const SecurityAttributes = extern struct {
+    length: u32 = @sizeOf(SecurityAttributes),
+    descriptor: ?*anyopaque,
+    inherit_handle: i32 = 0,
+};
+extern "kernel32" fn CreateDirectoryW(path: [*:0]const u16, attributes: ?*SecurityAttributes) callconv(.winapi) i32;
+extern "kernel32" fn LocalFree(memory: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 
 /// The host a Windows bridge listens on, and the only one a client connects to.
 const endpoint_host = "127.0.0.1";
@@ -362,6 +404,7 @@ const wsa = struct {
     const AF_INET: i32 = 2;
     const SOCK_STREAM: i32 = 1;
     const IPPROTO_TCP: i32 = 6;
+    const FLAG_OVERLAPPED: u32 = 0x01;
     const FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
     const SOL_SOCKET: i32 = 0xffff;
     /// `~SO_REUSEADDR`: no other socket may bind the port while this one has it.
@@ -454,11 +497,15 @@ fn winsock() error{WinsockUnavailable}!*const Winsock {
 
 const Bound = struct { socket: Socket, port: u16 };
 
+/// What `socket()` itself asks for (overlapped, so a poll on one thread does
+/// not hold a send on another), and no inheritance by a child.
+const socket_flags = wsa.FLAG_OVERLAPPED | wsa.FLAG_NO_HANDLE_INHERIT;
+
 /// A listening TCP socket on 127.0.0.1 and a port the system picked, held
 /// for this socket alone and passed to no child.
 fn listenLoopback(backlog: i32) !Bound {
     const api = try winsock();
-    const socket = api.WSASocketW(wsa.AF_INET, wsa.SOCK_STREAM, wsa.IPPROTO_TCP, null, 0, wsa.FLAG_NO_HANDLE_INHERIT);
+    const socket = api.WSASocketW(wsa.AF_INET, wsa.SOCK_STREAM, wsa.IPPROTO_TCP, null, 0, socket_flags);
     if (socket == wsa.INVALID_SOCKET) return error.SystemResources;
     errdefer closeSocket(socket);
     const exclusive: i32 = 1;
@@ -479,7 +526,7 @@ fn openWindowsPair() !Wake {
     const api = try winsock();
     const listener = try listenLoopback(4);
     defer closeSocket(listener.socket);
-    const writer = api.WSASocketW(wsa.AF_INET, wsa.SOCK_STREAM, wsa.IPPROTO_TCP, null, 0, wsa.FLAG_NO_HANDLE_INHERIT);
+    const writer = api.WSASocketW(wsa.AF_INET, wsa.SOCK_STREAM, wsa.IPPROTO_TCP, null, 0, socket_flags);
     if (writer == wsa.INVALID_SOCKET) return error.SystemResources;
     errdefer closeSocket(writer);
     const target: wsa.SockaddrIn = .{ .port = std.mem.nativeToBig(u16, listener.port), .addr = .{ 127, 0, 0, 1 } };
@@ -561,4 +608,22 @@ test "a listener accepts a client's connection, and a closed client reads as gon
     _ = try poll(&gone, 5_000);
     const seen = gone[0].revents & poll_gone != 0 or peekByte(conn.handle()) == .closed;
     try std.testing.expect(seen);
+}
+
+test "a private folder is made once, and a second make finds it there" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buffer);
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.mem.print(&path_buffer, "{s}{c}private", .{ dir_buffer[0..dir_len], std.Io.Dir.path.sep });
+    try createPrivateDir(std.testing.allocator, io, path);
+    try std.testing.expectError(error.PathAlreadyExists, createPrivateDir(std.testing.allocator, io, path));
+    // A file made inside can be written and read back by its owner.
+    var folder = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer folder.close(io);
+    const file = try folder.createFile(io, "f", .{});
+    file.close(io);
+    try folder.deleteFile(io, "f");
 }
