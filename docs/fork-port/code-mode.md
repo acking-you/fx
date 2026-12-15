@@ -1,8 +1,7 @@
 # CodeMode: call any tool from bash (design)
 
-fork(byok). Status: stages 1 to 4a built on `feat/code-mode` (2026-12-15); `HANDOFF.md` says
-what each stage added and what is left. Rows for bridge calls, the session log item and the
-`fx doctor` line below are not built yet.
+fork(byok). Status: stages 1 to 4 built on `feat/code-mode` (2026-12-15); `HANDOFF.md` says
+what each stage added and what is left.
 
 ## The ask
 
@@ -142,7 +141,7 @@ program). The client is a small separate executable:
 
 Linux and macOS first. Windows has AF_UNIX sockets since Windows 10 1803, but fx has no
 Windows socket code yet and commands there run under Git Bash; CodeMode is off on Windows,
-with a reason in `fxtool`'s absence and in `fx doctor`, until a later stage adds it. With a
+with a reason in `fxtool`'s absence, until a later stage adds it. With a
 sandbox policy loaded `exec_command` is not offered, so CodeMode does not apply either.
 
 ## On by default, and how to turn it off
@@ -173,12 +172,14 @@ bridge refuses that agent's requests.
 
 ## What shows up for the user and the host
 
-Each bridge call gets its own row, linked to the `exec_command` call that ran it: in ACP a
-`tool_call` update (title `fxtool read_file src/main.zig`, the tool's kind, `rawInput` up to
-16 KiB, status) with `_meta.fx.parentToolCallId`; in the TUI a row in the exec card's group.
-The session log keeps one item per ended call (tool, status), never the arguments or result,
-so a resumed session shows the rows. infx sees its own host tool calls arrive through the usual
-`_infx/tool/call`, so its custom tools work from bash with no infx change.
+The command's own row shows each call, because the command text names it
+(`fxtool read_file '{"path":"src/main.zig"}' | wc -l`), and a call that needs the person asks
+on its own prompt that names the tool and its arguments, in the TUI also between turns. A bridge
+call gets no row of its own and no session log item. Upstream's `fx mcp call` works the same way,
+and a row per call would repeat what the command row already says, while a loop of a hundred
+calls would bury the transcript. `fxtool info` tells a command whether it reaches a session.
+infx sees its own host tool calls arrive through the usual `_infx/tool/call`, so its custom
+tools work from bash with no infx change.
 
 ## Tests
 
@@ -199,7 +200,8 @@ so a resumed session shows the rows. infx sees its own host tool calls arrive th
 2. `tool_bridge` core and wire, the `fxtool` helper, its build and embedding, unit tests.
 3. Bridge server, Unified Exec environment, ACP capability (covers libfx and infx), model
    guidance, the switches; ACP and `fx ask` end to end.
-4. TUI capability and rows, session log item, `fx doctor` line.
+4. TUI capability and `/code-mode`. (Rows per call, a session log item and a `fx doctor`
+   line were dropped; see above.)
 5. infx: `code_mode` builder option, docs, a host-tool-from-bash test; pin the new fx.
 6. Windows, if wanted.
 

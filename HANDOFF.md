@@ -502,5 +502,6 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   core.agent, core.permissions, ui., core.slash_commands, core.tooling): 9330/9331, the one
   failure the known main clipboard test. Boundary scripts, fmt, Windows, aarch64-macos, wasm,
   napi, libfx builds pass.
-- Next (stage 4b, optional): rows for bridge calls (TUI exec group, ACP `tool_call` with
-  `parentToolCallId`), session log item, `fx doctor` line. Then stage 5 (infx).
+- Dropped from the design (2026-12-15): a row per bridge call, a session log item, a `fx doctor`
+  line. The command row already names each fxtool call, upstream's `fx mcp call` adds none, and
+  approvals name the tool. Next: stage 5 (infx).
