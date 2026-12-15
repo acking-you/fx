@@ -39,6 +39,9 @@ const Allocator = std.mem.Allocator;
 pub const socket_env = child_env.bridge_socket_name;
 /// The token of the command that runs `fxtool`, valid until that command ends.
 pub const token_env = child_env.bridge_token_name;
+/// fork(byok): the absolute path of `fxtool`, for a command whose shell set
+/// `PATH` anew in its startup files.
+pub const bin_env = child_env.bridge_bin_name;
 /// The file beside the socket that the bridge holds an exclusive lock on while
 /// it runs. The system lets the lock go when fx ends, even when it is killed,
 /// so a client that is refused can tell a dead fx from a full listen queue.

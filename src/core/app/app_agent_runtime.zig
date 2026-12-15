@@ -74,6 +74,7 @@ const permission_request = @import("../permissions/permission_request.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const tool_bridge_agent = @import("../tooling/tool_bridge_agent.zig");
 const tool_bridge_capability = @import("../tool_bridge/tool_bridge.zig").capability;
+const tool_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -557,11 +558,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// fork(byok): whether the commands this app's agents run get
-        /// `fxtool`: the bridge runs on this system and CodeMode is on.
+        /// `fxtool`: the bridge runs on this system, CodeMode is on, and
+        /// `fxtool` runs here (`tool_bridge.usable`).
         pub fn toolBridgeServes(app: *App) bool {
             if (comptime !tool_bridge_capability.supported or !agents.hasAgentField(App, "tool_bridge")) return false;
             if (comptime !@hasField(App, "code_mode")) return false;
-            return app.code_mode.load(.acquire);
+            return app.code_mode.load(.acquire) and tool_bridge.usable();
         }
 
         /// fork(byok): what `agent` lends its commands' `fxtool` for their

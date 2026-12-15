@@ -1372,9 +1372,9 @@ const AskContext = struct {
     }
 
     /// fork(byok): whether this run lends its tools to its commands: the
-    /// bridge runs here and `code_mode` is on.
+    /// bridge runs here, `code_mode` is on, and `fxtool` runs here.
     fn toolBridgeServes(self: *const AskContext) bool {
-        return tool_bridge.supported and self.code_mode;
+        return tool_bridge.supported and self.code_mode and tool_bridge.usable();
     }
 
     fn toolBridgeAgentId(self: *AskContext) u32 {

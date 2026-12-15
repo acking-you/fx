@@ -6273,9 +6273,10 @@ fn handleToolModeSet(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
 }
 
 /// fork(byok): whether the connection's commands may call its tools with
-/// `fxtool`: the bridge runs on this host and `code_mode` is on.
+/// `fxtool`: the bridge runs on this host, `code_mode` is on, and `fxtool`
+/// runs here (`tool_bridge.usable`).
 pub fn codeModeServes(state: *const ServerState) bool {
-    return tool_bridge.supported and state.code_mode.load(.acquire);
+    return tool_bridge.supported and state.code_mode.load(.acquire) and tool_bridge.usable();
 }
 
 /// Switches the session to a registered mode. Returns null and leaves the

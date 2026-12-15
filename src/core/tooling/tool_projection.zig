@@ -58,7 +58,7 @@ const bash_first_guidance =
 // fork(byok): CodeMode (`docs/fork-port/code-mode.md`). Kept in step with
 // `tool_bridge/client.zig`'s `usage_text`.
 const code_mode_guidance =
-    "Code mode is active: commands you run with exec_command can call your other tools with `fxtool`. `fxtool TOOL '<json arguments>'` runs a tool and prints only its result on stdout (`-` reads the arguments from stdin); `fxtool list [WORDS]` and `fxtool search QUERY` find the tools you may call, and `fxtool help TOOL` shows a tool's arguments. Use it to chain tool calls, loop over many inputs, or filter a large result with shell tools before you read it. A call needs the same approval as a direct call. Exit codes: 0 ok, 1 failed, 2 usage, 3 unavailable, 4 busy, 5 denied, 6 tool error, 7 result too large.";
+    "Code mode is active: commands you run with exec_command can call your other tools with `fxtool`. `fxtool TOOL '<json arguments>'` runs a tool and prints only its result on stdout (`-` reads the arguments from stdin); `fxtool list [WORDS]` and `fxtool search QUERY` find the tools you may call, and `fxtool help TOOL` shows a tool's arguments. Use it to chain tool calls, loop over many inputs, or filter a large result with shell tools before you read it. A call needs the same approval as a direct call. If a shell's startup files reset PATH, run \"$FX_TOOL_BIN\" in place of `fxtool`. Exit codes: 0 ok, 1 failed, 2 usage, 3 unavailable, 4 busy, 5 denied, 6 tool error, 7 result too large.";
 
 /// The longest profile description shown to the model, on one line.
 const max_profile_description_bytes = 160;

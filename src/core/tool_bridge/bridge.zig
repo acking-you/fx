@@ -30,6 +30,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_runner = @import("../execution/command_runner.zig");
+const process_group = @import("../shared/process_group.zig");
 const capability_mod = @import("capability.zig");
 const bridge_core = @import("core.zig");
 const wire = @import("wire.zig");
@@ -148,7 +149,7 @@ pub const Registration = struct {
     /// or another agent's, never wait for these.
     prompt: std.Io.Mutex = .init,
     token_hex: [wire.token_hex_len]u8,
-    variables: [2]command_runner.EnvironmentVariable = undefined,
+    variables: [3]command_runner.EnvironmentVariable = undefined,
     /// fork(byok): the folder that holds `fxtool`, owned by the bridge.
     helper_dir: []const u8 = "",
     /// What `hello` and `info` answer, with owned copies of the strings.
@@ -207,6 +208,10 @@ const Bridge = struct {
     /// fork(byok): `<dir>/bin`, which holds `fxtool`, and the helper itself.
     helper_dir_path: ?[]u8 = null,
     helper_path: ?[]u8 = null,
+    /// fork(byok): set once no folder fx tried could run `fxtool`, as when
+    /// every temporary folder is mounted noexec. Every later `register` then
+    /// fails at once, and `usable` says so, so no start spawns the probe again.
+    unusable: std.atomic.Value(bool) = .init(false),
     listener: ?std.Io.net.Server = null,
     /// The accept loop, awaited when the bridge stops.
     accept_task: ?std.Io.Future(void) = null,
@@ -294,6 +299,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
     registration.variables = .{
         .{ .name = wire.socket_env, .value = bridge.socket_path.? },
         .{ .name = wire.token_env, .value = &registration.token_hex },
+        .{ .name = wire.bin_env, .value = bridge.helper_path.? },
     };
     registration.helper_dir = bridge.helper_dir_path.?;
     bridge.registrations.appendAssumeCapacity(registration);
@@ -705,12 +711,63 @@ fn startLocked(io: std.Io) !void {
         closer.await(io);
         bridge.closer = null;
     }
+    if (bridge.unusable.load(.acquire)) return error.ToolBridgeUnusable;
+    // fork(byok): a folder whose file system runs no programs leaves
+    // `fxtool` unable to start, so the next folder is tried.
+    var bases: [3][]const u8 = undefined;
+    const count = baseCandidates(&bases);
+    for (bases[0..count]) |base| {
+        if (startIn(io, base)) |_| return else |err| switch (err) {
+            error.HelperNotRunnable => debug_trace.logf("tool-bridge", "fxtool does not run under base={s}", .{base}),
+            else => return err,
+        }
+    }
+    bridge.unusable.store(true, .release);
+    debug_trace.logf("tool-bridge", "no folder runs fxtool; code mode is off for this process", .{});
+    return error.ToolBridgeUnusable;
+}
+
+/// fork(byok): whether the bridge can serve commands: false once no folder
+/// could run `fxtool` (`Bridge.unusable`). True before the first start.
+pub fn usable() bool {
+    return !bridge.unusable.load(.acquire);
+}
+
+/// fork(byok): the folders a start may make its folder in, in order:
+/// `TMPDIR` (or /tmp), then `XDG_RUNTIME_DIR`, then /tmp. A path too long for
+/// a socket, or one already listed, is left out. Returns how many it wrote.
+fn baseCandidates(out: *[3][]const u8) usize {
+    return baseCandidatesFrom(io_mod.getenv("TMPDIR"), io_mod.getenv("XDG_RUNTIME_DIR"), out);
+}
+
+fn baseCandidatesFrom(tmpdir: ?[]const u8, runtime_dir: ?[]const u8, out: *[3][]const u8) usize {
+    var count: usize = 0;
+    const tmp = std.mem.trimEnd(u8, tmpdir orelse "/tmp", "/");
+    const runtime = std.mem.trimEnd(u8, runtime_dir orelse "", "/");
+    for ([_][]const u8{ tmp, runtime, "/tmp" }) |candidate| {
+        // A Unix socket path is at most 104 bytes on macOS.
+        if (candidate.len == 0 or candidate[0] != '/' or candidate.len + 40 >= 100) continue;
+        for (out[0..count]) |listed| {
+            if (std.mem.eql(u8, listed, candidate)) break;
+        } else {
+            out[count] = candidate;
+            count += 1;
+        }
+    }
+    if (count == 0) {
+        out[0] = "/tmp";
+        count = 1;
+    }
+    return count;
+}
+
+/// Starts the bridge with its folder in `base`. Fails with
+/// `HelperNotRunnable`, having removed what it made, when `fxtool` written
+/// there does not run.
+fn startIn(io: std.Io, base: []const u8) !void {
     var suffix: [8]u8 = undefined;
     io.random(&suffix);
     const hex = std.fmt.bytesToHex(suffix, .lower);
-    const tmp = std.mem.trimEnd(u8, io_mod.getenv("TMPDIR") orelse "/tmp", "/");
-    // A Unix socket path is at most 104 bytes on macOS.
-    const base = if (tmp.len + 40 < 100) tmp else "/tmp";
     // Before its own folder, so a killed fx's folders do not pile up
     // (upstream `tests/tla/tool_bridge/SocketSweep.tla`).
     _ = sweep.sweep(io, base);
@@ -720,14 +777,10 @@ fn startLocked(io: std.Io) !void {
     errdefer gpa.free(socket_path);
     try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
-    // fork(byok): `fxtool`, written before the socket exists, so every command
-    // that can reach the socket finds it.
     const helper_dir_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ helper_folder, .{dir_path});
     errdefer gpa.free(helper_dir_path);
     const helper_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ helper_name, .{helper_dir_path});
     errdefer gpa.free(helper_path);
-    try writeHelper(io, helper_dir_path, helper_path);
-    errdefer removeHelper(io, helper_dir_path, helper_path);
     var live_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = try gpa.dupe(u8, wire.livePath(&live_buffer, socket_path) orelse return error.NameTooLong);
     errdefer gpa.free(live_path);
@@ -741,7 +794,14 @@ fn startLocked(io: std.Io) !void {
     errdefer std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
     var listener = try address.listen(io, .{});
     errdefer listener.deinit(io);
-    // Errdefers run in reverse: the listener closes, then the socket file goes, then the directory, which needs to be empty.
+    // fork(byok): `fxtool`, written after the socket exists, so a fx killed
+    // at any point leaves a folder the sweep removes (a socket with a free
+    // lock), and before any command gets the socket's path, which only
+    // `register` hands out once this start returns.
+    try writeHelper(io, helper_dir_path, helper_path);
+    errdefer removeHelper(io, helper_dir_path, helper_path);
+    if (!try helperRuns(io, helper_path)) return error.HelperNotRunnable;
+    // Errdefers run in reverse: the helper goes, the listener closes, then the socket file goes, then the directory, which needs to be empty.
     // Close-on-exec, so the commands fx starts do not inherit the wake pipe.
     const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     errdefer closeWake(wake);
@@ -776,6 +836,38 @@ fn startLocked(io: std.Io) !void {
     _ = step(.{ .started = .{ .token = main_token, .agent = @fromBackingInt(0) } });
     bridge.phase = .running;
     debug_trace.logf("tool-bridge", "bridge listening socket={s}", .{socket_path});
+}
+
+/// fork(byok): whether `fxtool` at `helper_path` starts and answers
+/// `--help`. False when its folder's file system runs no programs (noexec).
+/// A spawn that meets the file still open for writing in a child another
+/// thread forked (ETXTBSY) is tried again, so that window ends here too.
+/// True for a build without the helper, which has nothing to run. Fails,
+/// saying nothing of the folder, when fx is ending or has no room for a child.
+fn helperRuns(io: std.Io, helper_path: []const u8) error{ Canceled, TooManyChildren }!bool {
+    if (!helper.available()) return true;
+    var tries: u8 = 0;
+    while (true) : (tries += 1) {
+        const result = process_group.runChild(gpa, io, .{ .argv = &.{ helper_path, "--help" } }) catch |err| switch (err) {
+            error.FileBusy => {
+                if (tries >= 20) return false;
+                io_mod.sleep(5 * std.time.ns_per_ms);
+                continue;
+            },
+            // fx is ending, or has no room for a child now: says nothing of the folder.
+            error.Canceled, error.TooManyChildren => |e| return e,
+            else => {
+                debug_trace.logf("tool-bridge", "fxtool probe not started err={s}", .{@errorName(err)});
+                return false;
+            },
+        };
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        return switch (result.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+    }
 }
 
 /// fork(byok): the bridge folder's subfolder that holds `fxtool`.
@@ -3189,4 +3281,59 @@ fn waitForWaitingFollows(want: u32) !void {
             return bridge.waiting_follows >= context;
         }
     }.done);
+}
+
+test "a start tries TMPDIR, then XDG_RUNTIME_DIR, then /tmp, each once and each short enough for a socket" {
+    var out: [3][]const u8 = undefined;
+    var count = baseCandidatesFrom("/var/tmp/", "/run/user/1000", &out);
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqualStrings("/var/tmp", out[0]);
+    try std.testing.expectEqualStrings("/run/user/1000", out[1]);
+    try std.testing.expectEqualStrings("/tmp", out[2]);
+
+    count = baseCandidatesFrom(null, null, &out);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqualStrings("/tmp", out[0]);
+
+    // Too long for a socket path, or not absolute: left out.
+    const long = "/tmp/a-folder-name-that-is-far-too-long-to-hold-a-unix-socket-path-on-macos-at-all";
+    count = baseCandidatesFrom(long, "relative/dir", &out);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqualStrings("/tmp", out[0]);
+}
+
+test "the fxtool probe runs the helper the start wrote, and fails on a file that cannot run" {
+    if (comptime !supported) return error.SkipZigTest;
+    if (!helper.available()) return error.SkipZigTest;
+    const io = std.testing.io;
+    var suffix: [4]u8 = undefined;
+    io.random(&suffix);
+    var dir_buffer: [64]u8 = undefined;
+    const dir = try fmt_rt.bufPrint(&dir_buffer, "/tmp/fxpr-{x}", .{suffix});
+    try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var folder_buffer: [80]u8 = undefined;
+    const folder = try fmt_rt.bufPrint(&folder_buffer, "{s}/bin", .{dir});
+    var path_buffer: [96]u8 = undefined;
+    const path = try fmt_rt.bufPrint(&path_buffer, "{s}/fxtool", .{folder});
+    try writeHelper(io, folder, path);
+    try std.testing.expect(try helperRuns(io, path));
+    // The same bytes without the right to run them stand for a noexec mount.
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    try file.setPermissions(io, .fromMode(0o600));
+    file.close(io);
+    try std.testing.expect(!try helperRuns(io, path));
+}
+
+test "a registered command gets fxtool's absolute path beside the socket and its token" {
+    if (comptime !supported) return error.SkipZigTest;
+    var tool: FakeTool = .{};
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    const variables = registration.environment();
+    try std.testing.expectEqual(@as(usize, 3), variables.len);
+    try std.testing.expectEqualStrings(wire.bin_env, variables[2].name);
+    try std.testing.expect(std.mem.startsWith(u8, variables[2].value, registration.helperDir()));
+    try std.testing.expect(std.mem.endsWith(u8, variables[2].value, "/" ++ helper_name));
+    try std.testing.expect(usable());
 }

@@ -15,6 +15,7 @@ const process_provider_mod = @import(
 );
 const process_tree = @import("../execution/process_tree.zig");
 const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
 const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1892,9 +1893,14 @@ const Session = struct {
             .handle = pty.slave,
             .flags = .{ .nonblocking = false },
         };
-        // The launcher and the shell it starts take this environment.
+        // The launcher and the shell it starts take this environment. The
+        // user's startup files run in that shell before the bootstrap, so it
+        // never gets the fxtool access an outer fx's command gave this fx
+        // (fork(byok): `child_env.removeBridgeNames`); a startup file can
+        // still set one again.
         var environment = try io_mod.cloneEnvironMap(self.alloc);
         defer environment.deinit();
+        child_env.removeBridgeNames(&environment);
         // The launcher makes its own session; the door lists it as a
         // terminal's launcher until `reapLauncher` or `deinit` collects it.
         // No signal from fx reaches it: a close ends the terminal by its own
