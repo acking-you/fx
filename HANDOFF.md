@@ -514,4 +514,18 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   infx/build-from-source` (all green) and clippy -D warnings. infx still pins fx 0.0.22: its
   CI runs against that pin, so the code_mode tests need the released fx; move the pin
   (prepare-native.py --all --record, vendor/fx) after the release.
-- Next: stage 6 (Windows), then review rounds.
+- Review round 1 (2026-12-15, three reviewers): fixed in ee045bd7 (outer FX_TOOL_* names kept
+  out of shell startup files; `FX_TOOL_BIN`; noexec TMPDIR fallback to XDG_RUNTIME_DIR then /tmp,
+  else code mode unavailable; helper written after the socket so a killed fx's folder is swept)
+  and 0c46a209 (off is a kill switch; ACP refuses on where it can't run and resends config
+  options; a turn's cancel no longer denies a command's question or host tool call; mode
+  read-only policy applies to fxtool; TUI subagent live authority; TUI owned context copies what
+  a session switch frees; Esc denies a command's question alone; request memory zeroed). Checked
+  unchanged: TUI exit order (main's end waits only for main's requests), `fxtool help <unknown>`
+  exits 1. Unit suites acp, core.app, core.tool_bridge, core.tooling, subagent, worker_runtime,
+  cli_ask, mode_registry green; cross builds (x86_64-windows, aarch64-macos, musl), libfx and
+  wasm core build; e2e fxtool tests (cli, acp, tui-permissions incl. Esc) pass. Pre-existing:
+  tui-permissions "a shell refresh while the approval prompt is open" uses the unsupported
+  `shell` tool and fails on base too.
+- Owner's decision 2026-12-15: Windows goes into this release. Next: stage 6 (Windows), then more
+  review rounds, then merge.
