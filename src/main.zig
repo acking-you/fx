@@ -14118,26 +14118,6 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     try std.testing.expect(app.lentApproval() == null);
 }
 
-/// Waits, on the broadcast the worker sends when a request starts to wait,
-/// until the request labeled `label` waits on a decision, for at most 5 s.
-fn waitForPendingPermission(worker: *worker_runtime.WorkerRuntime, label: []const u8) !u64 {
-    const io = io_mod.getIo();
-    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
-    worker.worker_mutex.lockUncancelable(io);
-    defer worker.worker_mutex.unlock(io);
-    while (true) {
-        if (worker.pending_permission_waiting) if (worker.pending_permission_request_shared) |request| {
-            if (std.mem.eql(u8, request.label, label)) return request.id;
-        };
-        const left = deadline - io_mod.awakeMilliTimestamp();
-        if (left <= 0) return error.TestTimedOut;
-        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => |e| return e,
-        };
-    }
-}
-
 test "fork(byok): a subagent's next fxtool question is lent after its lent one is answered with no pass between them" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -14162,7 +14142,7 @@ test "fork(byok): a subagent's next fxtool question is lent after its lent one i
     var a_dec: ?types.ToolPermissionDecision = null;
     var b_dec: ?types.ToolPermissionDecision = null;
     const ta = try std.Thread.spawn(.{}, Asker.run, .{ worker, "A", &a_dec });
-    const a_id = try waitForPendingPermission(worker, "A");
+    const a_id = (try worker.waitForAwaitedPermissionRequest(null, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })).?;
     const tb = try std.Thread.spawn(.{}, Asker.run, .{ worker, "B", &b_dec });
 
     // The writer's sync showed A; main's screen borrows it.
@@ -14175,7 +14155,7 @@ test "fork(byok): a subagent's next fxtool question is lent after its lent one i
     try std.testing.expectEqual(worker_runtime.PermissionSubmissionResult.accepted, worker.submitPermissionResponse(a_id, permission_request.OwnedPermissionResponse.init(std.testing.allocator, .once, null)));
     app.main_agent.approval_prompt.clearAfterAcceptedSubmission(alloc);
     ta.join();
-    const b_id = try waitForPendingPermission(worker, "B");
+    const b_id = (try worker.waitForAwaitedPermissionRequest(a_id, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })).?;
 
     // B waits with no pass between A's answer and its arrival. The writer
     // must still be visited, so A's cleared prompt goes back and B is shown.

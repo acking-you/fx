@@ -5306,6 +5306,26 @@ pub const WorkerRuntime = struct {
         return self.pending_permission_request_shared.?.id;
     }
 
+    /// fork(byok): waits until a permission request other than `not_id`
+    /// waits on a decision, on the broadcast a request sends when it starts
+    /// to wait, and returns its id; null once `timeout` passes. For a
+    /// watcher on another thread, such as a test that drives two of a
+    /// command's `fxtool` calls.
+    pub fn waitForAwaitedPermissionRequest(self: *WorkerRuntime, not_id: ?u64, timeout: std.Io.Timeout) std.Io.Cancelable!?u64 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const Awaited = struct {
+            worker: *const WorkerRuntime,
+            not_id: ?u64,
+            pub fn done(ready: @This()) bool {
+                if (!ready.worker.permissionRequestAwaitingDecisionLocked()) return false;
+                return ready.worker.pending_permission_request_shared.?.id != ready.not_id;
+            }
+        };
+        if (!try self.waitForChangeUntil(timeout, Awaited{ .worker = self, .not_id = not_id })) return null;
+        return self.pending_permission_request_shared.?.id;
+    }
+
     pub fn hasPendingQuestionBatch(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
