@@ -190,6 +190,7 @@ const paste_framing = @import("core/input/paste_framing.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
 const shell_runtime = @import("ui/shell_runtime.zig");
+const tool_bridge_mod = @import("core/tool_bridge/tool_bridge.zig").bridge;
 const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
@@ -813,6 +814,10 @@ const App = struct {
     /// fork(byok): session-local tool projection preference. `.auto` follows
     /// the permission mode: approval-free modes run bash-first.
     bash_first: types.BashFirstPreference = .auto,
+    /// fork(byok): CodeMode: the commands an agent runs call its other tools
+    /// with `fxtool`, and the model is told so. From the `code_mode` setting,
+    /// switched by `/code-mode`; read by workers' tool contexts, so atomic.
+    code_mode: std.atomic.Value(bool) = .init(true),
 
     upgrader: auto_upgrade.AutoUpgrade = .{},
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
@@ -1461,6 +1466,9 @@ const App = struct {
         self.herdr.deinit();
         self.stopStream(main_agent);
         main_agent.worker.requestShutdown();
+        // fork(byok): its commands' `fxtool` requests stop waiting for this
+        // thread first, so the stops below never wait on them.
+        main_agent.tool_bridge.end();
         SessionAppRuntime.requestPersistenceShutdown(main_agent);
         self.upgrader.stopForProcessExit();
         self.rex_rule.stopForProcessExit();
@@ -1504,6 +1512,9 @@ const App = struct {
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
+        // fork(byok): the agents' ends above can end the `fxtool` bridge's
+        // last command, whose own task stops it and removes the socket.
+        if (comptime tool_bridge_mod.supported) _ = tool_bridge_mod.leaveStopForExit(handover_ms);
         shutdown_trace.begin("session_close");
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
@@ -1568,6 +1579,9 @@ const App = struct {
 
         shutdown_trace.begin("background_stops");
         main_agent.worker.requestShutdown();
+        // fork(byok): its commands' `fxtool` requests stop waiting for this
+        // thread first, so the stops below never wait on them.
+        main_agent.tool_bridge.end();
         SessionAppRuntime.requestPersistenceShutdown(main_agent);
         main_agent.managed_executions.shutdown();
         self.terminal_client.closeOwnedTerminals();
@@ -1612,6 +1626,9 @@ const App = struct {
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
+        // fork(byok): the agents' ends above can end the `fxtool` bridge's
+        // last command, whose own task stops it and removes the socket.
+        if (comptime tool_bridge_mod.supported) _ = tool_bridge_mod.leaveStopForExit(io_mod.awakeMilliTimestamp() + tool_bridge_mod.clean_end_stop_ms);
         shutdown_trace.begin("session_close");
         SessionAppRuntime.finalizePersistence(self, main_agent);
         main_agent.worker.deinit(std.heap.c_allocator);
@@ -1841,6 +1858,9 @@ const App = struct {
 
     pub fn run(self: *App) !void {
         const callbacks = RenderAppRuntime.eventLoopCallbacks(self);
+        // fork(byok): a command's `fxtool` call asks the loop to build its
+        // context, so it wakes the loop instead of waiting for its idle poll.
+        agents.setToolBridgeWake(shell_runtime.wakeLoop);
         while (true) {
             const exit_cause = try event_loop.run(
                 self.terminal,
@@ -2753,6 +2773,7 @@ const App = struct {
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
             .bash_first = self.bash_first,
+            .code_mode = AgentAppRuntime.toolBridgeServes(self),
             .web_search_available = search_route.available(self.resolvedModelCapabilitiesOf(agent, search_model)),
             .web_search_function = search_route.sendsFunction(),
         }, .{ .runner = self.sandbox_policy != null });
@@ -4648,6 +4669,8 @@ const App = struct {
         SessionAppRuntime.ensureTranscriptWindow(self, agent);
         const was_paused_by_prompt = app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent);
         const handlers = app_callbacks.Bindings(App).workerEventHandlers(agent);
+        // fork(byok): the contexts its commands' `fxtool` calls wait for.
+        AgentAppRuntime.serviceToolBridgeBuilds(self, agent, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
         try tickAgentWorkerOnce(self, agent, handlers);
         const now_paused_by_prompt = app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent);
         if (!was_paused_by_prompt and now_paused_by_prompt and agent.worker.hasPendingEvents()) {

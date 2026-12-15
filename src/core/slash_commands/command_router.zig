@@ -44,6 +44,7 @@ pub const ParsedCommand = union(enum) {
     ultrafast: []const u8,
     // fork(byok)
     bash_first: []const u8,
+    code_mode: []const u8,
     statusline: []const u8,
     notifications: []const u8,
     theme: []const u8,
@@ -154,6 +155,7 @@ pub const CommandHandlers = struct {
     handle_ultrafast: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     // fork(byok)
     handle_bash_first: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_code_mode: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_statusline: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     rename_session: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_notifications: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -214,6 +216,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .fast => .{ .fast = payload },
         .ultrafast => .{ .ultrafast = payload },
         .bash_first => .{ .bash_first = payload },
+        .code_mode => .{ .code_mode = payload },
         .statusline => .{ .statusline = payload },
         .notifications => .{ .notifications = payload },
         .theme => .{ .theme = payload },
@@ -283,6 +286,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .fast => |rest| try handlers.handle_fast(handlers.ctx, rest),
         .ultrafast => |rest| try handlers.handle_ultrafast(handlers.ctx, rest),
         .bash_first => |rest| try handlers.handle_bash_first(handlers.ctx, rest),
+        .code_mode => |rest| try handlers.handle_code_mode(handlers.ctx, rest),
         .statusline => |rest| try handlers.handle_statusline(handlers.ctx, rest),
         .notifications => |rest| try handlers.handle_notifications(handlers.ctx, rest),
         .theme => |rest| try handlers.handle_theme(handlers.ctx, rest),
@@ -445,6 +449,17 @@ test "parse extracts fast command payload" {
 }
 
 // fork(byok)
+test "fork(byok): parse extracts the code-mode payload" {
+    switch (parse(testSlashRegistry(), "/code-mode off")) {
+        .code_mode => |rest| try std.testing.expectEqualStrings("off", rest),
+        else => return error.TestExpectedCodeModeCommand,
+    }
+    switch (parse(testSlashRegistry(), "/code-mode")) {
+        .code_mode => |rest| try std.testing.expectEqualStrings("", rest),
+        else => return error.TestExpectedCodeModeCommand,
+    }
+}
+
 test "parse extracts bash-first mode payload and supports toggling" {
     switch (parse(testSlashRegistry(), "/bash-first on")) {
         .bash_first => |rest| try std.testing.expectEqualStrings("on", rest),
@@ -676,6 +691,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .handle_fast = unexpectedPayload,
         .handle_ultrafast = unexpectedPayload,
         .handle_bash_first = unexpectedPayload,
+        .handle_code_mode = unexpectedPayload,
         .handle_statusline = unexpectedPayload,
         .rename_session = unexpectedPayload,
         .handle_notifications = unexpectedPayload,

@@ -1295,13 +1295,14 @@ pub fn Runtime(comptime App: type) type {
                 handOnClosedFirstCues(app);
             } else if (app.agent_on_screen != null and
                 (app.main_agent.worker.hasPendingEvents() or app.main_screen.pacer.hasPending() or
-                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false)))
+                    app.main_screen.pacer.hasTail() or approvalOutOfDate(&app.main_agent, false) or
+                    toolBridgeWaits(&app.main_agent)))
             {
                 if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child)) continue;
+                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, app.approval_lender == child) and !toolBridgeWaits(&child.agent)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1443,6 +1444,15 @@ pub fn Runtime(comptime App: type) type {
         /// its prompt as shown while main's screen holds it. A
         /// `/permissions remember` prompt isn't the worker's, so it doesn't
         /// count.
+        /// fork(byok): whether a command's `fxtool` call of `agent` waits for
+        /// the app to build its context, which a visit does
+        /// (`serviceToolBridgeBuilds`). A hidden agent whose turns have ended
+        /// has no other work, and the call comes whether or not one runs.
+        fn toolBridgeWaits(agent: *agents.Agent) bool {
+            if (comptime !agents.hasAgentField(App, "tool_bridge")) return false;
+            return agent.tool_bridge.hasPending();
+        }
+
         fn approvalOutOfDate(agent: *agents.Agent, lent: bool) bool {
             const prompt = &agent.approval_prompt;
             const shown = lent or (prompt.isActive() and prompt.rule_management == null);
@@ -3428,8 +3438,12 @@ pub fn Runtime(comptime App: type) type {
         /// answers those, so no instance's screen lends one and the footer and
         /// the agent list never say the child needs the person
         /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
-        fn parentRoutedApproval(_: *App, child: *ChildAgent) bool {
+        fn parentRoutedApproval(app: *App, child: *ChildAgent) bool {
             const run = if (child.agent.child_run) |*value| value else return false;
+            // fork(byok): a command's `fxtool` call asks the person on the
+            // subagent's own worker, turn or not, and never main. Its prompt
+            // may be lent.
+            if (subagentApproval(app, child).any_time) return false;
             return run.turn != null and run.startedByParent();
         }
 
@@ -3852,6 +3866,9 @@ pub fn Runtime(comptime App: type) type {
         fn stopWorkersThenCommands(set: []const *ChildAgent, comptime mode: ChildStop) void {
             for (set) |child| {
                 child.agent.worker.requestShutdown();
+                // fork(byok): its commands' `fxtool` requests stop waiting
+                // for this thread, so a stop below never waits on them.
+                if (comptime agents.hasAgentField(App, "tool_bridge")) child.agent.tool_bridge.end();
             }
             for (set) |child| switch (mode) {
                 .cooperative => child.agent.managed_executions.shutdown(),
@@ -4609,6 +4626,8 @@ pub fn Runtime(comptime App: type) type {
         /// dropped before they started, for its caller's one notice.
         pub fn dropHosted(app: *App, child: *ChildAgent) DroppedPrompts {
             child.agent.worker.requestShutdown();
+            // fork(byok): its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+            if (comptime agents.hasAgentField(App, "tool_bridge")) child.agent.tool_bridge.end();
             child.agent.managed_executions.shutdown();
             // A slot thread that never lets go leaves the agent allocated and
             // its worker whole, so it reads no freed memory, rather than
@@ -5003,6 +5022,8 @@ pub fn Runtime(comptime App: type) type {
         /// so it also runs for an agent whose slot thread has not let go.
         fn closeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.worker.requestShutdown();
+            // fork(byok): its commands' requests stop waiting for this thread first, so the stop below never waits on them.
+            if (comptime agents.hasAgentField(App, "tool_bridge")) agent.tool_bridge.end();
             agent.managed_executions.shutdown();
             if (agent.worker_thread) |thread| thread.join();
             agent.worker_thread = null;

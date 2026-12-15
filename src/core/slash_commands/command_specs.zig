@@ -73,6 +73,7 @@ pub const SlashKind = enum {
     ultrafast,
     // fork(byok)
     bash_first,
+    code_mode,
     statusline,
     notifications,
     theme,
@@ -2786,7 +2787,8 @@ test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
     // fork(byok): +1 for /bash-first.
-    try std.testing.expectEqual(@as(usize, 43), helpCatalogCount(registry, ""));
+    // fork(byok): /bash-first and /code-mode are listed too.
+    try std.testing.expectEqual(@as(usize, 44), helpCatalogCount(registry, ""));
     try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
@@ -3113,7 +3115,8 @@ test "slash completion labels strip argument prefixes" {
 }
 
 test "slash completion descriptions follow completion matches" {
-    try std.testing.expectEqual(@as(usize, 2), slashCompletionCount(testSlashRegistry(), "/mo"));
+    // fork(byok): /code-mode also matches.
+    try std.testing.expectEqual(@as(usize, 3), slashCompletionCount(testSlashRegistry(), "/mo"));
     try std.testing.expectEqualStrings("/model", nthSlashCompletion(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("choose what model and reasoning effort to use", nthSlashCompletionDescription(testSlashRegistry(), "/mo", 0).?);
     try std.testing.expectEqualStrings("start a fresh conversation while keeping managed processes", nthSlashCompletionDescription(testSlashRegistry(), "/cl", 0).?);

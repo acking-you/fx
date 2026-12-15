@@ -10,6 +10,10 @@ pub const Role = @import("agent.zig").Role;
 pub const max_history_turns = @import("agent.zig").max_history_turns;
 pub const ChildRun = @import("child_run.zig").ChildRun;
 pub const ChildRunCompletion = @import("child_run.zig").Completion;
+/// fork(byok): one `fxtool` request's tool context, which the app builds on
+/// its own thread (`Agent.tool_bridge`).
+pub const ToolBridgeBuild = @import("tool_bridge_builds.zig").Build;
+pub const setToolBridgeWake = @import("tool_bridge_builds.zig").setWake;
 
 /// True when `Host` keeps its conversation state in a `main_agent` field that
 /// has `name`. Hosts that carry no agent state answer false. Inline, so the

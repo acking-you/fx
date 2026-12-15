@@ -69,6 +69,11 @@ const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const js_host_workspace = @import("../hosts/js_host_workspace.zig");
+const permission_prompter = @import("../permissions/permission_prompter.zig");
+const permission_request = @import("../permissions/permission_request.zig");
+const session_permission_state = @import("../permissions/session_permission_state.zig");
+const tool_bridge_agent = @import("../tooling/tool_bridge_agent.zig");
+const tool_bridge_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -544,7 +549,152 @@ pub fn Runtime(comptime App: type) type {
             ctx.model_capability_resolver = app_callbacks.Bindings(App).modelCapabilityResolver(agent);
             ctx.model_override_resolver = app_callbacks.Bindings(App).modelOverrideResolver(agent);
             if (childRun(agent)) |run| applyChildToolContext(app, agent, &ctx, run);
+            // fork(byok): CodeMode lends the agent to the commands it runs.
+            if (comptime agents.hasAgentField(App, "tool_bridge")) {
+                if (toolBridgeServes(app)) ctx.tool_bridge_agent = toolBridgeAgent(agent);
+            }
             return ctx;
+        }
+
+        /// fork(byok): whether the commands this app's agents run get
+        /// `fxtool`: the bridge runs on this system and CodeMode is on.
+        pub fn toolBridgeServes(app: *App) bool {
+            if (comptime !tool_bridge_capability.supported or !agents.hasAgentField(App, "tool_bridge")) return false;
+            if (comptime !@hasField(App, "code_mode")) return false;
+            return app.code_mode.load(.acquire);
+        }
+
+        /// fork(byok): what `agent` lends its commands' `fxtool` for their
+        /// whole life: a check and a call built for each request on the app's
+        /// thread, from the agent's state then (`serviceToolBridgeBuilds`).
+        pub fn toolBridgeAgent(agent: *AppAgent) tool_bridge_capability.AgentCapability {
+            return .{ .context = @ptrCast(agent), .id = agent.tool_bridge.agentId(), .open_fn = openToolBridge };
+        }
+
+        /// Runs on a bridge thread: waits for the app's thread to build the
+        /// request's context, then opens its check and call over it.
+        fn openToolBridge(raw: *anyopaque, arena: Allocator, opening: tool_bridge_capability.Opening) anyerror!tool_bridge_capability.Capability {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            var build: agents.ToolBridgeBuild = .{ .arena = arena };
+            try agent.tool_bridge.request(&build);
+            if (build.failure) |err| return err;
+            const built: *const tool_bridge_agent.BridgeContext = @ptrCast(@alignCast(build.result.?));
+            return tool_bridge_agent.openBridgeRequest(arena, built.*, opening);
+        }
+
+        /// fork(byok): on the app's thread, at each pass of its loop: builds
+        /// the context of every `fxtool` request of `agent` that waits for one.
+        pub fn serviceToolBridgeBuilds(
+            app: *App,
+            agent: *AppAgent,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) void {
+            if (comptime !agents.hasAgentField(App, "tool_bridge")) return;
+            var next = agent.tool_bridge.take();
+            while (next) |build| {
+                // Read before `finish`: the waiting request owns `build`.
+                next = build.next;
+                const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+                if (ownToolBridgeContext(app, agent, build.arena, ctx)) |built| {
+                    build.result = built;
+                } else |err| {
+                    debug_trace.logf("tool-bridge", "agent context not built err={s}; the call is denied", .{@errorName(err)});
+                    build.failure = err;
+                }
+                agent.tool_bridge.finish(build);
+            }
+        }
+
+        /// `ctx` with its own copy, in `arena`, of every value the app or a
+        /// subagent's run can change or free while the request runs: the
+        /// model, the sign-in, the rules and approvals, and a subagent's
+        /// rules. Its prompts go to the agent's own worker, which the person
+        /// answers on screen at once, turn or not (`toolBridgePrompter`); no
+        /// turn's cancel, observer, or prompter applies, since the turn can
+        /// end while the request runs.
+        fn ownToolBridgeContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_bridge_agent.BridgeContext {
+            var ctx = base;
+            ctx.model = try arena.dupe(u8, ctx.model);
+            ctx.agent_settings = try ctx.agent_settings.clone(arena);
+            ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
+            ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
+            // The instance's approvals now, as every direct call of the agent
+            // reads them, so an approval given for one request reaches its
+            // command's next one (`retainToolBridgeGrant`).
+            ctx.session_grants = try types.dupePermissionGrantSlice(arena, mergeLiveGrants(app, agent, arena, ctx.session_grants));
+            ctx.cancel_flag = null;
+            ctx.observer = null;
+            ctx.permission_prompter = toolBridgePrompter(agent);
+            if (childRun(agent)) |run| {
+                const state = try arena.create(session_permission_state.State);
+                state.* = try session_permission_state.dupe(arena, run.admission.permission_state);
+                ctx.permission_state_override = state;
+                const names = try arena.alloc([]const u8, ctx.advertised_dynamic_tool_names.len);
+                for (ctx.advertised_dynamic_tool_names, names) |name, *copy| copy.* = try arena.dupe(u8, name);
+                ctx.advertised_dynamic_tool_names = names;
+            }
+            // A subagent with a credential of its own provider uses it; any
+            // other uses main's, as its turns do (`main.zig` queued prompt).
+            if (if (childRun(agent)) |run| run.credential else null) |credential| {
+                ctx.api_key = try arena.dupe(u8, credential.token);
+                ctx.gateway_team = if (credential.gatewayTeam()) |team| try arena.dupe(u8, team) else null;
+                ctx.credential_source = credential.source;
+                ctx.account_id = if (credential.accountId()) |id| try arena.dupe(u8, id) else null;
+            } else if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "queuedPromptCredential")) {
+                if (app.auth.queuedPromptCredential()) |credential| {
+                    ctx.api_key = if (credential.api_key) |key| try arena.dupe(u8, key) else "";
+                    ctx.gateway_team = if (credential.gateway_team) |team| try arena.dupe(u8, team) else null;
+                    ctx.credential_source = credential.source;
+                    ctx.account_id = if (app.auth.accountId()) |id| try arena.dupe(u8, id) else null;
+                }
+            }
+            const built = try arena.create(tool_bridge_agent.BridgeContext);
+            built.* = .{ .ctx = ctx, .host_tools = &.{} };
+            return built;
+        }
+
+        /// The prompter of a command's `fxtool` call of `agent` in the
+        /// terminal app: the person is asked on the agent's own screen at
+        /// once, whether or not a turn runs, and a subagent's prompt shows
+        /// on its instance's screen too, even in a run its parent started.
+        /// "Allow for this session" is kept as the agent's direct call keeps
+        /// it. The agent outlives the request: its end waits for the request
+        /// (`bridge.agentEnded`).
+        fn toolBridgePrompter(agent: *AppAgent) permission_prompter.Prompter {
+            return .{
+                .context = @ptrCast(agent),
+                .request_fn = requestToolBridgePermission,
+                .retain_grant_fn = retainToolBridgeGrant,
+                .person_answers = true,
+            };
+        }
+
+        fn requestToolBridgePermission(
+            raw: *anyopaque,
+            alloc: Allocator,
+            request: permission_request.PermissionRequest,
+            _: ToolCall,
+            review: ?*const diff.FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            return agent.worker.requestPermissionAnyTime(alloc, request, review);
+        }
+
+        /// On the request's bridge thread: records the approval on the
+        /// agent's instance at once, as a direct call's always approval is
+        /// (`app_worker_runtime` propagateGrant), so the command's next
+        /// request and every agent of the instance read it.
+        fn retainToolBridgeGrant(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw));
+            try app_worker_runtime.Runtime(App).propagateGrant(app_agents_runtime.appOf(App, agent), agent, tool_name, target_path, shell_epoch);
         }
 
         pub fn resolveToolActionDisplayTarget(

@@ -3177,3 +3177,65 @@ describe.skipIf(!tmuxAvailable())("TUI terminal writes on a busy terminal", () =
     }
   }, TIMEOUT * 4);
 });
+
+// fork(byok): bash-first CodeMode. A command the agent left running calls
+// write_file through fxtool after the turn ended; the app asks at once, with
+// the composer idle, and the write lands only after the person approves.
+describe.skipIf(!tmuxAvailable())("code mode approvals between turns", () => {
+  test.each([
+    { choice: 1 as const, rc: "rc=0\n", written: true },
+    { choice: 3 as const, rc: "rc=5\n", written: false },
+  ])(
+    "a command's fxtool write asks while no turn runs (choice $choice)",
+    async ({ choice, rc, written }) => {
+      const root = createIsolatedRoot();
+      const made = join(root.workspace, "made.txt");
+      const status = join(root.workspace, "rc.txt");
+      const args = JSON.stringify({ path: "made.txt", content: "MADE_BETWEEN_TURNS" });
+      const command = `sleep 2; fxtool write_file '${args}'; echo "rc=$?" > rc.txt`;
+      const bodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        bodies.push(body);
+        const { endsWithToolResult } = lastUserMessage(body);
+        if (endsWithToolResult) return replyTurn("fxtool_done", "DONE_FXTOOL_TURN");
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "fxtool_late_call",
+            toolName: "exec_command",
+            input: { cmd: command, yield_time_ms: 250 },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      });
+      gateways.push(gateway);
+      const { session, stderrPath } = await launch(root, gateway, {}, { SHELL: "/bin/bash", FX_SOUND: "0" });
+
+      await session.sendText("Start the late fxtool write.");
+      await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      await session.sendKeys("1");
+      await session.waitForReplyAndTurnEnd("DONE_FXTOOL_TURN", TIMEOUT);
+      // The model was told about fxtool, and nothing is written yet.
+      expect(bodies[0]).toContain("fxtool");
+      expect(existsSync(made)).toBe(false);
+
+      const approval = await waitForFileApproval(session, { required: ["MADE_BETWEEN_TURNS"] });
+      expect(approval).toContain("made.txt");
+      expect(existsSync(made)).toBe(false);
+      await decide(session, choice);
+
+      const deadline = Date.now() + TIMEOUT;
+      while (!existsSync(status) && Date.now() < deadline) await Bun.sleep(100);
+      // Approved: the write lands and fxtool exits 0. Denied: nothing is
+      // written and fxtool exits 5.
+      expect(readFileSync(status, "utf8")).toBe(rc);
+      if (written) expect(readFileSync(made, "utf8")).toBe("MADE_BETWEEN_TURNS");
+      else expect(existsSync(made)).toBe(false);
+      // No second turn ran for the approval.
+      expect(bodies).toHaveLength(2);
+      expect(session.paneStatus()).toEqual({ dead: false, status: null });
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+});

@@ -1,7 +1,8 @@
 # CodeMode: call any tool from bash (design)
 
-fork(byok). Status: design, 2026-12-14. Nothing below is built yet; each stage at the end
-says what lands when.
+fork(byok). Status: stages 1 to 4a built on `feat/code-mode` (2026-12-15); `HANDOFF.md` says
+what each stage added and what is left. Rows for bridge calls, the session log item and the
+`fx doctor` line below are not built yet.
 
 ## The ask
 
@@ -152,7 +153,11 @@ where the bridge runs (Linux and macOS) and the model gets `exec_command`. Surfa
 * settings: `code_mode` (boolean) in the profile `settings.json`; `fx config set code_mode off`.
   An agent may change it: on lends commands no permission a direct call lacks.
 * `fx ask`: follows the setting (`AskContext.code_mode`).
-* TUI: `/code-mode [on|off]` (stage 4, with the TUI capability).
+* TUI: `/code-mode [on|off]` (no argument toggles it) for this session only; the setting
+  decides where a new session starts. Every agent of the app lends its tools, subagents
+  included. A command the agent left running may call a tool after the turn ended: a check
+  that needs the person asks at once, with the composer idle, and the person's grant is kept
+  as a direct call's would be.
 * ACP: `fx/toolMode/set {"codeMode": bool}` (alone or with `mode`/`bashFirst`; the result
   carries `codeMode`), session config option `code_mode` (`true`/`false`),
   `_meta.fx.toolModes.codeMode` in `initialize` where the bridge runs. Off stops lending at

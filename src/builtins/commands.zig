@@ -897,6 +897,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .ultrafast, .command = "/ultrafast", .help_entry = "/ultrafast [on|off|status]", .completion_description = "request Ultrafast mode when supported", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     // fork(byok): bash-first tool mode.
     .{ .kind = .bash_first, .command = "/bash-first", .help_entry = "/bash-first [on|off|auto]", .completion_description = "prefer shell and rg for workspace search (auto follows permission mode)", .presentation_category = .model, .has_args = true, .accepts_payload = true },
+    .{ .kind = .code_mode, .command = "/code-mode", .help_entry = "/code-mode [on|off]", .completion_description = "let the agent's commands call its other tools with fxtool", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .statusline, .command = "/statusline", .help_entry = "/statusline [context|session|workspace]", .completion_description = "toggle status line segments", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sounds and terminal bells", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .theme, .command = "/theme", .help_entry = "/theme [name]", .completion_description = "choose the color theme", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
@@ -1028,6 +1029,7 @@ test "built-in slash commands register exact active order" {
         "/fast",
         "/ultrafast",
         "/bash-first",
+        "/code-mode",
         "/statusline",
         "/sound",
         "/theme",

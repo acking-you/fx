@@ -600,6 +600,8 @@ pub fn Runtime(comptime App: type) type {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
             }
             if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
+            // fork(byok): CodeMode follows the `code_mode` setting.
+            if (comptime @hasField(App, "code_mode")) app.code_mode.store(startup.code_mode, .release);
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;

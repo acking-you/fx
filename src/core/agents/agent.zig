@@ -18,6 +18,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const child_run_mod = @import("child_run.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
+const tool_bridge_builds = @import("tool_bridge_builds.zig");
 
 /// How many history turns an agent's session keeps in memory.
 pub const max_history_turns: usize = 8;
@@ -115,6 +116,9 @@ pub const Agent = struct {
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
     /// Commands this agent started as monitors; they run in `managed_executions`.
     monitors: monitor.Registry = .{},
+    /// fork(byok): what this agent lends its commands' `fxtool`, whose
+    /// requests the app builds on its own thread (`tool_bridge_builds.zig`).
+    tool_bridge: tool_bridge_builds.ToolBridgeBuilds = .{},
     change_tracker: change_tracker.ChangeTracker = .{},
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     effort: types.ReasoningEffort = .auto,

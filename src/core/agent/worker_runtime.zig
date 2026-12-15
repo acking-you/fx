@@ -686,6 +686,10 @@ pub const StateSnapshot = struct {
     cancel_continues_turn: bool = false,
     pending_permission_request: ?permission_request.OwnedPermissionRequest = null,
     pending_permission_review: ?PendingPermissionReview = null,
+    /// fork(byok): the pending request is a command's `fxtool` call, which
+    /// the person answers whether or not a turn runs
+    /// (`requestPermissionAnyTime`).
+    pending_permission_any_time: bool = false,
 
     pub fn deinit(self: StateSnapshot, alloc: std.mem.Allocator) void {
         if (self.pending_permission_request) |request| {
@@ -1196,6 +1200,11 @@ pub const WorkerRuntime = struct {
     /// The worker asks one at a time, and another thread can ask while a
     /// turn asks too. Changed under `worker_mutex`.
     permission_requests_in_line: std.atomic.Value(u32) = .init(0),
+    /// fork(byok): the request being asked is a command's `fxtool` call,
+    /// which a person answers on screen whether or not a turn runs, so it is
+    /// awaited while the worker is idle too (`requestPermissionAnyTime`).
+    /// Guarded by `worker_mutex`.
+    pending_permission_any_time: bool = false,
     question_waits: std.atomic.Value(u32) = .init(0),
     /// Set for a subagent's agent. Feedback main steered into a turn, which
     /// carries a receipt, is set aside when the turn ends without taking it,
@@ -4001,6 +4010,8 @@ pub const WorkerRuntime = struct {
                     null
             else
                 null,
+            .pending_permission_any_time = self.permissionRequestAwaitingDecisionLocked() and
+                self.pending_permission_any_time,
         };
     }
 
@@ -4803,7 +4814,24 @@ pub const WorkerRuntime = struct {
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
     })!permission_request.OwnedPermissionResponse {
-        return self.requestPermissionWhen(alloc, request, review, observer);
+        return self.requestPermissionWhen(alloc, request, review, observer, false);
+    }
+
+    /// fork(byok): `requestPermissionBlockingWithReview` for a command's
+    /// `fxtool` call: the person is asked at once, whether or not a turn of
+    /// this worker runs. A stop of the worker denies it, as it does a turn's.
+    pub fn requestPermissionAnyTime(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        request: permission_request.PermissionRequest,
+        review: ?*const diff_mod.FileReview,
+    ) permission_request.RequestCloneError!permission_request.OwnedPermissionResponse {
+        return self.requestPermissionWhen(alloc, request, review, null, true) catch |err| switch (err) {
+            error.PermissionRegistrationFailed,
+            error.PermissionCapacityExceeded,
+            => unreachable,
+            else => |request_err| return request_err,
+        };
     }
 
     fn requestPermissionWhen(
@@ -4812,6 +4840,7 @@ pub const WorkerRuntime = struct {
         request: permission_request.PermissionRequest,
         review: ?*const diff_mod.FileReview,
         observer: ?PermissionRequestObserver,
+        any_time: bool,
     ) (permission_request.RequestCloneError || error{
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
@@ -4855,6 +4884,7 @@ pub const WorkerRuntime = struct {
         }
         self.pending_permission_response = null;
         self.pending_permission_waiting = true;
+        self.pending_permission_any_time = any_time;
 
         if (observer) |value| {
             // The observer tells whoever answers the request, such as a
@@ -4874,6 +4904,7 @@ pub const WorkerRuntime = struct {
                 }
                 self.pending_permission_response = null;
                 self.pending_permission_waiting = false;
+                self.pending_permission_any_time = false;
                 self.pending_permission_request_shared.?.deinit(alloc);
                 self.pending_permission_request_shared = null;
                 self.pending_permission_review = null;
@@ -4891,6 +4922,7 @@ pub const WorkerRuntime = struct {
         const response = self.pending_permission_response orelse
             permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
         self.pending_permission_waiting = false;
+        self.pending_permission_any_time = false;
         self.pending_permission_response = null;
         if (self.pending_permission_request_shared) |*old| {
             old.deinit(alloc);
@@ -4993,7 +5025,8 @@ pub const WorkerRuntime = struct {
     }
 
     fn permissionRequestAwaitedLocked(self: *const WorkerRuntime) bool {
-        return self.worker_processing and
+        // fork(byok): a command's `fxtool` call is awaited between turns too.
+        return (self.worker_processing or self.pending_permission_any_time) and
             !self.worker_stop_requested and
             self.pending_permission_waiting and
             self.pending_permission_request_shared != null;
@@ -11627,6 +11660,73 @@ fn waitForPermissionLabel(worker: *WorkerRuntime, expected: []const u8) !u64 {
         io_mod.sleep(1 * std.time.ns_per_ms);
     }
     return error.TestExpectedEqual;
+}
+
+fn runAnyTimePermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
+    defer state.returned.set(io_mod.getIo());
+    var response = runtime.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null) catch |err| {
+        state.err = err;
+        return;
+    };
+    defer response.deinit();
+    state.decision = response.decision;
+}
+
+test "fork(byok): a command's fxtool call asks at once while no turn runs, and its answer reaches it" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    // No turn runs.
+    runtime.worker_processing = false;
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "Allow fxtool call?" });
+    const request_id = try waitForPermissionLabel(&runtime, "Allow fxtool call?");
+    // The screen learns that the person answers it, turn or not, so a
+    // subagent's is never left to main (`app_agents_runtime` parentRoutedApproval).
+    var waiting = try runtime.snapshotState(alloc);
+    defer waiting.deinit(alloc);
+    try std.testing.expect(waiting.pending_permission_any_time);
+    try std.testing.expect(runtime.awaitsPermissionDecision());
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    thread.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), state.decision);
+    var after = try runtime.snapshotState(alloc);
+    defer after.deinit(alloc);
+    try std.testing.expect(after.pending_permission_request == null);
+    try std.testing.expect(!after.pending_permission_any_time);
+    try std.testing.expect(!runtime.pending_permission_any_time);
+}
+
+test "fork(byok): a stop denies a command's fxtool call waiting between turns" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = false;
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "Allow fxtool call?" });
+    _ = try waitForPermissionLabel(&runtime, "Allow fxtool call?");
+    runtime.requestShutdown();
+    thread.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), state.decision);
+    try std.testing.expect(!runtime.pending_permission_any_time);
+}
+
+test "fork(byok): a turn's own permission request is not marked as a command's fxtool call" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &state, &runtime, "Allow?" });
+    const request_id = try waitForPermissionLabel(&runtime, "Allow?");
+    var waiting = try runtime.snapshotState(alloc);
+    defer waiting.deinit(alloc);
+    try std.testing.expect(!waiting.pending_permission_any_time);
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    thread.join();
 }
 
 test "permission blocking handles submit and stop" {

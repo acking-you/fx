@@ -483,5 +483,24 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   PATH, no socket). Failing in the cloud container before this stage too: main "a hidden
   agent's clipboard read waits..." and acp.test.ts "lists the providers in catalog order",
   "a removal after two digits...", "a removal in an su -c script..." (check on byok in review).
-- Next (stage 4): TUI capability (the interactive app lends its agent; `/code-mode`), rows for
-  bridge calls, session log item, `fx doctor` line.
+- Stage 4a: the TUI lends every agent's tools (main and subagents). `core/agents/
+  tool_bridge_builds.zig` (upstream's McpCallAgent): the bridge thread asks for a build and waits;
+  the app's thread builds it in `tickAgentInContext` (`app_agent_runtime.serviceToolBridgeBuilds`,
+  an owned copy of the agent's tool context; the credential is the child run's or the queued
+  prompt's) and wakes the loop (`agents.setToolBridgeWake(shell_runtime.wakeLoop)`).
+  `toolContextWithAuthority` lends `toolBridgeAgent` when `toolBridgeServes` (supported, and
+  `App.code_mode`, from the setting). Questions: `worker_runtime.requestPermissionAnyTime` asks
+  even while no turn runs (`pending_permission_any_time`; a stop denies it), the approval prompt
+  carries `any_time` so a subagent's such question is not routed through the parent, and
+  `tickChildren` visits an agent with a waiting build. A grant goes through `propagateGrant`.
+  Teardown: `tool_bridge.end()` after `requestShutdown` (close, drop, stop, process exit,
+  deinit), then `leaveStopForExit`. `/code-mode [on|off]` (session only). Tests: builds unit
+  test, three worker permission tests, router payload; e2e `tui-permissions.test.ts` "code mode
+  approvals between turns" (a command's fxtool write after the turn ended asks with the composer
+  idle; approve writes and exits 0, deny writes nothing and exits 5). The slash menu counts in
+  `command_specs.zig` and `resize_tests.zig` grew by one. Broad unit run (core.app, main,
+  core.agent, core.permissions, ui., core.slash_commands, core.tooling): 9330/9331, the one
+  failure the known main clipboard test. Boundary scripts, fmt, Windows, aarch64-macos, wasm,
+  napi, libfx builds pass.
+- Next (stage 4b, optional): rows for bridge calls (TUI exec group, ACP `tool_call` with
+  `parentToolCallId`), session log item, `fx doctor` line. Then stage 5 (infx).

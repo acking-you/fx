@@ -52,6 +52,7 @@ const info_panel = @import("../input/info_panel.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
 const types = @import("../shared/types.zig");
+const tool_bridge_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -404,6 +405,7 @@ pub fn Handlers(comptime App: type) type {
                 .handle_fast = commandHandleFast,
                 .handle_ultrafast = commandHandleUltrafast,
                 .handle_bash_first = commandBashFirst,
+                .handle_code_mode = commandCodeMode,
                 .handle_statusline = commandHandleStatusline,
                 .rename_session = commandRenameSession,
                 .handle_notifications = commandHandleNotifications,
@@ -1813,6 +1815,49 @@ pub fn Handlers(comptime App: type) type {
                     else
                         "Bash-first mode set to auto: disabled while the permission mode is ask.",
                 },
+            }, true);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// fork(byok): `/code-mode [on|off]`; no argument toggles it. With it
+        /// on, the commands the agents run call their other tools with
+        /// `fxtool`, and the model is told so from the next turn. A command
+        /// started while it was on keeps its `fxtool`. The `code_mode`
+        /// setting sets it for every session.
+        fn commandCodeMode(ctx: *anyopaque, rest: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (comptime !@hasField(App, "code_mode") or !tool_bridge_capability.supported) {
+                try app.writeDomainNotice(.{
+                    .topic = "tool_mode",
+                    .tone = .@"error",
+                    .body = "Code mode is not available on this system.",
+                }, true);
+                return;
+            }
+            const trimmed = std.mem.trim(u8, rest, " \t");
+            const current = app.code_mode.load(.acquire);
+            const next = if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "toggle"))
+                !current
+            else if (std.mem.eql(u8, trimmed, "on"))
+                true
+            else if (std.mem.eql(u8, trimmed, "off"))
+                false
+            else {
+                try app.writeDomainNotice(.{
+                    .topic = "tool_mode",
+                    .tone = .neutral,
+                    .body = "Use: /code-mode [on|off] (no argument toggles it).",
+                }, true);
+                return;
+            };
+            app.code_mode.store(next, .release);
+            try app.writeDomainNotice(.{
+                .topic = "tool_mode",
+                .tone = .neutral,
+                .body = if (next)
+                    "Code mode enabled. Commands the agent runs can call its other tools with fxtool."
+                else
+                    "Code mode disabled. New commands get no fxtool.",
             }, true);
             app.shell.render_requests.request(.footer);
         }
