@@ -4317,6 +4317,14 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 }
                 if (prompt_shows and agent.approval_prompt.isActive()) {
+                    // fork(byok): an Esc meant for a question that was just
+                    // replaced neither refuses nor cancels the one now shown.
+                    if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "holdsKeys")) {
+                        if (agent.approval_prompt.holdsKeys(io_mod.awakeMilliTimestamp())) {
+                            debug_trace.logf("input", "approval dropped escape reason=question_just_shown", .{});
+                            return;
+                        }
+                    }
                     try approval_rt.cancelApprovalOperation(app, agent);
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "approval_prompt");

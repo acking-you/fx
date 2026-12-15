@@ -207,7 +207,39 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
         try err.writeAll("fxtool: the arguments must be one JSON object, such as '{\"path\":\"a.txt\"}'.\n");
         return null;
     }
-    return arguments_json;
+    return try oneLine(arena, arguments_json);
+}
+
+/// fork(byok): `text`, a valid JSON value, on one line, as a request line
+/// needs. JSON holds a line break only as whitespace between tokens (one in
+/// a string is escaped), so each becomes a space and nothing else changes,
+/// not even a number's digits.
+fn oneLine(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.findAny(u8, text, "\r\n") == null) return text;
+    const copy = try arena.dupe(u8, text);
+    for (copy) |*byte| {
+        if (byte.* == '\n' or byte.* == '\r') byte.* = ' ';
+    }
+    return copy;
+}
+
+test "fork(byok): arguments that span lines, as a file or jq writes them, go as one request line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "{\r\n  \"path\": \"a\\nb.txt\",\n  \"n\": 12345678901234567890\n}\n";
+    try std.testing.expect(try isJsonObject(arena, text));
+    const line = try oneLine(arena, text);
+    try std.testing.expect(std.mem.findAny(u8, line, "\r\n") == null);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try wire.writeRequest(&out.writer, @splat(0xab), .{ .call = .{ .tool = "read_file", .arguments_json = line } });
+    const request = out.written();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request, "\n"));
+    const parsed = try wire.parseRequest(arena, request[0 .. request.len - 1]);
+    const arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena, parsed.operation.call.arguments_json, .{});
+    try std.testing.expectEqualStrings("a\nb.txt", arguments.object.get("path").?.string);
+    // A line with none is sent as it is.
+    try std.testing.expectEqual(@as([*]const u8, "{}".ptr), (try oneLine(arena, "{}")).ptr);
 }
 
 fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {

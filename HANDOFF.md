@@ -674,3 +674,14 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     (`randomSecure`).
   - Documented: exit 5 vs 3 for an agent's end, a failed registration leaves the bridge open,
     ACP session grants stored through the open turn, no key guard after a full-screen view.
+- Review round 12 (two reviewers; one high, one medium):
+  - High fixed: arguments with a line break (a file with a final newline on stdin, jq output)
+    cut the request line short, so the bridge refused them as malformed. `fxtool` now turns
+    each line break into a space before sending (JSON holds them only as whitespace).
+  - Medium fixed: when a command's question was withdrawn and the turn's question took its
+    place, a key typed for the first answered the second. Any question that replaces another
+    unanswered, or is lent to the screen, now drops keys (Esc included) for 700 ms
+    (`ApprovalPrompt.swapped_in_ms`).
+  - Low fixed: the bridge's own token is drawn before `startIn` makes anything, so a failed
+    draw leaves nothing to undo under a running accept loop.
+  - Documented: a command's reviewed calls do not count against the turn's review budget.

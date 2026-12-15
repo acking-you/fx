@@ -227,8 +227,11 @@ program). The client is a small separate executable:
   as a stop that cannot start does, for the next registration to use; in ACP an "Allow for this
   session" answer is stored through whichever turn is open when the call finishes; in the TUI a
   command's question that came while a full-screen view was open is not held back from keys
-  when that view closes (the key guard covers a question that appears or is lent to the
-  screen).
+  when that view closes (the key guard covers a question that appears, takes another's place
+  unanswered, or is lent to the screen).
+* Review round 12 limit: a command's built-in calls that go to automatic review do not count
+  against the turn's review budget (a direct call past the budget asks a person); each is still
+  reviewed, so this bounds cost, not what runs.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

@@ -942,6 +942,10 @@ fn baseCandidatesFrom(tmpdir: ?[]const u8, runtime_dir: ?[]const u8, out: *[3][]
 /// `HelperNotRunnable`, having removed what it made, when `fxtool` written
 /// there does not run.
 fn startIn(io: std.Io, shared_base: []const u8) !void {
+    // fork(byok): drawn before anything is made, so a draw that fails (no
+    // entropy) leaves nothing to undo under a running accept loop.
+    var main_token: bridge_core.Token = undefined;
+    try io.randomSecure(&main_token);
     var suffix: [8]u8 = undefined;
     io.random(&suffix);
     const hex = std.fmt.bytesToHex(suffix, .lower);
@@ -1001,8 +1005,6 @@ fn startIn(io: std.Io, shared_base: []const u8) !void {
     bridge.helper_dir_path = helper_paths.dir;
     bridge.helper_path = helper_paths.path;
     bridge.helper_owned = helper_paths.owned;
-    var main_token: bridge_core.Token = undefined;
-    try io.randomSecure(&main_token);
     // The bridge's own registration: no command ever receives this token, and
     // it acts for agent 0, which `nextAgentId` never gives out.
     if (bridge_state.capacity == 0) {

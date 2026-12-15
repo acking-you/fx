@@ -66,12 +66,20 @@ pub const ApprovalPrompt = struct {
     /// for `any_time_key_guard_ms` it takes no key (`holdsKeys`): a key meant
     /// for the composer (Enter, `1`, `2`) never answers it.
     any_time_shown_ms: i64 = 0,
+    /// fork(byok): the awake clock's millisecond when a question of any kind
+    /// took the place of another on screen with no answer from the person,
+    /// as when a command's question is withdrawn and the turn's shows, or
+    /// was lent to this screen. A key meant for the one before never answers
+    /// it (`holdsKeys`). Zero: none did.
+    swapped_in_ms: i64 = 0,
 
     pub const any_time_key_guard_ms: i64 = 700;
 
     /// fork(byok): whether a key now is dropped rather than read as an answer.
     pub fn holdsKeys(self: ApprovalPrompt, now_ms: i64) bool {
-        return self.any_time and self.request != null and now_ms - self.any_time_shown_ms < any_time_key_guard_ms;
+        if (self.request == null) return false;
+        if (self.any_time and now_ms - self.any_time_shown_ms < any_time_key_guard_ms) return true;
+        return self.swapped_in_ms != 0 and now_ms - self.swapped_in_ms < any_time_key_guard_ms;
     }
 
     pub fn deinit(self: *ApprovalPrompt, alloc: Allocator) void {
@@ -92,6 +100,10 @@ pub const ApprovalPrompt = struct {
         try std.testing.expect(!prompt.holdsKeys(1_000 + any_time_key_guard_ms));
         prompt.any_time = false;
         try std.testing.expect(!prompt.holdsKeys(1_100));
+        // A turn's question that took a withdrawn one's place holds keys too.
+        prompt.swapped_in_ms = 2_000;
+        try std.testing.expect(prompt.holdsKeys(2_100));
+        try std.testing.expect(!prompt.holdsKeys(2_000 + any_time_key_guard_ms));
     }
 
     /// Returns a borrowed immutable view of the active prompt. Every slice in
