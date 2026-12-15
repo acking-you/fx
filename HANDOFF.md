@@ -435,6 +435,15 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   `zig build test-fx -Dtest-filter=core.tool_bridge` passes (168 tests with child_env and
   shell_resolver). `command_runner` test "FXC-2260: ProcessObserver.abort test cleans up started
   observer on early error" fails in the cloud container on byok too; not from this work.
-- Next (stage 3): register commands from Unified Exec (env + PATH), lend the agent's capability
-  from `tool_runtime` (admission that keeps `execution_authority`), guidance text, the switches,
-  end-to-end tests.
+- Stage 3a (5e10cbc): an exec_command command registers with the bridge
+  (`tools/shell/unified_exec.zig` `registerWithBridge`) when `tool_runtime.Context.tool_bridge_agent`
+  is set; Unified Exec builds each command's environment itself (`child_env.apply`, the bridge's two
+  variables, `<bridge dir>/bin` first on PATH; the pty spawns with `execve` and an explicit map) and
+  tells the bridge once when the shell ends (`ExecRequest.end_notice`, also for a command that never
+  starts). The bridge writes `bin/fxtool` (0700) at start and removes it at close; the sweep removes
+  it too. Test: a command calls a lent tool, a denied tool exits 5, and the token exits 3 after the
+  command ended. Builds checked: default, libfx, Windows, wasm core ReleaseSmall, napi core,
+  aarch64-macos. Nothing sets `tool_bridge_agent` yet.
+- Next (stage 3b): the agent capability in `tool_runtime` (admission that keeps
+  `execution_authority`, call, list/search/help over built-in and host tools), then `fx ask` and ACP
+  wiring, guidance text, the switches, end-to-end tests.
