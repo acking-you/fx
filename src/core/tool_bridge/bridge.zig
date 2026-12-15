@@ -244,7 +244,7 @@ const Bridge = struct {
     /// Passes of a request-line wait in this run. A test waits for one.
     request_polls: u32 = 0,
     /// Where each request's memory comes from. A test counts it.
-    request_allocator: Allocator = gpa,
+    request_allocator: Allocator = zeroing_gpa,
     /// Requests that started to wait for a turn in this run. A test waits for one.
     turn_waits: u32 = 0,
     /// Passes of `agentEnded`'s wait for the agent's requests in this run. A
@@ -1415,6 +1415,37 @@ fn contextJson(arena: Allocator, op: bridge_core.ContextOp, facts: Facts) Alloca
     return out.toOwnedSlice() catch error.OutOfMemory;
 }
 
+/// fork(byok): `gpa` that zeroes what it gives back. A request's memory
+/// holds the agent's credentials, copied into its context for the call, and
+/// the call's arguments and result, so none of it stays in freed memory.
+const zeroing_gpa: Allocator = .{ .ptr = undefined, .vtable = &.{
+    .alloc = zeroingAlloc,
+    .resize = zeroingResize,
+    .remap = zeroingRemap,
+    .free = zeroingFree,
+} };
+
+fn zeroingAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+    return gpa.rawAlloc(len, alignment, ret_addr);
+}
+
+fn zeroingResize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+    if (!gpa.rawResize(memory, alignment, new_len, ret_addr)) return false;
+    if (new_len < memory.len) std.crypto.secureZero(u8, memory[new_len..]);
+    return true;
+}
+
+/// Never moves memory in place of the caller: a move would free the old
+/// bytes unzeroed. The caller then allocates, copies, and frees here.
+fn zeroingRemap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+    return if (zeroingResize(undefined, memory, alignment, new_len, ret_addr)) memory.ptr else null;
+}
+
+fn zeroingFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+    std.crypto.secureZero(u8, memory);
+    gpa.rawFree(memory, alignment, ret_addr);
+}
+
 /// Answers a request the core refused, and logs why.
 fn refuse(stream: std.Io.net.Stream, operation: wire.Operation, refusal: bridge_core.Refusal) void {
     debug_trace.logf("tool-bridge", "bridge refused op={s} reason={s}", .{ @tagName(operation), @tagName(refusal) });
@@ -1627,6 +1658,8 @@ const queue_full_fallback = "fx already runs as many fxtool requests as it takes
 
 /// What a request is told when the agent that ran its command has ended: an
 /// ACP session that closed, or a subagent's run outside the terminal app.
+/// fork(byok): what a command's call reads once code mode was turned off.
+const code_mode_off_text = "Code mode is off for this session now, so fx refuses calls from commands. Nothing ran.";
 const agent_ended_text = "The session or run that started this command has ended, so fx can't check this call for it. Nothing ran.";
 
 /// What a request let go while it waited for room or for a turn is told, by
@@ -1678,6 +1711,8 @@ const Check = struct {
             .capability = null,
             .authorization = .{ .deny = if (err == error.AgentEnded)
                 agent_ended_text
+            else if (err == error.CodeModeOff)
+                code_mode_off_text
             else
                 fmt_rt.allocPrint(arena, "fx could not check this call for its agent: {s}", .{@errorName(err)}) catch "fx could not check this call for its agent." },
         };
@@ -1791,6 +1826,8 @@ const FakeTool = struct {
     most_running: std.atomic.Value(u32) = .init(0),
     /// Once set, the agent has ended, and every open fails.
     ended: std.atomic.Value(bool) = .init(false),
+    /// Once set, the agent's code mode is off, and every open fails.
+    code_mode_off: std.atomic.Value(bool) = .init(false),
     /// What the last open was given as the user's requests, kept by the
     /// test's thread only after the request ends.
     last_intent: [64]u8 = undefined,
@@ -1805,6 +1842,7 @@ const FakeTool = struct {
         const self: *FakeTool = @ptrCast(@alignCast(raw));
         _ = self.opens.fetchAdd(1, .acq_rel);
         if (self.ended.load(.acquire)) return error.AgentEnded;
+        if (self.code_mode_off.load(.acquire)) return error.CodeModeOff;
         if (self.cancel_stops_check) self.check_cancel.store(opening.cancel, .release);
         const intent = opening.root_user_intent_context[0..@min(opening.root_user_intent_context.len, self.last_intent.len)];
         @memcpy(self.last_intent[0..intent.len], intent);
@@ -2176,6 +2214,35 @@ test "a call after its command ended says why" {
     try std.testing.expectEqual(wire.Reason.unauthorized, reply.header.reason.?);
     try std.testing.expect(std.mem.find(u8, reply.bytes, "has ended") != null);
     try std.testing.expect(std.mem.find(u8, reply.bytes, "each check as its own shell call") == null);
+}
+
+test "fork(byok): a request's memory is zeroed as it is given back" {
+    const bytes = try zeroing_gpa.alloc(u8, 64);
+    @memset(bytes, 'k');
+    try std.testing.expect(zeroing_gpa.resize(bytes, 16));
+    // The bytes past the new end were zeroed: malloc keeps them usable.
+    for (bytes.ptr[16..64]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+    // A grow is left to the caller's alloc, copy, and free.
+    const grown = try zeroing_gpa.realloc(bytes[0..16], 4096);
+    try std.testing.expectEqualStrings("kkkkkkkkkkkkkkkk", grown[0..16]);
+    zeroing_gpa.free(grown);
+}
+
+test "fork(byok): a call after code mode was turned off says so, and nothing runs" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{};
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    const socket_path = try arena.dupe(u8, registration.environment()[0].value);
+    const token = wire.parseToken(registration.environment()[1].value).?;
+    tool.code_mode_off.store(true, .release);
+    const reply = try client.call(arena, std.testing.io, socket_path, token, .{ .call = .{ .tool = "edit_file", .arguments_json = "{}" } });
+    try std.testing.expectEqual(wire.Status.denied, reply.header.status);
+    try std.testing.expectEqualStrings(code_mode_off_text, reply.bytes);
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
 }
 
 test "refusals explain why the call did not run without short-checks advice" {

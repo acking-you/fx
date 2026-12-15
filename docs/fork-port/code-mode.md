@@ -84,10 +84,18 @@ A bridge call gets exactly the check a direct call by the same agent would get a
   ACP `session/request_permission` (so libfx and infx hosts answer it like any other), or a
   subagent's parent. An "always" answer is the same grant a direct call would store.
 * `web_fetch` keeps the fork's rule (no review, owner's decision 2026-12-14).
-* A subagent's command acts with that subagent's identity and limits.
+* A subagent's command acts with that subagent's identity and limits: its live authority (its
+  tools and integrations, rules, approvals and permission mode), resolved when the request opens,
+  as its direct call resolves it. `fxtool list` shows only what it may call.
+* A mode with a read-only tool policy (`mode_registry.readOnlyPolicy`) refuses a command's call of
+  a tool outside it with the mode's own words, as a direct call is refused, and `fxtool list`
+  leaves those tools out. A tool the mode does not decide on (a host's) stays callable.
 * When no one can answer now (a background command between turns, where the surface prompts
   only inside a turn), the request waits up to 2 minutes for a turn of its agent, then fails
   with exit 3 and a reason (upstream's `needs_turn`). Stage 3 finds which surfaces need this.
+
+A request's memory (the copied context with the agent's credentials, the arguments, the result)
+comes from an allocator that zeroes what it gives back.
 
 Only processes holding a token in force reach the bridge: each `exec_command` gets a fresh
 32-byte token in its environment, revoked when the command ends (`Manager.stopAndJoin`, which
@@ -112,7 +120,10 @@ Port upstream's bridge, generalised from MCP tools to any tool:
     with the process. Stale socket folders of dead processes are swept (upstream `sweep.zig`).
   * `capability.zig`: what an agent lends the bridge: `authorize`, `call`, `lookup` built from
     the agent's state at each request.
-* Environment: `child_env.zig` owns the new names `FX_TOOL_SOCKET` and `FX_TOOL_TOKEN`.
+* Environment: `child_env.zig` owns the new names `FX_TOOL_SOCKET`, `FX_TOOL_TOKEN` and
+  `FX_TOOL_BIN` (the helper's absolute path, for a shell whose startup files reset `PATH`; the
+  model guidance says to run `"$FX_TOOL_BIN"` then). Names an outer fx lent are removed from
+  every program fx starts, and from what a login shell's startup files leave behind.
   Unified Exec gains an environment per command (`ExecRequest.environment`, used by both the
   pipe and the pty spawn), built from the scoped environment plus `child_env.apply` plus the two
   bridge variables and a `PATH` prepend of the helper's folder. As a side effect `exec_command`
@@ -132,16 +143,17 @@ program). The client is a small separate executable:
   the ones a killed fx left, as upstream does.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
-* At the bridge's first start fx writes it once to `<bridge folder>/bin/fxtool` (0700). Writing
-  is skipped when an identical file is there. Mach-O output from the Zig linker is ad-hoc signed,
+* At the bridge's first start fx writes it once to `<bridge folder>/bin/fxtool` (0700), after
+  the socket is listening, so a killed fx leaves a folder the next start's sweep removes. fx then
+  runs `fxtool --help` once: on a temporary folder mounted `noexec` it tries
+  `$XDG_RUNTIME_DIR`, then `/tmp`; when no folder runs it, code mode is unavailable for the
+  process and nothing is lent. Mach-O output from the Zig linker is ad-hoc signed,
   so it runs on arm64 macOS.
 * The napi and wasm surfaces have no Unified Exec, so they embed nothing.
 
 ## Platforms
 
-Linux and macOS first. Windows has AF_UNIX sockets since Windows 10 1803, but fx has no
-Windows socket code yet and commands there run under Git Bash; CodeMode is off on Windows,
-with a reason in `fxtool`'s absence, until a later stage adds it. With a
+Linux and macOS first. Windows (owner's decision 2026-12-15: in this release) is stage 6. With a
 sandbox policy loaded `exec_command` is not offered, so CodeMode does not apply either.
 
 ## On by default, and how to turn it off
@@ -159,16 +171,27 @@ where the bridge runs (Linux and macOS) and the model gets `exec_command`. Surfa
   as a direct call's would be.
 * ACP: `fx/toolMode/set {"codeMode": bool}` (alone or with `mode`/`bashFirst`; the result
   carries `codeMode`), session config option `code_mode` (`true`/`false`),
-  `_meta.fx.toolModes.codeMode` in `initialize` where the bridge runs. Off stops lending at
-  once, also to a running turn's later commands; a prompt turn still answers the questions of
-  commands started before.
+  `_meta.fx.toolModes.codeMode` in `initialize` where the bridge runs. Turning it on where it
+  cannot run (no bridge on this host, no native tools, the libfx minimal kernel, or no folder
+  that runs `fxtool`) is refused. After `fx/toolMode/set` a client that applies config option
+  updates gets the session's options again.
 * libfx runtime config (`fx_runtime_create`): `code_mode` boolean; null follows the setting.
 
 The model is told (`tool_projection.code_mode_guidance`) only when the switch is on and it
 gets `exec_command`.
 
 Off means: no bridge variables in commands, no `fxtool` on `PATH`, no model guidance, and the
-bridge refuses that agent's requests.
+bridge refuses that agent's requests at once, also those of commands started while it was on
+("Code mode is off for this session now ... Nothing ran."). It is a kill switch.
+
+In the TUI a command's question is not the turn's: Esc on it refuses that call (`fxtool` exits
+5) and cancels no turn. In ACP a turn's cancel does not answer a command's question for the
+person: the call waits for the next turn (`needs_turn`). A command's call of a host tool acts
+for the session, so a turn's cancel leaves it; the session's end takes it back.
+
+A TUI request runs on the bridge's thread and may outlive the agent's session or profile, so
+its context keeps copies of what those can replace, and none of the session's own stores:
+`web_fetch` of a binary file answers without a saved copy, as a run with no saved session does.
 
 ## What shows up for the user and the host
 
@@ -203,7 +226,7 @@ tools work from bash with no infx change.
 4. TUI capability and `/code-mode`. (Rows per call, a session log item and a `fx doctor`
    line were dropped; see above.)
 5. infx: `code_mode` builder option, docs, a host-tool-from-bash test; pin the new fx.
-6. Windows, if wanted.
+6. Windows (decided 2026-12-15: in this release).
 
 Each stage: commit, push, note in `HANDOFF.md`. Then review rounds until one finds nothing,
 then merge into `byok` with a version bump (that releases) and move infx to it.

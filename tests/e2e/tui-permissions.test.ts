@@ -3185,6 +3185,8 @@ describe.skipIf(!tmuxAvailable())("code mode approvals between turns", () => {
   test.each([
     { choice: 1 as const, rc: "rc=0\n", written: true },
     { choice: 3 as const, rc: "rc=5\n", written: false },
+    // Esc refuses the call alone: no turn runs to cancel.
+    { choice: "Escape" as const, rc: "rc=5\n", written: false },
   ])(
     "a command's fxtool write asks while no turn runs (choice $choice)",
     async ({ choice, rc, written }) => {
@@ -3192,7 +3194,8 @@ describe.skipIf(!tmuxAvailable())("code mode approvals between turns", () => {
       const made = join(root.workspace, "made.txt");
       const status = join(root.workspace, "rc.txt");
       const args = JSON.stringify({ path: "made.txt", content: "MADE_BETWEEN_TURNS" });
-      const command = `sleep 2; fxtool write_file '${args}'; echo "rc=$?" > rc.txt`;
+      // The command calls fxtool only once the test says the turn ended.
+      const command = `while [ ! -e go ]; do sleep 0.05; done; fxtool write_file '${args}'; echo "rc=$?" > rc.txt`;
       const bodies: string[] = [];
       const gateway = startDynamicFakeGateway((body) => {
         bodies.push(body);
@@ -3218,11 +3221,13 @@ describe.skipIf(!tmuxAvailable())("code mode approvals between turns", () => {
       // The model was told about fxtool, and nothing is written yet.
       expect(bodies[0]).toContain("fxtool");
       expect(existsSync(made)).toBe(false);
+      writeFileSync(join(root.workspace, "go"), "");
 
       const approval = await waitForFileApproval(session, { required: ["MADE_BETWEEN_TURNS"] });
       expect(approval).toContain("made.txt");
       expect(existsSync(made)).toBe(false);
-      await decide(session, choice);
+      if (choice === "Escape") await session.sendKeys("Escape");
+      else await decide(session, choice);
 
       const deadline = Date.now() + TIMEOUT;
       while (!existsSync(status) && Date.now() < deadline) await Bun.sleep(100);

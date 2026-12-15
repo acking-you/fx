@@ -1401,7 +1401,11 @@ const AskContext = struct {
             asker.* = .{ .ctx = self, .cancel = opening.cancel };
             ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = BridgeAsker.request };
         }
-        return tool_bridge_agent.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+        const policy = try self.cfg.mode_registry.readOnlyPolicy(arena, self.deps.tool_set, self.mode_id);
+        return tool_bridge_agent.openBridgeRequest(arena, .{
+            .ctx = ctx,
+            .mode_policy = if (policy) |found| .{ .allowed = found.allowed, .governed = found.governed, .denial = found.denial } else null,
+        }, opening);
     }
 
     /// fork(byok): ends the run's `fxtool` requests and waits for them; later

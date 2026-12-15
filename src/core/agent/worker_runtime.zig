@@ -1513,6 +1513,19 @@ pub const WorkerRuntime = struct {
         );
     }
 
+    /// fork(byok): the person's Esc on a command's `fxtool` question
+    /// (`requestPermissionAnyTime`): denies that call alone. The question is
+    /// not the turn's, so no turn is cancelled, and one asked between turns
+    /// has no turn to cancel. Returns whether such a question waited.
+    pub fn denyAnyTimePermission(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.pending_permission_any_time) return false;
+        return self.resolvePendingPermissionLocked(
+            permission_request.OwnedPermissionResponse.init(std.heap.c_allocator, .deny, null),
+        );
+    }
+
     /// Cancels turn `turn_id` while it runs, and only then: the person's
     /// Esc names the turn on the screen, and a turn that ended or another
     /// that began since takes nothing from it. The cancel, its durable
@@ -11711,6 +11724,23 @@ test "fork(byok): a stop denies a command's fxtool call waiting between turns" {
     thread.join();
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), state.decision);
     try std.testing.expect(!runtime.pending_permission_any_time);
+}
+
+test "fork(byok): Esc on a command's fxtool question denies that call alone" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = false;
+    try std.testing.expect(!runtime.denyAnyTimePermission());
+
+    var state = PermissionThreadState{};
+    const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "Allow fxtool call?" });
+    _ = try waitForPermissionLabel(&runtime, "Allow fxtool call?");
+    try std.testing.expect(runtime.denyAnyTimePermission());
+    thread.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), state.decision);
+    try std.testing.expect(!runtime.turn_cancel_requested.load(.seq_cst));
+    try std.testing.expect(!runtime.worker_cancel_requested.load(.seq_cst));
 }
 
 test "fork(byok): a turn's own permission request is not marked as a command's fxtool call" {

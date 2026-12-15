@@ -48,6 +48,31 @@ pub fn livePermissionModeFor(
     return resolver.liveMode(alloc, child_id, user_mode);
 }
 
+/// fork(byok): child `child_id`'s live authority as one of its tool calls
+/// would resolve it now: its tools, integrations, rules, approvals, and mode,
+/// all in `alloc`. CodeMode's bridge takes it for each `fxtool` request of a
+/// subagent, so a command's call meets the limits its direct call would.
+pub fn liveAuthorityFor(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
+    alloc: Allocator,
+) !runtime_deps.LiveToolAuthority {
+    const snapshot = try liveSnapshot(resolver, child_id, user_mode, alloc);
+    const permission_state = try alloc.create(session_permission_state.State);
+    permission_state.* = snapshot.permission_state;
+    return .{
+        .generation = snapshot.generation,
+        .root_id = snapshot.root_id,
+        .tools = snapshot.tools,
+        .integrations = snapshot.integrations,
+        .rules = snapshot.rules,
+        .grants = snapshot.grants,
+        .permission_state = permission_state,
+        .permission_mode = snapshot.permission_mode,
+    };
+}
+
 fn liveSnapshot(
     resolver: *authority_mod.Resolver,
     child_id: []const u8,

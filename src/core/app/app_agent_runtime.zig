@@ -603,6 +603,13 @@ pub fn Runtime(comptime App: type) type {
             while (next) |build| {
                 // Read before `finish`: the waiting request owns `build`.
                 next = build.next;
+                // CodeMode turned off since the command started: its calls
+                // are refused, as a new command would get no `fxtool`.
+                if (!toolBridgeServes(app)) {
+                    build.failure = error.CodeModeOff;
+                    agent.tool_bridge.finish(build);
+                    continue;
+                }
                 const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
                 if (ownToolBridgeContext(app, agent, build.arena, ctx)) |built| {
                     build.result = built;
@@ -634,13 +641,26 @@ pub fn Runtime(comptime App: type) type {
             ctx.cancel_flag = null;
             ctx.observer = null;
             ctx.permission_prompter = toolBridgePrompter(agent);
+            // The request runs on the bridge's thread, and may still run when
+            // this agent's session or profile changes. So it keeps copies of
+            // what the agent can replace, and none of the session's own
+            // stores: a download from `web_fetch` is answered without a saved
+            // copy, as a run with no saved session answers it, and a review
+            // keeps no result file.
+            ctx.tool_registry.tools = try arena.dupe(tool_dispatch.Tool, ctx.tool_registry.tools);
+            ctx.subagent_caller_id = if (ctx.subagent_caller_id) |id| try arena.dupe(u8, id) else null;
+            ctx.lifecycle_scope.session_id = if (ctx.lifecycle_scope.session_id) |id| try arena.dupe(u8, id) else null;
+            ctx.program_identity = if (ctx.program_identity) |identity| try identity.dupe(arena) else null;
+            ctx.session_child_capability = null;
+            ctx.web_fetch_artifact_store = null;
+            ctx.web_fetch_artifact_error = null;
+            // A subagent's request is decided under its live authority, as
+            // its direct call is (`childLiveToolAuthority`): resolved now, in
+            // the request's arena, so a change of its limits while the
+            // request waits for this pass is seen and nothing borrows its run.
+            var live_authority: ?runtime_deps.LiveToolAuthority = null;
             if (childRun(agent)) |run| {
-                const state = try arena.create(session_permission_state.State);
-                state.* = try session_permission_state.dupe(arena, run.admission.permission_state);
-                ctx.permission_state_override = state;
-                const names = try arena.alloc([]const u8, ctx.advertised_dynamic_tool_names.len);
-                for (ctx.advertised_dynamic_tool_names, names) |name, *copy| copy.* = try arena.dupe(u8, name);
-                ctx.advertised_dynamic_tool_names = names;
+                live_authority = try subagent_execution.liveAuthorityFor(run.authority_resolver, run.child_id, userPermissionMode(run), arena);
             }
             // A subagent with a credential of its own provider uses it; any
             // other uses main's, as its turns do (`main.zig` queued prompt).
@@ -658,7 +678,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             const built = try arena.create(tool_bridge_agent.BridgeContext);
-            built.* = .{ .ctx = ctx, .host_tools = &.{} };
+            built.* = .{ .ctx = ctx, .host_tools = &.{}, .live_authority = live_authority };
             return built;
         }
 

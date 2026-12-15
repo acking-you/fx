@@ -22,6 +22,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const capability = @import("../tool_bridge/tool_bridge.zig").capability;
+const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
 
 const Allocator = std.mem.Allocator;
 const Context = tool_runtime.Context;
@@ -39,6 +40,36 @@ pub const BridgeContext = struct {
     /// The definitions of the host's own tools this agent may call, which the
     /// registry holds only by name. A host tool without one is not callable.
     host_tools: []const DynamicFunctionTool = &.{},
+    /// A subagent's live authority as its direct call would resolve it when
+    /// the request opened, in the request's arena: only its own tools and
+    /// integrations are callable, and its rules, approvals, and mode decide.
+    /// Null for an agent with no such limits.
+    live_authority: ?tool_contracts.LiveToolAuthority = null,
+    /// The session mode's read-only tool policy, when it has one, copied into
+    /// the request's arena: a direct call outside it is refused before any
+    /// check, so a command's is too.
+    mode_policy: ?ModePolicy = null,
+};
+
+/// A mode's read-only tool policy (`mode_registry.toolPolicyDeniedJson`).
+pub const ModePolicy = struct {
+    /// The tools the mode leaves callable.
+    allowed: []const []const u8,
+    /// The tools the mode decides on. Any other name (a host's tool) is not
+    /// the mode's to refuse.
+    governed: []const []const u8,
+    /// Why a call outside them is refused.
+    denial: []const u8,
+
+    fn allows(self: ModePolicy, name: []const u8) bool {
+        if (!holds(self.governed, name)) return true;
+        return holds(self.allowed, name);
+    }
+
+    fn holds(names: []const []const u8, name: []const u8) bool {
+        for (names) |held| if (std.mem.eql(u8, held, name)) return true;
+        return false;
+    }
 };
 
 /// One request's check and call over `built`, in `arena`. The opening's
@@ -46,7 +77,8 @@ pub const BridgeContext = struct {
 /// prompt. A surface's `AgentCapability.open` returns it.
 pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: capability.Opening) Allocator.Error!capability.Capability {
     const state = try arena.create(State);
-    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .host_tools = built.host_tools };
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .host_tools = built.host_tools, .live_authority = built.live_authority, .mode_policy = built.mode_policy };
+    if (built.live_authority) |live| applyLiveAuthority(&state.runtime, live);
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
     // A bridge call shows no row of the shell call's yet, and streams no
     // output into it.
@@ -68,7 +100,36 @@ const State = struct {
     runtime: Context,
     prompt_later: bool,
     host_tools: []const DynamicFunctionTool,
+    live_authority: ?tool_contracts.LiveToolAuthority,
+    mode_policy: ?ModePolicy,
 };
+
+/// Decides a subagent's request under its live authority, as
+/// `executeToolCallAuthorized` runs its direct call.
+fn applyLiveAuthority(ctx: *Context, live: tool_contracts.LiveToolAuthority) void {
+    ctx.permission_mode = live.permission_mode;
+    ctx.permission_grants = live.grants;
+    ctx.session_grants = live.grants;
+    ctx.permission_rules = live.rules;
+    ctx.advertised_dynamic_tool_names = live.integrations;
+    if (live.permission_state) |permission_state| ctx.permission_state_override = permission_state;
+}
+
+/// Whether the live authority, if any, holds `name` among its tools or
+/// integrations, as a subagent's direct call needs.
+fn liveAllows(live: ?tool_contracts.LiveToolAuthority, name: []const u8) bool {
+    const authority = live orelse return true;
+    for (authority.tools) |tool| if (std.mem.eql(u8, tool, name)) return true;
+    for (authority.integrations) |tool| if (std.mem.eql(u8, tool, name)) return true;
+    return false;
+}
+
+/// `callable` for this request: also within a subagent's own tools.
+fn callableHere(state: *const State, name: []const u8) ?Callable {
+    if (!liveAllows(state.live_authority, name)) return null;
+    if (state.mode_policy) |policy| if (!policy.allows(name)) return null;
+    return callable(state.runtime, state.host_tools, name);
+}
 
 /// A tool a command may call: a built-in with its registry entry, or a host's
 /// own with its definition.
@@ -119,10 +180,10 @@ pub fn callable(ctx: Context, host_tools: []const DynamicFunctionTool, name: []c
 }
 
 /// Every tool this agent may call from a command, in registry order.
-fn callables(arena: Allocator, ctx: Context, host_tools: []const DynamicFunctionTool) Allocator.Error![]const Callable {
+fn callables(arena: Allocator, state: *const State) Allocator.Error![]const Callable {
     var list: std.ArrayList(Callable) = .empty;
-    for (ctx.tool_registry.tools) |*tool| {
-        const found = callable(ctx, host_tools, tool.name) orelse continue;
+    for (state.runtime.tool_registry.tools) |*tool| {
+        const found = callableHere(state, tool.name) orelse continue;
         try list.append(arena, found);
     }
     return list.items;
@@ -141,7 +202,10 @@ fn authorize(
 ) anyerror!capability.Authorization {
     const state: *State = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    if (callable(ctx, state.host_tools, tool) == null) return .{ .deny = try unknownToolText(arena, tool) };
+    if (state.mode_policy) |policy| if (!policy.allows(tool) and callable(ctx, state.host_tools, tool) != null) {
+        return .{ .deny = try arena.print("{f}", .{text_utils.terminalSafe(policy.denial)}) };
+    };
+    if (callableHere(state, tool) == null) return .{ .deny = try unknownToolText(arena, tool) };
     const tool_call: types.ToolCall = .{ .id = request_id, .name = tool, .arguments_json = arguments_json };
     if (try tool_runtime.checkToolAvailability(ctx, arena, tool_call)) |why| {
         return .{ .deny = try arena.print("{f}", .{text_utils.terminalSafe(why)}) };
@@ -149,7 +213,7 @@ fn authorize(
     return switch (try tool_runtime.checkBridgeCall(ctx, arena, tool_call)) {
         .allow => |allowed| blk: {
             const kept = try arena.create(Allowed);
-            kept.* = .{ .ctx = allowed.ctx, .authority = allowed.authority };
+            kept.* = .{ .ctx = allowed.ctx, .authority = allowed.authority, .live_authority = state.live_authority };
             break :blk .{ .allow = .{ .authority = @ptrCast(kept) } };
         },
         .deny => |why| .{ .deny = why },
@@ -161,6 +225,7 @@ fn authorize(
 const Allowed = struct {
     ctx: Context,
     authority: command_admission.ToolExecutionAuthority,
+    live_authority: ?tool_contracts.LiveToolAuthority,
 };
 
 const call_cancelled: capability.CallOutcome = .{ .status = .failed, .bytes = "The call was cancelled before it started. Nothing ran." };
@@ -194,6 +259,7 @@ fn call(
         .result_allocator = arena,
         .call = tool_call,
         .authority = kept.authority,
+        .live_authority = kept.live_authority,
         .root_user_intent_context = ctx.root_user_intent_context,
         .current_turn_messages = ctx.current_turn_messages,
         .session_grants = ctx.session_grants,
@@ -239,12 +305,12 @@ fn lookup(
     var out: std.Io.Writer.Allocating = .init(arena);
     switch (question) {
         .help => |tool| {
-            const found = callable(state.runtime, state.host_tools, tool) orelse
+            const found = callableHere(state, tool) orelse
                 return .{ .status = .failed, .bytes = try unknownToolText(arena, tool) };
             try writeHelp(arena, &out.writer, found);
         },
         .list => |words| {
-            const all = try callables(arena, state.runtime, state.host_tools);
+            const all = try callables(arena, state);
             for (all) |found| {
                 if (!namesHold(found.name(), words)) continue;
                 try writeLine(&out.writer, found);
@@ -263,7 +329,7 @@ fn lookup(
                 }
             };
             var scored: std.ArrayList(Scored) = .empty;
-            for (try callables(arena, state.runtime, state.host_tools)) |found| {
+            for (try callables(arena, state)) |found| {
                 const score = lexical_relevance.score(&query, &.{found.name()}, &.{found.name()}, &.{found.description()}) orelse continue;
                 try scored.append(arena, .{ .tool = found, .score = score });
             }
@@ -513,4 +579,95 @@ test "a host's own tool is callable from a command with its definition, and list
     try testing.expectEqual(capability.CallStatus.ok, answer.status);
     try testing.expectEqualStrings("lookup_sku {\"sku\":\"A1\"}", answer.bytes);
     try testing.expectEqual(@as(usize, 1), host.calls);
+}
+
+test "fork(byok): a mode's read-only policy limits what a command may list and call" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var rt: tool_runtime.TestRuntime = .{ .workspace_root = root, .permission_mode = .yolo };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const bridge = try testOpen(arena, .{
+        .ctx = rt.context(),
+        .mode_policy = .{
+            .allowed = &.{ "read_file", "grep_files" },
+            .governed = &.{ "read_file", "grep_files", "write_file", "edit_file", "glob_files", "web_fetch", "install_skill" },
+            .denial = "This mode only reads.",
+        },
+    });
+
+    const listed = try bridge.lookup(arena, .{ .list = "" }, &cancel);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, listed.bytes, "\n"));
+    try testing.expect(std.mem.find(u8, listed.bytes, "write_file") == null);
+
+    const denied = try bridge.authorize(arena, "fxtool-1", "write_file", "{\"path\":\"x.txt\",\"content\":\"x\"}");
+    try testing.expect(denied == .deny);
+    try testing.expectEqualStrings("This mode only reads.", denied.deny);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "x.txt", .{}));
+
+    // A name fx does not have reads as unknown, not as the mode's refusal.
+    const unknown = try bridge.authorize(arena, "fxtool-2", "no_such_tool", "{}");
+    try testing.expect(unknown == .deny);
+    try testing.expect(std.mem.startsWith(u8, unknown.deny, "No tool named no_such_tool"));
+
+    const allowed = try bridge.authorize(arena, "fxtool-3", "grep_files", "{\"pattern\":\"x\"}");
+    try testing.expect(allowed == .allow);
+
+    // A tool the mode does not decide on, such as a host's, stays callable,
+    // as a direct call does.
+    const policy: ModePolicy = .{ .allowed = &.{"read_file"}, .governed = &.{ "read_file", "write_file" }, .denial = "" };
+    try testing.expect(policy.allows("lookup_sku"));
+    try testing.expect(policy.allows("read_file"));
+    try testing.expect(!policy.allows("write_file"));
+}
+
+test "fork(byok): a subagent's live authority limits a command to the subagent's own tools" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var file = try tmp.dir.createFile(testing.io, "note.txt", .{});
+        defer file.close(testing.io);
+        try file.writeStreamingAll(testing.io, "from the child\n");
+    }
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var rt: tool_runtime.TestRuntime = .{ .workspace_root = root, .permission_mode = .yolo };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const bridge = try testOpen(arena, .{
+        .ctx = rt.context(),
+        .live_authority = .{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"read_file"},
+            .integrations = &.{},
+            .rules = .{},
+            .grants = &.{},
+            .permission_mode = .yolo,
+        },
+    });
+
+    const listed = try bridge.lookup(arena, .{ .list = "" }, &cancel);
+    try testing.expect(std.mem.startsWith(u8, listed.bytes, "read_file  "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, listed.bytes, "\n"));
+
+    const refused = try bridge.authorize(arena, "fxtool-1", "write_file", "{\"path\":\"x.txt\",\"content\":\"x\"}");
+    try testing.expect(refused == .deny);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "x.txt", .{}));
+
+    const allowed = try bridge.authorize(arena, "fxtool-2", "read_file", "{\"path\":\"note.txt\"}");
+    try testing.expect(allowed == .allow);
+    const read = try bridge.call(arena, "fxtool-2", "read_file", "{\"path\":\"note.txt\"}", allowed.allow, &cancel);
+    try testing.expectEqual(capability.CallStatus.ok, read.status);
+    try testing.expect(std.mem.find(u8, read.bytes, "from the child") != null);
 }

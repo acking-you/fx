@@ -69,6 +69,27 @@ pub const Registry = struct {
         };
     }
 
+    /// fork(byok): mode `id`'s read-only policy, if it has one, copied into
+    /// `arena`, for a command's `fxtool` call to meet as a direct call does.
+    pub fn readOnlyPolicy(
+        self: Registry,
+        arena: std.mem.Allocator,
+        tool_set: tool_set_contract.ToolSet,
+        id: []const u8,
+    ) std.mem.Allocator.Error!?ReadOnlyPolicy {
+        const mode = self.lookup(id) orelse return null;
+        if (mode.tool_policy != .read_only) return null;
+        const allowed = try arena.alloc([]const u8, tool_set.read_only_tool_names.len);
+        for (tool_set.read_only_tool_names, allowed) |name, *copy| copy.* = try arena.dupe(u8, name);
+        const governed = try arena.alloc([]const u8, tool_set.registry.tools.len);
+        for (tool_set.registry.tools, governed) |tool, *copy| copy.* = try arena.dupe(u8, tool.name);
+        return .{
+            .allowed = allowed,
+            .governed = governed,
+            .denial = try arena.dupe(u8, mode.tool_policy_denial_message orelse default_denial),
+        };
+    }
+
     pub fn toolPolicyDeniedJson(
         self: Registry,
         alloc: std.mem.Allocator,
@@ -78,10 +99,22 @@ pub const Registry = struct {
     ) !?[]u8 {
         if (self.toolAllowed(tool_set, id, tool_name)) return null;
         const mode = self.lookup(id) orelse return null;
-        const reason = mode.tool_policy_denial_message orelse
-            "Tool blocked by the active mode policy.";
+        const reason = mode.tool_policy_denial_message orelse default_denial;
         return try tool_result_errors.preToolUseBlockedJson(alloc, tool_name, reason);
     }
+};
+
+const default_denial = "Tool blocked by the active mode policy.";
+
+/// fork(byok): what `Registry.readOnlyPolicy` gives: the tools a read-only
+/// mode leaves callable, and why it refuses the rest.
+pub const ReadOnlyPolicy = struct {
+    /// The tool set's tools the mode leaves callable.
+    allowed: []const []const u8,
+    /// Every tool of the tool set. A name outside it (a host's or an
+    /// integration's tool) is not the mode's to refuse, as `toolAllowed` has it.
+    governed: []const []const u8,
+    denial: []const u8,
 };
 
 fn nameInSet(names: []const []const u8, wanted: []const u8) bool {
@@ -200,4 +233,16 @@ test "mode registry applies tool policy to the supplied tool set" {
     ) orelse return error.TestExpectedEqual;
     defer std.testing.allocator.free(denied);
     try std.testing.expect(std.mem.find(u8, denied, "Inspection mode blocks mutations.") != null);
+
+    // fork(byok): the same policy, copied for a command's fxtool calls.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expect((try registry.readOnlyPolicy(arena, tool_set, "full")) == null);
+    try std.testing.expect((try registry.readOnlyPolicy(arena, tool_set, "missing")) == null);
+    const policy = (try registry.readOnlyPolicy(arena, tool_set, "inspect")) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 1), policy.allowed.len);
+    try std.testing.expectEqualStrings("inspect", policy.allowed[0]);
+    try std.testing.expectEqual(@as(usize, 2), policy.governed.len);
+    try std.testing.expectEqualStrings("Inspection mode blocks mutations.", policy.denial);
 }

@@ -1669,6 +1669,33 @@ fn hostToolProvider(state: *server.ServerState) ?tool_dispatch.HostToolProvider 
     };
 }
 
+/// fork(byok): `hostToolProvider` for a command's `fxtool` call: its request
+/// is not the turn's, so the turn's cancel neither refuses nor cancels it,
+/// and its own cancel touches no turn (`callHostToolFrom`).
+fn bridgeHostToolProvider(state: *server.ServerState) ?tool_dispatch.HostToolProvider {
+    if (state.host_tools.tools.len == 0) return null;
+    return .{
+        .context = @ptrCast(state),
+        .call_fn = callBridgeHostTool,
+    };
+}
+
+fn callBridgeHostTool(
+    raw_state: *anyopaque,
+    alloc: Allocator,
+    name: []const u8,
+    call_id: []const u8,
+    arguments_json: []const u8,
+    max_result_bytes: usize,
+    cancel_flag: ?*std.atomic.Value(bool),
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const state: *server.ServerState = @ptrCast(@alignCast(raw_state));
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const sent = try hostToolArguments(arena_state.allocator(), state.host_tools.dynamic_tools, name, arguments_json);
+    return callHostToolFrom(raw_state, alloc, name, call_id, sent, max_result_bytes, cancel_flag, true);
+}
+
 /// Calls a host tool on this backend with `hostToolArguments`, so both
 /// backends send the same input.
 fn callHostToolWithSchemaTypes(
@@ -1998,12 +2025,30 @@ fn callHostTool(
     max_result_bytes: usize,
     cancel_flag: ?*std.atomic.Value(bool),
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    return callHostToolFrom(raw_state, alloc, name, call_id, arguments_json, max_result_bytes, cancel_flag, false);
+}
+
+/// `from_bridge` is set for a command's `fxtool` call, whose `cancel_flag`
+/// is its request's own: the turn's cancel leaves it, and its cancel marks
+/// no turn.
+fn callHostToolFrom(
+    raw_state: *anyopaque,
+    alloc: Allocator,
+    name: []const u8,
+    call_id: []const u8,
+    arguments_json: []const u8,
+    max_result_bytes: usize,
+    cancel_flag: ?*std.atomic.Value(bool),
+    from_bridge: bool,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const state: *server.ServerState = @ptrCast(@alignCast(raw_state));
     if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
-    if (server.outboundClosedOrCancelled(state)) return error.Cancelled;
-    const outbound_id = (server.beginOutboundRequest(state, .host_tool) catch
+    const refused = if (from_bridge) server.outboundClosed(state) else server.outboundClosedOrCancelled(state);
+    if (refused) return error.Cancelled;
+    const begun = if (from_bridge) server.beginBridgeHostToolRequest(state) else server.beginOutboundRequest(state, .host_tool);
+    const outbound_id = (begun catch
         return .{ .failure = try alloc.dupe(u8, "Host tool request failed") }) orelse
-        return if (server.outboundClosedOrCancelled(state))
+        return if (if (from_bridge) server.outboundClosed(state) else server.outboundClosedOrCancelled(state))
             error.Cancelled
         else
             .{ .failure = try alloc.dupe(u8, "Host tool request limit reached") };
@@ -2052,7 +2097,7 @@ fn callHostTool(
     // A cancel marks only the requests nobody answered, so an answer that
     // came first is kept even when the flag is already set.
     if (response.cancelled) {
-        if (state.active_session) |*session| session.turn_cancel.store(true, .seq_cst);
+        if (!from_bridge) if (state.active_session) |*session| session.turn_cancel.store(true, .seq_cst);
         if (cancel_flag) |flag| flag.store(true, .seq_cst);
         return error.Cancelled;
     }
@@ -5043,7 +5088,7 @@ fn withdrawToolBridgeQuestions(raw: *anyopaque) void {
 /// (`BridgeTurnAsker`), so a switch of CodeMode during the turn needs none.
 fn toolBridgeRuns(state: *const server.ServerState) bool {
     if (comptime !tool_bridge.supported) return false;
-    return state.initialized and state.cfg.allowsNativeTools();
+    return state.initialized and server.codeModeAvailable(state);
 }
 
 /// fork(byok): whether the session lends its commands its tools now: the
@@ -5070,6 +5115,9 @@ fn openToolBridge(raw: *anyopaque, arena: Allocator, opening: tool_bridge_capabi
     defer state.subagent_authority_mutex.unlock(io_mod.getIo());
     if (!state.tool_bridge_lease.isAgent(opening.agent_id)) return error.AgentEnded;
     const session = if (state.active_session) |*active| active else return error.AgentEnded;
+    // CodeMode turned off since the command started: its calls are refused,
+    // as a new command would get no `fxtool`.
+    if (!toolBridgeServes(state)) return error.CodeModeOff;
     const route = try arena.create(ModelRoute);
     route.* = try ModelRoute.take(arena, state, session);
     const ctx = try arena.create(AcpContext);
@@ -5086,6 +5134,7 @@ fn openToolBridge(raw: *anyopaque, arena: Allocator, opening: tool_bridge_capabi
     var tc = ctx.toolContextWithSignIn(sign_in, grants);
     tc.session_grants = grants;
     tc.permission_prompter = try state.tool_bridge_lease.prompter(arena);
+    tc.host_tool_provider = bridgeHostToolProvider(state);
     // No turn's cancel, observer, or output applies to the call.
     tc.cancel_flag = null;
     tc.observer = null;
@@ -5093,6 +5142,10 @@ fn openToolBridge(raw: *anyopaque, arena: Allocator, opening: tool_bridge_capabi
         .ctx = tc,
         .prompt_later = true,
         .host_tools = state.host_tools.dynamic_tools,
+        .mode_policy = if (try state.cfg.mode_registry.readOnlyPolicy(arena, activeToolSet(state), session.mode)) |policy|
+            .{ .allowed = policy.allowed, .governed = policy.governed, .denial = policy.denial }
+        else
+            null,
     }, opening);
 }
 
@@ -5136,14 +5189,19 @@ fn askAcpPermission(
     if (bridge) |asker| call.id = try pending_arena.allocator().print("{s}-turn-{d}", .{ asked_call.id, asker.turn });
 
     prompt_test_controls.pauseBeforePermissionInsert();
-    if (server.outboundClosedOrCancelled(ctx.state)) return error.Cancelled;
+    // fork(byok): a command's call that finds the turn cancelled, or another
+    // question open, asks again in a later turn rather than reading either
+    // as the person's refusal.
+    if (server.outboundClosedOrCancelled(ctx.state)) return if (bridge != null) error.PermissionPromptUnavailable else error.Cancelled;
     if (bridge) |asker| if (!asker.lease.startQuestion(asker.turn)) return error.PermissionPromptUnavailable;
     // Until the client has the question, a turn end waits to take it back.
     var question_started = bridge != null;
     defer if (question_started) bridge.?.lease.questionShown();
     const begun = if (bridge != null) server.beginBridgePermissionRequest(ctx.state) else server.beginPermissionRequest(ctx.state);
     const request_id = begun orelse
-        return if (server.outboundClosedOrCancelled(ctx.state))
+        return if (bridge != null)
+            error.PermissionPromptUnavailable
+        else if (server.outboundClosedOrCancelled(ctx.state))
             error.Cancelled
         else
             error.PermissionRequestAlreadyPending;

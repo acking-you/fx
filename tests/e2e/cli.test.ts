@@ -15782,7 +15782,7 @@ describe("cli: fx ask lends its commands fxtool", () => {
       const home = createIsolatedTestHome();
       const workspace = join(home, "workspace");
       mkdirSync(workspace);
-      const command = `command -v fxtool >/dev/null; echo "found=$?"; echo "socket=\${FX_TOOL_SOCKET-unset}"`;
+      const command = `command -v fxtool >/dev/null; echo "found=$?"; echo "socket=\${FX_TOOL_SOCKET-unset}"; echo "bin=\${FX_TOOL_BIN-unset}"`;
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes("fxtool_off_call")) return fakeGatewayToolCall("fxtool_off_call", "exec_command", { cmd: command });
         return fakeGatewayFinalText("FXTOOL_OFF_DONE");
@@ -15817,8 +15817,10 @@ describe("cli: fx ask lends its commands fxtool", () => {
         expect(bodies[0]).not.toContain("Code mode is active");
         const answered = bodies.find((body) => body.includes("fxtool_off_call") && body.includes("found="));
         expect(answered, bodies.join("\n---\n")).toBeDefined();
-        expect(answered).toContain("found=1");
+        // No bridge was lent: no socket and no helper path. (An fxtool of
+        // the machine's own, if any, would still be found on PATH.)
         expect(answered).toContain("socket=unset");
+        expect(answered).toContain("bin=unset");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

@@ -258,8 +258,11 @@ pub const OutboundResponse = struct {
 const PendingOutbound = struct {
     kind: OutboundKind,
     response: ?OutboundResponse = null,
-    /// fork(byok): a permission request of a command's `fxtool` call, which
-    /// its turn's end takes back (`cancelBridgePermissionRequests`).
+    /// fork(byok): a request of a command's `fxtool` call. Its permission
+    /// question is taken back by its turn's end
+    /// (`cancelBridgePermissionRequests`), and its host tool call by the end
+    /// of the session it acts for (`endToolBridgeAgent`); a user's cancel of
+    /// the turn takes back neither.
     from_bridge: bool = false,
 };
 
@@ -584,6 +587,10 @@ pub const ServerState = struct {
         // an active prompt waiting on one.
         if (self.cfg.allowsNativeTools()) self.terminal_client.closeOwnedTerminals();
         reapActivePrompt(self, true);
+        // fork(byok): the commands' `fxtool` requests use the session, its
+        // terminals, and its subagent host, so they end before any of those
+        // goes; `closeActiveSession` below then finds the agent ended.
+        endToolBridgeAgent(self);
         // After the prompt's thread, which can wait on the check.
         if (self.token_pass_run) |*check| check.finish(self.alloc, "shutdown");
         // A subagent inside a command uses `managed_executions` until it stops. Ended first, the runtime
@@ -1723,7 +1730,10 @@ pub fn beginOutboundRequest(state: *ServerState, kind: OutboundKind) !?u64 {
 fn beginOutboundRequestFrom(state: *ServerState, kind: OutboundKind, from_bridge: bool) !?u64 {
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
     defer state.outbound_mutex.unlock(io_mod.getIo());
-    if (outboundRefusedLocked(state) or
+    // fork(byok): a command's host tool call is not the turn's, so a cancel
+    // of the turn refuses none; only a closed client does.
+    const refused = if (from_bridge and kind == .host_tool) state.outbound_closed else outboundRefusedLocked(state);
+    if (refused or
         state.pending_outbound.count() >= max_pending_outbound or
         state.next_outbound_request_id > @as(u64, @intCast(std.math.maxInt(i64))))
     {
@@ -1805,6 +1815,11 @@ fn cancelPendingOutbound(state: *ServerState, notify_client: bool) void {
     var pending = state.pending_outbound.iterator();
     while (pending.next()) |entry| {
         if (entry.value_ptr.response != null) continue;
+        // fork(byok): a command's `fxtool` question is not the turn's: the
+        // turn's end takes it back (`cancelBridgePermissionRequests`) once
+        // the turn no longer lends, so the call asks again next turn instead
+        // of reading the cancel as the person's refusal.
+        if (entry.value_ptr.from_bridge) continue;
         entry.value_ptr.response = .{ .cancelled = true };
         cancelled_ids[cancelled_count] = entry.key_ptr.*;
         cancelled_count += 1;
@@ -1857,15 +1872,40 @@ pub fn beginBridgePermissionRequest(state: *ServerState) ?u64 {
     return beginOutboundRequestFrom(state, .permission, true) catch null;
 }
 
+/// fork(byok): `beginOutboundRequest` for a command's `fxtool` call of a host
+/// tool, which a cancel of the turn leaves and the session's end takes back
+/// (`cancelBridgeHostToolRequests`).
+pub fn beginBridgeHostToolRequest(state: *ServerState) !?u64 {
+    return beginOutboundRequestFrom(state, .host_tool, true);
+}
+
+/// fork(byok): whether the client's pipe is closed, so no request reaches it.
+pub fn outboundClosed(state: *ServerState) bool {
+    state.outbound_mutex.lockUncancelable(io_mod.getIo());
+    defer state.outbound_mutex.unlock(io_mod.getIo());
+    return state.outbound_closed;
+}
+
 /// fork(byok): takes back every `fxtool` permission request still open: each
 /// waiting check hears no answer, and the client is told to close each one.
 pub fn cancelBridgePermissionRequests(state: *ServerState) void {
+    cancelBridgeRequests(state, .permission);
+}
+
+/// fork(byok): takes back every `fxtool` host tool call still open, as the
+/// session they act for ends: each call hears it was cancelled, and the
+/// client is told to drop each one.
+fn cancelBridgeHostToolRequests(state: *ServerState) void {
+    cancelBridgeRequests(state, .host_tool);
+}
+
+fn cancelBridgeRequests(state: *ServerState, kind: OutboundKind) void {
     var cancelled_ids: [max_pending_outbound]u64 = undefined;
     var cancelled_count: usize = 0;
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
     var pending = state.pending_outbound.iterator();
     while (pending.next()) |entry| {
-        if (!entry.value_ptr.from_bridge or entry.value_ptr.response != null) continue;
+        if (!entry.value_ptr.from_bridge or entry.value_ptr.kind != kind or entry.value_ptr.response != null) continue;
         entry.value_ptr.response = .{ .cancelled = true };
         cancelled_ids[cancelled_count] = entry.key_ptr.*;
         cancelled_count += 1;
@@ -1883,6 +1923,8 @@ fn endToolBridgeAgent(state: *ServerState) void {
     state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
     const id = state.tool_bridge_lease.endAgent();
     state.subagent_authority_mutex.unlock(io_mod.getIo());
+    // A host tool call the client never answers would hold the wait below.
+    cancelBridgeHostToolRequests(state);
     if (id != 0) tool_bridge.agentEnded(id);
 }
 
@@ -5696,6 +5738,10 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 .code = ErrorCode.invalid_params,
                 .message = "Code mode must be true or false",
             });
+        if (enabled and !codeModeAvailable(state)) return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = code_mode_unavailable_message,
+        });
         state.code_mode.store(enabled, .release);
     } else if (std.mem.eql(u8, config_id, "mode")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
@@ -6248,6 +6294,12 @@ fn handleToolModeSet(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
         .code = ErrorCode.invalid_params,
         .message = "Expected mode, bashFirst, or codeMode",
     });
+    // fork(byok): turning on what this host can't run would leave the client
+    // believing commands get `fxtool`.
+    if (code_mode == true and !codeModeAvailable(state)) return state.writer.writeError(alloc, msg.id, .{
+        .code = ErrorCode.invalid_params,
+        .message = code_mode_unavailable_message,
+    });
 
     state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
     if (bash_first) |preference| state.bash_first = preference;
@@ -6270,13 +6322,48 @@ fn handleToolModeSet(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
         if (codeModeServes(state)) "true" else "false",
     });
     try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+    // The session's config options show both settings, so a client that
+    // applies updates sees the change there too.
+    publishConfigOptions(state, alloc);
+}
+
+const code_mode_unavailable_message = "Code mode is not available here: fxtool does not run on this host";
+
+/// fork(byok): whether code mode can be on here at all: the bridge runs on
+/// this host, fx's own shell tool runs commands, and `fxtool` runs.
+pub fn codeModeAvailable(state: *const ServerState) bool {
+    return tool_bridge.supported and state.cfg.allowsNativeTools() and !state.cfg.minimalKernel() and tool_bridge.usable();
+}
+
+/// fork(byok): sends the open session's config options again, for a client
+/// that applies `config_option_update`, after a change it did not make
+/// through `session/set_config_option`. A failure costs only the update.
+fn publishConfigOptions(state: *ServerState, alloc: Allocator) void {
+    if (!state.client_config_option_updates) return;
+    const active = if (state.active_session) |*session| session else return;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    writeConfigOptionUpdate(&out.writer, state, active.session_id) catch |err| {
+        debug_trace.logf("acp", "config options not sent again err={s}", .{@errorName(err)});
+        return;
+    };
+    state.writer.writeNotification(alloc, "session/update", out.writer.buffered()) catch |err|
+        debug_trace.logf("acp", "config options not sent again err={s}", .{@errorName(err)});
+}
+
+fn writeConfigOptionUpdate(w: *std.Io.Writer, state: *ServerState, session_id: []const u8) !void {
+    try w.writeAll("{\"sessionId\":");
+    try jsonrpc.writeJsonStr(session_id, w);
+    try w.writeAll(",\"update\":{\"sessionUpdate\":\"config_option_update\",\"configOptions\":");
+    try sessions.writeConfigOptions(w, state, sessions.activeConfigChoice(state));
+    try w.writeAll("}}");
 }
 
 /// fork(byok): whether the connection's commands may call its tools with
 /// `fxtool`: the bridge runs on this host, `code_mode` is on, and `fxtool`
 /// runs here (`tool_bridge.usable`).
 pub fn codeModeServes(state: *const ServerState) bool {
-    return tool_bridge.supported and state.code_mode.load(.acquire) and tool_bridge.usable();
+    return codeModeAvailable(state) and state.code_mode.load(.acquire);
 }
 
 /// Switches the session to a registered mode. Returns null and leaves the
@@ -7925,6 +8012,75 @@ test "ACP outbound requests return ids across kinds and cancel existing waiters 
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+test "fork(byok): a cancel of the turn leaves a command's fxtool requests, and their own ends take them back" {
+    const Capture = struct {
+        cancels: usize = 0,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, frame, "\"$/cancel_request\"") != null) self.cancels += 1;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var capture = Capture{};
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "ask",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+
+    const turn_host_tool = (try beginOutboundRequest(&state, .host_tool)).?;
+    const bridge_host_tool = (try beginBridgeHostToolRequest(&state)).?;
+    const bridge_permission = beginBridgePermissionRequest(&state).?;
+    handleCancel(&state, false);
+    state.active_session.?.cancel_flag.store(true, .seq_cst);
+
+    // The turn's own call hears the cancel; the command's two do not.
+    var turn_response = awaitOutboundResponse(&state, turn_host_tool, .host_tool).?;
+    defer turn_response.deinit(alloc);
+    try std.testing.expect(turn_response.cancelled);
+    try std.testing.expectEqual(@as(usize, 2), state.pending_outbound.count());
+    // A cancelled turn refuses a new turn request, but not a command's host
+    // tool call, which acts for the session.
+    try std.testing.expect((try beginOutboundRequest(&state, .host_tool)) == null);
+    const later_host_tool = (try beginBridgeHostToolRequest(&state)).?;
+
+    // The session's end takes back the command's host tool calls only.
+    cancelBridgeHostToolRequests(&state);
+    for ([_]u64{ bridge_host_tool, later_host_tool }) |id| {
+        var response = awaitOutboundResponse(&state, id, .host_tool).?;
+        defer response.deinit(alloc);
+        try std.testing.expect(response.cancelled);
+    }
+    try std.testing.expectEqual(@as(usize, 1), state.pending_outbound.count());
+    // The turn's end takes back the question.
+    cancelBridgePermissionRequests(&state);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, bridge_permission));
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+    // The client heard each of the command's requests taken back.
+    try std.testing.expectEqual(@as(usize, 3), capture.cancels);
+
+    // A closed client refuses every request.
+    closeOutboundOnEof(&state);
+    try std.testing.expect((try beginBridgeHostToolRequest(&state)) == null);
+    try std.testing.expect(outboundClosed(&state));
+}
+
 test "ACP closeOutboundOnEof blocks new outbound requests while cancelling waiting ones" {
     const alloc = std.testing.allocator;
     var state = ServerState{
@@ -8860,7 +9016,7 @@ test "ACP fx/toolMode/set switches bash-first and code mode, and resolves auto a
     defer capture.buf.deinit(alloc);
     var state = ServerState{
         .alloc = alloc,
-        .cfg = undefined,
+        .cfg = prompt_handler.testServerConfig(),
         .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
     };
     const on = if (tool_bridge.supported) "true" else "false";
@@ -8892,6 +9048,39 @@ test "ACP fx/toolMode/set switches bash-first and code mode, and resolves auto a
         try std.testing.expectEqual(case.preference, state.bash_first);
         try std.testing.expectEqual(case.code_mode, state.code_mode.load(.acquire));
     }
+}
+
+test "fork(byok): ACP refuses to turn code mode on where fxtool cannot run" {
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+    var cfg = prompt_handler.testServerConfig();
+    cfg.allow_native_tools = false;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    state.code_mode.store(false, .release);
+    try std.testing.expect(!codeModeAvailable(&state));
+    var msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "fx/toolMode/set", .params_raw = "{\"codeMode\":true}" };
+    try handleToolModeSet(&state, alloc, &msg);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, code_mode_unavailable_message) != null);
+    try std.testing.expect(!state.code_mode.load(.acquire));
+    // Off stays allowed: it only takes back what the host never served.
+    capture.buf.clearRetainingCapacity();
+    msg.params_raw = "{\"codeMode\":false}";
+    try handleToolModeSet(&state, alloc, &msg);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "\"codeMode\":false") != null);
 }
 
 test "ACP bash-first config option reports the effective state for the session mode" {

@@ -373,6 +373,18 @@ pub fn ApprovalRuntime(comptime App: type) type {
             if (comptime @hasDecl(App, "answerLentApproval")) {
                 if (try app.answerLentApproval(agent, cancelApprovalOperation)) return;
             }
+            // fork(byok): a command's `fxtool` question is not the turn's:
+            // Esc refuses that call and leaves any turn running.
+            if (comptime @hasField(@TypeOf(agent.approval_prompt), "any_time") and
+                @hasDecl(@TypeOf(agent.worker), "denyAnyTimePermission"))
+            {
+                if (agent.approval_prompt.any_time) {
+                    _ = agent.worker.denyAnyTimePermission();
+                    clearApprovalPrompt(app, agent, "fxtool_denied");
+                    requestActiveSurfaceFrame(app);
+                    return;
+                }
+            }
             const already_cancelled = agent.worker.isCancelRequested();
             if (!already_cancelled) {
                 debug_trace.logf("input", "cancel approval operation queued={d}", .{agent.worker.queuedPromptCount()});
