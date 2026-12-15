@@ -718,3 +718,12 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   - Lows fixed: `keepLentApproval` stamps `withdrawn_ms` on main's prompt when a lent question
     goes unanswered; `fxtool` ignores SIGPIPE; a failed stdout write says the tool ran.
   - Documented: non-sticky shared `$TMPDIR` swap race between the folder check and connect.
+- Review round 16 (two reviewers; permissions side no medium or high, bridge side one medium):
+  - Medium fixed: `read_file` on a picture through `fxtool` returned its text "image attached"
+    with exit 0 while the image was dropped. `tool_bridge_agent.call` now turns a result with
+    an image into a tool error that says to call the tool directly.
+  - Lows fixed: a turn's cancel leaves a command's question alone (`denyTurnPermissionLocked`),
+    and a cancelled turn's own request that waited behind it is denied unasked; stdout failure
+    wording only says the tool ran for a call (`client.callsTool`) and drops the buffered
+    summary line.
+  - Documented: `fxtool` file changes are not tracked for `/undo`.

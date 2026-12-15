@@ -1511,12 +1511,16 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(true, .seq_cst);
         self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
+        self.denyTurnPermissionLocked();
+    }
+
+    /// Declines the request that waits, when it is the turn's own. fork(byok):
+    /// a command's `fxtool` question waiting there is the person's, not the
+    /// turn's, so a turn's cancel leaves it to its own end or the person.
+    fn denyTurnPermissionLocked(self: *WorkerRuntime) void {
+        if (self.pending_permission_any_time) return;
         _ = self.resolvePendingPermissionLocked(
-            permission_request.OwnedPermissionResponse.init(
-                std.heap.c_allocator,
-                .deny,
-                null,
-            ),
+            permission_request.OwnedPermissionResponse.init(std.heap.c_allocator, .deny, null),
         );
     }
 
@@ -1585,9 +1589,7 @@ pub const WorkerRuntime = struct {
             self.cancel_intent.store(true, .seq_cst);
             cancel_marker.wake();
         }
-        if (reach != .turn) _ = self.resolvePendingPermissionLocked(
-            permission_request.OwnedPermissionResponse.init(std.heap.c_allocator, .deny, null),
-        );
+        if (reach != .turn) self.denyTurnPermissionLocked();
         if (reach == .every_wait and self.cancelPendingQuestionBatchLocked()) {
             debug_trace.logf("worker", "pending question cancelled reason=turn_cancel", .{});
         }
@@ -4922,7 +4924,10 @@ pub const WorkerRuntime = struct {
         // fork(byok): checked under the lock that registers it, so a chat's
         // end never misses a question of its commands.
         const any_time_asker: ?u32 = if (any_time) |value| value.asker else null;
-        if (self.pending_permission_waiting or self.anyTimeAskerRetiredLocked(any_time_asker) or anyTimeCancelled(any_time)) {
+        // fork(byok): a turn's own request that waited in line behind a
+        // command's question while its turn was cancelled asks no one.
+        const turn_cancelled = any_time == null and self.turn_cancel_requested.load(.seq_cst);
+        if (self.pending_permission_waiting or turn_cancelled or self.anyTimeAskerRetiredLocked(any_time_asker) or anyTimeCancelled(any_time)) {
             shared_request.?.deinit(alloc);
             shared_request = null;
             return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);

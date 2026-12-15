@@ -281,6 +281,11 @@ fn call(
     // but one that does is kept, as the agent loop keeps a direct call's.
     if (result.result_commit) |commit| try commit.commit();
     if (result.cancelled) return .{ .status = .failed, .bytes = "The call was cancelled." };
+    // fork(byok): an image (`read_file` on a picture) has no text a command
+    // can print, and its text says it is attached, which it would not be.
+    if (returnedImage(result)) {
+        return .{ .status = .tool_error, .bytes = try arena.print("{f} returned an image, which a command cannot take. Call {f} directly to see it.", .{ text_utils.terminalSafe(tool), text_utils.terminalSafe(tool) }) };
+    }
     if (result.model_output.len > capability.max_result_bytes) {
         return .{ .status = .too_large, .bytes = try arena.print("{f} returned {d} bytes, more than a command takes from one call.", .{ text_utils.terminalSafe(tool), result.model_output.len }) };
     }
@@ -291,6 +296,11 @@ fn call(
         },
         .bytes = result.model_output,
     };
+}
+
+fn returnedImage(result: anytype) bool {
+    const memory = result.tool_result_memory orelse return false;
+    return memory.tool_images.len > 0 or memory.tool_image_handle != null;
 }
 
 /// Most tools a search returns.
@@ -497,6 +507,37 @@ test "an fxtool call runs as the agent's own call, with the check's authority, a
     cancel.store(true, .release);
     const cancelled = try bridge.call(arena, "fxtool-5", "read_file", "{\"path\":\"note.txt\"}", allowed.allow, &cancel);
     try testing.expectEqual(capability.CallStatus.failed, cancelled.status);
+}
+
+test "fork(byok): a picture read through fxtool is a tool error, not text that says it is attached" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const png_base64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        var png: [std.base64.standard.Decoder.calcSizeUpperBound(png_base64.len) catch unreachable]u8 = undefined;
+        const len = try std.base64.standard.Decoder.calcSizeForSlice(png_base64);
+        try std.base64.standard.Decoder.decode(png[0..len], png_base64);
+        var file = try tmp.dir.createFile(testing.io, "dot.png", .{});
+        defer file.close(testing.io);
+        try file.writeStreamingAll(testing.io, png[0..len]);
+    }
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var rt: tool_runtime.TestRuntime = .{ .workspace_root = root, .permission_mode = .yolo };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const bridge = try testOpen(arena, .{ .ctx = rt.context() });
+    const arguments = "{\"path\":\"dot.png\"}";
+    const allowed = try bridge.authorize(arena, "fxtool-1", "read_file", arguments);
+    try testing.expect(allowed == .allow);
+    const read = try bridge.call(arena, "fxtool-1", "read_file", arguments, allowed.allow, &cancel);
+    try testing.expectEqual(capability.CallStatus.tool_error, read.status);
+    try testing.expect(std.mem.find(u8, read.bytes, "returned an image") != null);
+    try testing.expect(std.mem.find(u8, read.bytes, "attached") == null);
 }
 
 test "a write that needs a person waits for a turn where one can answer later, and is denied where none can" {

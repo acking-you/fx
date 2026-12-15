@@ -34,23 +34,29 @@ fn run(init: std.process.Init) !u8 {
     var err = std.Io.File.stderr().writerStreaming(init.io, &err_buffer);
     const code = client.runArgs(arena, init.io, &out.interface, &err.interface, args) catch |e| {
         if (e == error.WriteFailed and readerLeft(out.err)) return client.exit.ok;
-        if (e == error.WriteFailed and out.err != null) return outputLost(&err.interface, out.err.?);
+        if (e == error.WriteFailed and out.err != null) return outputLost(&err.interface, out.err.?, args);
         return e;
     };
     // stdout first: a reader of both sees the data before the summary line.
     out.interface.flush() catch {
         if (readerLeft(out.err)) return code;
-        return outputLost(&err.interface, out.err orelse error.Unexpected);
+        return outputLost(&err.interface, out.err orelse error.Unexpected, args);
     };
     err.interface.flush() catch {};
     return code;
 }
 
-/// stdout failed after the reply came, so the tool already ran: says so, so
-/// a script does not take exit 1 as a call that never happened and run it
-/// again.
-fn outputLost(err: *std.Io.Writer, failure: std.Io.File.Writer.Error) u8 {
-    err.print("fxtool: the tool ran, but its output could not be written ({s}).\n", .{@errorName(failure)}) catch {};
+/// stdout failed after the reply came. For a call the tool already ran:
+/// says so, so a script does not take exit 1 as a call that never happened
+/// and run it again. The summary still buffered for stderr ("wrote N bytes")
+/// is dropped, since nothing was written.
+fn outputLost(err: *std.Io.Writer, failure: std.Io.File.Writer.Error, args: []const []const u8) u8 {
+    err.end = 0;
+    if (client.callsTool(args)) {
+        err.print("fxtool: the tool ran, but its output could not be written ({s}).\n", .{@errorName(failure)}) catch {};
+    } else {
+        err.print("fxtool: the output could not be written ({s}).\n", .{@errorName(failure)}) catch {};
+    }
     err.flush() catch {};
     return client.exit.failed;
 }

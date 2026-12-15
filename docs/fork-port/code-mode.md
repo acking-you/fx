@@ -261,6 +261,14 @@ program). The client is a small separate executable:
   `$TMPDIR` is a folder others can write to without the sticky bit, another user could swap
   the bridge's folder between `fxtool`'s check of it and its connect; `/tmp` and the per-user
   folders are not open to that.
+* Review round 16 changes and limits: a tool that returns an image (`read_file` on a picture)
+  is a tool error (exit 6) that says to call it directly, since a command cannot take the
+  image; a turn's cancel no longer declines a command's question waiting on the worker, and a
+  cancelled turn's own request that waited behind one asks no one; a stdout that cannot be
+  written drops the "wrote N bytes" line and says the tool ran only for a call. Still: a file
+  a command changes through `fxtool` is not tracked for the TUI's `/undo`, as a change by
+  `sed -i` is not, so `/undo` of an earlier direct edit to that file restores the content from
+  before it and drops the command's change.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

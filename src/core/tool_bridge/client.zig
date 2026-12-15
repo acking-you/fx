@@ -256,6 +256,14 @@ fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {
     return readStdinArguments(arena, reader_end);
 }
 
+test "fork(byok): only a tool call counts as a tool that ran" {
+    try std.testing.expect(callsTool(&.{ "read_file", "{}" }));
+    try std.testing.expect(callsTool(&.{ "call", "list" }));
+    for ([_][]const []const u8{ &.{}, &.{"--help"}, &.{"list"}, &.{"info"}, &.{ "help", "read_file" }, &.{ "search", "x" } }) |args| {
+        try std.testing.expect(!callsTool(args));
+    }
+}
+
 test "fork(byok): fxtool drops a byte order mark, and says why arguments are not one object" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -463,6 +471,13 @@ pub fn runArgs(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, args: [
         .info => |json| runInfo(arena, io, out, err, json),
         .command => |command| run(arena, io, out, err, command),
     };
+}
+
+/// fork(byok): whether `args` ask to call a tool, so a stdout that fails
+/// afterwards means the tool ran, where `list`, `help` or `info` only looked.
+pub fn callsTool(args: []const []const u8) bool {
+    const parsed = parseArgs(args) catch return false;
+    return parsed == .command and parsed.command == .call;
 }
 
 const Parsed = union(enum) {
