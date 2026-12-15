@@ -61,6 +61,18 @@ pub const ApprovalPrompt = struct {
     /// person's even in a run its parent started, so it shows wherever the
     /// person looks.
     any_time: bool = false,
+    /// fork(byok): the awake clock's millisecond when an `any_time` question
+    /// showed. It can show while the person types their next message, so
+    /// for `any_time_key_guard_ms` it takes no key (`holdsKeys`): a key meant
+    /// for the composer (Enter, `1`, `2`) never answers it.
+    any_time_shown_ms: i64 = 0,
+
+    pub const any_time_key_guard_ms: i64 = 700;
+
+    /// fork(byok): whether a key now is dropped rather than read as an answer.
+    pub fn holdsKeys(self: ApprovalPrompt, now_ms: i64) bool {
+        return self.any_time and self.request != null and now_ms - self.any_time_shown_ms < any_time_key_guard_ms;
+    }
 
     pub fn deinit(self: *ApprovalPrompt, alloc: Allocator) void {
         self.clearWithReason(alloc, "deinit");
@@ -68,6 +80,18 @@ pub const ApprovalPrompt = struct {
 
     pub fn isActive(self: ApprovalPrompt) bool {
         return self.request != null;
+    }
+
+    test "fork(byok): a command's question takes no key just after it shows" {
+        var prompt: ApprovalPrompt = .{ .any_time = true, .any_time_shown_ms = 1_000 };
+        try std.testing.expect(!prompt.holdsKeys(1_100)); // no request
+        var label = "x".*;
+        prompt.request = .{ .label = &label };
+        defer prompt.request = null;
+        try std.testing.expect(prompt.holdsKeys(1_100));
+        try std.testing.expect(!prompt.holdsKeys(1_000 + any_time_key_guard_ms));
+        prompt.any_time = false;
+        try std.testing.expect(!prompt.holdsKeys(1_100));
     }
 
     /// Returns a borrowed immutable view of the active prompt. Every slice in

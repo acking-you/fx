@@ -85,6 +85,11 @@ A bridge call gets exactly the check a direct call by the same agent would get a
   ACP `session/request_permission` (so libfx and infx hosts answer it like any other), or a
   subagent's parent. An "always" answer is the same grant a direct call would store.
 * `web_fetch` keeps the fork's rule (no review, owner's decision 2026-12-14).
+* A command's call of a host tool never gets a decision from automatic review: the review sees
+  only the call, not the command or the files that fed it, so a file the command read could
+  steer a call such as sending mail. Where a direct call would go to review, a person is asked
+  instead (`InvalidReason.command_host_call`), or, with no one to ask, the call is refused and
+  says to call the tool directly. Built-in tools keep their review, which reads their target.
 * A subagent's command acts with that subagent's identity and limits: its live authority (its
   tools and integrations, rules, approvals and permission mode), resolved when the request opens,
   as its direct call resolves it. `fxtool list` shows only what it may call.
@@ -210,6 +215,12 @@ program). The client is a small separate executable:
   closed stderr turns exits 5 and 6 into 1; one command's calls waiting on its question can
   hold all 64 requests; Windows uses `TEMP` as is, so a `TEMP` other users can write lets them
   replace a stopped bridge's `fxtool` for a program still running.
+* Review round 10 limits: a subagent's command can type into a shell its parent left open
+  (`write_stdin` takes a session id, and the sessions belong to the user, not to one agent);
+  automatic review of a command's call reads the root request as it stood when the bridge
+  opened the call, not a newer message the user sent while the command ran; and the token sits
+  in the command's environment, so a command that prints its environment (`env`) shows it in
+  the transcript. It stops working when the command ends.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the
@@ -235,7 +246,8 @@ program). The client is a small separate executable:
   on Windows (no owner check there), each bridge writes its own `<bridge folder>/bin/fxtool`
   after the socket listens, removed when it stops (or by the next sweep after a kill); after
   such a failure starts try the shared folder again after 10 minutes.
-* fx runs `fxtool --help` once per process (10 s at most): on a temporary folder mounted `noexec`
+* fx runs `fxtool --help` once per process for the shared folder, and once per base for a
+  bridge's own folder (10 s at most): on a temporary folder mounted `noexec`
   it tries `$XDG_RUNTIME_DIR`, then `/tmp`; when no folder runs it, code mode is unavailable for
   the process and nothing is lent. Only a refusal to run the file counts as that; a probe that
   starts but exits non-zero or is killed counts as a passing failure. A start that

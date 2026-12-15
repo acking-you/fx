@@ -1819,6 +1819,12 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             if (approvalOwnsCurrentSurface(app, agent)) {
+                // fork(byok): a command's question that just showed may have
+                // come up while the person typed; their key is dropped.
+                if (agent.approval_prompt.holdsKeys(io_mod.awakeMilliTimestamp())) {
+                    debug_trace.logf("input", "approval dropped key reason=command_question_just_shown", .{});
+                    return true;
+                }
                 if (byte >= 0x80) {
                     if (agent.approval_prompt.isAmending()) {
                         try handleTextByte(app, agent, .approval_amendment, byte, max_input_len);

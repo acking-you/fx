@@ -2389,9 +2389,9 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
     const permission_mode: types.PermissionMode = if (state.cfg.mode_registry.lookup(choice.mode)) |mode| mode.permission_mode else .ask;
     try writeBashFirstConfigOption(w, state.bash_first, permission_mode);
     // fork(byok): CodeMode. Listed on every host, so a client sees one set
-    // of options; where the `fxtool` bridge does not run, it lends nothing.
+    // of options; it reads On only where `fxtool` serves (`codeModeServes`).
     try w.writeAll(",");
-    try writeCodeModeConfigOption(w, state.code_mode.load(.acquire));
+    try writeCodeModeConfigOption(w, server.codeModeServes(state));
     try w.writeByte(']');
 }
 

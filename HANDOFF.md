@@ -650,3 +650,17 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     host "limit reached" exits 6; rich results over 8 MiB exit 6; `fx ask` end can wait on an
     open prompt; closed stderr exits 1; one command can hold all 64 requests while it asks;
     Windows `TEMP` shared with others.
+- Review round 10 (two reviewers; no high, four medium):
+  - A host tool named like an `fxtool` verb (call, list, search, help, info) could not be called
+    as its help said; `fxtool help` now shows `fxtool call NAME`, the guidance says so, and
+    `list`/`search` with split words say to quote them.
+  - Windows wrote and probed `fxtool` on every bridge start; the probe now runs once per base
+    folder in a process.
+  - A command's question shown between turns took keys typed for the composer; the TUI drops
+    keys for 700 ms after it appears.
+  - Automatic review cleared a command's host tool call without seeing the command; such a call
+    now asks a person (or is refused with no one to ask), never the review.
+  - Lows fixed: `/code-mode off` says running commands' calls are refused too; the ACP
+    `code_mode` option reads On only where `fxtool` serves. Documented: a subagent's
+    `write_stdin` reaches the parent's shells, review reads the root request as it stood, the
+    token shows in a printed environment.

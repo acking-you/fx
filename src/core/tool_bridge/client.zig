@@ -375,6 +375,7 @@ pub fn runArgs(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, args: [
             error.MissingTool => "fxtool: name a tool to run.\n",
             error.MissingQuery => "fxtool: search needs a query.\n",
             error.TooManyArguments => "fxtool: too many arguments. Pass a tool's arguments as one JSON object.\n",
+            error.SplitWords => "fxtool: put the words in quotes, as one argument.\n",
         });
         try err.writeAll(usage_text);
         return exit.usage;
@@ -395,7 +396,7 @@ const Parsed = union(enum) {
     command: Command,
 };
 
-const ParseError = error{ MissingTool, MissingQuery, TooManyArguments };
+const ParseError = error{ MissingTool, MissingQuery, TooManyArguments, SplitWords };
 
 fn parseArgs(args: []const []const u8) ParseError!Parsed {
     if (args.len == 0) return .usage;
@@ -408,12 +409,12 @@ fn parseArgs(args: []const []const u8) ParseError!Parsed {
         return error.TooManyArguments;
     }
     if (std.mem.eql(u8, verb, "list")) {
-        if (rest.len > 1) return error.TooManyArguments;
+        if (rest.len > 1) return error.SplitWords;
         return .{ .command = .{ .list = if (rest.len == 1) rest[0] else "" } };
     }
     if (std.mem.eql(u8, verb, "search")) {
         if (rest.len == 0) return error.MissingQuery;
-        if (rest.len > 1) return error.TooManyArguments;
+        if (rest.len > 1) return error.SplitWords;
         return .{ .command = .{ .search = rest[0] } };
     }
     if (std.mem.eql(u8, verb, "help")) {

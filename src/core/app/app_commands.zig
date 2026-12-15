@@ -1823,8 +1823,9 @@ pub fn Handlers(comptime App: type) type {
 
         /// fork(byok): `/code-mode [on|off]`; no argument toggles it. With it
         /// on, the commands the agents run call their other tools with
-        /// `fxtool`, and the model is told so from the next turn. A command
-        /// started while it was on keeps its `fxtool`. The `code_mode`
+        /// `fxtool`, and the model is told so from the next turn. Turning it
+        /// off also refuses the `fxtool` calls of commands already running.
+        /// The `code_mode`
         /// setting sets it for every session.
         fn commandCodeMode(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
@@ -1857,7 +1858,7 @@ pub fn Handlers(comptime App: type) type {
                 .topic = "tool_mode",
                 .tone = .neutral,
                 .body = if (!next)
-                    "Code mode disabled. New commands get no fxtool."
+                    "Code mode disabled. Commands get no fxtool, and calls from running ones are refused."
                 else if (tool_bridge.usable() and tool_bridge.startsPaused())
                     "Code mode enabled. fxtool could not start lately, and fx tries again later."
                 else if (tool_bridge.usable())

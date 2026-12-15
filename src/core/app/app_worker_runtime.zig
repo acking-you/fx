@@ -966,6 +966,7 @@ pub fn Runtime(comptime App: type) type {
             {
                 if (!keep_lent and pending_request != null and agent.approval_prompt.isActive()) {
                     agent.approval_prompt.any_time = snapshot.pending_permission_any_time;
+                    if (approval_changed) agent.approval_prompt.any_time_shown_ms = io_mod.awakeMilliTimestamp();
                 }
             }
             const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and

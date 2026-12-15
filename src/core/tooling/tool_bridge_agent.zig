@@ -374,7 +374,8 @@ fn writeHelp(arena: Allocator, writer: *std.Io.Writer, tool: Callable) !void {
         .builtin => |spec| try model_tool_schema.writeObjectSchema(arena, writer, spec.model_schema.input_schema),
         .host => |definition| try text_utils.writeJsonCompact(definition.input_schema, writer),
     }
-    try writer.writeAll("\nCall: fxtool ");
+    // A tool named like one of fxtool's verbs is reached only through `call`.
+    try writer.writeAll(if (capability.namedLikeVerb(tool.name())) "\nCall: fxtool call " else "\nCall: fxtool ");
     try writer.print("{f}", .{text_utils.terminalSafe(tool.name())});
     try writer.writeAll(" '<arguments as JSON>'\n");
 }

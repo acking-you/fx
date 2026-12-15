@@ -1014,6 +1014,7 @@ fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall, call
         .origin = if (ctx.lifecycle_scope.kind == .subagent) .subagent else .root,
         .trusted_root_context = auto_classifier_context.rootUserRequestContext(ctx.root_user_intent_context) orelse "",
         .current_turn_untrusted_messages = ctx.current_turn_messages,
+        .command_host_call = caller != .toolbox and hostTool(ctx, call.name),
     };
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
@@ -1046,6 +1047,13 @@ fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall, call
         if (outcome.auto_review_result) |result| result.rationale else null,
         outcome.auto_review_failure,
     ) };
+}
+
+/// fork(byok): whether `name` is a host's own tool, which a command's call
+/// leaves to a person rather than the safety review.
+fn hostTool(ctx: Context, name: []const u8) bool {
+    const tool = ctx.tool_registry.lookup(name) orelse return false;
+    return tool.executor_kind == .host;
 }
 
 /// fork(byok): whether a bridge call's request was let go while the person
@@ -5184,6 +5192,47 @@ test "fork(byok): a CodeMode check that asks no one reads a review with no decis
     // A check that asks no one, as a recheck after a wait for room, leaves
     // the call to whatever a person said at its own prompt.
     try std.testing.expect((try checkBridgeCall(rt.context(), arena, call, true)) == .needs_person);
+}
+
+test "fork(byok): a command's host tool call goes to a person, not the safety review" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"send_note","description":"Send a note","inputSchema":{"type":"object"},"readOnly":false}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+    var reviewer = TestAutoReview{};
+    var rt = TestRuntime{
+        .workspace_root = "/tmp/workspace",
+        .tool_registry = host_tools.toolSet().registry,
+        .permission_mode = .auto,
+        .interactive = false,
+        .auto_classifier = reviewer.classifier(),
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: ToolCall = .{ .id = "fxtool-1", .name = "send_note", .arguments_json = "{}" };
+    // The agent's own call goes to the review, which clears it.
+    try std.testing.expect((try checkNestedCallAuthority(rt.context(), arena, call, .toolbox)) == .allow);
+    try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+    // A command's call does not: the review cannot see the command or what
+    // it read, so a person decides.
+    const held = try checkBridgeCall(rt.context(), arena, call, true);
+    try std.testing.expect(held == .needs_person);
+    try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+    // With no one to ask, it is refused and says to call the tool directly.
+    const refused = try checkBridgeCall(rt.context(), arena, call, false);
+    try std.testing.expect(refused == .deny);
+    try std.testing.expect(std.mem.indexOf(u8, refused.deny, "Call the tool directly") != null);
+    try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
 }
 
 test "web_fetch permits valid public hosts by default" {

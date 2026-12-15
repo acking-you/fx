@@ -52,6 +52,14 @@ pub const Authorization = union(enum) {
 /// one call (`max_result_bytes`); fx kept none of it.
 pub const CallStatus = enum { ok, tool_error, failed, busy, too_large };
 
+/// fork(byok): whether `fxtool NAME` reads `NAME` as one of its own verbs
+/// rather than a tool, so a tool of that name is called as `fxtool call NAME`.
+pub fn namedLikeVerb(name: []const u8) bool {
+    const verbs = [_][]const u8{ "call", "list", "search", "help", "info", "-h", "--help" };
+    for (verbs) |verb| if (std.mem.eql(u8, name, verb)) return true;
+    return false;
+}
+
 /// How long a request may wait for room in the bridge's queue for a call in
 /// flight.
 pub const room_wait_ms: u32 = 120_000;
@@ -203,4 +211,10 @@ test "the room wait is 2 minutes unless a test names a positive one" {
     var writer: std.Io.Writer = .fixed(&buffer);
     try formatWait(room_wait_ms, &writer);
     try std.testing.expectEqualStrings("2 minutes", writer.buffered());
+}
+
+test "fork(byok): a tool named like an fxtool verb is called through call" {
+    try std.testing.expect(namedLikeVerb("search"));
+    try std.testing.expect(namedLikeVerb("call"));
+    try std.testing.expect(!namedLikeVerb("search_files"));
 }

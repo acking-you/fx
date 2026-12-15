@@ -232,6 +232,9 @@ const Bridge = struct {
     /// marked the shared helper's folder used, so a bridge that runs for
     /// weeks keeps marking it as commands register (`markSharedHelperUsed`).
     shared_helper_marked_ms: std.atomic.Value(i64) = .init(0),
+    /// fork(byok): the hash of the base in which a start's own `fxtool` last
+    /// ran its probe, or 0, so later starts there skip it (`helperFor`).
+    own_helper_ran_in: u64 = 0,
     /// fork(byok): set once no folder fx tried could run `fxtool`, as when
     /// every temporary folder is mounted noexec. Every later `register` then
     /// fails at once, and `usable` says so, so no start spawns the probe again.
@@ -1165,7 +1168,8 @@ const shared_helper_prefix = "fx-tool-bin-";
 /// other programs in it while a program a command left running still looks
 /// there. It is written and probed once per process. Where neither runs it,
 /// and on Windows, whose folders this code cannot check, the bridge writes
-/// its own `<dir>/bin`, removed when it stops. Commands put the shared folder
+/// its own `<dir>/bin`, removed when it stops, and probes it only the first
+/// time in each base (`Bridge.own_helper_ran_in`). Commands put the shared folder
 /// first on `PATH`, so an older `fxtool` elsewhere does not shadow it, and the
 /// bridge's own folder last (`Registration.helper_first`, `unified_exec`).
 fn helperFor(io: std.Io, dir_path: []const u8) !HelperPaths {
@@ -1180,7 +1184,14 @@ fn helperFor(io: std.Io, dir_path: []const u8) !HelperPaths {
     errdefer gpa.free(path);
     try writeHelper(io, dir, path);
     errdefer removeHelper(io, dir, path);
-    if (!try helperRuns(io, path)) return error.HelperNotRunnable;
+    // The same build's helper in the same base ran before in this process:
+    // the base's file system runs programs, so the start spends no probe
+    // (on Windows, and in the fallback, each start writes its own).
+    const base_key = std.hash.Wyhash.hash(0, std.Io.Dir.path.dirname(dir_path) orelse dir_path);
+    if (bridge.own_helper_ran_in != base_key) {
+        if (!try helperRuns(io, path)) return error.HelperNotRunnable;
+        bridge.own_helper_ran_in = base_key;
+    }
     return .{ .dir = dir, .path = path, .owned = true };
 }
 

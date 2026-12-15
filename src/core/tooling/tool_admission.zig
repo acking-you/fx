@@ -1322,6 +1322,7 @@ fn unavailableReviewExplanation(
             .{ cause, ask },
         ),
         .turn_review_budget_exhausted => arena.print("Safety review unavailable: this turn used all of its reviews. {s}", .{ask}),
+        .command_host_call => arena.print("A running command asked for this host tool, and the safety review cannot see the command. {s}", .{ask}),
         .reviewer_unconfigured, .transport_unconfigured => arena.print("Safety review unavailable: no reviewer is set up. {s}", .{ask}),
         .stored_answers_unread => arena.print("Safety review unavailable: the reviewer could not read all of your earlier answers. {s}", .{ask}),
         .routing_restricted => arena.print("Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the typesafeai/jev review cannot be limited to them. {s}", .{ask}),
@@ -1434,6 +1435,8 @@ fn automaticReviewOutcome(
         );
         return reviewerUnavailableOutcome(input, arena, call, .turn_review_budget_exhausted);
     }
+    // fork(byok): a command's host tool call is for a person, not the review.
+    if (review_turn.command_host_call) return reviewerUnavailableOutcome(input, arena, call, .command_host_call);
 
     var request = reviewRequestForCall(
         input,

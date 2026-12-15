@@ -104,6 +104,11 @@ pub const InvalidReason = enum {
     /// (`GatewayRouting.restricts`), so it is not sent. Only the
     /// `typesafeai/jev` review on AI Gateway's evaluation endpoint gives it.
     routing_restricted,
+    /// fork(byok): a running command's `fxtool` call of a host tool. The
+    /// review sees only the call, not the command or what fed it, so it
+    /// could clear a call that a file the command read asked for; a person
+    /// decides instead (`ReviewTurnContext.command_host_call`).
+    command_host_call,
 
     pub fn is_malformed_completion(self: InvalidReason) bool {
         return switch (self) {
@@ -370,6 +375,10 @@ pub const ReviewTurnContext = struct {
     /// Borrowed current-turn messages used only to derive compact host
     /// provenance before provider review. Their content is never serialized.
     current_turn_untrusted_messages: []const types.ChatMessage = &.{},
+    /// fork(byok): the call is a running command's `fxtool` call of a host
+    /// tool. No review clears it: a person answers, or it is held
+    /// (`InvalidReason.command_host_call`).
+    command_host_call: bool = false,
 };
 
 pub const ReviewRequest = struct {
