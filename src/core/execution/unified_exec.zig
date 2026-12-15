@@ -197,9 +197,12 @@ pub const Manager = struct {
         /// bridge's (`tool_bridge` `Registration.environment`). Borrowed for
         /// the call.
         extra_environment: []const command_runner.EnvironmentVariable = &.{},
-        /// fork(byok): a folder put first on the command's `PATH`, such as the
-        /// one that holds `fxtool`. Borrowed for the call.
-        path_prepend: ?[]const u8 = null,
+        /// fork(byok): a folder put last on the command's `PATH`, such as the
+        /// one that holds `fxtool`: last, so a folder that is gone later and
+        /// made again by someone else can never stand in for another
+        /// program a command or what it left running looks up. Borrowed for
+        /// the call.
+        path_append: ?[]const u8 = null,
         /// fork(byok): told once when the command's shell has ended, on every
         /// path, also when the command never starts, so access lent to the
         /// command ends with it (`tool_bridge` `commandEnded`).
@@ -768,7 +771,7 @@ const output_projection_omitted = "\n[... live output omitted while the consumer
 
 /// fork(byok): the environment a command starts with: fx's own (or the scoped
 /// one a host gave this thread), then `child_env`'s variables for the agent,
-/// then `extra_environment`, then `path_prepend` first on `PATH`. Inherited
+/// then `extra_environment`, then `path_append` last on `PATH`. Inherited
 /// bridge variables go with `child_env`'s, so a command gets only the access
 /// this request lends it. The caller owns the map.
 fn commandEnvironment(alloc: Allocator, request: Manager.ExecRequest) !std.process.Environ.Map {
@@ -776,10 +779,10 @@ fn commandEnvironment(alloc: Allocator, request: Manager.ExecRequest) !std.proce
     errdefer environment.deinit();
     try child_env.apply(&environment, request.identity);
     for (request.extra_environment) |variable| try environment.put(variable.name, variable.value);
-    if (request.path_prepend) |folder| {
+    if (request.path_append) |folder| {
         const separator: u8 = if (comptime builtin.target.os.tag == .windows) ';' else ':';
         const path = if (environment.get("PATH")) |rest|
-            try std.mem.concat(alloc, u8, &.{ folder, &.{separator}, rest })
+            try std.mem.concat(alloc, u8, &.{ rest, &.{separator}, folder })
         else
             try alloc.dupe(u8, folder);
         defer alloc.free(path);
@@ -2566,20 +2569,20 @@ const TestEndNotice = struct {
     }
 };
 
-test "fork(byok): a command gets child_env's variables, the extra ones, and the folder first on PATH" {
+test "fork(byok): a command gets child_env's variables, the extra ones, and the folder last on PATH" {
     if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
     var manager = Manager.init(std.testing.allocator);
     defer manager.deinit();
     const extra = [_]command_runner.EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = "lent" }};
     for ([_]bool{ false, true }) |tty| {
         var result = try manager.exec(std.testing.allocator, .{
-            .command = "printf '%s|%s|%s|%s' \"$FX_SESSION_ID\" \"$FX_AGENT\" \"$FX_TOOL_TOKEN\" \"${PATH%%:*}\"",
+            .command = "printf '%s|%s|%s|%s' \"$FX_SESSION_ID\" \"$FX_AGENT\" \"$FX_TOOL_TOKEN\" \"${PATH##*:}\"",
             .cwd = "/tmp",
             .tty = tty and pseudo_terminal.supported(),
             .yield_time_ms = 5_000,
             .identity = .{ .session_id = "chat-7", .agent = "reviewer" },
             .extra_environment = &extra,
-            .path_prepend = "/opt/fxtool-test-bin",
+            .path_append = "/opt/fxtool-test-bin",
         });
         defer result.deinit(std.testing.allocator);
         try std.testing.expectEqual(Manager.Status.exited, result.status);

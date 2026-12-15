@@ -94,11 +94,14 @@ A bridge call gets exactly the check a direct call by the same agent would get a
   only inside a turn), the request waits up to 2 minutes for a turn of its agent, then fails
   with exit 3 and a reason (upstream's `needs_turn`). Stage 3 finds which surfaces need this.
   When a turn runs and still no one can be asked (an ACP client that takes no permission
-  request), the check runs again every 250 ms, and those pauses count toward the same 2 minutes,
-  after which the call is denied.
-* A call that waited for room (16 already running) checks its agent again before it runs: an
-  agent that ended, CodeMode turned off, or a mode or tool change that no longer holds the tool
-  fails the call, and nothing runs.
+  request), the check runs again after a pause that starts at 250 ms and doubles up to 4 s (other
+  requests do not cut it short); the pauses count toward the same 2 minutes, after which the call
+  is denied. Each check opens the agent anew in one of two arenas that take turns, so a request
+  keeps only its last two.
+* A call that waited for room (16 already running) runs the whole check again before it runs,
+  and runs with what that check allows: an agent that ended, CodeMode turned off, or a changed
+  mode, rule or approval decides it as it would a new call. A check that now needs a person fails
+  the call (it waited, and may wait again), and nothing runs.
 
 A request's memory (the copied context with the agent's credentials, the arguments, the result)
 comes from an allocator that zeroes what it gives back.
@@ -132,7 +135,9 @@ Port upstream's bridge, generalised from MCP tools to any tool:
   every program fx starts, and from what a login shell's startup files leave behind.
   Unified Exec gains an environment per command (`ExecRequest.environment`, used by both the
   pipe and the pty spawn), built from the scoped environment plus `child_env.apply` plus the two
-  bridge variables and a `PATH` prepend of the helper's folder. As a side effect `exec_command`
+  bridge variables and the helper's folder appended to `PATH` (last, so a folder that is gone
+  later and made again by someone else can never stand in for `git` or `ls` in a program a
+  command left running). As a side effect `exec_command`
   children get `FX_SESSION_ID`/`FX_AGENT` as `run_command` children already do.
 
 ## The `fxtool` helper
@@ -151,20 +156,23 @@ program). The client is a small separate executable:
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the
-  helper's SHA-256>/fxtool` beside the bridge folders, so every command's `PATH` names the same
-  folder and a program a command leaves running keeps a `PATH` entry that stays. A process writes
-  and checks it once: the folder and file must be this user's with no group or other rights,
-  opened through no link, and hold this build's bytes, or fx writes them again under a new name
-  and renames it in place. The sweep never touches these folders; an old build's stays until the
-  system clears its temporary folder (one file, a few hundred KB). Where the shared folder is not
-  this user's alone, and on Windows (no owner check there), each bridge writes its own
-  `<bridge folder>/bin/fxtool` after the socket listens, removed when it stops (or by the next
-  sweep after a kill).
+  helper's SHA-256>/fxtool`, in the user's cache folder (`$XDG_CACHE_HOME/fx`, else
+  `~/.cache/fx`, or `~/Library/Caches/fx` on macOS) or else in `$XDG_RUNTIME_DIR`: folders only
+  this user can write, unlike a shared `/tmp`, where another user could make the folder first or
+  make it again after a cleaner removed it. Every command's `PATH` names the same folder, and a
+  program a command leaves running keeps a `PATH` entry that stays. A process writes and checks it
+  once: the root, the folder and the file must be this user's with no group or other rights,
+  opened through no link, and hold this build's bytes, or fx writes the file again under a new
+  name and renames it in place. An old build's folder stays (one file, a few hundred KB). Where
+  neither root serves (no home, a `noexec` home), and on Windows (no owner check there), each
+  bridge writes its own `<bridge folder>/bin/fxtool` after the socket listens, removed when it
+  stops (or by the next sweep after a kill).
 * fx runs `fxtool --help` once per process (10 s at most): on a temporary folder mounted `noexec`
   it tries `$XDG_RUNTIME_DIR`, then `/tmp`; when no folder runs it, code mode is unavailable for
-  the process and nothing is lent. A start that fails for another reason (no Winsock, no room for
-  a socket) keeps code mode off for 60 s before the next try, so commands meanwhile neither pay
-  for it nor see `fxtool`. Mach-O output from the Zig linker is ad-hoc signed, so it runs on arm64
+  the process and nothing is lent. Only a refusal to run the file counts as that. A start that
+  fails for a passing reason (a probe that timed out, no Winsock, no room for a socket) is not
+  tried again for 60 s; commands meanwhile get no `fxtool`, while the setting and the model's
+  guidance stay as they are. Mach-O output from the Zig linker is ad-hoc signed, so it runs on arm64
   macOS.
 * The napi and wasm surfaces have no Unified Exec, so they embed nothing.
 
@@ -182,7 +190,7 @@ differs:
 | Handles a command inherits | none (close-on-exec) | none (`WSA_FLAG_NO_HANDLE_INHERIT`, and accepted sockets marked so) |
 | Client (`fxtool`) | `connect(2)` to the socket | reads the file, refuses any host but `127.0.0.1`, connects through `std.Io.net` |
 | Base folders | `$TMPDIR` (or `/tmp`), `$XDG_RUNTIME_DIR`, `/tmp` | `%TEMP%`, then `%TMP%` |
-| Helper | the shared `fx-tool-bin-<hash>/fxtool`, mode 0700 | `bin\fxtool.exe` in the bridge's folder, found on `PATH` by Git Bash (fx runs commands with Git Bash there, `docs/fork-port/windows.md`) |
+| Helper | the shared `fx-tool-bin-<hash>/fxtool` in the user's cache folder, mode 0700 | `bin\fxtool.exe` in the bridge's folder, found on `PATH` by Git Bash (fx runs commands with Git Bash there, `docs/fork-port/windows.md`) |
 | Private folder | mode 0700, owner checked by the sweep | created with a protected DACL that grants only its owner (`D:P(A;OICI;FA;;;OW)`), so a shared `TEMP` lets no one else in |
 
 Any local program can connect to a loopback port, where only this user can reach a 0700 folder.

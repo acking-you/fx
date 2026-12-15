@@ -563,3 +563,18 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     session approval from the answer to its question.
   - Note: `exec_command` children get `FX_SESSION_ID`/`FX_AGENT` even with code mode off, as
     `run_command` children do (intended).
+- Review round 3 (two reviewers):
+  - Security: the round 2 shared folder sat in `/tmp`, where another user could make
+    `fx-tool-bin-<hash>` first (forcing the per-bridge fallback, whose folder goes at stop and can
+    be made again with planted programs) or after a cleaner removed it. Now the shared folder is
+    in the user's cache folder or `$XDG_RUNTIME_DIR` (root, folder and file checked private), and
+    commands get the helper folder appended to `PATH`, never first.
+  - TUI use-after-free: a bridge request's context now copies the workspace access scope,
+    workspace root and skills folder (`/workspace add|remove` frees them while a request runs).
+  - The recheck pause really waits (other requests' changes don't end it), grows 250 ms to 4 s,
+    and checks use two arenas that take turns.
+  - A call that waited for room runs the whole permission check again and uses its result.
+  - A probe that times out or lacks resources backs off 60 s instead of turning code mode off for
+    good; `usable()` reports only the permanent state, so settings and guidance don't flip.
+  - A cancelled or withdrawn request's TUI question comes down; Esc on a stale question keeps the
+    turn's prompt; `/code-mode on` says when fxtool cannot run here.

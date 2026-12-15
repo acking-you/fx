@@ -174,16 +174,6 @@ pub const Capability = struct {
         lookup: Lookup,
         cancel: *std.atomic.Value(bool),
     ) anyerror!CallOutcome,
-    /// fork(byok): whether `tool` may still be called as the agent stands
-    /// now, its mode's tools and the tools it has, without asking anyone. A
-    /// call that waited for room checks it again before it runs. Null: yes.
-    permits_fn: ?*const fn (context: *anyopaque, tool: []const u8) bool = null,
-
-    pub fn permits(self: Capability, tool: []const u8) bool {
-        const permits_fn = self.permits_fn orelse return true;
-        return permits_fn(self.context, tool);
-    }
-
     pub fn authorize(self: Capability, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8) anyerror!Authorization {
         return self.authorize_fn(self.context, arena, request_id, tool, arguments_json);
     }

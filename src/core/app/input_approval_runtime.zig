@@ -162,6 +162,18 @@ pub fn ApprovalRuntime(comptime App: type) type {
             app.approval_screen.clear();
         }
 
+        /// fork(byok): Esc on a command's `fxtool` question. The screen's
+        /// copy can trail the worker: the question it shows may have ended,
+        /// and the turn's own may wait in its place. Only a deny of the
+        /// question shown clears the prompt; otherwise the next sync shows
+        /// what waits.
+        fn denyShownAnyTimeQuestion(app: *App, agent: *AppAgent) void {
+            const shown_id = if (agent.approval_prompt.request) |request| request.id else 0;
+            if (agent.worker.denyAnyTimePermission(shown_id)) {
+                clearApprovalPrompt(app, agent, "fxtool_denied");
+            }
+        }
+
         fn clearApprovalPromptAfterSubmission(app: *App, agent: *AppAgent) void {
             agent.approval_prompt.clearAfterAcceptedSubmission(app.alloc);
             app.approval_screen.clear();
@@ -379,8 +391,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 @hasDecl(@TypeOf(agent.worker), "denyAnyTimePermission"))
             {
                 if (agent.approval_prompt.any_time) {
-                    _ = agent.worker.denyAnyTimePermission();
-                    clearApprovalPrompt(app, agent, "fxtool_denied");
+                    denyShownAnyTimeQuestion(app, agent);
                     requestActiveSurfaceFrame(app);
                     return;
                 }
@@ -489,4 +500,52 @@ test "approval wheel keeps scrolling a committed command review after review syn
     try ApprovalRuntime(WheelApp).handleApprovalWheel(&app, (&app).agent(), .up);
     try std.testing.expectEqual(@as(usize, 3), app.approval_screen.document_scroll_rows);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+}
+
+test "fork(byok): Esc on a command's fxtool question keeps the prompt when the question shown no longer waits" {
+    const AnyTimeWorker = struct {
+        waiting_id: u64 = 0,
+        denied: usize = 0,
+
+        pub fn denyAnyTimePermission(self: *@This(), request_id: u64) bool {
+            if (self.waiting_id == 0 or self.waiting_id != request_id) return false;
+            self.waiting_id = 0;
+            self.denied += 1;
+            return true;
+        }
+    };
+    const EscApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            approval_prompt: approval_prompt.ApprovalPrompt = .{},
+            worker: AnyTimeWorker = .{},
+        } = .{},
+        approval_screen: interaction_state.ApprovalScreenState = .{},
+
+        fn deinit(self: *@This()) void {
+            self.agent().approval_prompt.deinit(self.alloc);
+        }
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var app = EscApp{ .alloc = alloc };
+    defer app.deinit();
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .id = 7, .label = "Allow fxtool call?" }));
+    app.agent().approval_prompt.any_time = true;
+
+    // The question shown ended; the worker now waits on another.
+    app.agent().worker.waiting_id = 8;
+    ApprovalRuntime(EscApp).denyShownAnyTimeQuestion(&app, (&app).agent());
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.denied);
+
+    // The question shown still waits: Esc denies it and clears the prompt.
+    app.agent().worker.waiting_id = 7;
+    ApprovalRuntime(EscApp).denyShownAnyTimeQuestion(&app, (&app).agent());
+    try std.testing.expect(!app.agent().approval_prompt.isActive());
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.denied);
 }

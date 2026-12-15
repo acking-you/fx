@@ -161,7 +161,7 @@ pub const Registration = struct {
         return &self.variables;
     }
 
-    /// fork(byok): the folder to put first on the command's `PATH`, so it runs
+    /// fork(byok): the folder to put last on the command's `PATH`, so it runs
     /// `fxtool` by name (`helper.zig`). Valid as `environment` is.
     pub fn helperDir(self: *const Registration) []const u8 {
         return self.helper_dir;
@@ -214,14 +214,17 @@ const Bridge = struct {
     /// fork(byok): the shared helper this process found running, kept across
     /// stops, so later starts neither write nor probe it again.
     shared_helper: ?SharedHelper = null,
+    /// fork(byok): set once no folder for the shared helper served, so each
+    /// start writes its own (`helperFor`).
+    shared_helper_failed: bool = false,
     /// fork(byok): set once no folder fx tried could run `fxtool`, as when
     /// every temporary folder is mounted noexec. Every later `register` then
     /// fails at once, and `usable` says so, so no start spawns the probe again.
     unusable: std.atomic.Value(bool) = .init(false),
     /// fork(byok): after a start fails for another reason (no Winsock, no
-    /// room for a socket), the awake clock's millisecond before which no
-    /// start is tried and `usable` says false, so commands meanwhile neither
-    /// pay for a failing start nor offer fxtool.
+    /// room for a socket, a probe that timed out), the awake clock's
+    /// millisecond before which no start is tried, so commands meanwhile do
+    /// not pay for a failing start.
     failed_until_ms: std.atomic.Value(i64) = .init(0),
     listener: ?sock.Listener = null,
     /// The accept loop, awaited when the bridge stops.
@@ -732,7 +735,7 @@ fn startLocked(io: std.Io) !void {
         closer.await(io);
         bridge.closer = null;
     }
-    if (!usable()) return error.ToolBridgeUnusable;
+    if (!usable() or backingOff()) return error.ToolBridgeUnusable;
     startInBases(io) catch |err| {
         switch (err) {
             error.Canceled, error.ToolBridgeUnusable => {},
@@ -765,14 +768,20 @@ fn startInBases(io: std.Io) !void {
     return error.ToolBridgeUnusable;
 }
 
-/// fork(byok): whether the bridge can serve commands: false once no folder
-/// could run `fxtool` (`Bridge.unusable`), and for a while after a start
-/// failed for another reason (`Bridge.failed_until_ms`). True before the
-/// first start.
+/// fork(byok): whether the bridge can serve commands in this process: false
+/// once no folder could run `fxtool` (`Bridge.unusable`). True before the
+/// first start, and while a failed start waits to be tried again
+/// (`backingOff`), so the setting and the model's guidance stay as they are
+/// through a passing failure; a command then simply gets no `fxtool`.
 pub fn usable() bool {
-    if (bridge.unusable.load(.acquire)) return false;
+    return !bridge.unusable.load(.acquire);
+}
+
+/// fork(byok): whether a start that failed for a passing reason still keeps
+/// starts off (`Bridge.failed_until_ms`).
+fn backingOff() bool {
     const until = bridge.failed_until_ms.load(.acquire);
-    return until == 0 or io_mod.awakeMilliTimestamp() >= until;
+    return until != 0 and io_mod.awakeMilliTimestamp() < until;
 }
 
 /// fork(byok): the folders a start may make its folder in, in order:
@@ -866,7 +875,7 @@ fn startIn(io: std.Io, base: []const u8) !void {
     // at any point leaves a folder the sweep removes (a socket with a free
     // lock), and before any command gets the socket's path, which only
     // `register` hands out once this start returns.
-    const helper_paths = try helperFor(io, base, dir_path);
+    const helper_paths = try helperFor(io, dir_path);
     errdefer helper_paths.release(io);
     // Errdefers run in reverse: the helper goes, the listener closes, then the socket file goes, then the directory, which needs to be empty.
     // Passed to no child, so the commands fx starts do not inherit the wake pipe.
@@ -912,7 +921,7 @@ fn startIn(io: std.Io, base: []const u8) !void {
 /// thread forked (ETXTBSY) is tried again, so that window ends here too.
 /// True for a build without the helper, which has nothing to run. Fails,
 /// saying nothing of the folder, when fx is ending or has no room for a child.
-fn helperRuns(io: std.Io, helper_path: []const u8) error{ Canceled, TooManyChildren }!bool {
+fn helperRuns(io: std.Io, helper_path: []const u8) error{ Canceled, TooManyChildren, HelperProbeFailed }!bool {
     if (!helper.available()) return true;
     var tries: u8 = 0;
     while (true) : (tries += 1) {
@@ -931,7 +940,10 @@ fn helperRuns(io: std.Io, helper_path: []const u8) error{ Canceled, TooManyChild
             error.Canceled, error.TooManyChildren => |e| return e,
             else => {
                 debug_trace.logf("tool-bridge", "fxtool probe not started err={s}", .{@errorName(err)});
-                return false;
+                // Only a refusal to run the file says the folder runs no
+                // programs; a timeout or a lack of memory or descriptors
+                // passes, so the start fails and is tried again later.
+                return if (probeRefused(err)) false else error.HelperProbeFailed;
             },
         };
         defer gpa.free(result.stdout);
@@ -944,6 +956,12 @@ fn helperRuns(io: std.Io, helper_path: []const u8) error{ Canceled, TooManyChild
 }
 
 const probe_timeout_ms = 10_000;
+
+fn probeRefused(err: anyerror) bool {
+    return err == error.AccessDenied or err == error.PermissionDenied or err == error.InvalidExe or
+        err == error.FileNotFound or err == error.NotDir or err == error.IsDir or err == error.BadPathName or
+        err == error.InvalidName;
+}
 
 /// fork(byok): where a start found `fxtool`. Owned strings; `owned` says the
 /// folder is the bridge's own `<dir>/bin`, which goes when the bridge stops.
@@ -959,30 +977,30 @@ const HelperPaths = struct {
     }
 };
 
-/// fork(byok): the shared helper folder under one base, as this process found it running.
+/// fork(byok): the shared helper folder this process found running.
 const SharedHelper = struct {
-    base: []u8,
     dir: []u8,
     path: []u8,
 };
 
 /// fork(byok): the shared helper folder's name starts so; its hex part is the
-/// helper's own hash, so each fx build has its own and none is ever swept.
+/// helper's own hash, so each fx build has its own.
 const shared_helper_prefix = "fx-tool-bin-";
 
-/// fork(byok): `fxtool` for a start under `base`. On Linux and macOS it is
-/// one folder per user and fx build, `<base>/fx-tool-bin-<hash>`, written and
-/// probed once per process, so every command's PATH is the same and a
-/// program a command leaves running keeps a PATH entry that stays. Where that
-/// folder is not this user's alone, and on Windows, whose folders this code
-/// cannot check, the bridge writes its own `<dir>/bin`.
-fn helperFor(io: std.Io, base: []const u8, dir_path: []const u8) !HelperPaths {
+/// fork(byok): `fxtool` for a start whose bridge folder is `dir_path`. On
+/// Linux and macOS it is one folder per user and fx build,
+/// `fx-tool-bin-<hash>` in the user's cache folder (`$XDG_CACHE_HOME/fx`,
+/// `~/.cache/fx`, `~/Library/Caches/fx`) or else `$XDG_RUNTIME_DIR`: folders
+/// only this user can write, so no one can remove it and make it again with
+/// other programs in it while a program a command left running still looks
+/// there. It is written and probed once per process. Where neither runs it,
+/// and on Windows, whose folders this code cannot check, the bridge writes
+/// its own `<dir>/bin`, removed when it stops; commands put the folder last
+/// on `PATH` either way (`unified_exec`).
+fn helperFor(io: std.Io, dir_path: []const u8) !HelperPaths {
     if (comptime !sock.is_windows) {
-        if (helper.available()) {
-            if (sharedHelper(io, base)) |paths| return paths else |err| switch (err) {
-                error.HelperNotRunnable, error.Canceled, error.TooManyChildren => |e| return e,
-                else => debug_trace.logf("tool-bridge", "shared fxtool folder not used err={s}", .{@errorName(err)}),
-            }
+        if (helper.available() and !bridge.shared_helper_failed) {
+            if (try sharedHelper(io)) |paths| return paths;
         }
     }
     const dir = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ helper_folder, .{dir_path});
@@ -995,18 +1013,71 @@ fn helperFor(io: std.Io, base: []const u8, dir_path: []const u8) !HelperPaths {
     return .{ .dir = dir, .path = path, .owned = true };
 }
 
-fn sharedHelper(io: std.Io, base: []const u8) !HelperPaths {
+/// The shared helper, or null once no folder for it serves (remembered, so
+/// later starts go straight to their own folder).
+fn sharedHelper(io: std.Io) !?HelperPaths {
     if (bridge.shared_helper) |known| {
-        if (std.mem.eql(u8, known.base, base) and sharedHelperIntact(io, known.dir, false)) {
+        if (sharedHelperIntact(io, known.dir, false)) {
             const dir = try gpa.dupe(u8, known.dir);
             errdefer gpa.free(dir);
             return .{ .dir = dir, .path = try gpa.dupe(u8, known.path), .owned = false };
         }
     }
+    var roots: [2]?[]u8 = .{ null, null };
+    defer for (roots) |root| if (root) |value| gpa.free(value);
+    roots[0] = try cacheRoot(io);
+    if (io_mod.getenv("XDG_RUNTIME_DIR")) |runtime| {
+        if (std.Io.Dir.path.isAbsolute(runtime)) roots[1] = try gpa.dupe(u8, runtime);
+    }
+    for (roots) |maybe_root| {
+        const root = maybe_root orelse continue;
+        if (sharedHelperIn(io, root)) |paths| return paths else |err| switch (err) {
+            error.Canceled, error.TooManyChildren, error.HelperProbeFailed, error.OutOfMemory => |e| return e,
+            else => debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s} err={s}", .{ root, @errorName(err) }),
+        }
+    }
+    bridge.shared_helper_failed = true;
+    return null;
+}
+
+/// `fx` in the user's cache folder, made private if missing; null where
+/// there is no home to find it in.
+fn cacheRoot(io: std.Io) !?[]u8 {
+    const cache = if (io_mod.getenv("XDG_CACHE_HOME")) |value| (if (std.Io.Dir.path.isAbsolute(value)) try gpa.dupe(u8, value) else null) else null;
+    const base = cache orelse blk: {
+        const home = io_mod.getenv("HOME") orelse return null;
+        if (!std.Io.Dir.path.isAbsolute(home)) return null;
+        const below = if (comptime builtin.target.os.tag.isDarwin()) "Library/Caches" else ".cache";
+        break :blk try fmt_rt.allocPrint(gpa, "{s}/{s}", .{ home, below });
+    };
+    defer gpa.free(base);
+    std.Io.Dir.cwd().createDirPath(io, base) catch |err| {
+        debug_trace.logf("tool-bridge", "no cache folder for fxtool err={s}", .{@errorName(err)});
+        return null;
+    };
+    const root = try fmt_rt.allocPrint(gpa, "{s}/fx", .{base});
+    errdefer gpa.free(root);
+    sock.createPrivateDir(gpa, io, root) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => {
+            gpa.free(root);
+            return null;
+        },
+    };
+    return root;
+}
+
+/// The shared helper under `root`, a folder that must be this user's alone.
+fn sharedHelperIn(io: std.Io, root: []const u8) !HelperPaths {
+    {
+        var folder = std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false }) catch return error.SharedHelperNotPrivate;
+        defer folder.close(io);
+        if (!sweep.ownPrivate(folder.handle)) return error.SharedHelperNotPrivate;
+    }
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(helper.bytes, &digest, .{});
     const hex = std.fmt.bytesToHex(digest[0..8].*, .lower);
-    const dir = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ shared_helper_prefix ++ "{s}", .{ base, &hex });
+    const dir = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ shared_helper_prefix ++ "{s}", .{ root, &hex });
     errdefer gpa.free(dir);
     const path = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ helper_name, .{dir});
     errdefer gpa.free(path);
@@ -1017,22 +1088,19 @@ fn sharedHelper(io: std.Io, base: []const u8) !HelperPaths {
     if (!sharedHelperIntact(io, dir, true)) try replaceSharedHelper(io, dir);
     if (!sharedHelperIntact(io, dir, true)) return error.SharedHelperNotPrivate;
     if (!try helperRuns(io, path)) return error.HelperNotRunnable;
-    try rememberSharedHelper(base, dir, path);
+    try rememberSharedHelper(dir, path);
     return .{ .dir = dir, .path = path, .owned = false };
 }
 
-fn rememberSharedHelper(base: []const u8, dir: []const u8, path: []const u8) !void {
-    const owned_base = try gpa.dupe(u8, base);
-    errdefer gpa.free(owned_base);
+fn rememberSharedHelper(dir: []const u8, path: []const u8) !void {
     const owned_dir = try gpa.dupe(u8, dir);
     errdefer gpa.free(owned_dir);
     const owned_path = try gpa.dupe(u8, path);
     if (bridge.shared_helper) |old| {
-        gpa.free(old.base);
         gpa.free(old.dir);
         gpa.free(old.path);
     }
-    bridge.shared_helper = .{ .base = owned_base, .dir = owned_dir, .path = owned_path };
+    bridge.shared_helper = .{ .dir = owned_dir, .path = owned_path };
 }
 
 /// Whether `dir` and its `fxtool` are this user's alone, opened through no
@@ -1406,9 +1474,17 @@ fn noTurnText(arena: Allocator, wait_ms: u32) []const u8 {
     return text.written();
 }
 
-/// fork(byok): the pause between checks of a request that needs a person
-/// while its agent's turn runs and can ask no one.
+/// fork(byok): the first pause between checks of a request that needs a
+/// person while its agent's turn runs and can ask no one; each pause after
+/// it doubles, up to the most.
 const turn_recheck_pause_ms = 250;
+const turn_recheck_pause_max_ms = 4_000;
+
+/// fork(byok): whether request `id` still waits on its permission check: its
+/// client has not left. Called with the bridge mutex held.
+fn requestStillAsks(id: bridge_core.RequestId) bool {
+    return bridge_core.stageOf(&bridge_state, id) == .authorizing;
+}
 
 const no_asker_text = "This call needs a person's approval, and no one could be asked while the agent worked. Nothing ran.";
 
@@ -1705,7 +1781,13 @@ fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
     const turn_wait_limit_ms = turnWaitMs();
     // Every period the request waits for a turn counts toward its limit.
     var turn_waited_ms: i64 = 0;
-    var check = Check.run(arena, registration, request_id, request.operation, &live.cancel);
+    // fork(byok): each check opens the agent anew; two arenas take turns, so
+    // a request checked again and again keeps only the last two checks.
+    var check_arenas: [2]std.heap.ArenaAllocator = .{ .init(arena), .init(arena) };
+    defer for (&check_arenas) |*check_arena| check_arena.deinit();
+    var check_index: usize = 0;
+    var recheck_pause_ms: i64 = turn_recheck_pause_ms;
+    var check = Check.run(check_arenas[0].allocator(), registration, request_id, request.operation, &live.cancel);
     bridge.mutex.lockUncancelable(io);
     // Each pass is one permission check, built from the agent's state now; a
     // turn of the agent that starts while the request waits for one asks for
@@ -1751,20 +1833,33 @@ fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
                 check.authorization = .{ .deny = no_asker_text };
                 continue;
             }
+            // The pause grows, and other requests' changes do not end it.
             const started_ms = io_mod.awakeMilliTimestamp();
-            const pause_ms = @min(@as(i64, turn_wait_limit_ms) - turn_waited_ms, turn_recheck_pause_ms);
-            bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(pause_ms), .clock = .awake } }) catch |err| switch (err) {
-                error.Timeout => {},
-                error.Canceled => {
-                    debug_trace.logf("tool-bridge", "request={d} stopped asking again: the bridge stopped; nothing ran", .{@backingInt(work.id)});
-                    check.authorization = .{ .deny = no_asker_text };
-                    continue;
-                },
-            };
+            const until_ms = started_ms + @min(@as(i64, turn_wait_limit_ms) - turn_waited_ms, recheck_pause_ms);
+            recheck_pause_ms = @min(recheck_pause_ms * 2, turn_recheck_pause_max_ms);
+            var stopped = false;
+            while (live.reply == null and !live.cancel.load(.acquire) and requestStillAsks(work.id)) {
+                const left_ms = until_ms - io_mod.awakeMilliTimestamp();
+                if (left_ms <= 0) break;
+                bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => {
+                        stopped = true;
+                        break;
+                    },
+                };
+            }
             turn_waited_ms += io_mod.awakeMilliTimestamp() - started_ms;
+            if (stopped or !requestStillAsks(work.id)) {
+                debug_trace.logf("tool-bridge", "request={d} stopped asking again: its client left or the bridge stopped; nothing ran", .{@backingInt(work.id)});
+                check.authorization = .{ .deny = no_asker_text };
+                continue;
+            }
         }
         bridge.mutex.unlock(io);
-        check = Check.run(arena, registration, request_id, request.operation, &live.cancel);
+        check_index = 1 - check_index;
+        _ = check_arenas[check_index].reset(.retain_capacity);
+        check = Check.run(check_arenas[check_index].allocator(), registration, request_id, request.operation, &live.cancel);
         bridge.mutex.lockUncancelable(io);
     }
     const capability = check.capability;
@@ -1952,10 +2047,11 @@ const Check = struct {
     }
 };
 
-/// fork(byok): runs a call that waited for room, if its agent still serves
-/// it: not ended, CodeMode still on, and the tool still within the agent's
-/// mode and tools, which may have changed while it waited. Otherwise nothing
-/// runs and the call fails with why. Called without the bridge mutex.
+/// fork(byok): runs a call that waited for room only if its agent still
+/// allows it now: the check runs again (the agent, CodeMode, its mode, rules
+/// and approvals may have changed meanwhile) and the call runs with what that
+/// check allowed. Otherwise nothing runs and the call fails with why. Called
+/// without the bridge mutex.
 fn runAfterRoomWait(
     arena: Allocator,
     registration: *Registration,
@@ -1965,16 +2061,22 @@ fn runAfterRoomWait(
     allowed: @FieldType(capability_mod.Authorization, "allow"),
     cancel: *std.atomic.Value(bool),
 ) KeptOutcome {
-    if (operation == .call) {
-        const check = Check.run(arena, registration, request_id, .{ .list = "" }, cancel);
-        const why: ?[]const u8 = if (check.capability) |now| (if (now.permits(operation.call.tool)) null else arena.print("{f} is no longer among this agent's tools: its mode or tools changed while the call waited for room. Nothing ran.", .{text_utils.terminalSafe(operation.call.tool)}) catch "The agent's tools changed while the call waited for room. Nothing ran.") else check.authorization.deny;
-        if (why) |text| {
-            debug_trace.logf("tool-bridge", "request={s} not run after its wait for room: the agent changed", .{request_id});
-            return .{ .status = .failed, .bytes = text, .owned = false };
-        }
+    if (operation != .call) return runKeepingOutcome(capability, request_id, operation, allowed, cancel);
+    const check = Check.run(arena, registration, request_id, operation, cancel);
+    switch (check.authorization) {
+        .allow => |now_allowed| return runKeepingOutcome(check.capability.?, request_id, operation, now_allowed, cancel),
+        .deny => |why| {
+            debug_trace.logf("tool-bridge", "request={s} not run after its wait for room: its check now denies it", .{request_id});
+            return .{ .status = .failed, .bytes = why, .owned = false };
+        },
+        .needs_turn => {
+            debug_trace.logf("tool-bridge", "request={s} not run after its wait for room: its check now needs a person", .{request_id});
+            return .{ .status = .failed, .bytes = changed_while_waiting_text, .owned = false };
+        },
     }
-    return runKeepingOutcome(capability, request_id, operation, allowed, cancel);
 }
+
+const changed_while_waiting_text = "This call waited for room, and meanwhile its agent's permissions changed so that it needs a person's approval. Nothing ran; run it again.";
 
 const KeptOutcome = struct {
     status: capability_mod.CallStatus,
@@ -2063,8 +2165,8 @@ const FakeTool = struct {
     ended: std.atomic.Value(bool) = .init(false),
     /// Once set, the agent's code mode is off, and every open fails.
     code_mode_off: std.atomic.Value(bool) = .init(false),
-    /// Once set, a capability opened after it says no tool is permitted, as
-    /// after a switch to a mode without them.
+    /// Once set, the permission check denies every call, as after a switch
+    /// to a mode without the tool.
     forbids: std.atomic.Value(bool) = .init(false),
     /// What the last open was given as the user's requests, kept by the
     /// test's thread only after the request ends.
@@ -2085,13 +2187,7 @@ const FakeTool = struct {
         const intent = opening.root_user_intent_context[0..@min(opening.root_user_intent_context.len, self.last_intent.len)];
         @memcpy(self.last_intent[0..intent.len], intent);
         self.last_intent_len.store(intent.len, .release);
-        return .{ .context = raw, .authorize_fn = authorize, .call_fn = run, .lookup_fn = lookup, .permits_fn = permits };
-    }
-
-    fn permits(raw: *anyopaque, tool: []const u8) bool {
-        _ = tool;
-        const self: *FakeTool = @ptrCast(@alignCast(raw));
-        return !self.forbids.load(.acquire);
+        return .{ .context = raw, .authorize_fn = authorize, .call_fn = run, .lookup_fn = lookup };
     }
 
     fn lookup(raw: *anyopaque, arena: Allocator, question: capability_mod.Lookup, cancel: *std.atomic.Value(bool)) anyerror!capability_mod.CallOutcome {
@@ -2112,6 +2208,7 @@ const FakeTool = struct {
         _ = self.checks.fetchAdd(1, .acq_rel);
         if (self.fail) return error.PermissionCheckFailed;
         if (self.needs_turn.load(.acquire)) return .needs_turn;
+        if (self.forbids.load(.acquire)) return .{ .deny = "Denied by the test's mode." };
         return if (self.allow) .{ .allow = .{} } else .{ .deny = "Denied by the test." };
     }
 
@@ -3692,29 +3789,26 @@ test "the fxtool probe runs the helper the start wrote, and fails on a file that
     try std.testing.expect(!try helperRuns(io, path));
 }
 
-test "starts share one fxtool folder per build, which is rewritten when changed and passed over when others may write it" {
+test "starts share one fxtool folder per build, which is rewritten when changed and refused when others may write it" {
     // Windows keeps fxtool in each bridge's own folder (`helperFor`).
     if (comptime !supported or sock.is_windows) return error.SkipZigTest;
     if (!helper.available()) return error.SkipZigTest;
     const io = std.testing.io;
     var suffix: [4]u8 = undefined;
     io.random(&suffix);
-    var base_buffer: [64]u8 = undefined;
-    const base = try fmt_rt.bufPrint(&base_buffer, "/tmp/fxsh-{x}", .{suffix});
-    try std.Io.Dir.cwd().createDir(io, base, .fromMode(0o700));
-    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
-    var own_buffer: [80]u8 = undefined;
-    const own = try fmt_rt.bufPrint(&own_buffer, "{s}/fx-tool-0123456789abcdef", .{base});
-    try std.Io.Dir.cwd().createDir(io, own, .fromMode(0o700));
+    var root_buffer: [64]u8 = undefined;
+    const root = try fmt_rt.bufPrint(&root_buffer, "/tmp/fxsh-{x}", .{suffix});
+    try std.Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
 
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
-    const first = try helperFor(io, base, own);
+    const first = try sharedHelperIn(io, root);
     defer first.release(io);
     try std.testing.expect(!first.owned);
-    try std.testing.expect(std.mem.startsWith(u8, first.dir, base));
+    try std.testing.expect(std.mem.startsWith(u8, first.dir, root));
     try std.testing.expect(std.mem.startsWith(u8, std.Io.Dir.path.basename(first.dir), shared_helper_prefix));
-    const second = try helperFor(io, base, own);
+    const second = try sharedHelperIn(io, root);
     defer second.release(io);
     try std.testing.expectEqualStrings(first.path, second.path);
     try std.testing.expect(sharedHelperIntact(io, first.dir, true));
@@ -3725,21 +3819,29 @@ test "starts share one fxtool folder per build, which is rewritten when changed 
         defer file.close(io);
         try file.writeStreamingAll(io, "#!/bin/sh\n");
     }
-    const mended = try helperFor(io, base, own);
+    const mended = try sharedHelperIn(io, root);
     defer mended.release(io);
     try std.testing.expectEqualStrings(first.path, mended.path);
     try std.testing.expect(sharedHelperIntact(io, first.dir, true));
 
-    // A shared folder that others may write is not used: the start keeps its own.
+    // A folder others may write is refused, and so is a root others may write.
     {
         var folder = try std.Io.Dir.cwd().openDir(io, first.dir, .{ .iterate = true });
         defer folder.close(io);
         try folder.setPermissions(io, .fromMode(0o770));
     }
-    const fallback = try helperFor(io, base, own);
-    defer fallback.release(io);
-    try std.testing.expect(fallback.owned);
-    try std.testing.expect(std.mem.startsWith(u8, fallback.dir, own));
+    try std.testing.expectError(error.SharedHelperNotPrivate, sharedHelperIn(io, root));
+    {
+        var folder = try std.Io.Dir.cwd().openDir(io, first.dir, .{ .iterate = true });
+        defer folder.close(io);
+        try folder.setPermissions(io, .fromMode(0o700));
+    }
+    {
+        var folder = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+        defer folder.close(io);
+        try folder.setPermissions(io, .fromMode(0o755));
+    }
+    try std.testing.expectError(error.SharedHelperNotPrivate, sharedHelperIn(io, root));
 }
 
 test "a registered command gets fxtool's absolute path and its token" {

@@ -192,7 +192,7 @@ pub fn callExec(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolIn
         .mode = ctx.exec_mode,
         .identity = ctx.program_identity,
         .extra_environment = if (registration) |value| value.environment() else &.{},
-        .path_prepend = if (registration) |value| value.helperDir() else null,
+        .path_append = if (registration) |value| value.helperDir() else null,
         .end_notice = if (comptime !tool_bridge.supported) null else if (registration) |value| bridgeEndNotice(value) else null,
     }) catch |err| {
         if (err == error.Cancelled) return error.Cancelled;
@@ -503,7 +503,7 @@ test "fork(byok): an exec_command command calls the agent's tools with fxtool, a
         .cwd = "/tmp",
         .yield_time_ms = 10_000,
         .extra_environment = &reused,
-        .path_prepend = keeper.helperDir(),
+        .path_append = keeper.helperDir(),
     });
     defer late.deinit(alloc);
     try std.testing.expectEqualStrings("exit=3\n", late.stdout);
@@ -541,7 +541,7 @@ test "fork(byok): on Windows a Git Bash command calls the agent's tools with fxt
         .shell = shell,
         .yield_time_ms = 20_000,
         .extra_environment = registration.environment(),
-        .path_prepend = registration.helperDir(),
+        .path_append = registration.helperDir(),
     });
     defer result.deinit(alloc);
     errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ result.stdout, result.stderr });

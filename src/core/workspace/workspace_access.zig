@@ -64,6 +64,21 @@ pub const AccessScope = struct {
         return .{ .primary_directory = primary_directory, .additional_directories = &.{} };
     }
 
+    /// fork(byok): a copy of the scope, its directory paths included, in
+    /// `arena`, for work that outlives the workspace access it was read
+    /// from, which `/workspace add` and `remove` replace and free.
+    pub fn dupe(self: AccessScope, arena: Allocator) Allocator.Error!AccessScope {
+        const entries = try arena.alloc(Entry, self.additional_directories.len);
+        for (self.additional_directories, entries) |entry, *copy| {
+            copy.* = entry;
+            copy.path = try arena.dupe(u8, entry.path);
+        }
+        return .{
+            .primary_directory = try arena.dupe(u8, self.primary_directory),
+            .additional_directories = entries,
+        };
+    }
+
     /// The folder a tool runs against when its call names none, such as the
     /// shell tool without `cwd`: the scope's primary directory, or
     /// `workspace_root` when the caller has no scope.

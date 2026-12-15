@@ -53,6 +53,8 @@ const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
 const types = @import("../shared/types.zig");
 const tool_bridge_capability = @import("../tool_bridge/tool_bridge.zig").capability;
+// fork(byok): whether `fxtool` can run here now.
+const tool_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -1854,10 +1856,13 @@ pub fn Handlers(comptime App: type) type {
             try app.writeDomainNotice(.{
                 .topic = "tool_mode",
                 .tone = .neutral,
-                .body = if (next)
+                .body = if (!next)
+                    "Code mode disabled. New commands get no fxtool."
+                else if (tool_bridge.usable())
                     "Code mode enabled. Commands the agent runs can call its other tools with fxtool."
                 else
-                    "Code mode disabled. New commands get no fxtool.",
+                    // `toolBridgeServes` lends no fxtool until the bridge runs.
+                    "Code mode is on, but fxtool cannot run on this host for now.",
             }, true);
             app.shell.render_requests.request(.footer);
         }

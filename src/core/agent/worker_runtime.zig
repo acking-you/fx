@@ -1542,11 +1542,14 @@ pub const WorkerRuntime = struct {
     /// fork(byok): the person's Esc on a command's `fxtool` question
     /// (`requestPermissionAnyTime`): denies that call alone. The question is
     /// not the turn's, so no turn is cancelled, and one asked between turns
-    /// has no turn to cancel. Returns whether such a question waited.
-    pub fn denyAnyTimePermission(self: *WorkerRuntime) bool {
+    /// has no turn to cancel. `request_id` is the question the screen shows:
+    /// one that has since ended, or been followed by another, is left as it
+    /// is. Returns whether that question waited and was denied.
+    pub fn denyAnyTimePermission(self: *WorkerRuntime, request_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (!self.pending_permission_any_time) return false;
+        if (self.permissionSubmissionBlockedLocked(request_id) != null) return false;
         return self.resolvePendingPermissionLocked(
             permission_request.OwnedPermissionResponse.init(std.heap.c_allocator, .deny, null),
         );
@@ -4860,15 +4863,19 @@ pub const WorkerRuntime = struct {
     /// `fxtool` call: the person is asked at once, whether or not a turn of
     /// this worker runs. A stop of the worker denies it, as it does a turn's.
     /// `asker` is the bridge agent id of the command's chat; a chat that
-    /// ended (`retireAnyTimeAskers`) is denied without asking.
+    /// ended (`retireAnyTimeAskers`) is denied without asking. `cancel` is
+    /// the request's own cancel, set when the bridge cancels or withdraws
+    /// it: its question is then taken off the screen and denied, so it no
+    /// longer holds the place of the turn's own questions.
     pub fn requestPermissionAnyTime(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
         request: permission_request.PermissionRequest,
         review: ?*const diff_mod.FileReview,
         asker: u32,
+        cancel: ?*const std.atomic.Value(bool),
     ) permission_request.RequestCloneError!permission_request.OwnedPermissionResponse {
-        return self.requestPermissionWhen(alloc, request, review, null, asker) catch |err| switch (err) {
+        return self.requestPermissionWhen(alloc, request, review, null, .{ .asker = asker, .cancel = cancel }) catch |err| switch (err) {
             error.PermissionRegistrationFailed,
             error.PermissionCapacityExceeded,
             => unreachable,
@@ -4882,8 +4889,9 @@ pub const WorkerRuntime = struct {
         request: permission_request.PermissionRequest,
         review: ?*const diff_mod.FileReview,
         observer: ?PermissionRequestObserver,
-        /// fork(byok): a command's `fxtool` call's asker, or null for a turn's.
-        any_time_asker: ?u32,
+        /// fork(byok): a command's `fxtool` call's asker and cancel, or null
+        /// for a turn's request.
+        any_time: ?AnyTimeAsker,
     ) (permission_request.RequestCloneError || error{
         PermissionRegistrationFailed,
         PermissionCapacityExceeded,
@@ -4903,8 +4911,8 @@ pub const WorkerRuntime = struct {
         _ = self.permission_requests_in_line.fetchAdd(1, .release);
         // Tells a waiter on the worker that one more request is in line.
         self.worker_cond.broadcast(io_mod.getIo());
-        while (self.pending_permission_waiting and !self.worker_stop_requested) {
-            self.waitForChange() catch break;
+        while (self.pending_permission_waiting and !self.worker_stop_requested and !anyTimeCancelled(any_time)) {
+            self.waitForPermissionChange(any_time) catch break;
         }
         _ = self.permission_requests_in_line.fetchSub(1, .release);
         // A stop ended the wait while another request is still asked: this
@@ -4913,7 +4921,8 @@ pub const WorkerRuntime = struct {
         // and the stop denies it at once below.
         // fork(byok): checked under the lock that registers it, so a chat's
         // end never misses a question of its commands.
-        if (self.pending_permission_waiting or self.anyTimeAskerRetiredLocked(any_time_asker)) {
+        const any_time_asker: ?u32 = if (any_time) |value| value.asker else null;
+        if (self.pending_permission_waiting or self.anyTimeAskerRetiredLocked(any_time_asker) or anyTimeCancelled(any_time)) {
             shared_request.?.deinit(alloc);
             shared_request = null;
             return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
@@ -4960,8 +4969,11 @@ pub const WorkerRuntime = struct {
         }
 
         _ = self.permission_waits.fetchAdd(1, .release);
-        while (self.pending_permission_response == null and !self.worker_stop_requested) {
-            self.waitForChange() catch break;
+        // fork(byok): a command's question whose request was cancelled or
+        // withdrawn ends here, denied, so the screen drops it at its next
+        // pass and the turn's own questions can show.
+        while (self.pending_permission_response == null and !self.worker_stop_requested and !anyTimeCancelled(any_time)) {
+            self.waitForPermissionChange(any_time) catch break;
         }
         _ = self.permission_waits.fetchSub(1, .release);
 
@@ -4978,6 +4990,35 @@ pub const WorkerRuntime = struct {
         // The next request in line may ask now.
         self.worker_cond.broadcast(io_mod.getIo());
         return response;
+    }
+
+    /// fork(byok): who asks a command's `fxtool` question
+    /// (`requestPermissionAnyTime`).
+    const AnyTimeAsker = struct {
+        asker: u32,
+        cancel: ?*const std.atomic.Value(bool),
+    };
+
+    /// fork(byok): how often a waiting `fxtool` question reads its request's
+    /// cancel, which the bridge sets without waking this worker.
+    const any_time_cancel_poll_ms: i64 = 100;
+
+    fn anyTimeCancelled(any_time: ?AnyTimeAsker) bool {
+        const value = any_time orelse return false;
+        const cancel = value.cancel orelse return false;
+        return cancel.load(.acquire);
+    }
+
+    /// `waitForChange`, but a question with a request cancel of its own
+    /// wakes at `any_time_cancel_poll_ms` to read it.
+    fn waitForPermissionChange(self: *WorkerRuntime, any_time: ?AnyTimeAsker) std.Io.Cancelable!void {
+        const has_cancel = if (any_time) |value| value.cancel != null else false;
+        if (!has_cancel) return self.waitForChange();
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(any_time_cancel_poll_ms), .clock = .awake } };
+        self.waitForChangeTimeout(timeout) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
     }
 
     /// Whether a turn of this worker waits for the answer to a permission
@@ -11665,6 +11706,8 @@ const PermissionThreadState = struct {
     returned: std.Io.Event = .unset,
     /// fork(byok): the bridge agent id an any-time request asks for.
     asker: u32 = 1,
+    /// fork(byok): the any-time request's own cancel, if any.
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 fn runPermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
@@ -11712,7 +11755,7 @@ fn waitForPermissionLabel(worker: *WorkerRuntime, expected: []const u8) !u64 {
 
 fn runAnyTimePermissionRequest(state: *PermissionThreadState, runtime: *WorkerRuntime, label: []const u8) void {
     defer state.returned.set(io_mod.getIo());
-    var response = runtime.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null, state.asker) catch |err| {
+    var response = runtime.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null, state.asker, state.cancel) catch |err| {
         state.err = err;
         return;
     };
@@ -11766,16 +11809,51 @@ test "fork(byok): Esc on a command's fxtool question denies that call alone" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
     runtime.worker_processing = false;
-    try std.testing.expect(!runtime.denyAnyTimePermission());
+    try std.testing.expect(!runtime.denyAnyTimePermission(1));
 
     var state = PermissionThreadState{};
     const thread = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &state, &runtime, "Allow fxtool call?" });
-    _ = try waitForPermissionLabel(&runtime, "Allow fxtool call?");
-    try std.testing.expect(runtime.denyAnyTimePermission());
+    const request_id = try waitForPermissionLabel(&runtime, "Allow fxtool call?");
+    // A screen that still shows an earlier question denies nothing.
+    try std.testing.expect(!runtime.denyAnyTimePermission(request_id + 1));
+    try std.testing.expect(runtime.denyAnyTimePermission(request_id));
     thread.join();
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), state.decision);
     try std.testing.expect(!runtime.turn_cancel_requested.load(.seq_cst));
     try std.testing.expect(!runtime.worker_cancel_requested.load(.seq_cst));
+}
+
+test "fork(byok): a cancel of a command's fxtool request takes its question down, and the turn's own question shows" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var command = PermissionThreadState{ .cancel = &cancel };
+    const asking = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &command, &runtime, "Allow fxtool call?" });
+    _ = try waitForPermissionLabel(&runtime, "Allow fxtool call?");
+    // The turn's own question waits in line behind it.
+    var turn = PermissionThreadState{};
+    const turn_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &turn, &runtime, "Allow turn?" });
+
+    cancel.store(true, .release);
+    asking.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), command.decision);
+
+    const request_id = try waitForPermissionLabel(&runtime, "Allow turn?");
+    var waiting = try runtime.snapshotState(alloc);
+    defer waiting.deinit(alloc);
+    try std.testing.expect(!waiting.pending_permission_any_time);
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, request_id, .once));
+    turn_thread.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), turn.decision);
+
+    // A request cancelled before it asks is denied without a question.
+    var late = PermissionThreadState{ .cancel = &cancel };
+    runAnyTimePermissionRequest(&late, &runtime, "Allow fxtool call?");
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), late.decision);
+    try std.testing.expect(runtime.pending_permission_request_shared == null);
 }
 
 test "fork(byok): a chat's end denies its commands' fxtool question and every later one, not the next chat's" {

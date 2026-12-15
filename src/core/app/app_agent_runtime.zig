@@ -580,6 +580,13 @@ pub fn Runtime(comptime App: type) type {
             try agent.tool_bridge.request(&build, opening.agent_id);
             if (build.failure) |err| return err;
             const built: *const tool_bridge_agent.BridgeContext = @ptrCast(@alignCast(build.result.?));
+            // The request's own asker, made for it in `ownToolBridgeContext`,
+            // takes its cancel: a question it raised goes when the bridge
+            // cancels or withdraws the request.
+            if (built.ctx.permission_prompter) |prompter| {
+                const asker: *ToolBridgeAsker = @ptrCast(@alignCast(prompter.context));
+                asker.cancel = opening.cancel;
+            }
             return tool_bridge_agent.openBridgeRequest(arena, built.*, opening);
         }
 
@@ -637,6 +644,10 @@ pub fn Runtime(comptime App: type) type {
             // reads them, so an approval given for one request reaches its
             // command's next one (`retainToolBridgeGrant`).
             ctx.session_grants = try types.dupePermissionGrantSlice(arena, mergeLiveGrants(app, agent, arena, ctx.session_grants));
+            // The workspace's folders: `/workspace add` and `remove`, and
+            // the refresh of which folders exist, free the app's list while
+            // the request may still read it.
+            try ownToolBridgeWorkspace(arena, &ctx);
             ctx.cancel_flag = null;
             ctx.observer = null;
             ctx.permission_prompter = try toolBridgePrompter(arena, agent, agent_id);
@@ -706,6 +717,8 @@ pub fn Runtime(comptime App: type) type {
         const ToolBridgeAsker = struct {
             agent: *AppAgent,
             agent_id: u32,
+            /// The request's cancel (`Opening.cancel`), set when it opens.
+            cancel: ?*const std.atomic.Value(bool) = null,
         };
 
         fn requestToolBridgePermission(
@@ -717,7 +730,7 @@ pub fn Runtime(comptime App: type) type {
             _: ?[]const PermissionGrant,
         ) anyerror!permission_request.OwnedPermissionResponse {
             const asker: *ToolBridgeAsker = @ptrCast(@alignCast(raw));
-            return asker.agent.worker.requestPermissionAnyTime(alloc, request, review, asker.agent_id);
+            return asker.agent.worker.requestPermissionAnyTime(alloc, request, review, asker.agent_id, asker.cancel);
         }
 
         /// On the request's bridge thread: records the approval on the
@@ -2020,6 +2033,22 @@ fn formatToolAction(
 /// to the workspace when it is inside it, and terminal-safe. A live call
 /// brings this as its display target; a saved call, as on resume, brings
 /// only its arguments. Null when they name no path.
+/// fork(byok): a bridge request's own copy, in `arena`, of the folders its
+/// context reads from the app: the workspace root, the access scope with
+/// every folder it names, the skills folder, and the home folder that
+/// project instructions are read under. The app replaces and frees its
+/// access list on `/workspace add` and `remove` and on the refresh of which
+/// folders exist, which a request in flight does not hold back.
+fn ownToolBridgeWorkspace(arena: Allocator, ctx: *tool_runtime.Context) Allocator.Error!void {
+    ctx.workspace_root = try arena.dupe(u8, ctx.workspace_root);
+    if (ctx.access_scope) |scope| ctx.access_scope = try scope.dupe(arena);
+    ctx.skills_dir = try arena.dupe(u8, ctx.skills_dir);
+    switch (ctx.context_registry.instruction_files) {
+        .host => |*files| files.home = try arena.dupe(u8, files.home),
+        else => {},
+    }
+}
+
 fn mutationPathFromArgs(arena: Allocator, workspace_root: []const u8, call: ToolCall) !?[]const u8 {
     const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch return null;
     const path = tool_args.optionalStringArg(args, "path") orelse return null;
@@ -4592,4 +4621,48 @@ test "a fetch's status names its URL without a password or a credential's value 
             }
         }
     }
+}
+
+test "fork(byok): a bridge request's context keeps its workspace folders after the app frees its access list" {
+    const alloc = std.testing.allocator;
+    var rt: tool_runtime.TestRuntime = .{};
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The app's own strings and access list, as `/workspace add` leaves them.
+    const root = try alloc.dupe(u8, "/work/main");
+    const skills = try alloc.dupe(u8, "/work/skills");
+    const home = try alloc.dupe(u8, "/home/visitor");
+    const entries = try alloc.alloc(workspace_access.Entry, 1);
+    entries[0] = .{ .path = try alloc.dupe(u8, "/work/extra"), .saved = true, .command_line = false, .available = true, .active = true };
+
+    var ctx = rt.context();
+    ctx.workspace_root = root;
+    ctx.skills_dir = skills;
+    ctx.access_scope = .{ .primary_directory = root, .additional_directories = entries };
+    ctx.context_registry.instruction_files = .{ .host = .{ .home = home, .reader = undefined } };
+    try ownToolBridgeWorkspace(arena, &ctx);
+
+    // `/workspace remove` frees the list, and the app moves on.
+    @memset(entries[0].path, 'x');
+    alloc.free(entries[0].path);
+    alloc.free(entries);
+    @memset(root, 'x');
+    alloc.free(root);
+    @memset(skills, 'x');
+    alloc.free(skills);
+    @memset(home, 'x');
+    alloc.free(home);
+
+    try std.testing.expectEqualStrings("/work/main", ctx.workspace_root);
+    try std.testing.expectEqualStrings("/work/skills", ctx.skills_dir);
+    const scope = ctx.access_scope orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("/work/main", scope.primary_directory);
+    try std.testing.expectEqual(@as(usize, 1), scope.additional_directories.len);
+    try std.testing.expectEqualStrings("/work/extra", scope.additional_directories[0].path);
+    try std.testing.expect(scope.additional_directories[0].active);
+    try std.testing.expect(scope.contains("/work/extra/file.txt"));
+    try std.testing.expectEqualStrings("/home/visitor", ctx.context_registry.instruction_files.host.home);
 }
