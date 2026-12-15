@@ -444,6 +444,19 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   it too. Test: a command calls a lent tool, a denied tool exits 5, and the token exits 3 after the
   command ended. Builds checked: default, libfx, Windows, wasm core ReleaseSmall, napi core,
   aarch64-macos. Nothing sets `tool_bridge_agent` yet.
-- Next (stage 3b): the agent capability in `tool_runtime` (admission that keeps
-  `execution_authority`, call, list/search/help over built-in and host tools), then `fx ask` and ACP
-  wiring, guidance text, the switches, end-to-end tests.
+- Stage 3b (934d025): `src/core/tooling/tool_bridge_agent.zig`, the agent capability. Authorize runs
+  the same checks as a direct call (`tool_runtime.checkBridgeCall`, which keeps the
+  `execution_authority`), and asks the person (`needs_turn`) only where `prompt_later` is set; call
+  runs `executeToolCallAuthorized`; list/search/help cover model-visible built-in tools and the
+  host tools whose definitions the caller passes. Not callable from a command: provider tools, the
+  shell family, toolbox, read_tool_result, subagent, ask_user_question, vision.
+- Stage 3c: `fx ask` lends its commands the bridge (`cli_ask.zig` `toolBridgeAgent`,
+  `openToolBridge` with the run's credentials and the BridgeAsker prompter, `endToolBridge` before
+  the run's end and at exit, `leaveStopForExit` in `deinit`). Subagents lend none yet
+  (`agent_adapter.zig`). Unit tests in cli_ask; e2e `tests/e2e/cli.test.ts` "cli: fx ask lends its
+  commands fxtool" (a real run's command reads a file and lists tools through fxtool; an unknown
+  tool exits 5). `core.cli.doctor_probes` test "a child still running at the deadline..." fails
+  in the cloud container on byok too.
+- Next (stage 3d): ACP wiring (covers libfx and infx), modeled on upstream `mcp_call_lease.zig`:
+  a lease per prompt turn, `prompt_later=true`, host tools from `state.host_tools.dynamic_tools`;
+  then guidance text and the switches (stage 3e).

@@ -132,6 +132,10 @@ const Context = struct {
         result.subagent_caller_id = self.turn.child_id;
         result.session_child_capability = self.turn.childCapability() catch null;
         result.interactive = false;
+        // fork(byok): a subagent's commands get no `fxtool` of the parent's:
+        // a command acts with its own agent's identity and limits, and a
+        // subagent lends none yet (`docs/fork-port/code-mode.md`).
+        result.tool_bridge_agent = null;
         result.questions_go_to_parent = true;
         result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;

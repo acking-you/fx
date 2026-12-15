@@ -15719,3 +15719,58 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     expect(run.requests).toBe(1);
   }, 60_000);
 });
+
+// fork(byok): bash-first CodeMode. A command that fx ask runs finds `fxtool`
+// on its PATH and calls the run's own tools through it.
+describe("cli: fx ask lends its commands fxtool", () => {
+  test.skipIf(process.platform === "win32")(
+    "a command reads a file and lists tools through fxtool",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, "note.txt"), "FXTOOL_NOTE_TEXT\n");
+      const command = `fxtool read_file '{"path":"note.txt"}' && fxtool list read_file && fxtool no_such_tool '{}'; echo "denied=$?"`;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes("fxtool_call_1")) return fakeGatewayToolCall("fxtool_call_1", "exec_command", { cmd: command });
+        return fakeGatewayFinalText("FXTOOL_DONE");
+      });
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fxtool-key",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ models: { gateway: FAKE_GATEWAY_MODEL }, session_titles: false }));
+        const proc = bunSpawnFx(["ask", "--json", "--full-access", "Read note.txt with fxtool."], {
+          cwd: workspace,
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        expect(await proc.exited, stderr).toBe(0);
+        expect(stdout).toContain("FXTOOL_DONE");
+        // The second request carries the command's output back to the model.
+        const bodies = gateway.requests.map((request) => request.body);
+        const answered = bodies.find((body) => body.includes("fxtool_call_1") && body.includes("denied="));
+        expect(answered, bodies.join("\n---\n")).toBeDefined();
+        expect(answered).toContain("FXTOOL_NOTE_TEXT");
+        expect(answered).toContain("read_file  ");
+        expect(answered).toContain("No tool named no_such_tool can be called from a command.");
+        expect(answered).toContain("denied=5");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+});

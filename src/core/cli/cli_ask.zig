@@ -101,6 +101,9 @@ const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
+const tool_bridge_agent = @import("../tooling/tool_bridge_agent.zig");
+const tool_bridge_capability = @import("../tool_bridge/tool_bridge.zig").capability;
+const tool_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
@@ -786,8 +789,14 @@ const AskContext = struct {
     workspace_root: []const u8,
     workspace_access: workspace_access.WorkspaceAccess = .{},
     /// One permission prompt on the terminal at a time: a subagent can ask
-    /// while the turn asks too.
+    /// while the turn asks too, and so can a command's `fxtool` call.
     cli_prompt_mutex: std.Io.Mutex = .init,
+    /// fork(byok): this run's agent in the `fxtool` bridge
+    /// (`toolBridgeAgent`), given on first use.
+    tool_bridge_agent_id: std.atomic.Value(u32) = .init(0),
+    /// fork(byok): set when the run ends: a command's `fxtool` opens no more
+    /// checks.
+    tool_bridge_ended: std.atomic.Value(bool) = .init(false),
     /// Guards the fields below against a refresh on the turn's thread while a
     /// subagent's slot thread copies them (`ChildSignIn.capture`).
     credential_mutex: std.Io.Mutex = .init,
@@ -964,6 +973,7 @@ const AskContext = struct {
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
+        self.endToolBridge();
         if (self.subagent_host) |subagent_host| subagent_host.deinit();
         self.subagent_host = null;
         if (self.v2_children) |children| {
@@ -974,6 +984,10 @@ const AskContext = struct {
         self.unified_exec.deinit();
         self.managed_executions.deinit();
         self.terminal_client.deinit();
+        // fork(byok): the ends above, the agent's and its commands', can end
+        // the bridge's last command, whose own task then stops it: the run's
+        // end collects that task, and the socket goes with it.
+        if (comptime tool_bridge.supported) _ = tool_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + tool_bridge.clean_end_stop_ms);
         self.workspace_access.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
         // The subagents and the worker that could place a command have ended.
@@ -1339,8 +1353,59 @@ const AskContext = struct {
             .lifecycle_scope = self.lifecycleContext().scope,
             .agent_trace = self.lifecycleContext().agentTrace(),
             .user_turn_id = self.user_turn_id,
+            .tool_bridge_agent = self.toolBridgeAgent(),
         };
         return tc;
+    }
+
+    /// fork(byok): what this run's agent lends its commands' `fxtool` for
+    /// their whole life: a check and a call built for each request from the
+    /// run's state then. A check that needs a person asks on the terminal
+    /// when this run may, as the run's own prompts do, and is refused as a
+    /// direct call's is when it may not. Null where the bridge does not run.
+    fn toolBridgeAgent(self: *AskContext) ?tool_bridge_capability.AgentCapability {
+        if (comptime !tool_bridge.supported) return null;
+        return .{ .context = @ptrCast(self), .id = self.toolBridgeAgentId(), .open_fn = openToolBridge };
+    }
+
+    fn toolBridgeAgentId(self: *AskContext) u32 {
+        const current = self.tool_bridge_agent_id.load(.acquire);
+        if (current != 0) return current;
+        const fresh = tool_bridge_capability.nextAgentId();
+        return self.tool_bridge_agent_id.cmpxchgStrong(0, fresh, .acq_rel, .acquire) orelse fresh;
+    }
+
+    /// Runs on a bridge thread. The sign-in is read and copied under its lock,
+    /// since a refresh on the turn's thread replaces it.
+    fn openToolBridge(raw: *anyopaque, arena: Allocator, opening: tool_bridge_capability.Opening) anyerror!tool_bridge_capability.Capability {
+        const self: *AskContext = @ptrCast(@alignCast(raw));
+        if (self.tool_bridge_ended.load(.acquire)) return error.AgentEnded;
+        self.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer self.credential_mutex.unlock(io_mod.getIo());
+        var ctx = cliAdmissionContext(self, &.{}, null);
+        ctx.api_key = try arena.dupe(u8, self.api_key);
+        ctx.gateway_team = if (self.gateway_team) |team| try arena.dupe(u8, team) else null;
+        ctx.account_id = if (self.account_id) |id| try arena.dupe(u8, id) else null;
+        ctx.cancel_flag = null;
+        if (ctx.permission_prompter != null) {
+            const asker = try arena.create(BridgeAsker);
+            asker.* = .{ .ctx = self, .cancel = opening.cancel };
+            ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = BridgeAsker.request };
+        }
+        return tool_bridge_agent.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+    }
+
+    /// fork(byok): ends the run's `fxtool` requests and waits for them; later
+    /// ones are refused. A command's end never waits for its request, whose
+    /// check reads this context: this stops those checks, also a prompt that
+    /// waits for the person's answer (`BridgeAsker`), so it runs before any
+    /// of that state goes and before the presentation's end, which a
+    /// request's prompt draws below.
+    fn endToolBridge(self: *AskContext) void {
+        if (comptime !tool_bridge.supported) return;
+        if (self.tool_bridge_ended.swap(true, .acq_rel)) return;
+        const id = self.tool_bridge_agent_id.load(.acquire);
+        if (id != 0) tool_bridge.agentEnded(id);
     }
 
     fn modelVisibleProjectContext(self: *const AskContext) []const u8 {
@@ -2060,7 +2125,10 @@ const AskExitScope = struct {
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
 
     noinline fn release(self: *const AskExitScope) void {
-        // First: it reads with the run's startup transport.
+        // fork(byok): before anything goes, a command's `fxtool` request
+        // reads the run's state.
+        if (self.ctx) |c| c.endToolBridge();
+        // Next: it reads with the run's startup transport.
         if (self.startup_read) |read| read.deinit();
         if (self.toolbox_arena_state) |arena| arena.deinit();
         if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
@@ -2699,6 +2767,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (try runAskTurn(&ctx, alloc, options, &deps, semantic_presentation, turn_config, follow, true)) |early| return early;
     }
     worker_events_drained = true;
+    // fork(byok): the run is over, so its commands' `fxtool` requests end
+    // here: a prompt one shows ends before the presentation does.
+    ctx.endToolBridge();
     if (ctx.presenter) |value| try value.finish();
     if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
         try flushUnclosedStreamToolEnds(&ctx, .failed, null);
@@ -3506,6 +3577,27 @@ fn cliPermissionResponse(alloc: Allocator, result: PermissionApprovalPromptResul
     };
 }
 
+/// fork(byok): the prompter of a command's `fxtool` request: the terminal's
+/// prompt, which ends at the request's cancel. The run's end sets that cancel
+/// (`tool_bridge.agentEnded`) and waits for the request, so a prompt the
+/// person never answers does not hold `fx ask`'s exit.
+const BridgeAsker = struct {
+    ctx: *AskContext,
+    cancel: ?*const std.atomic.Value(bool),
+
+    fn request(
+        raw: *anyopaque,
+        alloc: Allocator,
+        request_value: permission_request.PermissionRequest,
+        _: ToolCall,
+        _: ?*const diff_mod.FileReview,
+        _: ?[]const PermissionGrant,
+    ) anyerror!permission_request.OwnedPermissionResponse {
+        const self: *BridgeAsker = @ptrCast(@alignCast(raw));
+        return cliPermissionResponse(alloc, try promptCliPermissionApproval(self.ctx, request_value.label, self.cancel));
+    }
+};
+
 fn promptCliPermissionApproval(
     ctx: *AskContext,
     label: []const u8,
@@ -3515,6 +3607,9 @@ fn promptCliPermissionApproval(
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
+    // fork(byok): a request whose cancel came while it waited for an earlier
+    // prompt shows nothing.
+    if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
     // The approval prompt writes rows only when it can read an answer, which needs a
     // terminal on stdin. Only then does the presentation restart around it.
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);
@@ -6395,6 +6490,55 @@ test "fx ask's report sink queues a report as its subagent's message" {
     try std.testing.expect(std.mem.find(u8, queued.prompt, "looks good") != null);
     // No turn is running, so it waits for the ask's next turn.
     try std.testing.expect(queued.delivery == .continuation);
+}
+
+test "fork(byok): fx ask lends its commands fxtool over the run's tools, and opens nothing after its end" {
+    if (comptime !tool_bridge.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    const lent = ctx.toolContext().tool_bridge_agent orelse return error.TestExpectedBridgeAgent;
+    try std.testing.expectEqual(lent.id, ctx.toolBridgeAgent().?.id);
+    const opened = try lent.open(arena, .{ .agent_id = lent.id });
+    const listed = try opened.lookup(arena, .{ .list = "" }, &cancel);
+    try std.testing.expectEqual(tool_bridge_capability.CallStatus.ok, listed.status);
+    try std.testing.expect(std.mem.find(u8, listed.bytes, "read_file") != null);
+
+    ctx.endToolBridge();
+    try std.testing.expectError(error.AgentEnded, lent.open(arena, .{ .agent_id = lent.id }));
+}
+
+test "fork(byok): fx ask's end collects the fxtool bridge's stop, so no task of the bridge's is left" {
+    if (comptime !tool_bridge.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    // The run's command still runs after its shell call returned, as a
+    // background command's does, so the run's end ends the bridge's last
+    // registration (`agentEnded`).
+    const registration = tool_bridge.register(ctx.toolBridgeAgent().?, null, "", .{}) catch |err| {
+        ctx.deinit();
+        return err;
+    };
+    tool_bridge.unfollow(registration);
+
+    ctx.deinit();
+    const left = tool_bridge.closerLeftForTest();
+    // Collects what a failing end left, so the next test starts clean.
+    _ = tool_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000);
+    try std.testing.expect(!left);
 }
 
 test "completeAskTitleTask drops a pending title at exit without waiting" {
