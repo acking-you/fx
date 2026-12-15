@@ -125,7 +125,8 @@ comes from an allocator that zeroes what it gives back.
 Only processes holding a token in force reach the bridge: each `exec_command` gets a fresh
 32-byte token in its environment, revoked when the command ends (`Manager.stopAndJoin`, which
 every end path passes). Children of the command inherit it while the command runs. The socket
-lives in a private folder (0700, socket 0600).
+lives in a private folder (0700); the socket itself takes the process umask's mode, so the
+folder is what keeps other users out.
 
 ## Transport
 
@@ -232,6 +233,17 @@ program). The client is a small separate executable:
 * Review round 12 limit: a command's built-in calls that go to automatic review do not count
   against the turn's review budget (a direct call past the budget asks a person); each is still
   reviewed, so this bounds cost, not what runs.
+* Review round 13 changes and limits: arguments may nest 64 levels (`json_depth.max_depth`, what
+  fx takes from a model), so `fxtool` refuses deeper ones with exit 2 rather than the agent
+  side refusing them later with exit 5. Numbers reach the tool as written, a leading byte
+  order mark is dropped, an argument that is not UTF-8 is refused, and arguments that are not
+  one object say why (a key twice, cut short, not JSON, not an object). The TUI key guard is
+  stricter than it must be in a few cases: every lend and every question that takes another's
+  place starts it, and a command that asks again and again keeps renewing it. `fxtool TOOL -`
+  run by hand with no input waits on stdin, a folder given as stdin reads as a failed read,
+  and a tool's hint on stderr may hold C1 control bytes. On Windows, Git Bash (MSYS) rewrites
+  arguments that look like paths (`/x`), so pass arguments on stdin (`-`) there, or set
+  `MSYS2_ARG_CONV_EXCL='*'`.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

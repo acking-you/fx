@@ -92,9 +92,11 @@ fn checkedLiveFile(io: std.Io, live: std.Io.File) !std.Io.File {
 pub const max_request_bytes: usize = 1024 * 1024;
 /// The longest reply header line the client reads.
 pub const max_header_bytes: usize = 4 * 1024;
-/// The deepest arguments object a call may carry, so every writer on the way
-/// to the tool (a host tool's JSON-RPC frame included) can write it.
-pub const max_arguments_depth: usize = 128;
+/// The deepest arguments object a call may carry: the depth fx takes from a
+/// model's tool call (`json_depth.max_depth`), so every check on the way to
+/// the tool (argument repair and a host tool's JSON-RPC frame included)
+/// accepts what fxtool sends. fork(byok)
+pub const max_arguments_depth: usize = json_depth.max_depth;
 /// The deepest request line: the outer request object plus its arguments. The check runs before the parse
 /// because std.json.Stringify aborts past 256 levels, and the arguments are written back out with it.
 pub const max_request_depth: usize = max_arguments_depth + 1;
@@ -204,14 +206,17 @@ pub const RequestError = error{ MalformedRequest, OutOfMemory };
 /// Parses one request line. The result borrows from `arena`.
 pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
     if (json_depth.exceedsDepth(line, max_request_depth)) return error.MalformedRequest;
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
+    // fork(byok): numbers stay as written, so a tool gets `1.0` or a long
+    // decimal exactly as the command sent it.
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedRequest,
     };
     if (value != .object) return error.MalformedRequest;
     const object = value.object;
-    const version = object.get("v") orelse return error.MalformedRequest;
-    if (version != .integer or version.integer < 0 or version.integer > std.math.maxInt(u32)) return error.MalformedRequest;
+    const version_value = object.get("v") orelse return error.MalformedRequest;
+    if (version_value != .number_string) return error.MalformedRequest;
+    const version = std.fmt.parseInt(u32, version_value.number_string, 10) catch return error.MalformedRequest;
     const token = object.get("token") orelse return error.MalformedRequest;
     if (token != .string) return error.MalformedRequest;
     const op = object.get("op") orelse return error.MalformedRequest;
@@ -232,7 +237,7 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .info => .info,
     };
     return .{
-        .version = @intCast(version.integer),
+        .version = version,
         .token = parseToken(token.string),
         .operation = operation,
     };
@@ -378,6 +383,20 @@ test "a result too large is a failure that says so, which a client that knows no
     try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"failed\",\"too_large\":\"yes\",\"bytes\":3}"));
 }
 
+test "fork(byok): a request keeps its numbers as written" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const arguments = "{\"a\":1.0,\"b\":1.5e3,\"c\":123456789012345678901234567890.5,\"d\":-7}";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeRequest(&out.writer, @splat(0xab), .{ .call = .{ .tool = "t", .arguments_json = arguments } });
+    const line = out.written();
+    const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+    try std.testing.expectEqual(@as(u32, 1), parsed.version);
+    try std.testing.expectEqualStrings(arguments, parsed.operation.call.arguments_json);
+    try std.testing.expectError(error.MalformedRequest, parseRequest(arena, "{\"v\":1.0,\"token\":\"x\",\"op\":\"info\"}"));
+}
+
 test "a request line round-trips, and a bad token parses as no token" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -492,19 +511,19 @@ fn headerNested(comptime levels: usize) []const u8 {
     return "{\"v\":1,\"status\":\"ok\",\"bytes\":0,\"x\":" ++ text_utils.repeat("[", levels - 1) ++ text_utils.repeat("]", levels - 1) ++ "}";
 }
 
-test "a request whose arguments nest 128 levels parses and keeps its arguments text" {
+test "a request whose arguments nest as deep as allowed parses and keeps its arguments text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const arguments = comptime nestedArguments(128);
+    const arguments = comptime nestedArguments(max_arguments_depth);
     const parsed = try parseRequest(arena, comptime callLine(arguments));
     try std.testing.expectEqualStrings(arguments, parsed.operation.call.arguments_json);
 }
 
-test "a request whose arguments nest 129 levels is malformed" {
+test "a request whose arguments nest one level past the limit is malformed" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectError(error.MalformedRequest, parseRequest(arena_state.allocator(), comptime callLine(nestedArguments(129))));
+    try std.testing.expectError(error.MalformedRequest, parseRequest(arena_state.allocator(), comptime callLine(nestedArguments(max_arguments_depth + 1))));
 }
 
 test "a request whose arguments nest 300 levels is refused before the parse" {
@@ -535,9 +554,9 @@ test "fxtool's request and reply lines parse or are refused on fuzzed bytes, and
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"help\",\"tool\":\"read_file\"}",
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"hello\"}",
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"info\"}",
-            callLine(nestedArguments(128)),
+            callLine(nestedArguments(max_arguments_depth)),
             callLine(nestedArguments(300)),
-            callLine(nestedArguments(129)),
+            callLine(nestedArguments(max_arguments_depth + 1)),
             "{\"v\":1,\"status\":\"ok\",\"bytes\":1234}",
             "{\"v\":1,\"status\":\"failed\",\"too_large\":true,\"bytes\":42}",
             headerNested(65),

@@ -954,9 +954,6 @@ pub fn Runtime(comptime App: type) type {
                 agent.approval_prompt.rule_management != null
             else
                 false;
-            // fork(byok): a question shown before this sync, which the
-            // person did not answer (an answer clears it first).
-            const approval_was_shown = agent.approval_prompt.isActive();
             const approval_changed = if (keep_lent or (management_active and pending_request == null))
                 false
             else
@@ -970,9 +967,11 @@ pub fn Runtime(comptime App: type) type {
                 if (!keep_lent and pending_request != null and agent.approval_prompt.isActive()) {
                     agent.approval_prompt.any_time = snapshot.pending_permission_any_time;
                     if (approval_changed) agent.approval_prompt.any_time_shown_ms = io_mod.awakeMilliTimestamp();
-                    // One question took another's place unanswered: keys
-                    // typed for the one before do not answer this one.
-                    if (approval_changed and approval_was_shown) agent.approval_prompt.swapped_in_ms = io_mod.awakeMilliTimestamp();
+                    // One question took another's place unanswered (read
+                    // before a lent one went back, so main's own that takes
+                    // its place counts): keys typed for the one before do
+                    // not answer this one.
+                    if (approval_changed and was_approval_active) agent.approval_prompt.swapped_in_ms = io_mod.awakeMilliTimestamp();
                 }
             }
             const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and

@@ -1551,6 +1551,16 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (agents.screenAgentOf(app).approval_prompt.isActive() and !agentsMenuActive(app)) {
+                // fork(byok): a question that just showed or took another's
+                // place keeps its choice: an arrow meant for the one before
+                // does not move it. Scrolling still works.
+                if (comptime @hasDecl(@TypeOf(agents.screenAgentOf(app).approval_prompt), "holdsKeys")) {
+                    const moves_choice = resolved != .mouse_wheel and resolved != .mouse_pointer;
+                    if (moves_choice and agents.screenAgentOf(app).approval_prompt.holdsKeys(io_mod.awakeMilliTimestamp())) {
+                        debug_trace.logf("input", "approval dropped action reason=question_just_shown", .{});
+                        return .done;
+                    }
+                }
                 try approval_rt.routeApprovalEscapeAction(
                     app,
                     agents.screenAgentOf(app),
@@ -4391,6 +4401,13 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (prompt_shows and agent.approval_prompt.isActive()) {
+                // fork(byok): with no turn running, Esc still refuses a
+                // command's question, as the doc says, unless it just showed.
+                if (comptime @hasField(@TypeOf(agent.approval_prompt), "any_time")) {
+                    if (agent.approval_prompt.any_time and !agent.approval_prompt.holdsKeys(io_mod.awakeMilliTimestamp())) {
+                        try approval_rt.cancelApprovalOperation(app, agent);
+                    }
+                }
                 _ = disarmEscapeClear(app);
                 return;
             }

@@ -187,7 +187,7 @@ fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
 /// The arguments object of a call: the JSON argument, stdin for `-`, or `{}`
 /// for none. Null after telling the user what is wrong with it.
 fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]const u8 {
-    const arguments_json = blk: {
+    var arguments_json = blk: {
         const raw = arguments orelse break :blk "{}";
         if (!std.mem.eql(u8, raw, "-")) break :blk raw;
         break :blk readStdinArguments(arena, std.Io.File.stdin()) catch |e| switch (e) {
@@ -198,13 +198,16 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
             else => return e,
         };
     };
+    // fork(byok): a byte order mark, as some Windows editors write at a
+    // file's start, is not JSON.
+    if (std.mem.startsWith(u8, arguments_json, "\xEF\xBB\xBF")) arguments_json = arguments_json[3..];
     // Checked before the parse: the bridge refuses a deeper object, so the user learns why here and nothing is sent.
     if (json_depth.exceedsDepth(arguments_json, wire.max_arguments_depth)) {
         try fmt_rt.print(err, "fxtool: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
         return null;
     }
-    if (!(try isJsonObject(arena, arguments_json))) {
-        try err.writeAll("fxtool: the arguments must be one JSON object, such as '{\"path\":\"a.txt\"}'.\n");
+    if (try jsonObjectProblem(arena, arguments_json)) |problem| {
+        try err.print("fxtool: the arguments must be one JSON object, such as '{{\"path\":\"a.txt\"}}' ({s}).\n", .{problem});
         return null;
     }
     return try oneLine(arena, arguments_json);
@@ -250,6 +253,17 @@ fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {
     try writer_end.writeStreamingAll(io_mod.getIo(), text);
     writer_end.close(io_mod.getIo());
     return readStdinArguments(arena, reader_end);
+}
+
+test "fork(byok): fxtool drops a byte order mark, and says why arguments are not one object" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var err: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqualStrings("{\"a\":1}", (try readArguments(arena, &err.writer, "\xEF\xBB\xBF{\"a\":1}")).?);
+    try std.testing.expect((try readArguments(arena, &err.writer, "{\"a\":1,\"a\":2}")) == null);
+    try std.testing.expect(std.mem.find(u8, err.written(), "a key appears twice") != null);
+    try std.testing.expectError(error.NotUtf8, parseArgs(&.{ "list", "caf\xe9" }));
 }
 
 test "FXC-2539: readArguments returns OutOfMemory when the JSON object check runs out of memory" {
@@ -414,6 +428,7 @@ pub fn runArgs(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, args: [
             error.MissingQuery => "fxtool: search needs a query.\n",
             error.TooManyArguments => "fxtool: too many arguments. Pass a tool's arguments as one JSON object.\n",
             error.SplitWords => "fxtool: put the words in quotes, as one argument.\n",
+            error.NotUtf8 => "fxtool: an argument is not UTF-8 text.\n",
         });
         try err.writeAll(usage_text);
         return exit.usage;
@@ -434,10 +449,13 @@ const Parsed = union(enum) {
     command: Command,
 };
 
-const ParseError = error{ MissingTool, MissingQuery, TooManyArguments, SplitWords };
+const ParseError = error{ MissingTool, MissingQuery, TooManyArguments, SplitWords, NotUtf8 };
 
 fn parseArgs(args: []const []const u8) ParseError!Parsed {
     if (args.len == 0) return .usage;
+    // fork(byok): a request carries only UTF-8 text; the bridge would refuse
+    // other bytes as a request it does not know.
+    for (args) |arg| if (!std.unicode.utf8ValidateSlice(arg)) return error.NotUtf8;
     const verb = args[0];
     const rest = args[1..];
     if (isAny(verb, &.{ "-h", "--help" })) return .usage;
@@ -795,11 +813,21 @@ fn writeTerminalSafeLine(arena: Allocator, w: *Writer, text: []const u8) !void {
 }
 
 fn isJsonObject(arena: Allocator, text: []const u8) Allocator.Error!bool {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+    return (try jsonObjectProblem(arena, text)) == null;
+}
+
+/// fork(byok): why `text` is not one JSON object, in a few words, or null
+/// when it is.
+fn jsonObjectProblem(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{ .parse_numbers = false }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const name = @errorName(err);
+        if (std.mem.eql(u8, name, "DuplicateField")) return "a key appears twice";
+        if (std.mem.eql(u8, name, "UnexpectedEndOfInput")) return "it ends too soon";
+        if (std.mem.eql(u8, name, "SyntaxError") or std.mem.eql(u8, name, "InvalidCharacter")) return "it is not valid JSON";
+        return name;
     };
-    return value == .object;
+    return if (value == .object) null else "it is not an object";
 }
 
 test "fxtool outside a shell command reports it is unavailable" {
@@ -1082,7 +1110,7 @@ fn nestedArguments(comptime levels: usize) []const u8 {
     return text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
 }
 
-test "fxtool refuses arguments nested 129 levels, says why, and runs nothing" {
+test "fxtool refuses arguments nested past the limit, says why, and runs nothing" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1090,18 +1118,18 @@ test "fxtool refuses arguments nested 129 levels, says why, and runs nothing" {
     var err: std.Io.Writer.Allocating = .init(arena);
     try std.testing.expectEqual(exit.usage, try run(arena, std.testing.io, &out.writer, &err.writer, .{ .call = .{
         .tool = "edit_file",
-        .arguments = nestedArguments(129),
+        .arguments = nestedArguments(wire.max_arguments_depth + 1),
     } }));
-    try std.testing.expectEqualStrings("fxtool: the arguments nest deeper than 128 levels.\n", err.written());
+    try std.testing.expectEqualStrings("fxtool: the arguments nest deeper than 64 levels.\n", err.written());
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
 }
 
-test "fxtool reads arguments nested 128 levels" {
+test "fxtool reads arguments nested as deep as allowed" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var err: std.Io.Writer.Allocating = .init(arena);
-    const arguments = nestedArguments(128);
+    const arguments = nestedArguments(wire.max_arguments_depth);
     try std.testing.expectEqualStrings(arguments, (try readArguments(arena, &err.writer, arguments)).?);
     try std.testing.expectEqualStrings("", err.written());
 }

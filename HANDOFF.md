@@ -685,3 +685,15 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   - Low fixed: the bridge's own token is drawn before `startIn` makes anything, so a failed
     draw leaves nothing to undo under a running accept loop.
   - Documented: a command's reviewed calls do not count against the turn's review budget.
+- Review round 13 (two reviewers; bridge side ran fxtool for real with no medium or high,
+  permissions side one medium):
+  - Medium fixed: a subagent's question lent to the screen and then replaced by the main agent's
+    own question got no key guard, since the swap was read after the lent question came back.
+    `syncState` now uses the state from before the return.
+  - Lows fixed: arrows and other keys are dropped while the guard holds; Esc between turns
+    declines a command's question; arguments deeper than fx takes from a model (64 levels) are
+    refused by fxtool (exit 2) rather than by the agent (exit 5); numbers reach the tool as
+    written; a byte order mark is dropped; non-UTF-8 argv is refused; arguments that are not
+    one object say why.
+  - Documented: socket mode follows the umask (the 0700 folder protects it), Git Bash path
+    rewriting on Windows, the guard's stricter cases, stdin edge cases.
