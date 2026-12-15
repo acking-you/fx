@@ -38,7 +38,8 @@ fxtool info                      # session, agent, limits, protocol version
 ```
 
 * Standard output carries only the tool's result text, whole, up to 16 MiB. A larger result
-  is refused as `too_large` and none of it is printed, so a redirect never holds a cut result.
+  is refused as `too_large` and none of it is printed, so a redirect never holds a cut result
+  (unless stdout itself fails, as on a full disk, which exits 1).
 * Standard error carries errors and, when standard output is not a terminal, one line that
   describes the result's size and JSON shape (upstream's `shapeSummary`), so the model can
   filter a file without reading it first.
@@ -196,6 +197,19 @@ program). The client is a small separate executable:
   `XDG_RUNTIME_DIR` exists, the bridge's own `fxtool` sits under `$TMPDIR/fx-<uid>`; an
   age-based `/tmp` cleaner can remove that folder after days unused, and a program an earlier
   command left running would then find another user's `fxtool` at that path if one made it.
+* The bridge reads the token at the start of each request line before it parses the line, so a
+  sender with no token in force (on Windows any local user can reach the loopback port) costs
+  only the line it sent.
+* Tokens separate users and sessions' commands from other users, not commands of the same user
+  from each other: a command can read a sibling's `FX_TOOL_TOKEN` from its environment (same
+  user, as `/proc/<pid>/environ`), and call tools as that command's agent. The shell already
+  runs as the user, so this gains only fx's own powers (host tools, session grants).
+* Further known limits: a host tool call that finds no free outbound slot exits 6, not 4; an
+  ACP "rich" host result over 8 MiB exits 6, not 7, and its images are dropped; at the end of
+  `fx ask`, a request queued behind an open prompt waits until that prompt is answered; a
+  closed stderr turns exits 5 and 6 into 1; one command's calls waiting on its question can
+  hold all 64 requests; Windows uses `TEMP` as is, so a `TEMP` other users can write lets them
+  replace a stopped bridge's `fxtool` for a program still running.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

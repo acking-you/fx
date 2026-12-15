@@ -639,3 +639,14 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     separator in a base or root skips it; base-local start errors go on to the next base; the
     shared helper is marked used on `register` once a day.
   - Accepted: tmp cleaners removing an old `fx-<uid>` (documented in code-mode.md).
+- Review round 9 (two reviewers; permissions side clean, one medium on the bridge side):
+  - Medium fixed: the bridge parsed a whole request line as JSON before checking its token; on
+    Windows any local user could exhaust memory. `wire.peekToken` reads the token from the line's
+    start and `tokenInForce` refuses an unknown one before any parse.
+  - Lows fixed: a passing base error no longer turns code mode off when another base cannot run
+    `fxtool` (round 8 regression); the daily used mark runs outside the bridge lock and counts
+    real time, as prune does.
+  - Accepted and documented in code-mode.md: tokens separate users, not commands of one user;
+    host "limit reached" exits 6; rich results over 8 MiB exit 6; `fx ask` end can wait on an
+    open prompt; closed stderr exits 1; one command can hold all 64 requests while it asks;
+    Windows `TEMP` shared with others.

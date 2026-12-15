@@ -113,6 +113,39 @@ pub fn parseToken(hex: []const u8) ?bridge_core.Token {
     return token;
 }
 
+/// fork(byok): the token at the start of a request line, as `writeRequest`
+/// writes it (`{"v":<digits>,"token":"<64 hex>"`), read without parsing the
+/// rest, so the bridge builds no JSON for a sender that holds no token in
+/// force. Null for a line that does not start so.
+pub fn peekToken(line: []const u8) ?bridge_core.Token {
+    const head = "{\"v\":";
+    if (!std.mem.startsWith(u8, line, head)) return null;
+    var at: usize = head.len;
+    const digits_start = at;
+    while (at < line.len and at - digits_start < 10 and std.ascii.isDigit(line[at])) at += 1;
+    if (at == digits_start) return null;
+    const key = ",\"token\":\"";
+    if (!std.mem.startsWith(u8, line[at..], key)) return null;
+    at += key.len;
+    if (line.len < at + token_hex_len + 1 or line[at + token_hex_len] != '"') return null;
+    return parseToken(line[at .. at + token_hex_len]);
+}
+
+test "fork(byok): peekToken reads the token a request line starts with, and nothing else" {
+    var token: bridge_core.Token = undefined;
+    for (&token, 0..) |*byte, index| byte.* = @intCast(index * 7);
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeRequest(&writer, token, .{ .call = .{ .tool = "read_file", .arguments_json = "{}" } });
+    try std.testing.expectEqual(token, peekToken(writer.buffered()).?);
+    const hex = tokenHex(token);
+    const shuffled = try std.fmt.bufPrint(buffer[128..], "{{\"token\":\"{s}\",\"v\":1}}", .{&hex});
+    try std.testing.expect(peekToken(shuffled) == null);
+    try std.testing.expect(peekToken("{\"v\":1,\"token\":\"abc\"}") == null);
+    try std.testing.expect(peekToken("{\"v\":,\"token\":\"\"}") == null);
+    try std.testing.expect(peekToken("") == null);
+}
+
 /// What a request asks for.
 pub const Operation = union(enum) {
     /// Run `tool` with the arguments object, as JSON text.

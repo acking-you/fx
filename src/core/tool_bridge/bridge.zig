@@ -231,7 +231,7 @@ const Bridge = struct {
     /// fork(byok): the awake clock's millisecond when this process last
     /// marked the shared helper's folder used, so a bridge that runs for
     /// weeks keeps marking it as commands register (`markSharedHelperUsed`).
-    shared_helper_marked_ms: i64 = 0,
+    shared_helper_marked_ms: std.atomic.Value(i64) = .init(0),
     /// fork(byok): set once no folder fx tried could run `fxtool`, as when
     /// every temporary folder is mounted noexec. Every later `register` then
     /// fails at once, and `usable` says so, so no start spawns the probe again.
@@ -305,8 +305,18 @@ var bridge_state: bridge_core.State = .{ .capacity = 0, .entry_limit = 0 };
 /// (`managed_execution` `EndNotice`).
 pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, facts: Facts) !*Registration {
     const io = io_mod.getIo();
-    bridge.mutex.lockUncancelable(io);
-    defer bridge.mutex.unlock(io);
+    const registration = blk: {
+        bridge.mutex.lockUncancelable(io);
+        defer bridge.mutex.unlock(io);
+        break :blk try registerLocked(io, agent, row, root_user_intent_context, facts);
+    };
+    // fork(byok): outside the lock, as a slow cache folder would hold every
+    // request meanwhile; the registration keeps its folder's path alive.
+    if (registration.helper_first) markSharedHelperUsedDaily(io, registration.helper_dir);
+    return registration;
+}
+
+fn registerLocked(io: std.Io, agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, facts: Facts) !*Registration {
     while (bridge.phase == .stopping) bridge.changed.waitUncancelable(io, &bridge.mutex);
     if (bridge.phase == .idle) try startLocked(io);
     // The core holds the bridge's own registration and its owners.
@@ -335,7 +345,6 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
     };
     registration.helper_dir = bridge.helper_dir_path.?;
     registration.helper_first = !bridge.helper_owned;
-    if (!bridge.helper_owned) markSharedHelperUsedDaily(io, bridge.helper_dir_path.?);
     bridge.registrations.appendAssumeCapacity(registration);
     bridge.owner_ended = false;
     _ = step(.{ .owner_added = .{ .owner = registration.owner, .token = token, .agent = @fromBackingInt(agent.id), .session = session } });
@@ -797,6 +806,7 @@ fn startInBases(io: std.Io) !void {
     var bases: [3][]const u8 = undefined;
     const count = baseCandidates(&bases);
     var ran_nowhere = false;
+    var passing = false;
     for (bases[0..count]) |base| {
         // The helper's folder in it goes on a command's PATH, which this
         // would split.
@@ -811,6 +821,7 @@ fn startInBases(io: std.Io) !void {
             },
             error.BaseUnusable => debug_trace.logf("tool-bridge", "no private folder of this user's under base={s}", .{base}),
             else => if (baseLocal(err)) {
+                passing = true;
                 debug_trace.logf("tool-bridge", "base not used now base={s} err={s}", .{ base, @errorName(err) });
             } else return err,
         }
@@ -818,7 +829,9 @@ fn startInBases(io: std.Io) !void {
     // fork(byok): bases that only held no folder of this user's (missing, or
     // read-only for now) say nothing of whether fxtool runs, so the start is
     // tried again later.
-    if (!ran_nowhere) return error.BaseUnusable;
+    // A base that failed for a passing reason (a full disk) may serve later,
+    // so code mode stays on and the start is tried again.
+    if (!ran_nowhere or passing) return error.BaseUnusable;
     bridge.unusable.store(true, .release);
     debug_trace.logf("tool-bridge", "no folder runs fxtool; code mode is off for this process", .{});
     return error.ToolBridgeUnusable;
@@ -1296,14 +1309,17 @@ const used_marker = ".used";
 /// Moves the folder's modification time to now, which each start does, so
 /// `pruneSharedHelpers` leaves a build in use.
 /// `markSharedHelperUsed` at most once a day, for `register`.
+/// Real time, as `pruneSharedHelpers` counts, so a machine that sleeps a lot
+/// still marks it daily by that count.
 fn markSharedHelperUsedDaily(io: std.Io, dir: []const u8) void {
-    const now = io_mod.awakeMilliTimestamp();
-    if (bridge.shared_helper_marked_ms != 0 and now - bridge.shared_helper_marked_ms < std.time.ms_per_day) return;
+    const now = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    const last = bridge.shared_helper_marked_ms.load(.acquire);
+    if (last != 0 and now - last >= 0 and now - last < std.time.ms_per_day) return;
     markSharedHelperUsed(io, dir);
 }
 
 fn markSharedHelperUsed(io: std.Io, dir: []const u8) void {
-    bridge.shared_helper_marked_ms = io_mod.awakeMilliTimestamp();
+    bridge.shared_helper_marked_ms.store(std.Io.Timestamp.now(io, .real).toMilliseconds(), .release);
     var folder = std.Io.Dir.cwd().openDir(io, dir, .{ .follow_symlinks = false }) catch return;
     defer folder.close(io);
     folder.deleteFile(io, used_marker) catch {};
@@ -2016,6 +2032,14 @@ fn refuse(stream: sock.Conn, operation: wire.Operation, refusal: bridge_core.Ref
     _ = writeReply(stream, .refused, wire.Reason.fromRefusal(refusal), refusalText(refusal));
 }
 
+/// fork(byok): whether `token` belongs to a registration now.
+fn tokenInForce(io: std.Io, token: ?bridge_core.Token) bool {
+    const value = token orelse return false;
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    return bridge_core.ownerOf(&bridge_state, value) != null;
+}
+
 // `closeBridge` awaits this task before closeListenerLocked closes wake_read.
 fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
     const io = io_mod.getIo();
@@ -2030,6 +2054,14 @@ fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
         if (err == error.Silent) _ = writeReply(stream, .refused, .malformed, refusalMessage(.malformed));
         return;
     };
+    // fork(byok): a sender that holds no token in force (on Windows, any
+    // local user can reach the loopback port) gets no JSON built for its
+    // line, which could take far more memory than the line itself.
+    if (!tokenInForce(io, wire.peekToken(line))) {
+        debug_trace.logf("tool-bridge", "bridge refused a request: no token in force at its start", .{});
+        _ = writeReply(stream, .refused, wire.Reason.fromRefusal(.unauthorized), refusalText(.unauthorized));
+        return;
+    }
     const request = wire.parseRequest(arena, line) catch |err| {
         debug_trace.logf("tool-bridge", "bridge request malformed err={s}", .{@errorName(err)});
         _ = writeReply(stream, .refused, .malformed, refusalMessage(.malformed));
