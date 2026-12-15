@@ -18,6 +18,7 @@ const shared_theme = @import("../shared/theme.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const unified_exec_runtime = @import("../execution/unified_exec.zig");
 const exec_mode = @import("../execution/exec_mode.zig");
+const tool_bridge_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
@@ -257,6 +258,11 @@ pub const Context = struct {
     /// Null for an agent whose own session is the chat (`programIdentity`).
     /// Borrowed for the turn.
     program_identity: ?child_env.Identity = null,
+    /// fork(byok): what this agent lends the `fxtool` of the commands its
+    /// `exec_command` starts (CodeMode), or null when CodeMode is off for it
+    /// or its surface lends nothing. Outlives every command it serves
+    /// (`tool_bridge` `register`).
+    tool_bridge_agent: ?tool_bridge_capability.AgentCapability = null,
     /// The agent whose turn runs the tools, for the trace headers of the
     /// model requests a tool sends, such as Vision's. Borrowed for the turn.
     agent_trace: ?agent_stream_provider.AgentTrace = null,
@@ -1280,6 +1286,12 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .managed_executions = ctx.managed_executions,
         .unified_exec = ctx.unified_exec,
         .exec_mode = ctx.exec_mode,
+        .tool_bridge_agent = ctx.tool_bridge_agent,
+        .tool_bridge_row = if (ctx.output_chunk_lifecycle_id) |id|
+            .{ .shell_call = id, .group = ctx.output_chunk_presentation_group_id }
+        else
+            null,
+        .tool_bridge_root_user_intent_context = ctx.root_user_intent_context,
         .monitors = ctx.monitors,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,

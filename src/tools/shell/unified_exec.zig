@@ -8,6 +8,9 @@ const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const types = @import("../../core/shared/types.zig");
 const unified_exec = @import("../../core/execution/unified_exec.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const tool_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge;
+const fx_version = @import("../../version.zig").version;
 
 const Allocator = std.mem.Allocator;
 
@@ -169,6 +172,10 @@ pub fn callExec(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolIn
     if (!fingerprint.matches(command_context)) {
         return .{ .failure = try ctx.allocator.dupe(u8, "exec_command execution authority does not match the requested command") };
     }
+    // fork(byok): CodeMode. The command reaches this agent's tools with
+    // `fxtool` while it runs; its shell's end ends that (`end_notice`).
+    const registration = registerWithBridge(ctx);
+    defer if (comptime tool_bridge.supported) if (registration) |value| tool_bridge.unfollow(value);
     var result = manager.exec(ctx.allocator, .{
         .command = input.cmd,
         .cwd = cwd,
@@ -183,6 +190,10 @@ pub fn callExec(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolIn
         .output_sink = outputSink(ctx),
         .cancel_flag = ctx.cancel_flag,
         .mode = ctx.exec_mode,
+        .identity = ctx.program_identity,
+        .extra_environment = if (registration) |value| value.environment() else &.{},
+        .path_prepend = if (registration) |value| value.helperDir() else null,
+        .end_notice = if (comptime !tool_bridge.supported) null else if (registration) |value| bridgeEndNotice(value) else null,
     }) catch |err| {
         if (err == error.Cancelled) return error.Cancelled;
         return .{ .failure = try ctx.allocator.print("exec_command failed: {s}", .{@errorName(err)}) };
@@ -230,6 +241,32 @@ pub fn callWrite(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolI
         .{ .failure = body }
     else
         .{ .success = body };
+}
+
+/// fork(byok): registers the command this call is about to start with the
+/// `fxtool` bridge, with this call following it, when the agent lends its
+/// commands its tools (`DispatchContext.tool_bridge_agent`). Null where the
+/// bridge does not exist, when the agent lends nothing, or when the bridge
+/// refuses; the command then runs without `fxtool`. The caller must
+/// `unfollow` what this returns once the call returns.
+fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*tool_bridge.Registration {
+    if (comptime !tool_bridge.supported) return null;
+    const agent = ctx.tool_bridge_agent orelse return null;
+    return tool_bridge.register(agent, ctx.tool_bridge_row, ctx.tool_bridge_root_user_intent_context, .{
+        .chat = ctx.program_identity.session_id,
+        .agent = ctx.program_identity.agent,
+        .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,
+        .fx_version = fx_version,
+        .tools = true,
+    }) catch |err| {
+        debug_trace.logf("tool-bridge", "exec_command not registered with the bridge err={s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+/// fork(byok): ends the command's `fxtool` access when its shell ends.
+fn bridgeEndNotice(registration: *const tool_bridge.Registration) unified_exec.Manager.EndNotice {
+    return .{ .id = tool_bridge.commandId(registration), .notify = tool_bridge.commandEnded };
 }
 
 fn outputSink(ctx: tool_dispatch.DispatchContext) ?unified_exec.Manager.OutputSink {
@@ -355,4 +392,116 @@ test "write stdin presentation distinguishes polling from interaction" {
     const interacted = writePresentation(input.value.object).?;
     try std.testing.expectEqualStrings("Interacting with", interacted.action_label);
     try std.testing.expectEqualStrings("Interacted with", interacted.completed_action_label);
+}
+
+/// fork(byok): an agent that lends commands one tool, `read_file`, for the
+/// CodeMode test below.
+const TestBridgeAgent = struct {
+    const capability = @import("../../core/tool_bridge/tool_bridge.zig").capability;
+    calls: std.atomic.Value(u32) = .init(0),
+
+    fn lend(self: *TestBridgeAgent, id: u32) capability.AgentCapability {
+        return .{ .context = @ptrCast(self), .id = id, .open_fn = open };
+    }
+
+    fn open(raw: *anyopaque, _: Allocator, _: capability.Opening) anyerror!capability.Capability {
+        return .{ .context = raw, .authorize_fn = authorize, .call_fn = call, .lookup_fn = lookup };
+    }
+
+    fn authorize(_: *anyopaque, _: Allocator, _: []const u8, tool: []const u8, _: []const u8) anyerror!capability.Authorization {
+        if (std.mem.eql(u8, tool, "read_file")) return .{ .allow = .{} };
+        return .{ .deny = "Only read_file is lent." };
+    }
+
+    fn call(raw: *anyopaque, arena: Allocator, _: []const u8, _: []const u8, arguments_json: []const u8, _: @FieldType(capability.Authorization, "allow"), _: *std.atomic.Value(bool)) anyerror!capability.CallOutcome {
+        const self: *TestBridgeAgent = @ptrCast(@alignCast(raw));
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        return .{ .status = .ok, .bytes = try arena.print("read {s}", .{arguments_json}) };
+    }
+
+    fn lookup(_: *anyopaque, _: Allocator, _: capability.Lookup, _: *std.atomic.Value(bool)) anyerror!capability.CallOutcome {
+        return .{ .status = .ok, .bytes = "read_file\n" };
+    }
+};
+
+test "fork(byok): an exec_command command calls the agent's tools with fxtool, and its access ends with it" {
+    if (comptime !tool_bridge.supported) return error.SkipZigTest;
+    if (!@import("../../core/tool_bridge/tool_bridge.zig").helper.available()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var manager = unified_exec.Manager.init(alloc);
+    defer manager.deinit();
+    // Last: collects the stop that the last registration's end starts.
+    defer _ = tool_bridge.leaveStopForExit(@import("../../core/shared/io.zig").awakeMilliTimestamp() + tool_bridge.clean_end_stop_ms);
+    var agent: TestBridgeAgent = .{};
+    const agent_id = TestBridgeAgent.capability.nextAgentId();
+    defer tool_bridge.agentEnded(agent_id);
+    // Another command keeps the bridge running after the first one ends.
+    const keeper = try tool_bridge.register(agent.lend(agent_id), null, "", .{});
+    defer tool_bridge.commandEnded(tool_bridge.commandId(keeper));
+    defer tool_bridge.unfollow(keeper);
+
+    const command = "fxtool read_file '{\"path\":\"a.txt\"}'; echo \" exit=$?\"; fxtool write_file '{}' 2>/dev/null; echo \"exit=$?\"; printf %s \"$FX_TOOL_TOKEN\"";
+    var input: ExecInput = .{
+        .cmd = try alloc.dupe(u8, command),
+        .workdir = try alloc.dupe(u8, "/tmp"),
+        .shell = try alloc.dupe(u8, "/bin/sh"),
+        .yield_time_ms = 10_000,
+    };
+    defer input.deinit(alloc);
+    // A call's allocator is its turn's arena.
+    var call_arena = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = call_arena.allocator(),
+        .workspace_root = "/tmp",
+        .unified_exec = &manager,
+        .tool_bridge_agent = agent.lend(agent_id),
+        .program_identity = .{ .session_id = "chat-9" },
+        .execution_authority = .{ .run_command = .{ .direct_only = .{
+            .command = command,
+            .resolved_cwd = "/tmp",
+            .target_os = builtin.target.os.tag,
+            .environment = .{ .user = "/bin/sh" },
+            .execution_mode = .captured,
+            .placement = .local,
+        } } },
+    };
+    const result = try callExec(ctx, .{ .ptr = @ptrCast(&input), .deinit_fn = deinitExec });
+    const body = switch (result) {
+        .success => |text| text,
+        .failure => |text| {
+            std.debug.print("exec_command failed: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        },
+        .rich => return error.TestUnexpectedResult,
+    };
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const output = parsed.value.object.get("output").?.string;
+    errdefer std.debug.print("output: {s}\n", .{output});
+    try std.testing.expect(std.mem.startsWith(u8, output, "read {\"path\":\"a.txt\"} exit=0\nexit=5\n"));
+    try std.testing.expectEqual(@as(u32, 1), agent.calls.load(.acquire));
+
+    // The first command has ended, so its token reaches nothing now, while the
+    // bridge still runs for the other command.
+    // The combined output ends with fxtool's line on standard error.
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    _ = lines.next();
+    _ = lines.next();
+    const old_token = lines.next().?;
+    try std.testing.expectEqual(@as(usize, 64), old_token.len);
+    const reused = [_]@import("../../core/execution/command_runner.zig").EnvironmentVariable{
+        keeper.environment()[0],
+        .{ .name = keeper.environment()[1].name, .value = old_token },
+    };
+    var late = try manager.exec(alloc, .{
+        .command = "fxtool read_file '{}' 2>/dev/null; echo \"exit=$?\"",
+        .cwd = "/tmp",
+        .yield_time_ms = 10_000,
+        .extra_environment = &reused,
+        .path_prepend = keeper.helperDir(),
+    });
+    defer late.deinit(alloc);
+    try std.testing.expectEqualStrings("exit=3\n", late.stdout);
+    try std.testing.expectEqual(@as(u32, 1), agent.calls.load(.acquire));
 }

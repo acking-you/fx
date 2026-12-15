@@ -25,6 +25,9 @@ const wire = @import("wire.zig");
 pub const folder_prefix = "fx-tool-";
 /// The socket's name in its folder.
 pub const socket_name = "s";
+/// fork(byok): the subfolder that holds `fxtool`, and its name there.
+pub const helper_folder = "bin";
+pub const helper_name = "fxtool";
 const hex_len = 16;
 
 /// Sweeps the folders in `base` and returns how many it removed. A folder it
@@ -104,6 +107,15 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
     // Holding the lock, in a stop's order: the socket, the live file, the folder.
     folder.deleteFile(io, socket_name) catch |err| return leftAfter(name, "socket", err);
     folder.deleteFile(io, wire.live_file) catch |err| return leftAfter(name, "live file", err);
+    // fork(byok): the helper and its folder, which a stop removes before the folder.
+    folder.deleteFile(io, helper_folder ++ "/" ++ helper_name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return leftAfter(name, "fxtool", err),
+    };
+    folder.deleteDir(io, helper_folder) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return leftAfter(name, "fxtool folder", err),
+    };
     base_dir.deleteDir(io, name) catch |err| return leftAfter(name, "folder", err);
     debug_trace.logf("tool-bridge", "socket sweep removed a killed fx's folder name={s}", .{name});
     return true;

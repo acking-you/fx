@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const child_env = @import("../child_env/child_env.zig");
+const command_runner = @import("command_runner.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const pseudo_terminal = @import("pseudo_terminal.zig");
@@ -187,6 +189,27 @@ pub const Manager = struct {
         output_sink: ?OutputSink = null,
         cancel_flag: ?*const std.atomic.Value(bool) = null,
         mode: exec_mode.Mode = .codex,
+        /// fork(byok): where the agent that runs the command runs, for the
+        /// variables `child_env` gives the command, as `run_command` gives
+        /// its commands. Borrowed for the call.
+        identity: child_env.Identity = .{},
+        /// fork(byok): variables set after `child_env`'s, such as the `fxtool`
+        /// bridge's (`tool_bridge` `Registration.environment`). Borrowed for
+        /// the call.
+        extra_environment: []const command_runner.EnvironmentVariable = &.{},
+        /// fork(byok): a folder put first on the command's `PATH`, such as the
+        /// one that holds `fxtool`. Borrowed for the call.
+        path_prepend: ?[]const u8 = null,
+        /// fork(byok): told once when the command's shell has ended, on every
+        /// path, also when the command never starts, so access lent to the
+        /// command ends with it (`tool_bridge` `commandEnded`).
+        end_notice: ?EndNotice = null,
+    };
+
+    /// fork(byok): `notify(id)` runs once, on whichever thread sees the end.
+    pub const EndNotice = struct {
+        id: u64,
+        notify: *const fn (id: u64) void,
     };
 
     pub const WriteRequest = struct {
@@ -279,8 +302,14 @@ pub const Manager = struct {
     };
 
     pub fn exec(self: *Manager, alloc: Allocator, request: ExecRequest) !Result {
-        if (!supported()) return error.UnsupportedHost;
-        if (request.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+        if (!supported()) {
+            if (request.end_notice) |notice| notice.notify(notice.id);
+            return error.UnsupportedHost;
+        }
+        if (cancelRequested(request.cancel_flag)) {
+            if (request.end_notice) |notice| notice.notify(notice.id);
+            return error.Cancelled;
+        }
         const process = try self.createProcess(request);
         defer self.releaseActive(process);
         defer process.finishOutputProjection(request.output_sink);
@@ -495,6 +524,9 @@ pub const Manager = struct {
 
     fn createProcess(self: *Manager, request: ExecRequest) !*Process {
         const zio = io_mod.getIo();
+        // Until the process holds the notice, a failure here tells it.
+        var end_notice_pending = request.end_notice != null;
+        errdefer if (end_notice_pending) request.end_notice.?.notify(request.end_notice.?.id);
         const identity: ProcessIdentity = blk: {
             self.mutex.lockUncancelable(zio);
             defer self.mutex.unlock(zio);
@@ -512,8 +544,10 @@ pub const Manager = struct {
         const id = identity.id;
 
         const invocation = try shell_resolver.commandInvocation(request.shell, request.login, request.command);
+        var environment = try commandEnvironment(self.alloc, request);
+        defer environment.deinit();
         const pty: ?pseudo_terminal.Spawned = if (request.tty)
-            try pseudo_terminal.spawn(self.alloc, invocation.argv(), request.cwd)
+            try pseudo_terminal.spawn(self.alloc, invocation.argv(), request.cwd, &environment)
         else
             null;
         var pty_master_owned = pty != null;
@@ -524,6 +558,7 @@ pub const Manager = struct {
             try std.process.spawn(zio, .{
                 .argv = invocation.argv(),
                 .cwd = .{ .path = request.cwd },
+                .environ_map = &environment,
                 .stdin = .pipe,
                 .stdout = .pipe,
                 .stderr = .pipe,
@@ -578,6 +613,7 @@ pub const Manager = struct {
             self.alloc.destroy(process);
             return err;
         };
+        end_notice_pending = false;
         process_io_owned = false;
         child_owned = false;
         windows_job_owned = false;
@@ -730,6 +766,28 @@ const output_limit: usize = 1024 * 1024;
 const output_projection_limit: usize = 1024 * 1024;
 const output_projection_omitted = "\n[... live output omitted while the consumer was unavailable ...]\n";
 
+/// fork(byok): the environment a command starts with: fx's own (or the scoped
+/// one a host gave this thread), then `child_env`'s variables for the agent,
+/// then `extra_environment`, then `path_prepend` first on `PATH`. Inherited
+/// bridge variables go with `child_env`'s, so a command gets only the access
+/// this request lends it. The caller owns the map.
+fn commandEnvironment(alloc: Allocator, request: Manager.ExecRequest) !std.process.Environ.Map {
+    var environment = try io_mod.cloneEnvironMap(alloc);
+    errdefer environment.deinit();
+    try child_env.apply(&environment, request.identity);
+    for (request.extra_environment) |variable| try environment.put(variable.name, variable.value);
+    if (request.path_prepend) |folder| {
+        const separator: u8 = if (comptime builtin.target.os.tag == .windows) ';' else ':';
+        const path = if (environment.get("PATH")) |rest|
+            try std.mem.concat(alloc, u8, &.{ folder, &.{separator}, rest })
+        else
+            try alloc.dupe(u8, folder);
+        defer alloc.free(path);
+        try environment.put("PATH", path);
+    }
+    return environment;
+}
+
 fn lifecycleRetryDelayMs(retry_count: u8) i64 {
     const shift: u6 = @intCast(@min(retry_count, 5));
     return @min(lifecycle_retry_max_ms, lifecycle_retry_base_ms * (@as(i64, 1) << shift));
@@ -843,6 +901,9 @@ const Process = struct {
     next_watchdog_ms: i64 = 0,
     mode: exec_mode.Mode,
     stop_requested: std.atomic.Value(bool) = .init(false),
+    /// fork(byok): `Manager.ExecRequest.end_notice`, and whether it was told.
+    end_notice: ?Manager.EndNotice = null,
+    end_notified: std.atomic.Value(bool) = .init(false),
     wait_thread: ?std.Thread = null,
     stdout_thread: ?std.Thread = null,
     stderr_thread: ?std.Thread = null,
@@ -891,7 +952,15 @@ const Process = struct {
             .cwd = cwd,
             .started_at_ms = io_mod.milliTimestamp(),
             .mode = request.mode,
+            .end_notice = request.end_notice,
         };
+    }
+
+    /// fork(byok): tells the end notice, once, that the shell has ended.
+    fn notifyEnd(self: *Process) void {
+        const notice = self.end_notice orelse return;
+        if (self.end_notified.swap(true, .acq_rel)) return;
+        notice.notify(notice.id);
     }
 
     fn start(self: *Process) !void {
@@ -1330,6 +1399,7 @@ const Process = struct {
                 self.done = true;
                 self.mutex.unlock(io_mod.getIo());
             }
+            self.notifyEnd();
         }
         if (self.stdout_thread) |thread| {
             thread.join();
@@ -1343,6 +1413,8 @@ const Process = struct {
     }
 
     fn destroy(self: *Process) void {
+        // A process destroyed before its shell was reaped still ends its access.
+        self.notifyEnd();
         if (self.artifact) |*artifact| {
             artifact.deinit(self.alloc);
         }
@@ -1367,6 +1439,7 @@ const Process = struct {
         self.term = term;
         self.done = true;
         self.mutex.unlock(io_mod.getIo());
+        self.notifyEnd();
         self.maybeQueueLifecycleEvent();
     }
 
@@ -2469,4 +2542,116 @@ test "unified exec drains large output without unbounded retained memory" {
     try std.testing.expectEqual(@as(usize, 2_000_000), result.stdout_bytes);
     try std.testing.expect(result.stdout.len <= output_limit + 64);
     try std.testing.expect(result.stdout_truncated);
+}
+
+/// fork(byok): counts the end notices a test's commands give.
+const TestEndNotice = struct {
+    var ids: [4]u64 = .{ 0, 0, 0, 0 };
+    var count: std.atomic.Value(u32) = .init(0);
+
+    fn notify(id: u64) void {
+        const index = count.fetchAdd(1, .acq_rel);
+        if (index < ids.len) ids[index] = id;
+    }
+
+    fn reset() void {
+        count.store(0, .release);
+        ids = .{ 0, 0, 0, 0 };
+    }
+
+    fn waitFor(wanted: u32) u32 {
+        var waited_ms: u32 = 0;
+        while (count.load(.acquire) < wanted and waited_ms < 5_000) : (waited_ms += 5) io_mod.sleep(5 * std.time.ns_per_ms);
+        return count.load(.acquire);
+    }
+};
+
+test "fork(byok): a command gets child_env's variables, the extra ones, and the folder first on PATH" {
+    if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var manager = Manager.init(std.testing.allocator);
+    defer manager.deinit();
+    const extra = [_]command_runner.EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = "lent" }};
+    for ([_]bool{ false, true }) |tty| {
+        var result = try manager.exec(std.testing.allocator, .{
+            .command = "printf '%s|%s|%s|%s' \"$FX_SESSION_ID\" \"$FX_AGENT\" \"$FX_TOOL_TOKEN\" \"${PATH%%:*}\"",
+            .cwd = "/tmp",
+            .tty = tty and pseudo_terminal.supported(),
+            .yield_time_ms = 5_000,
+            .identity = .{ .session_id = "chat-7", .agent = "reviewer" },
+            .extra_environment = &extra,
+            .path_prepend = "/opt/fxtool-test-bin",
+        });
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(Manager.Status.exited, result.status);
+        try std.testing.expectEqualStrings("chat-7|reviewer|lent|/opt/fxtool-test-bin", std.mem.trimEnd(u8, result.stdout, "\r\n"));
+    }
+}
+
+test "fork(byok): a command gets no bridge variables that this request did not lend" {
+    if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const environment_scope = @import("../shared/environment_scope.zig");
+    var outer = try io_mod.cloneEnvironMap(std.testing.allocator);
+    {
+        errdefer outer.deinit();
+        try outer.put(child_env.bridge_socket_name, "/tmp/outer-socket");
+        try outer.put(child_env.bridge_token_name, "outer-token");
+    }
+    const environment = environment_scope.Environment.create(std.testing.allocator, outer) catch |err| {
+        outer.deinit();
+        return err;
+    };
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+    var manager = Manager.init(std.testing.allocator);
+    defer manager.deinit();
+    var result = try manager.exec(std.testing.allocator, .{
+        .command = "printf '[%s][%s]' \"${FX_TOOL_SOCKET-unset}\" \"${FX_TOOL_TOKEN-unset}\"",
+        .cwd = "/tmp",
+        .yield_time_ms = 5_000,
+    });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("[unset][unset]", result.stdout);
+}
+
+test "fork(byok): the end notice comes once when the shell ends, also for a command that never starts" {
+    if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var manager = Manager.init(std.testing.allocator);
+    defer manager.deinit();
+    TestEndNotice.reset();
+    {
+        var result = try manager.exec(std.testing.allocator, .{
+            .command = "true",
+            .cwd = "/tmp",
+            .yield_time_ms = 5_000,
+            .end_notice = .{ .id = 11, .notify = TestEndNotice.notify },
+        });
+        defer result.deinit(std.testing.allocator);
+    }
+    try std.testing.expectEqual(@as(u32, 1), TestEndNotice.waitFor(1));
+    try std.testing.expectEqual(@as(u64, 11), TestEndNotice.ids[0]);
+
+    // A command that outlives its yield tells it when it ends later.
+    var running = try manager.exec(std.testing.allocator, .{
+        .command = "sleep 0.3",
+        .cwd = "/tmp",
+        .yield_time_ms = 1,
+        .end_notice = .{ .id = 12, .notify = TestEndNotice.notify },
+    });
+    defer running.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Manager.Status.running, running.status);
+    try std.testing.expectEqual(@as(u32, 1), TestEndNotice.count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), TestEndNotice.waitFor(2));
+    try std.testing.expectEqual(@as(u64, 12), TestEndNotice.ids[1]);
+
+    // A cwd that does not exist fails the spawn; the notice still comes.
+    try std.testing.expectError(error.FileNotFound, manager.exec(std.testing.allocator, .{
+        .command = "true",
+        .cwd = "/tmp/fx-unified-exec-no-such-folder",
+        .end_notice = .{ .id = 13, .notify = TestEndNotice.notify },
+    }));
+    try std.testing.expectEqual(@as(u32, 3), TestEndNotice.waitFor(3));
+    try std.testing.expectEqual(@as(u64, 13), TestEndNotice.ids[2]);
+    io_mod.sleep(50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u32, 3), TestEndNotice.count.load(.acquire));
 }

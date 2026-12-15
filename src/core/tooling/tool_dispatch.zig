@@ -25,6 +25,7 @@ const command_runner = @import("../execution/command_runner.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const unified_exec_runtime = @import("../execution/unified_exec.zig");
 const exec_mode = @import("../execution/exec_mode.zig");
+const tool_bridge_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const monitor = @import("../monitor/monitor.zig");
 const subagent_tool_provider = @import("../subagent/tool_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -313,6 +314,14 @@ pub const DispatchContext = struct {
     /// `write_stdin`). Null where no process may start.
     unified_exec: ?*unified_exec_runtime.Manager = null,
     exec_mode: exec_mode.Mode = .codex,
+    /// fork(byok): what the agent lends the `fxtool` of the commands
+    /// `exec_command` starts (CodeMode, `src/core/tool_bridge/capability.zig`),
+    /// or null when it lends nothing and the commands get no `fxtool`.
+    tool_bridge_agent: ?tool_bridge_capability.AgentCapability = null,
+    /// fork(byok): where the rows of those calls show while this call follows
+    /// its command, and the user's requests this call's turn saw.
+    tool_bridge_row: ?tool_bridge_capability.RowTarget = null,
+    tool_bridge_root_user_intent_context: []const u8 = "",
     /// The agent's monitors. Set only where monitors run, the terminal UI's
     /// main agent; a `monitor` call without it says so.
     monitors: ?*monitor.Registry = null,

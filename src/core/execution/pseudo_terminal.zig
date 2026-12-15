@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
-const environment_scope = @import("../shared/environment_scope.zig");
 
 const Handle = if (supported()) std.posix.fd_t else std.Io.File.Handle;
 
@@ -16,7 +15,6 @@ extern "c" fn forkpty(
     termios: ?*const anyopaque,
     window_size: ?*const anyopaque,
 ) c_int;
-extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
 
 pub fn supported() bool {
@@ -26,12 +24,17 @@ pub fn supported() bool {
     };
 }
 
+/// Starts `argv` in `cwd` on a new terminal, with exactly `environment`.
+/// fork(byok): Unified Exec builds the environment (`unified_exec.zig`
+/// `commandEnvironment`), so a command in a terminal gets what a captured one
+/// gets.
 pub fn spawn(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
     cwd: []const u8,
+    environment: *const std.process.Environ.Map,
 ) !Spawned {
-    if (comptime supported()) return spawnUnix(alloc, argv, cwd);
+    if (comptime supported()) return spawnUnix(alloc, argv, cwd, environment);
     return error.PtyUnavailable;
 }
 
@@ -39,6 +42,7 @@ fn spawnUnix(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
     cwd: []const u8,
+    environment: *const std.process.Environ.Map,
 ) !Spawned {
     if (argv.len == 0) return error.PtyUnavailable;
     const cwd_z = try alloc.dupeSentinel(u8, cwd, 0);
@@ -55,11 +59,8 @@ fn spawnUnix(
     defer alloc.free(argv_ptrs);
     for (argv_z, 0..) |value, index| argv_ptrs[index] = value.ptr;
     // Allocate before fork: only async-signal-safe operations run in the child.
-    const scoped_environment = if (environment_scope.current()) |environment|
-        try environment.createPosixBlock(alloc, .{})
-    else
-        null;
-    defer if (scoped_environment) |block| block.deinit(alloc);
+    const environment_block = try environment.createPosixBlock(alloc, .{});
+    defer environment_block.deinit(alloc);
 
     // forkpty connects the child to the controlling slave while Unified Exec
     // retains only the parent-side master for readers and write_stdin.
@@ -68,11 +69,7 @@ fn spawnUnix(
     if (pid < 0) return error.PtyUnavailable;
     if (pid == 0) {
         if (std.c.chdir(cwd_z.ptr) != 0) std.c._exit(127);
-        if (scoped_environment) |block| {
-            _ = execve(argv_z[0].ptr, argv_ptrs.ptr, block.slice.ptr);
-        } else {
-            _ = execv(argv_z[0].ptr, argv_ptrs.ptr);
-        }
+        _ = execve(argv_z[0].ptr, argv_ptrs.ptr, environment_block.slice.ptr);
         std.c._exit(127);
     }
     errdefer close(master);
@@ -141,10 +138,14 @@ test "pseudo terminal child owns its controlling terminal" {
 }
 
 fn testControllingTerminal() !void {
+    var environment: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("PATH", "/usr/bin:/bin");
     var spawned = try spawn(
         std.testing.allocator,
         &.{ "/bin/sh", "-c", "test -t 0 && test \"$(ps -o tpgid= -p $$ | tr -d ' ')\" = \"$$\"" },
         "/tmp",
+        &environment,
     );
     defer close(spawned.master);
     const term = try spawned.child.wait(std.testing.io);

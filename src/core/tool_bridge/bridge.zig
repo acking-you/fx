@@ -34,6 +34,7 @@ const capability_mod = @import("capability.zig");
 const bridge_core = @import("core.zig");
 const wire = @import("wire.zig");
 const sweep = @import("sweep.zig");
+const helper = @import("helper.zig");
 
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
@@ -148,6 +149,8 @@ pub const Registration = struct {
     prompt: std.Io.Mutex = .init,
     token_hex: [wire.token_hex_len]u8,
     variables: [2]command_runner.EnvironmentVariable = undefined,
+    /// fork(byok): the folder that holds `fxtool`, owned by the bridge.
+    helper_dir: []const u8 = "",
     /// What `hello` and `info` answer, with owned copies of the strings.
     facts: Facts = .{},
 
@@ -155,6 +158,12 @@ pub const Registration = struct {
     /// Valid while the command runs or a shell call follows it.
     pub fn environment(self: *const Registration) []const command_runner.EnvironmentVariable {
         return &self.variables;
+    }
+
+    /// fork(byok): the folder to put first on the command's `PATH`, so it runs
+    /// `fxtool` by name (`helper.zig`). Valid as `environment` is.
+    pub fn helperDir(self: *const Registration) []const u8 {
+        return self.helper_dir;
     }
 };
 
@@ -195,6 +204,9 @@ const Bridge = struct {
     /// file's exclusive lock while the bridge runs (`wire.live_file`).
     live_path: ?[]u8 = null,
     live_file: ?std.Io.File = null,
+    /// fork(byok): `<dir>/bin`, which holds `fxtool`, and the helper itself.
+    helper_dir_path: ?[]u8 = null,
+    helper_path: ?[]u8 = null,
     listener: ?std.Io.net.Server = null,
     /// The accept loop, awaited when the bridge stops.
     accept_task: ?std.Io.Future(void) = null,
@@ -283,6 +295,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
         .{ .name = wire.socket_env, .value = bridge.socket_path.? },
         .{ .name = wire.token_env, .value = &registration.token_hex },
     };
+    registration.helper_dir = bridge.helper_dir_path.?;
     bridge.registrations.appendAssumeCapacity(registration);
     bridge.owner_ended = false;
     _ = step(.{ .owner_added = .{ .owner = registration.owner, .token = token, .agent = @fromBackingInt(agent.id), .session = session } });
@@ -707,6 +720,14 @@ fn startLocked(io: std.Io) !void {
     errdefer gpa.free(socket_path);
     try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
+    // fork(byok): `fxtool`, written before the socket exists, so every command
+    // that can reach the socket finds it.
+    const helper_dir_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ helper_folder, .{dir_path});
+    errdefer gpa.free(helper_dir_path);
+    const helper_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ helper_name, .{helper_dir_path});
+    errdefer gpa.free(helper_path);
+    try writeHelper(io, helper_dir_path, helper_path);
+    errdefer removeHelper(io, helper_dir_path, helper_path);
     var live_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = try gpa.dupe(u8, wire.livePath(&live_buffer, socket_path) orelse return error.NameTooLong);
     errdefer gpa.free(live_path);
@@ -742,6 +763,8 @@ fn startLocked(io: std.Io) !void {
     bridge.socket_path = socket_path;
     bridge.live_path = live_path;
     bridge.live_file = live_file;
+    bridge.helper_dir_path = helper_dir_path;
+    bridge.helper_path = helper_path;
     var main_token: bridge_core.Token = undefined;
     io.random(&main_token);
     // The bridge's own registration: no command ever receives this token, and
@@ -753,6 +776,34 @@ fn startLocked(io: std.Io) !void {
     _ = step(.{ .started = .{ .token = main_token, .agent = @fromBackingInt(0) } });
     bridge.phase = .running;
     debug_trace.logf("tool-bridge", "bridge listening socket={s}", .{socket_path});
+}
+
+/// fork(byok): the bridge folder's subfolder that holds `fxtool`.
+pub const helper_folder = sweep.helper_folder;
+pub const helper_name = sweep.helper_name;
+
+/// fork(byok): writes `fxtool` (`helper.bytes`) as `helper_path` in a new
+/// private folder `helper_dir_path`, runnable by this user only. A build
+/// without the helper (`helper.available`) writes the folder alone, so a
+/// command that runs `fxtool` hears that the shell has none.
+fn writeHelper(io: std.Io, helper_dir_path: []const u8, helper_path: []const u8) !void {
+    try std.Io.Dir.cwd().createDir(io, helper_dir_path, .fromMode(0o700));
+    errdefer std.Io.Dir.cwd().deleteDir(io, helper_dir_path) catch {};
+    if (!helper.available()) return;
+    const file = try std.Io.Dir.cwd().createFile(io, helper_path, .{ .exclusive = true, .permissions = .fromMode(0o700) });
+    defer file.close(io);
+    errdefer std.Io.Dir.cwd().deleteFile(io, helper_path) catch {};
+    try file.writeStreamingAll(io, helper.bytes);
+}
+
+/// fork(byok): removes what `writeHelper` wrote. A helper that is gone already
+/// is fine; anything else is logged.
+fn removeHelper(io: std.Io, helper_dir_path: []const u8, helper_path: []const u8) void {
+    std.Io.Dir.cwd().deleteFile(io, helper_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => debug_trace.logf("tool-bridge", "fxtool not removed err={s}", .{@errorName(err)}),
+    };
+    std.Io.Dir.cwd().deleteDir(io, helper_dir_path) catch |err| debug_trace.logf("tool-bridge", "fxtool folder not removed err={s}", .{@errorName(err)});
 }
 
 /// Writes the byte that ends a wait on a wake pipe. Each pipe gets one byte, so
@@ -788,6 +839,11 @@ fn closeListenerLocked(io: std.Io) void {
         gpa.free(path);
     }
     bridge.live_path = null;
+    if (bridge.helper_dir_path) |folder| if (bridge.helper_path) |path| removeHelper(io, folder, path);
+    if (bridge.helper_path) |path| gpa.free(path);
+    if (bridge.helper_dir_path) |path| gpa.free(path);
+    bridge.helper_path = null;
+    bridge.helper_dir_path = null;
     if (bridge.dir_path) |path| {
         std.Io.Dir.cwd().deleteDir(io, path) catch |err| debug_trace.logf("tool-bridge", "bridge directory not removed err={s}", .{@errorName(err)});
         gpa.free(path);
