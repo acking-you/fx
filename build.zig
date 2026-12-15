@@ -140,6 +140,11 @@ pub fn build(b: *std.Build) void {
     const watcher_check_step = b.step("check-single-threaded-watcher", "Check that a single-threaded build refuses the gateway's cancel watcher");
     watcher_check_step.dependOn(&watcher_check.step);
 
+    // fork(byok): `zig build fxtool` installs the CodeMode helper alone, to
+    // check its size or run it by hand.
+    const fxtool_install = b.addInstallArtifact(fxtoolExecutable(b, target), .{});
+    b.step("fxtool", "Build the fxtool helper that CodeMode embeds").dependOn(&fxtool_install.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -1104,4 +1109,58 @@ fn attachColdBlobs(b: *std.Build, mod: *std.Build.Module) void {
         break :blk created;
     };
     mod.addImport("cold_blobs", cold_blobs);
+    attachFxtool(b, mod);
+}
+
+/// fork(byok): the `fxtool_blob` module of each target, by its triple.
+var cached_fxtool_blobs: std.StringHashMapUnmanaged(*std.Build.Module) = .empty;
+
+/// fork(byok): the `fxtool` helper that CodeMode puts on the PATH of a shell
+/// command (`docs/fork-port/code-mode.md`), built small for `mod`'s own target
+/// and embedded as `@import("fxtool_blob").bytes`. Every module that gets the
+/// cold blobs gets it, so fx, libfx_core, and the unit tests carry the same
+/// helper. A target where the bridge does not run (WebAssembly, Windows) gets
+/// an empty blob, and CodeMode stays off there.
+fn attachFxtool(b: *std.Build, mod: *std.Build.Module) void {
+    const target = mod.resolved_target orelse b.graph.host;
+    const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
+    const blob = cached_fxtool_blobs.get(triple) orelse blk: {
+        const created = fxtoolBlobModule(b, target);
+        cached_fxtool_blobs.put(b.allocator, triple, created) catch @panic("OOM");
+        break :blk created;
+    };
+    mod.addImport("fxtool_blob", blob);
+}
+
+fn fxtoolBlobModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const wf = b.addWriteFiles();
+    const os = target.result.os.tag;
+    const bridge_runs = os == .linux or os.isDarwin();
+    if (!bridge_runs) {
+        return b.createModule(.{ .root_source_file = wf.add("fxtool_blob.zig", "pub const bytes: []const u8 = \"\";\n") });
+    }
+    const helper = fxtoolExecutable(b, target);
+    _ = wf.addCopyFile(helper.getEmittedBin(), "fxtool");
+    return b.createModule(.{ .root_source_file = wf.add("fxtool_blob.zig", "pub const bytes: []const u8 = @embedFile(\"fxtool\");\n") });
+}
+
+fn fxtoolExecutable(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    // The helper writes no trace: the shared code it uses asks only this.
+    const options = b.addOptions();
+    options.addOption(bool, "trace_log", false);
+    const helper = b.addExecutable(.{
+        .name = "fxtool",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tool_client_main.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .link_libc = true,
+            .single_threaded = true,
+            .strip = true,
+            .unwind_tables = .none,
+            .error_tracing = false,
+        }),
+    });
+    helper.root_module.addImport("build_options", options.createModule());
+    return helper;
 }

@@ -585,6 +585,13 @@ test {
     _ = @import("core/themes/schema.zig");
     _ = @import("core/themes/source.zig");
     _ = @import("core/themes/themes.zig");
+    _ = @import("core/tool_bridge/bridge.zig");
+    _ = @import("core/tool_bridge/capability.zig");
+    _ = @import("core/tool_bridge/client.zig");
+    _ = @import("core/tool_bridge/core.zig");
+    _ = @import("core/tool_bridge/helper.zig");
+    _ = @import("core/tool_bridge/sweep.zig");
+    _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/tool_repair/json_number.zig");
     _ = @import("core/tool_repair/schema_types.zig");
     _ = @import("core/tool_repair/tool_repair.zig");

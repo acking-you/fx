@@ -34,6 +34,8 @@ FRONT_DOORS = {
     "indexer": ("src/core/indexer", "indexer.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
+    # fork(byok)
+    "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
     "transcript-derived": ("src/ui/transcript/derived", "derived.zig"),
 }
 # The boundaries whose files import only std and their own files, and the

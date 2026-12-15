@@ -123,9 +123,15 @@ Port upstream's bridge, generalised from MCP tools to any tool:
 fx is also a library, so the client cannot be `fx` itself (in libfx `self_exe` is the host's
 program). The client is a small separate executable:
 
-* `src/tool_client_main.zig`, std-only plus the shared `wire.zig`, built for the same target as
-  the artifact that embeds it (`ReleaseSmall`, target size well under 200 KB) and embedded with
-  `addAnonymousImport` into the fx executable and `libfx_core`.
+* `src/tool_client_main.zig` runs `tool_bridge/client.zig`. `build.zig` (`attachFxtool`) builds
+  it for the target of each module that gets the cold blobs (`ReleaseSmall`, single threaded,
+  stripped: about 180 KB on x86_64 Linux) and embeds it as `@import("fxtool_blob").bytes`, so
+  fx, `libfx_core` and the unit tests carry the same helper. `zig build fxtool` builds it alone.
+  A target where the bridge does not run gets an empty blob.
+* The bridge's own folders are `fx-tool-<16 hex>` under `$TMPDIR` (or `/tmp`); each start sweeps
+  the ones a killed fx left, as upstream does.
+* `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
+  limits what it imports, so the helper stays small.
 * At the bridge's first start fx writes it once to `<bridge folder>/bin/fxtool` (0700). Writing
   is skipped when an identical file is there. Mach-O output from the Zig linker is ad-hoc signed,
   so it runs on arm64 macOS.

@@ -425,4 +425,16 @@ Owner's ask: a bash-first CodeMode, on by default, where a command run by exec_c
 every built-in tool and every host tool; MCP stays removed. Design: `docs/fork-port/code-mode.md`
 (upstream's `fx mcp call` bridge generalised to any tool, a small embedded `fxtool` client because
 libfx hosts have no `fx` binary, same admission as a direct call, per-command tokens).
-- Stage 1 (this commit): design only.
+- Stage 1: design only.
+- Stage 2: upstream's bridge ported to `src/core/tool_bridge/` with MCP taken out (`core.zig`
+  unchanged; `wire.zig` list takes an optional filter; `bridge.zig`/`client.zig` say `fxtool`;
+  sweep folders `fx-tool-<hex>`), the `fxtool` CLI (`client.runArgs`), its main
+  `src/tool_client_main.zig`, the build embedding (`build.zig` `attachFxtool`, `zig build fxtool`,
+  about 180 KB), `child_env` names `FX_TOOL_SOCKET`/`FX_TOOL_TOKEN` (removed from every program the
+  bridge did not register), and the `tool-bridge` boundary rule. Nothing calls the bridge yet.
+  `zig build test-fx -Dtest-filter=core.tool_bridge` passes (168 tests with child_env and
+  shell_resolver). `command_runner` test "FXC-2260: ProcessObserver.abort test cleans up started
+  observer on early error" fails in the cloud container on byok too; not from this work.
+- Next (stage 3): register commands from Unified Exec (env + PATH), lend the agent's capability
+  from `tool_runtime` (admission that keeps `execution_authority`), guidance text, the switches,
+  end-to-end tests.

@@ -759,6 +759,19 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             allowed_in=(("src/core/session/session_adapter.zig", "writeHeld"),),
         ),
     ),
+    # fork(byok): the fxtool bridge (docs/fork-port/code-mode.md).
+    "tool-bridge": (
+        FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge:"),
+        # The fxtool helper is built from the client side of this folder, so
+        # what the folder imports stays small and holds no screen or agent.
+        OwnImports(
+            "src/core/tool_bridge",
+            "The tool bridge may import only shared basics, so the fxtool helper stays small; hand anything else in through its capability:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fxtool_blob"}),
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("debug_trace", "fmt_rt", "io", "json_depth", "poll_once", "terminal_hangup", "test_pty", "testing_allocator", "text_utils", "types"))
+            + ("src/core/child_env/child_env.zig", "src/core/execution/command_runner.zig"),
+        ),
+    ),
     "thread-start": (
         # Every line outside the top-level tests (FXC-3695): production code
         # below a file's first test starts threads too.

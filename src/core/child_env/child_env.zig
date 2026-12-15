@@ -86,13 +86,22 @@ pub const agent_name = "FX_AGENT";
 pub const parent_session_id_name = "FX_PARENT_SESSION_ID";
 /// The variable that holds `Identity.executable`. fx never reads it.
 pub const executable_name = "FX_BIN";
+/// fork(byok): the variables that hold a command's access to its chat through
+/// the `fxtool` bridge (`src/core/tool_bridge/`): the socket and the
+/// command's own token. Only a command that the bridge registered gets them,
+/// from `tool_bridge` `Registration.environment`, set after `apply`. Every
+/// other program loses the ones it would inherit, so a program of an fx that
+/// an outer fx's command started never reaches the outer chat as that command.
+pub const bridge_socket_name = "FX_TOOL_SOCKET";
+pub const bridge_token_name = "FX_TOOL_TOKEN";
+
 /// The variable that holds `Identity.terminal_light`, as "foreground;
 /// background" palette numbers, the form vim, bat, delta, and fx read.
 pub const colorfgbg_name = "COLORFGBG";
 
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
-pub fn variables(identity: Identity) [6]Variable {
+pub fn variables(identity: Identity) [8]Variable {
     return .{
         // Tells a program that fx's agent started it.
         .{ .name = "AI_AGENT", .value = "fx" },
@@ -106,6 +115,8 @@ pub fn variables(identity: Identity) [6]Variable {
             .{ .name = colorfgbg_name, .value = if (light) "0;15" else "15;0" }
         else
             .{ .name = colorfgbg_name, .value = null, .keep_inherited = true },
+        .{ .name = bridge_socket_name, .value = null },
+        .{ .name = bridge_token_name, .value = null },
     };
 }
 
@@ -130,6 +141,20 @@ pub fn apply(environment: *std.process.Environ.Map, identity: Identity) std.mem.
             _ = environment.swapRemove(variable.name);
         }
     }
+}
+
+/// Whether `name` is one of the `fxtool` bridge's names.
+pub fn isBridgeName(name: []const u8) bool {
+    return std.mem.eql(u8, name, bridge_socket_name) or std.mem.eql(u8, name, bridge_token_name);
+}
+
+/// Removes the `fxtool` bridge's names from `environment`. A program that fx
+/// starts before its own setup applies `variables`, such as a shell that
+/// reads the user's startup files, takes the environment this leaves, so
+/// those files never get the access an outer fx's command gave this fx.
+pub fn removeBridgeNames(environment: *std.process.Environ.Map) void {
+    _ = environment.swapRemove(bridge_socket_name);
+    _ = environment.swapRemove(bridge_token_name);
 }
 
 /// An empty value names nothing.
@@ -298,4 +323,25 @@ test "a program gets the terminal's mode in COLORFGBG, and keeps its own when fx
     defer bare.deinit();
     try apply(&bare, .{});
     try std.testing.expect(bare.get(colorfgbg_name) == null);
+}
+
+test "fork(byok): a program loses the fxtool bridge names it would inherit from an outer fx" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put(bridge_socket_name, "/tmp/fx-tool-outer/s");
+    try environment.put(bridge_token_name, "outer-token");
+    try environment.put("PATH", "/usr/bin");
+    try apply(&environment, .{ .session_id = "inner-chat" });
+    try std.testing.expect(environment.get(bridge_socket_name) == null);
+    try std.testing.expect(environment.get(bridge_token_name) == null);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+
+    try environment.put(bridge_socket_name, "/tmp/fx-tool-outer/s");
+    try environment.put(bridge_token_name, "outer-token");
+    removeBridgeNames(&environment);
+    try std.testing.expect(environment.get(bridge_socket_name) == null);
+    try std.testing.expect(environment.get(bridge_token_name) == null);
+    try std.testing.expectEqualStrings("inner-chat", environment.get(session_id_name).?);
+    try std.testing.expect(isBridgeName(bridge_socket_name) and isBridgeName(bridge_token_name));
+    try std.testing.expect(!isBridgeName("FX_TOOL") and !isBridgeName(session_id_name));
 }
