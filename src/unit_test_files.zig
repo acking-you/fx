@@ -592,6 +592,7 @@ test {
     _ = @import("core/tool_bridge/client.zig");
     _ = @import("core/tool_bridge/core.zig");
     _ = @import("core/tool_bridge/helper.zig");
+    _ = @import("core/tool_bridge/sock.zig");
     _ = @import("core/tool_bridge/sweep.zig");
     _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/tool_repair/json_number.zig");

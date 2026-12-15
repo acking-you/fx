@@ -16,6 +16,7 @@ test "the build embeds the fxtool helper where the bridge runs, as a small progr
         try std.testing.expect(!available());
         return;
     }
+    errdefer std.debug.print("fxtool blob: {d} bytes, starts {x}\n", .{ bytes.len, bytes[0..@min(bytes.len, 4)] });
     try std.testing.expect(available());
     try std.testing.expect(bytes.len < 512 * 1024);
     const magic: []const u8 = switch (os) {

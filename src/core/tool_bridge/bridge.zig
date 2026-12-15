@@ -748,8 +748,20 @@ pub fn usable() bool {
 /// a socket, or one already listed, is left out. Returns how many it wrote.
 /// On Windows: `TEMP`, then `TMP`, each when it is absolute.
 fn baseCandidates(out: *[3][]const u8) usize {
-    if (comptime sock.is_windows) return baseCandidatesWindows(io_mod.getenv("TEMP"), io_mod.getenv("TMP"), out);
+    if (comptime sock.is_windows) return baseCandidatesWindows(windowsEnv("TEMP"), windowsEnv("TMP"), out);
     return baseCandidatesFrom(io_mod.getenv("TMPDIR"), io_mod.getenv("XDG_RUNTIME_DIR"), out);
+}
+
+/// fork(byok): a variable of fx's environment. A test binary installs none,
+/// so a test reads the runner's own.
+fn windowsEnv(name: []const u8) ?[]const u8 {
+    if (io_mod.getenv(name)) |value| return value;
+    if (comptime !builtin.is_test) return null;
+    const Cache = struct {
+        var map: ?std.process.Environ.Map = null;
+    };
+    if (Cache.map == null) Cache.map = std.process.Environ.createMap(std.testing.environ, std.heap.page_allocator) catch return null;
+    return Cache.map.?.get(name);
 }
 
 /// fork(byok): Windows' temporary folders, which need no socket path limit.
