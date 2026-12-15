@@ -14177,6 +14177,61 @@ test "fork(byok): a subagent's next fxtool question is lent after its lent one i
     try std.testing.expect(seen > 0);
 }
 
+test "fork(byok): a lent fxtool question answered on main's screen with nothing after it gets its lender visited" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const writer = try addTestChildAgent(&app, "writer-id");
+    writer.name = try alloc.dupe(u8, "writer");
+    const reader = try addTestChildAgent(&app, "reader-id");
+    reader.name = try alloc.dupe(u8, "reader");
+    defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent, &reader.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    const worker = &writer.agent.worker;
+    const Asker = struct {
+        fn run(w: *worker_runtime.WorkerRuntime, label: []const u8, out: *?types.ToolPermissionDecision) void {
+            var r = w.requestPermissionAnyTime(std.testing.allocator, .{ .label = label }, null, 1, null) catch return;
+            defer r.deinit();
+            out.* = r.decision;
+        }
+    };
+    var a_dec: ?types.ToolPermissionDecision = null;
+    const ta = try std.Thread.spawn(.{}, Asker.run, .{ worker, "A", &a_dec });
+    const a_id = (try worker.waitForAwaitedPermissionRequest(null, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })).?;
+    _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = a_id, .label = "A", .origin = .{ .subagent = "writer" } });
+    writer.agent.approval_prompt.any_time = true;
+    writer.approval_asked = 1;
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == writer);
+    // The reader asks later (direct prompt; its worker is idle).
+    _ = try reader.agent.approval_prompt.syncRequest(alloc, .{ .id = 9, .label = "shell pwd", .origin = .{ .subagent = "reader" } });
+    reader.approval_asked = 2;
+
+    try std.testing.expectEqual(worker_runtime.PermissionSubmissionResult.accepted, worker.submitPermissionResponse(a_id, permission_request.OwnedPermissionResponse.init(std.testing.allocator, .once, null)));
+    app.main_agent.approval_prompt.clearAfterAcceptedSubmission(alloc);
+    ta.join();
+
+    const Visits = struct {
+        writer: *agents.Agent,
+        seen: usize = 0,
+        fn record(self: *@This(), _: *App, agent: *agents.Agent) anyerror!void {
+            if (agent == self.writer) self.seen += 1;
+        }
+    };
+    var visits: Visits = .{ .writer = &writer.agent };
+    // The answer queued no event on the writer's worker, which waits on
+    // nothing now, yet the visit that gives the lend back must still come.
+    try App.AgentsAppRuntime.tickChildren(&app, &visits, Visits.record);
+    try std.testing.expectEqual(@as(usize, 1), visits.seen);
+}
+
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };

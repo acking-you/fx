@@ -253,6 +253,14 @@ program). The client is a small separate executable:
   too. Still: `fxtool help` for an unknown tool exits 1 (a call exits 5); a raw request whose
   `v` is not a plain integer is answered `unauthorized`, since the token is read first; closed
   stdin reads as `ReadFailed`.
+* Review round 15 changes and limits: a lent question answered on main's screen gives the lend
+  back on the next pass even when the subagent has no other work, so the tree's next item
+  shows; a lent question that goes unanswered starts the key guard for the next one main's
+  screen shows. `fxtool` ignores SIGPIPE, so `fxtool ... | head` exits 0 for any size of
+  result, and a stdout that cannot be written says that the tool ran (exit 1). Still: where
+  `$TMPDIR` is a folder others can write to without the sticky bit, another user could swap
+  the bridge's folder between `fxtool`'s check of it and its connect; `/tmp` and the per-user
+  folders are not open to that.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

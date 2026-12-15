@@ -709,3 +709,12 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     (`ApprovalPrompt.withdrawn_ms`).
   - Documented: `help` on an unknown tool exits 1, non-integer `v` reads unauthorized, closed
     stdin reads ReadFailed.
+- Review round 15 (two reviewers; bridge side ran fxtool for real with no medium or high,
+  permissions side one medium):
+  - Medium fixed (round 14 regression): with ids compared, an answered lent `fxtool` question
+    left both sides null, so the lender was never visited and the lend never went back,
+    blocking the tree's next lend. `tickChildren` now also visits a lender whose lent prompt is
+    no longer active (`lentApprovalAnswered`).
+  - Lows fixed: `keepLentApproval` stamps `withdrawn_ms` on main's prompt when a lent question
+    goes unanswered; `fxtool` ignores SIGPIPE; a failed stdout write says the tool ran.
+  - Documented: non-sticky shared `$TMPDIR` swap race between the folder check and connect.

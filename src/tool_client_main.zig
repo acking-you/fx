@@ -5,10 +5,12 @@
 //! of fx, because a host that embeds libfx_core has no fx binary to run.
 //! Everything it does is in `core/tool_bridge/client.zig`.
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("core/shared/io.zig");
 const client = @import("core/tool_bridge/tool_bridge.zig").client;
 
 pub fn main(init: std.process.Init) u8 {
+    ignoreBrokenPipeSignal();
     io_mod.setIo(init.io);
     io_mod.setEnvironMap(init.environ_map);
     return run(init) catch |err| {
@@ -32,12 +34,38 @@ fn run(init: std.process.Init) !u8 {
     var err = std.Io.File.stderr().writerStreaming(init.io, &err_buffer);
     const code = client.runArgs(arena, init.io, &out.interface, &err.interface, args) catch |e| {
         if (e == error.WriteFailed and readerLeft(out.err)) return client.exit.ok;
+        if (e == error.WriteFailed and out.err != null) return outputLost(&err.interface, out.err.?);
         return e;
     };
     // stdout first: a reader of both sees the data before the summary line.
-    out.interface.flush() catch return if (readerLeft(out.err)) code else client.exit.failed;
+    out.interface.flush() catch {
+        if (readerLeft(out.err)) return code;
+        return outputLost(&err.interface, out.err orelse error.Unexpected);
+    };
     err.interface.flush() catch {};
     return code;
+}
+
+/// stdout failed after the reply came, so the tool already ran: says so, so
+/// a script does not take exit 1 as a call that never happened and run it
+/// again.
+fn outputLost(err: *std.Io.Writer, failure: std.Io.File.Writer.Error) u8 {
+    err.print("fxtool: the tool ran, but its output could not be written ({s}).\n", .{@errorName(failure)}) catch {};
+    err.flush() catch {};
+    return client.exit.failed;
+}
+
+/// A reader that stops early (`fxtool ... | head`) would otherwise end
+/// fxtool with SIGPIPE before `readerLeft` sees `BrokenPipe`. fxtool starts
+/// no children, so nothing inherits the ignored signal.
+fn ignoreBrokenPipeSignal() void {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &ignore, null);
 }
 
 /// Whether stdout failed because its reader stopped reading, as `head` does:

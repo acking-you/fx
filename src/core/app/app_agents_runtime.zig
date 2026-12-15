@@ -1302,7 +1302,9 @@ pub fn Runtime(comptime App: type) type {
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
-                if (!hasPendingWork(child) and !approvalOutOfDate(&child.agent, if (app.approval_lender == child) &rootInstance(app, child).approval_prompt else &child.agent.approval_prompt) and !toolBridgeWaits(&child.agent)) continue;
+                if (!hasPendingWork(child) and !lentApprovalAnswered(app, child) and
+                    !approvalOutOfDate(&child.agent, if (app.approval_lender == child) &rootInstance(app, child).approval_prompt else &child.agent.approval_prompt) and
+                    !toolBridgeWaits(&child.agent)) continue;
                 if (handoff_pending) {
                     deferred += 1;
                     continue;
@@ -1455,6 +1457,14 @@ pub fn Runtime(comptime App: type) type {
         /// doesn't count. fork(byok): compared by request id, so a request
         /// that takes the place of an answered or withdrawn one with no pass
         /// between them still gets its visit (a command's next `fxtool` call).
+        /// fork(byok): whether `child` lent its approval and main's screen no
+        /// longer shows it (answered there). A command's `fxtool` answer
+        /// queues no worker event, so this visit is what gives the lend back
+        /// (`keepLentApproval`) and lets the next item of the tree be lent.
+        fn lentApprovalAnswered(app: *App, child: *ChildAgent) bool {
+            return app.approval_lender == child and !rootInstance(app, child).approval_prompt.isActive();
+        }
+
         fn approvalOutOfDate(agent: *agents.Agent, shown: *const @TypeOf(agent.approval_prompt)) bool {
             const shown_id: ?u64 = if (shown.isActive() and shown.rule_management == null)
                 if (shown.request) |request| request.id else null
@@ -1926,6 +1936,15 @@ pub fn Runtime(comptime App: type) type {
             } else if (agent == &lender.agent) {
                 if (borrower.approval_prompt.request) |lent| {
                     if (pending) |request| if (request.id == lent.id) return true;
+                    // fork(byok): the lent question went unanswered (its
+                    // command or call ended); the next one main's screen
+                    // shows soon after took its place and starts the key
+                    // guard (`ApprovalPrompt.withdrawn_ms`).
+                    _ = returnApproval(app);
+                    if (comptime @hasField(@TypeOf(borrower.approval_prompt), "withdrawn_ms")) {
+                        borrower.approval_prompt.withdrawn_ms = io_mod.awakeMilliTimestamp();
+                    }
+                    return false;
                 }
             } else return false;
             _ = returnApproval(app);
