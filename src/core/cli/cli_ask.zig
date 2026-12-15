@@ -797,6 +797,8 @@ const AskContext = struct {
     /// fork(byok): set when the run ends: a command's `fxtool` opens no more
     /// checks.
     tool_bridge_ended: std.atomic.Value(bool) = .init(false),
+    /// fork(byok): the `code_mode` setting. Off lends no tools to commands.
+    code_mode: bool = true,
     /// Guards the fields below against a refresh on the turn's thread while a
     /// subagent's slot thread copies them (`ChildSignIn.capture`).
     credential_mutex: std.Io.Mutex = .init,
@@ -1365,7 +1367,14 @@ const AskContext = struct {
     /// direct call's is when it may not. Null where the bridge does not run.
     fn toolBridgeAgent(self: *AskContext) ?tool_bridge_capability.AgentCapability {
         if (comptime !tool_bridge.supported) return null;
+        if (!self.toolBridgeServes()) return null;
         return .{ .context = @ptrCast(self), .id = self.toolBridgeAgentId(), .open_fn = openToolBridge };
+    }
+
+    /// fork(byok): whether this run lends its tools to its commands: the
+    /// bridge runs here and `code_mode` is on.
+    fn toolBridgeServes(self: *const AskContext) bool {
+        return tool_bridge.supported and self.code_mode;
     }
 
     fn toolBridgeAgentId(self: *AskContext) u32 {
@@ -2312,6 +2321,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
+    ctx.code_mode = startup.code_mode;
     ctx.workspace_capture = startup.workspace_capture;
     if (comptime !host_target.is_wasm) {
         if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
@@ -2627,6 +2637,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .behind_toolbox = ctx.toolbox_behind.slice(),
         .web_search_available = ctx.cfg.provider_set.select(ctx.provider).web_search.available(availableModelCapabilities(@ptrCast(&ctx), ctx.model)),
         .web_search_function = ctx.cfg.provider_set.select(ctx.provider).web_search.sendsFunction(),
+        .code_mode = ctx.toolBridgeServes(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
     scope.tool_projection = &tool_projection;
 
@@ -6515,6 +6526,21 @@ test "fork(byok): fx ask lends its commands fxtool over the run's tools, and ope
 
     ctx.endToolBridge();
     try std.testing.expectError(error.AgentEnded, lent.open(arena, .{ .agent_id = lent.id }));
+}
+
+test "fork(byok): with code_mode off, fx ask lends its commands no tools" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+
+    try std.testing.expectEqual(tool_bridge.supported, ctx.toolBridgeServes());
+    ctx.code_mode = false;
+    try std.testing.expect(!ctx.toolBridgeServes());
+    try std.testing.expect(ctx.toolContext().tool_bridge_agent == null);
 }
 
 test "fork(byok): fx ask's end collects the fxtool bridge's stop, so no task of the bridge's is left" {

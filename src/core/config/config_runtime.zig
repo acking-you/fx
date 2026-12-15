@@ -113,6 +113,8 @@ pub const Settings = struct {
     rex_session_rename: ?bool = null,
     /// Fill the background behind sent messages. Profile-only.
     message_background: ?bool = null,
+    /// fork(byok): commands call the agent's tools with fxtool. Profile-only.
+    code_mode: ?bool = null,
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
@@ -197,6 +199,7 @@ pub const ConfigSources = struct {
     cache_warming: ConfigSource = .compiled_default,
     rex_session_rename: ConfigSource = .compiled_default,
     message_background: ConfigSource = .compiled_default,
+    code_mode: ConfigSource = .compiled_default,
     notification_turn_end: ConfigSource = .compiled_default,
     notification_attention_required: ConfigSource = .compiled_default,
     notification_max: ConfigSource = .compiled_default,
@@ -1517,6 +1520,7 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.cache_warming != null) sources.cache_warming = source;
     if (settings.rex_session_rename != null) sources.rex_session_rename = source;
     if (settings.message_background != null) sources.message_background = source;
+    if (settings.code_mode != null) sources.code_mode = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
     if (settings.statusline_context != null) sources.statusline_context = source;
     if (settings.statusline_session != null) sources.statusline_session = source;
@@ -2559,6 +2563,11 @@ fn parseProfileOnlyFields(
         settings.message_background = value.bool;
     }
 
+    if (root.object.get("code_mode")) |value| {
+        if (value != .bool) return error.InvalidCodeModeType;
+        settings.code_mode = value.bool;
+    }
+
     if (root.object.get("auto_upgrade")) |auto_upgrade_value| {
         const value = auto_upgrade_value;
         if (value != .bool) return error.InvalidAutoUpgradeType;
@@ -2869,6 +2878,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.cache_warming) |value| target.cache_warming = value;
     if (incoming.rex_session_rename) |value| target.rex_session_rename = value;
     if (incoming.message_background) |value| target.message_background = value;
+    if (incoming.code_mode) |value| target.code_mode = value;
     if (incoming.auto_upgrade) |value| target.auto_upgrade = value;
     if (incoming.rex_resume_rule) |value| target.rex_resume_rule = value;
     if (incoming.update_channel) |value| target.update_channel = value;
@@ -3746,6 +3756,25 @@ test "message background is off when unset, parses merges, and rejects a value t
 
     for ([_][]const u8{ "{\"message_background\":\"on\"}", "{\"message_background\":1}", "{\"message_background\":null}" }) |json| {
         try std.testing.expectError(error.InvalidMessageBackgroundType, parseSettingsJson(std.testing.allocator, json));
+    }
+}
+
+test "fork(byok): code mode is unset when absent, parses, merges, and rejects a value that is not true or false" {
+    var absent = try parseSettingsJson(std.testing.allocator, "{}");
+    defer absent.deinit(std.testing.allocator);
+    try std.testing.expect(absent.code_mode == null);
+
+    var first = try parseSettingsJson(std.testing.allocator, "{\"code_mode\":true}");
+    defer first.deinit(std.testing.allocator);
+    try std.testing.expect(first.code_mode.?);
+
+    var second = try parseSettingsJson(std.testing.allocator, "{\"code_mode\":false}");
+    defer second.deinit(std.testing.allocator);
+    try mergeSettings(&first, &second, std.testing.allocator);
+    try std.testing.expect(!first.code_mode.?);
+
+    for ([_][]const u8{ "{\"code_mode\":\"on\"}", "{\"code_mode\":1}", "{\"code_mode\":null}" }) |json| {
+        try std.testing.expectError(error.InvalidCodeModeType, parseSettingsJson(std.testing.allocator, json));
     }
 }
 

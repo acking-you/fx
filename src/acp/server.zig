@@ -499,6 +499,11 @@ pub const ServerState = struct {
     /// `.auto` follows the captured permission mode of each prompt. Guarded
     /// by `subagent_authority_mutex`.
     bash_first: types.BashFirstPreference = .auto,
+    /// fork(byok): bash-first CodeMode, the `code_mode` setting: the open
+    /// session's commands call its tools with `fxtool`. A prompt reads it
+    /// when it starts, and each tool call reads it again, so turning it off
+    /// lends no more of a turn's tools to commands.
+    code_mode: std.atomic.Value(bool) = .init(true),
     subagent_authority_mutex: std.Io.Mutex = .init,
     /// fork(byok): the open session's agent in the `fxtool` bridge, and the
     /// prompter each prompt turn lends its commands' calls.
@@ -4415,6 +4420,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     }
     state.context_enabled = startup.context_enabled;
     state.session_titles = startup.session_title_generation;
+    state.code_mode.store(state.cfg.code_mode_override orelse startup.code_mode, .release);
     state.cache_warming = startup.cache_warming;
     state.workspace_capture = startup.workspace_capture;
     if (comptime !host_target.is_wasm) {
@@ -4490,6 +4496,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .provider_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .unified_exec = !host_target.is_wasm and !state.cfg.minimalKernel() and unified_exec_runtime.Manager.supported(),
         .process_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
+        .code_mode = tool_bridge.supported and !state.cfg.minimalKernel(),
         .turn_steer = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .turn_status = !state.cfg.minimalKernel(),
     });
@@ -5682,6 +5689,14 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         state.bash_first = bash_first;
+    } else if (std.mem.eql(u8, config_id, "code_mode")) {
+        // fork(byok): CodeMode (`handleToolModeSet`).
+        const enabled = parseConfigBool(value) orelse
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_params,
+                .message = "Code mode must be true or false",
+            });
+        state.code_mode.store(enabled, .release);
     } else if (std.mem.eql(u8, config_id, "mode")) {
         const session = if (state.active_session) |*active| active else return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
@@ -6185,8 +6200,10 @@ fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !
 }
 
 /// fork(byok): `fx/toolMode/set` switches the connection's bash-first tool
-/// projection. It applies to the next prompt; a running turn keeps the
-/// preference it captured.
+/// projection (`mode` or `bashFirst`) and CodeMode (`codeMode`). Bash-first
+/// applies to the next prompt; a running turn keeps the preference it
+/// captured. CodeMode off also stops lending a running turn's tools to the
+/// commands it starts.
 fn handleToolModeSet(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
@@ -6200,10 +6217,10 @@ fn handleToolModeSet(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     defer parsed.deinit();
     if (parsed.value != .object) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
-        .message = "Expected an object with mode or bashFirst",
+        .message = "Expected an object with mode, bashFirst, or codeMode",
     });
 
-    const preference: types.BashFirstPreference = if (parsed.value.object.get("bashFirst")) |value| switch (value) {
+    const bash_first: ?types.BashFirstPreference = if (parsed.value.object.get("bashFirst")) |value| switch (value) {
         .bool => |flag| if (flag) .on else .off,
         else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -6219,13 +6236,23 @@ fn handleToolModeSet(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
             .code = ErrorCode.invalid_params,
             .message = "mode must be a string",
         }),
-    } else return state.writer.writeError(alloc, msg.id, .{
+    } else null;
+    const code_mode: ?bool = if (parsed.value.object.get("codeMode")) |value| switch (value) {
+        .bool => |flag| flag,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "codeMode must be a boolean",
+        }),
+    } else null;
+    if (bash_first == null and code_mode == null) return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
-        .message = "Expected mode or bashFirst",
+        .message = "Expected mode, bashFirst, or codeMode",
     });
 
     state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-    state.bash_first = preference;
+    if (bash_first) |preference| state.bash_first = preference;
+    if (code_mode) |enabled| state.code_mode.store(enabled, .release);
+    const preference = state.bash_first;
     const permission_mode: types.PermissionMode = if (state.active_session) |*session| session.permission_mode else .ask;
     state.subagent_authority_mutex.unlock(io_mod.getIo());
     const enabled = preference.resolve(permission_mode);
@@ -6238,8 +6265,17 @@ fn handleToolModeSet(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
         .off => "standard",
         .auto => "auto",
     }, &response.writer);
-    try response.writer.print(",\"bashFirst\":{s}}}", .{if (enabled) "true" else "false"});
+    try response.writer.print(",\"bashFirst\":{s},\"codeMode\":{s}}}", .{
+        if (enabled) "true" else "false",
+        if (codeModeServes(state)) "true" else "false",
+    });
     try state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+}
+
+/// fork(byok): whether the connection's commands may call its tools with
+/// `fxtool`: the bridge runs on this host and `code_mode` is on.
+pub fn codeModeServes(state: *const ServerState) bool {
+    return tool_bridge.supported and state.code_mode.load(.acquire);
 }
 
 /// Switches the session to a registered mode. Returns null and leaves the
@@ -8808,7 +8844,7 @@ test "ACP missingCredentialMessage returns provider-specific guidance for every 
     try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
 }
 
-test "ACP fx/toolMode/set switches bash-first and resolves auto against the permission mode" {
+test "ACP fx/toolMode/set switches bash-first and code mode, and resolves auto against the permission mode" {
     const alloc = std.testing.allocator;
     const Capture = struct {
         buf: std.ArrayList(u8) = .empty,
@@ -8826,18 +8862,23 @@ test "ACP fx/toolMode/set switches bash-first and resolves auto against the perm
         .cfg = undefined,
         .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
     };
-    const cases = [_]struct { params: ?[]const u8, expected: []const u8, preference: types.BashFirstPreference }{
-        .{ .params = "{\"mode\":\"bash-first\"}", .expected = "\"result\":{\"mode\":\"bash-first\",\"bashFirst\":true}", .preference = .on },
-        .{ .params = "{\"bashFirst\":false}", .expected = "\"result\":{\"mode\":\"standard\",\"bashFirst\":false}", .preference = .off },
+    const on = if (tool_bridge.supported) "true" else "false";
+    const cases = [_]struct { params: ?[]const u8, expected: []const u8, preference: types.BashFirstPreference, code_mode: bool = true }{
+        .{ .params = "{\"mode\":\"bash-first\"}", .expected = "\"result\":{\"mode\":\"bash-first\",\"bashFirst\":true,\"codeMode\":" ++ on ++ "}", .preference = .on },
+        .{ .params = "{\"bashFirst\":false}", .expected = "\"result\":{\"mode\":\"standard\",\"bashFirst\":false,\"codeMode\":" ++ on ++ "}", .preference = .off },
         // No session reads as ask, where auto keeps the standard tools.
-        .{ .params = "{\"mode\":\"auto\"}", .expected = "\"result\":{\"mode\":\"auto\",\"bashFirst\":false}", .preference = .auto },
-        .{ .params = "{\"bashFirst\":true}", .expected = "\"result\":{\"mode\":\"bash-first\",\"bashFirst\":true}", .preference = .on },
-        .{ .params = null, .expected = "Missing params", .preference = .on },
-        .{ .params = "[]", .expected = "Expected an object with mode or bashFirst", .preference = .on },
-        .{ .params = "{}", .expected = "Expected mode or bashFirst", .preference = .on },
-        .{ .params = "{\"bashFirst\":\"yes\"}", .expected = "bashFirst must be a boolean", .preference = .on },
-        .{ .params = "{\"mode\":\"loud\"}", .expected = "mode must be bash-first, standard, or auto", .preference = .on },
-        .{ .params = "{\"mode\":1}", .expected = "mode must be a string", .preference = .on },
+        .{ .params = "{\"mode\":\"auto\"}", .expected = "\"result\":{\"mode\":\"auto\",\"bashFirst\":false,\"codeMode\":" ++ on ++ "}", .preference = .auto },
+        .{ .params = "{\"bashFirst\":true}", .expected = "\"result\":{\"mode\":\"bash-first\",\"bashFirst\":true,\"codeMode\":" ++ on ++ "}", .preference = .on },
+        // fork(byok): codeMode alone leaves bash-first as it was.
+        .{ .params = "{\"codeMode\":false}", .expected = "\"result\":{\"mode\":\"bash-first\",\"bashFirst\":true,\"codeMode\":false}", .preference = .on, .code_mode = false },
+        .{ .params = "{\"codeMode\":\"yes\"}", .expected = "codeMode must be a boolean", .preference = .on, .code_mode = false },
+        .{ .params = "{\"codeMode\":true,\"bashFirst\":false}", .expected = "\"result\":{\"mode\":\"standard\",\"bashFirst\":false,\"codeMode\":" ++ on ++ "}", .preference = .off },
+        .{ .params = null, .expected = "Missing params", .preference = .off },
+        .{ .params = "[]", .expected = "Expected an object with mode, bashFirst, or codeMode", .preference = .off },
+        .{ .params = "{}", .expected = "Expected mode, bashFirst, or codeMode", .preference = .off },
+        .{ .params = "{\"bashFirst\":\"yes\"}", .expected = "bashFirst must be a boolean", .preference = .off },
+        .{ .params = "{\"mode\":\"loud\"}", .expected = "mode must be bash-first, standard, or auto", .preference = .off },
+        .{ .params = "{\"mode\":1}", .expected = "mode must be a string", .preference = .off },
     };
     for (cases) |case| {
         capture.buf.clearRetainingCapacity();
@@ -8848,6 +8889,7 @@ test "ACP fx/toolMode/set switches bash-first and resolves auto against the perm
             return err;
         };
         try std.testing.expectEqual(case.preference, state.bash_first);
+        try std.testing.expectEqual(case.code_mode, state.code_mode.load(.acquire));
     }
 }
 
@@ -8868,6 +8910,21 @@ test "ACP bash-first config option reports the effective state for the session m
     defer off.deinit();
     try sessions.writeBashFirstConfigOption(&off.writer, .off, .yolo);
     try std.testing.expect(std.mem.find(u8, off.written(), "\"currentValue\":\"off\"") != null);
+}
+
+test "fork(byok): the ACP code mode config option reports the switch" {
+    const alloc = std.testing.allocator;
+    var on: std.Io.Writer.Allocating = .init(alloc);
+    defer on.deinit();
+    try sessions.writeCodeModeConfigOption(&on.writer, true);
+    try std.testing.expectEqualStrings(
+        "{\"id\":\"code_mode\",\"name\":\"Code mode\",\"description\":\"Let the commands the agent runs call its other tools with fxtool\",\"category\":\"tools\",\"type\":\"select\",\"currentValue\":\"true\",\"options\":[{\"value\":\"true\",\"name\":\"On\"},{\"value\":\"false\",\"name\":\"Off\"}]}",
+        on.written(),
+    );
+    var off: std.Io.Writer.Allocating = .init(alloc);
+    defer off.deinit();
+    try sessions.writeCodeModeConfigOption(&off.writer, false);
+    try std.testing.expect(std.mem.find(u8, off.written(), "\"currentValue\":\"false\"") != null);
 }
 
 test "fork(byok): fx/turn/steer and fx/turn/status follow the running turn, and a steer is never lost" {

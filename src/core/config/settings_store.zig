@@ -131,6 +131,8 @@ pub const UserSettingsPatch = struct {
     cache_warming: ?bool = null,
     rex_session_rename: ?bool = null,
     message_background: ?bool = null,
+    /// fork(byok): `code_mode`, bash-first CodeMode.
+    code_mode: ?bool = null,
     /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
@@ -183,6 +185,7 @@ pub const UserSettingsPatch = struct {
             self.cache_warming == null and
             self.rex_session_rename == null and
             self.message_background == null and
+            self.code_mode == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
             self.experimental_mods == null and
@@ -1507,6 +1510,7 @@ fn applyUserPatchToRoot(
     if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
     if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
     if (patch.message_background) |value| application.changed = try putBool(arena, &root.object, "message_background", value) or application.changed;
+    if (patch.code_mode) |value| application.changed = try putBool(arena, &root.object, "code_mode", value) or application.changed;
     if (patch.tool_placement) |entry| {
         const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1742,7 +1746,7 @@ fn cleanupLegacyWorkspacePreferences(
 /// The settings paths a patch writes whose workspace copies go too, beyond the
 /// `/settings` cleanup above. `sound` copies go only for `fx config`: `/sound`
 /// keeps a workspace's sound, and its notice says that value wins there.
-fn configWrittenPaths(patch: UserSettingsPatch) [17]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [18]?[]const u8 {
     const fx_config = patch.from_fx_config;
     return .{
         if (fx_config and patch.notification_turn_end != null) "sound.turn_end" else null,
@@ -1761,6 +1765,7 @@ fn configWrittenPaths(patch: UserSettingsPatch) [17]?[]const u8 {
         if (patch.cache_warming != null) "cache_warming" else null,
         if (patch.rex_session_rename != null) "rex_session_rename" else null,
         if (patch.message_background != null) "message_background" else null,
+        if (patch.code_mode != null) "code_mode" else null,
         patch.remove,
     };
 }

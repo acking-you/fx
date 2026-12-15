@@ -3274,7 +3274,7 @@ pub fn handlePromptWithInputId(
     // fork(byok): while this request runs, a person can answer the session's
     // commands' `fxtool` prompts in this turn.
     var tool_bridge_turn: BridgeTurnAsker = undefined;
-    if (toolBridgeServes(state)) {
+    if (toolBridgeRuns(state)) {
         tool_bridge_turn = .{ .ctx = &ctx, .lease = &state.tool_bridge_lease, .turn = ctx.user_turn_id, .agent = state.tool_bridge_lease.agentId() };
         tool_bridge_turn.start();
         scope.tool_bridge_turn = &tool_bridge_turn;
@@ -3420,6 +3420,7 @@ pub fn handlePromptWithInputId(
         .bash_first = captured_bash_first,
         .web_search_available = web_search_options.available,
         .web_search_function = web_search_options.function,
+        .code_mode = toolBridgeServes(state),
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
 
@@ -5036,12 +5037,19 @@ fn withdrawToolBridgeQuestions(raw: *anyopaque) void {
     server.cancelBridgePermissionRequests(@ptrCast(@alignCast(raw)));
 }
 
-/// fork(byok): whether the session's commands call its tools with `fxtool`:
-/// where the bridge exists, for a client that can be asked, with fx's own
-/// shell tool.
-fn toolBridgeServes(state: *const server.ServerState) bool {
+/// fork(byok): whether the session's commands could call its tools with
+/// `fxtool`: where the bridge exists, for a client that can be asked, with
+/// fx's own shell tool. A prompt turn then answers the commands' prompts
+/// (`BridgeTurnAsker`), so a switch of CodeMode during the turn needs none.
+fn toolBridgeRuns(state: *const server.ServerState) bool {
     if (comptime !tool_bridge.supported) return false;
     return state.initialized and state.cfg.allowsNativeTools();
+}
+
+/// fork(byok): whether the session lends its commands its tools now: the
+/// bridge runs and CodeMode is on (`server.codeModeServes`).
+fn toolBridgeServes(state: *const server.ServerState) bool {
+    return toolBridgeRuns(state) and server.codeModeServes(state);
 }
 
 /// fork(byok): what the open session's agent lends its commands' `fxtool`.

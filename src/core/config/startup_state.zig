@@ -133,6 +133,8 @@ pub const StartupState = struct {
     rex_session_rename: bool = true,
     /// Resolved `message_background` preference.
     message_background: bool = false,
+    /// fork(byok): resolved `code_mode` preference (on unless set off).
+    code_mode: bool = true,
     notification_turn_end: bool = false,
     /// `experimental.workspace_capture`: capture the repository at each
     /// turn's start and end.
@@ -990,6 +992,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.cache_warming = settings.cache_warming orelse true;
     state.rex_session_rename = settings.rex_session_rename orelse true;
     state.message_background = settings.message_background orelse false;
+    state.code_mode = settings.code_mode orelse true;
     if (state.personal_shortcuts) |old| {
         alloc.destroy(old);
         state.personal_shortcuts = null;

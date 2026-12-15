@@ -146,15 +146,22 @@ sandbox policy loaded `exec_command` is not offered, so CodeMode does not apply 
 
 ## On by default, and how to turn it off
 
-`types.CodeModePreference` `auto|on|off`, default `auto`: on wherever `exec_command` is
-advertised on a supported platform. Switches, one per surface, all landing in the same
-preference:
+One switch, `code_mode`, on unless set off. It lends the agent's tools to its commands only
+where the bridge runs (Linux and macOS) and the model gets `exec_command`. Surfaces:
 
-* settings: `code_mode` (`auto`, `on`, `off`) in `settings.json`;
-* TUI: `/code-mode [on|off|auto]` (as `/bash-first`);
-* ACP: `fx/toolMode/set {"codeMode": ...}`, session config option `code_mode`,
-  `_meta.fx.toolModes.codeMode` in `initialize`;
-* libfx runtime config (`fx_runtime_create`): `code_mode` boolean, default true.
+* settings: `code_mode` (boolean) in the profile `settings.json`; `fx config set code_mode off`.
+  An agent may change it: on lends commands no permission a direct call lacks.
+* `fx ask`: follows the setting (`AskContext.code_mode`).
+* TUI: `/code-mode [on|off]` (stage 4, with the TUI capability).
+* ACP: `fx/toolMode/set {"codeMode": bool}` (alone or with `mode`/`bashFirst`; the result
+  carries `codeMode`), session config option `code_mode` (`true`/`false`),
+  `_meta.fx.toolModes.codeMode` in `initialize` where the bridge runs. Off stops lending at
+  once, also to a running turn's later commands; a prompt turn still answers the questions of
+  commands started before.
+* libfx runtime config (`fx_runtime_create`): `code_mode` boolean; null follows the setting.
+
+The model is told (`tool_projection.code_mode_guidance`) only when the switch is on and it
+gets `exec_command`.
 
 Off means: no bridge variables in commands, no `fxtool` on `PATH`, no model guidance, and the
 bridge refuses that agent's requests.

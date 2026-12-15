@@ -212,6 +212,8 @@ pub const keys = [_]Key{
     .{ .name = "auto_compact_percent", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 10, .maximum = 80 }, .description = "Start automatic compaction at this percentage of usable input capacity" },
     .{ .name = "auto_upgrade", .where = .profile, .kind = .boolean, .description = "Download and install updates in the background" },
     .{ .name = "cache_warming", .where = .profile, .kind = .boolean, .description = "Keep a waiting Claude conversation's prompt cache alive for up to 30 minutes" },
+    // fork(byok): bash-first CodeMode (`docs/fork-port/code-mode.md`).
+    .{ .name = "code_mode", .where = .profile, .kind = .boolean, .description = "Let the commands the agent runs call its other tools with fxtool" },
     .{ .name = "codex_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.codex" }, .description = "Older form of models.codex" },
     .{ .name = "collapse_tool_calls", .where = .profile, .kind = .boolean, .description = "Show a summary for each group of tool calls" },
     .{ .name = "context", .where = .project_safe, .kind = .boolean, .description = "Load project instructions such as AGENTS.md" },

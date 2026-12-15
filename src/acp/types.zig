@@ -403,6 +403,9 @@ pub const AgentCapabilities = struct {
     /// fork(byok): serves `fx/backgroundTerminals/list`, `fx/toolMode/set`
     /// and the `/ps` prompt.
     process_control: bool = false,
+    /// fork(byok): `fx/toolMode/set` also takes `codeMode` (the `fxtool`
+    /// bridge runs on this host). Advertised with `process_control`.
+    code_mode: bool = false,
     /// fork(byok): serves `fx/turn/steer` and `fx/turn/status`.
     turn_steer: bool = false,
     turn_status: bool = false,
@@ -423,7 +426,11 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     if (capabilities.turn_steer) try w.writeAll(",\"turnSteer\":true");
     if (capabilities.turn_status) try w.writeAll(",\"turnStatus\":true");
     if (capabilities.history_pages) try w.writeAll(",\"historyPages\":true");
-    if (capabilities.process_control) try w.writeAll(",\"backgroundTerminals\":true,\"processStatusCommand\":\"/ps\",\"toolModes\":{\"bashFirst\":true}");
+    if (capabilities.process_control) {
+        try w.writeAll(",\"backgroundTerminals\":true,\"processStatusCommand\":\"/ps\",\"toolModes\":{\"bashFirst\":true");
+        if (capabilities.code_mode) try w.writeAll(",\"codeMode\":true");
+        try w.writeAll("}");
+    }
     if (capabilities.unified_exec) try w.writeAll(",\"unifiedExec\":{\"writeStdin\":true,\"kill\":true}");
     if (capabilities.provider_control) try w.writeAll(",\"providerControl\":{\"switch\":true,\"login\":true,\"loginMethods\":[\"device_code\",\"browser\"],\"setup\":true,\"configureByok\":true,\"usage\":true,\"status\":true,\"logout\":true,\"refresh\":true},\"providers\":[\"gateway\",\"codex\",\"grok\",\"google\",\"vercel\"]");
     try w.writeAll("}}");
@@ -882,7 +889,7 @@ test "initialize advertises unifiedExec and process control" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .unified_exec = true, .process_control = true, .turn_steer = true, .turn_status = true });
+    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .unified_exec = true, .process_control = true, .code_mode = true, .turn_steer = true, .turn_status = true });
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
     const fx_meta = parsed.value.object.get("agentCapabilities").?.object.get("_meta").?.object.get("fx").?.object;
@@ -891,6 +898,7 @@ test "initialize advertises unifiedExec and process control" {
     try std.testing.expect(fx_meta.get("backgroundTerminals").?.bool);
     try std.testing.expectEqualStrings("/ps", fx_meta.get("processStatusCommand").?.string);
     try std.testing.expect(fx_meta.get("toolModes").?.object.get("bashFirst").?.bool);
+    try std.testing.expect(fx_meta.get("toolModes").?.object.get("codeMode").?.bool);
     const unified_exec = fx_meta.get("unifiedExec").?.object;
     try std.testing.expect(unified_exec.get("writeStdin").?.bool);
     try std.testing.expect(unified_exec.get("kill").?.bool);

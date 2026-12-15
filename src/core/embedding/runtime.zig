@@ -86,6 +86,10 @@ pub const Config = struct {
     /// The host's tools, called as `_infx/tool/call`. None may take a
     /// native tool's name, even with `native_tools` off.
     tools: []const HostToolSpec = &.{},
+    /// fork(byok): CodeMode, where commands call fx's and the host's tools
+    /// with `fxtool`. Null follows the `code_mode` setting, which is on
+    /// unless set off.
+    code_mode: ?bool = null,
     effort: ?[]const u8 = null,
     fast: ?bool = null,
     /// The mode every new session starts in, as `FX_PERMISSION_MODE` takes
@@ -251,6 +255,7 @@ pub const Runtime = struct {
             .embedded_host_tools = true,
             .embedded_tools_json = self.tools_json,
             .embedded_native_tools = config.native_tools,
+            .code_mode_override = config.code_mode,
             // A host signs in through `fx/provider/*` after it starts, so a
             // missing credential is no reason to refuse `initialize`, and a
             // host has no browser of its own to open.
@@ -440,6 +445,16 @@ test "embedded config refuses unknown fields and relative paths" {
     try std.testing.expectError(error.InvalidToolSchema, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"a\",\"description\":\"x\",\"parameters\":{\"type\":\"string\"}}]}"));
     try std.testing.expectError(error.DuplicateToolName, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"a\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}},{\"name\":\"a\",\"description\":\"y\",\"parameters\":{\"type\":\"object\"}}]}"));
     try std.testing.expectError(error.InvalidHostTool, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"bad name\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}}]}"));
+}
+
+test "fork(byok): a runtime config may set code_mode, and leaving it out follows the setting" {
+    const alloc = std.testing.allocator;
+    const off = try std.json.parseFromSlice(Config, alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"code_mode\":false}", .{ .allocate = .alloc_always });
+    defer off.deinit();
+    try std.testing.expectEqual(@as(?bool, false), off.value.code_mode);
+    const unset = try std.json.parseFromSlice(Config, alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\"}", .{ .allocate = .alloc_always });
+    defer unset.deinit();
+    try std.testing.expectEqual(@as(?bool, null), unset.value.code_mode);
 }
 
 test "fork(byok): embedded host tools become host_tool_runtime entries that need approval unless read-only" {

@@ -15766,6 +15766,59 @@ describe("cli: fx ask lends its commands fxtool", () => {
         expect(answered).toContain("read_file  ");
         expect(answered).toContain("No tool named no_such_tool can be called from a command.");
         expect(answered).toContain("denied=5");
+        // The model is told how to use fxtool.
+        expect(bodies[0]).toContain("Code mode is active");
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "with code_mode off, commands get no fxtool and the model is not told about it",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      const command = `command -v fxtool >/dev/null; echo "found=$?"; echo "socket=\${FX_TOOL_SOCKET-unset}"`;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes("fxtool_off_call")) return fakeGatewayToolCall("fxtool_off_call", "exec_command", { cmd: command });
+        return fakeGatewayFinalText("FXTOOL_OFF_DONE");
+      });
+      const env = fxChildEnv({
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fxtool-key",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(
+          join(home, ".fx", "settings.json"),
+          JSON.stringify({ models: { gateway: FAKE_GATEWAY_MODEL }, session_titles: false, code_mode: false }),
+        );
+        const proc = bunSpawnFx(["ask", "--json", "--full-access", "Look for fxtool."], {
+          cwd: workspace,
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+        expect(await proc.exited, stderr).toBe(0);
+        expect(stdout).toContain("FXTOOL_OFF_DONE");
+        const bodies = gateway.requests.map((request) => request.body);
+        expect(bodies[0]).not.toContain("Code mode is active");
+        const answered = bodies.find((body) => body.includes("fxtool_off_call") && body.includes("found="));
+        expect(answered, bodies.join("\n---\n")).toBeDefined();
+        expect(answered).toContain("found=1");
+        expect(answered).toContain("socket=unset");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

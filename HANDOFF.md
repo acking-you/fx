@@ -471,5 +471,17 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   asked in a running turn, ended agent), three lease tests, e2e `acp.test.ts` "a session's command
   calls its tools through fxtool" (model-independent block; fake gateway models call
   `exec_command`). Builds: default, libfx, Windows, aarch64-macos, wasm core, napi core.
-- Next (stage 3e): guidance text in `tool_projection.zig` and the switches (settings `code_mode`,
-  `/code-mode`, ACP `fx/toolMode/set`, libfx config), on by default.
+- Stage 3e: the switch, on by default. Setting `code_mode` (settings_keys, config_runtime,
+  startup_state, settings_store patch, `fx config` get/set; `worker_runtime` lists it outside
+  turn settings). `fx ask` lends nothing when off. ACP `ServerState.code_mode` (atomic, from
+  the setting or libfx's `code_mode` runtime config via `code_mode_override`):
+  `fx/toolMode/set {"codeMode"}`, config option `code_mode` (listed on every host, so
+  `history_load_golden.jsonl` gained it), `_meta.fx.toolModes.codeMode`. `prompt.zig` splits
+  `toolBridgeRuns` (the turn asker) from `toolBridgeServes` (lending, guidance).
+  `tool_projection.Options.code_mode` adds `code_mode_guidance` when `exec_command` is
+  advertised. e2e: cli.test.ts checks the guidance and a `code_mode:false` run (no fxtool on
+  PATH, no socket). Failing in the cloud container before this stage too: main "a hidden
+  agent's clipboard read waits..." and acp.test.ts "lists the providers in catalog order",
+  "a removal after two digits...", "a removal in an su -c script..." (check on byok in review).
+- Next (stage 4): TUI capability (the interactive app lends its agent; `/code-mode`), rows for
+  bridge calls, session log item, `fx doctor` line.

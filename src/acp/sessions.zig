@@ -2388,7 +2388,18 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
     try w.writeAll(",");
     const permission_mode: types.PermissionMode = if (state.cfg.mode_registry.lookup(choice.mode)) |mode| mode.permission_mode else .ask;
     try writeBashFirstConfigOption(w, state.bash_first, permission_mode);
+    // fork(byok): CodeMode. Listed on every host, so a client sees one set
+    // of options; where the `fxtool` bridge does not run, it lends nothing.
+    try w.writeAll(",");
+    try writeCodeModeConfigOption(w, state.code_mode.load(.acquire));
     try w.writeByte(']');
+}
+
+/// fork(byok): the connection's CodeMode switch (`server.handleToolModeSet`).
+pub fn writeCodeModeConfigOption(writer: *std.Io.Writer, current: bool) !void {
+    try writer.writeAll("{\"id\":\"code_mode\",\"name\":\"Code mode\",\"description\":\"Let the commands the agent runs call its other tools with fxtool\",\"category\":\"tools\",\"type\":\"select\",\"currentValue\":");
+    try writeJsonStr(if (current) "true" else "false", writer);
+    try writer.writeAll(",\"options\":[{\"value\":\"true\",\"name\":\"On\"},{\"value\":\"false\",\"name\":\"Off\"}]}");
 }
 
 pub fn writeBashFirstConfigOption(

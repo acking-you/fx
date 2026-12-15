@@ -211,6 +211,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "cache_warming", .reason = "a host service between turns" },
     .{ .field = "rex_session_rename", .reason = "a terminal preference" },
     .{ .field = "message_background", .reason = "a terminal preference" },
+    // fork(byok)
+    .{ .field = "code_mode", .reason = "the host lends the agent's tools to its commands, and tells the model" },
     .{ .field = "notification_turn_end", .reason = "a terminal preference" },
     .{ .field = "workspace_capture", .reason = "a host service around each turn" },
     .{ .field = "sandbox_execution", .reason = "a host service: the sandbox policy the host loads" },

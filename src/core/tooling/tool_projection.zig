@@ -40,6 +40,11 @@ pub const Options = struct {
     /// so Unified Exec is not offered, and bash-first mode does not apply.
     /// `shell_projection` sets it from its `runner` variant.
     sandbox_execution: bool = false,
+    /// fork(byok): bash-first CodeMode. The caller lends the agent's tools to
+    /// the commands it runs (`tool_bridge_capability.AgentCapability`), so
+    /// `fxtool` inside an `exec_command` command can call them. The model is
+    /// told so whenever it gets `exec_command` (`code_mode_guidance`).
+    code_mode: bool = false,
 
     pub fn bashFirstEffective(self: Options) bool {
         return self.bash_first.resolve(self.permission_mode);
@@ -49,6 +54,11 @@ pub const Options = struct {
 // fork(byok)
 const bash_first_guidance =
     "Bash-first mode is active. Use exec_command for workspace discovery and code search; prefer `rg` for text and `rg --files` for file lists (fall back only when rg is unavailable). Specialized workspace discovery tools are intentionally hidden in this mode.";
+
+// fork(byok): CodeMode (`docs/fork-port/code-mode.md`). Kept in step with
+// `tool_bridge/client.zig`'s `usage_text`.
+const code_mode_guidance =
+    "Code mode is active: commands you run with exec_command can call your other tools with `fxtool`. `fxtool TOOL '<json arguments>'` runs a tool and prints only its result on stdout (`-` reads the arguments from stdin); `fxtool list [WORDS]` and `fxtool search QUERY` find the tools you may call, and `fxtool help TOOL` shows a tool's arguments. Use it to chain tool calls, loop over many inputs, or filter a large result with shell tools before you read it. A call needs the same approval as a direct call. Exit codes: 0 ok, 1 failed, 2 usage, 3 unavailable, 4 busy, 5 denied, 6 tool error, 7 result too large.";
 
 /// The longest profile description shown to the model, on one line.
 const max_profile_description_bytes = 160;
@@ -571,7 +581,14 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
 
     if (bash_first_active) {
         if (!first_custom_guidance) try guidance_out.writer.writeAll("\n\n");
+        first_custom_guidance = false;
         try guidance_out.writer.writeAll(bash_first_guidance);
+    }
+
+    // fork(byok): CodeMode only helps a model that can run commands.
+    if (options.code_mode and containsName(advertised_names.items, "exec_command")) {
+        if (!first_custom_guidance) try guidance_out.writer.writeAll("\n\n");
+        try guidance_out.writer.writeAll(code_mode_guidance);
     }
 
     const custom_guidance = try guidance_out.toOwnedSlice();
@@ -1094,6 +1111,27 @@ fn testExecToolSet(tools: []const tool_dispatch.Tool) tool_set_contract.ToolSet 
 
 fn buildTestExecProjection(alloc: Allocator, options: Options) !EffectiveToolProjection {
     return buildModelToolProjectionForSet(alloc, testExecToolSet(&test_exec_tools), options);
+}
+
+test "fork(byok): code mode tells a model that runs commands how to call its tools with fxtool" {
+    var projection = try buildTestExecProjection(std.testing.allocator, .{ .code_mode = true, .bash_first = .on });
+    defer projection.deinit(std.testing.allocator);
+    try expectContainsName(projection.advertised_names, "exec_command");
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "Bash-first mode") != null);
+    for ([_][]const u8{ "Code mode is active", "fxtool TOOL '<json arguments>'", "fxtool list", "fxtool search", "fxtool help TOOL", "5 denied" }) |text| {
+        try std.testing.expect(std.mem.find(u8, projection.custom_guidance, text) != null);
+    }
+
+    var off = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .on });
+    defer off.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, off.custom_guidance, "fxtool") == null);
+    try std.testing.expectEqualDeep(projection.advertised_names, off.advertised_names);
+
+    // Without exec_command the model cannot run fxtool, so it is not told about it.
+    var no_exec = try buildTestModelToolProjection(std.testing.allocator, .{ .code_mode = true });
+    defer no_exec.deinit(std.testing.allocator);
+    try expectNotContainsName(no_exec.advertised_names, "exec_command");
+    try std.testing.expect(std.mem.find(u8, no_exec.custom_guidance, "fxtool") == null);
 }
 
 test "bash-first projection hides overlapping discovery tools and guides rg" {
