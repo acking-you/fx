@@ -77,7 +77,10 @@ pub const ModePolicy = struct {
 /// prompt. A surface's `AgentCapability.open` returns it.
 pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: capability.Opening) Allocator.Error!capability.Capability {
     const state = try arena.create(State);
-    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .host_tools = built.host_tools, .live_authority = built.live_authority, .mode_policy = built.mode_policy };
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .ask_person = opening.ask_person, .host_tools = built.host_tools, .live_authority = built.live_authority, .mode_policy = built.mode_policy };
+    // A check that may ask no one has no prompter: one that would need a
+    // person answers `needs_turn` (`authorize`).
+    if (!opening.ask_person) state.runtime.permission_prompter = null;
     if (built.live_authority) |live| applyLiveAuthority(&state.runtime, live);
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
     // A bridge call shows no row of the shell call's yet, and streams no
@@ -99,6 +102,7 @@ pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: capabi
 const State = struct {
     runtime: Context,
     prompt_later: bool,
+    ask_person: bool,
     host_tools: []const DynamicFunctionTool,
     live_authority: ?tool_contracts.LiveToolAuthority,
     mode_policy: ?ModePolicy,
@@ -214,10 +218,10 @@ fn authorize(
         .allow => |allowed| blk: {
             const kept = try arena.create(Allowed);
             kept.* = .{ .ctx = allowed.ctx, .authority = allowed.authority, .live_authority = state.live_authority };
-            break :blk .{ .allow = .{ .authority = @ptrCast(kept) } };
+            break :blk .{ .allow = .{ .authority = @ptrCast(kept), .person_approved = allowed.person_approved } };
         },
         .deny => |why| .{ .deny = why },
-        .needs_person => |why| if (state.prompt_later) .needs_turn else .{ .deny = why },
+        .needs_person => |why| if (state.prompt_later or !state.ask_person) .needs_turn else .{ .deny = why },
     };
 }
 
@@ -514,6 +518,56 @@ test "a write that needs a person waits for a turn where one can answer later, a
     const denied = try now.authorize(arena, "fxtool-2", "write_file", arguments);
     try testing.expect(denied == .deny);
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out.txt", .{}));
+}
+
+test "a check that may ask no one never prompts, and an answer a person gave is marked as theirs" {
+    const alloc = testing.allocator;
+    const permission_request = @import("../permissions/permission_request.zig");
+    const Asker = struct {
+        asked: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: types.ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const types.PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.asked += 1;
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, .once, null);
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var rt: tool_runtime.TestRuntime = .{ .workspace_root = root, .permission_mode = .ask, .interactive = true };
+    defer rt.deinit(alloc);
+    var asker: Asker = .{};
+    var ctx = rt.context();
+    ctx.permission_prompter = .{ .context = &asker, .request_fn = Asker.request };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const arguments = "{\"path\":\"out.txt\",\"content\":\"x\"}";
+
+    const asking = try openBridgeRequest(arena, .{ .ctx = ctx }, .{ .agent_id = 1 });
+    const allowed = try asking.authorize(arena, "fxtool-1", "write_file", arguments);
+    try testing.expect(allowed == .allow);
+    try testing.expect(allowed.allow.person_approved);
+    try testing.expectEqual(@as(usize, 1), asker.asked);
+
+    const quiet = try openBridgeRequest(arena, .{ .ctx = ctx }, .{ .agent_id = 1, .ask_person = false });
+    try testing.expect((try quiet.authorize(arena, "fxtool-1", "write_file", arguments)) == .needs_turn);
+    try testing.expectEqual(@as(usize, 1), asker.asked);
+
+    // A call no rule asks about is allowed without a person.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.txt", .data = "x" });
+    const read = try quiet.authorize(arena, "fxtool-2", "read_file", "{\"path\":\"out.txt\"}");
+    try testing.expect(read == .allow);
+    try testing.expect(!read.allow.person_approved);
 }
 
 test "a host's own tool is callable from a command with its definition, and lists with its description" {

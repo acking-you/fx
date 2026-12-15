@@ -33,8 +33,9 @@ pub const max_result_bytes: usize = 16 * 1024 * 1024;
 pub const Authorization = union(enum) {
     /// The check allowed the call. `authority` is the capability's own record
     /// of what the check allowed, handed back to its `call`; it lives in the
-    /// request's arena.
-    allow: struct { authority: ?*const anyopaque = null },
+    /// request's arena. `person_approved`: a person allowed this very call
+    /// when the check asked, rather than a rule, a grant, or automatic review.
+    allow: struct { authority: ?*const anyopaque = null, person_approved: bool = false },
     /// Why not, for the client: a denial, a held review, or an unknown tool.
     deny: []const u8,
     /// The check needs a person, and none can answer until a turn of the
@@ -139,6 +140,10 @@ pub const Opening = struct {
     /// stops its automatic review and its prompt, so the agent's end, which
     /// waits for the request, does not wait for them.
     cancel: ?*std.atomic.Value(bool) = null,
+    /// fork(byok): false for a check that must ask no one, as the bridge's
+    /// recheck of a call that waited for room: a check that would need a
+    /// person answers `needs_turn` instead of prompting.
+    ask_person: bool = true,
 };
 
 /// The permission check and call of one request, as `AgentCapability.open`

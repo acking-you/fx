@@ -151,6 +151,80 @@ pub fn ownPrivate(handle: std.posix.fd_t) bool {
     }
 }
 
+/// fork(byok): owner and mode of the entry at the absolute `path`, without
+/// following a last link; null when it cannot be read. POSIX only.
+const Entry = struct { uid: u32, mode: u32 };
+
+fn entryAt(path: []const u8) ?Entry {
+    var buf: [4097]u8 = undefined;
+    if (path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const path_z: [*:0]const u8 = buf[0..path.len :0];
+    if (comptime builtin.target.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st = std.mem.zeroes(linux.Statx);
+        if (linux.errno(linux.statx(linux.AT.FDCWD, path_z, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &st)) != .SUCCESS) return null;
+        return .{ .uid = st.uid, .mode = st.mode };
+    } else {
+        var st = std.mem.zeroes(std.c.Stat);
+        if (std.c.fstatat(std.c.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return null;
+        return .{ .uid = @intCast(st.uid), .mode = @intCast(st.mode) };
+    }
+}
+
+fn myUid() u32 {
+    if (comptime builtin.target.os.tag == .linux) return std.os.linux.geteuid();
+    return @intCast(std.c.geteuid());
+}
+
+const mode_type: u32 = 0o170000;
+const mode_dir: u32 = 0o040000;
+const mode_sticky: u32 = 0o1000;
+
+/// fork(byok): whether no other user can replace a folder on the way to the
+/// absolute `path`, which names no link: each folder from `/` down to `path`
+/// is a folder, not a link, owned by root or this user, and writable by no
+/// one else, unless it is sticky (as `/tmp`) and the folder below it is this
+/// user's. POSIX only.
+pub fn trustedAncestry(path: []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return false;
+    const me = myUid();
+    var need_mine = false;
+    var end: usize = 1;
+    while (true) {
+        const prefix = path[0..end];
+        const entry = entryAt(prefix) orelse return false;
+        if (entry.mode & mode_type != mode_dir) return false;
+        if (entry.uid != 0 and entry.uid != me) return false;
+        if (need_mine and entry.uid != me) return false;
+        need_mine = false;
+        if (entry.mode & 0o022 != 0) {
+            if (entry.mode & mode_sticky == 0) return false;
+            need_mine = true;
+        }
+        if (end >= path.len) return !need_mine;
+        const from = if (end == 1) end else end + 1;
+        const next = std.mem.findScalarPos(u8, path, from, '/') orelse path.len;
+        // An empty name, as in `//`, never names a folder.
+        if (next <= end) return false;
+        end = next;
+    }
+}
+
+/// fork(byok): whether the nearest entry at or above the absolute `path`
+/// that exists is this user's, so a folder made at `path` lands in this
+/// user's own space (not, under `sudo -E`, in another user's home). POSIX
+/// only.
+pub fn nearestOwnedByMe(path: []const u8) bool {
+    var at = path;
+    while (at.len > 0) {
+        if (entryAt(at)) |entry| return entry.uid == myUid();
+        at = std.Io.Dir.path.dirnamePosix(at) orelse return false;
+    }
+    return false;
+}
+
 const testing = std.testing;
 
 /// A folder of the test's own under /tmp, short enough that a socket path in
@@ -362,4 +436,41 @@ test "a bridge folder's name is the prefix and 16 lowercase hex digits" {
     try testing.expect(!isFolderName("fx-mcq-0123456789abcdef"));
     // fork(byok): the shared helper folder is never swept.
     try testing.expect(!isFolderName("fx-tool-bin-0123456789abcdef"));
+}
+
+test "fork(byok): a folder is trusted only when no other user can replace one on the way to it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var base: Base = .{};
+    try base.make(io);
+    defer base.cleanup(io);
+    const real = try std.Io.Dir.realPathFileAbsoluteAlloc(io, base.path, testing.allocator);
+    defer testing.allocator.free(real);
+    try testing.expect(trustedAncestry(real));
+    try testing.expect(!trustedAncestry("relative/path"));
+    try testing.expect(!trustedAncestry(""));
+    // A sticky folder anyone may write, as /tmp, is no one's own.
+    const tmp_real = try std.Io.Dir.realPathFileAbsoluteAlloc(io, "/tmp", testing.allocator);
+    defer testing.allocator.free(tmp_real);
+    try testing.expect(!trustedAncestry(tmp_real));
+    // Below a folder others may write, nothing is trusted.
+    try base.dir.createDir(io, "open", .fromMode(0o700));
+    {
+        var open = try base.dir.openDir(io, "open", .{ .iterate = true });
+        defer open.close(io);
+        try open.setPermissions(io, .fromMode(0o777));
+    }
+    try base.dir.createDir(io, "open/inner", .fromMode(0o700));
+    const inner = try fmt_rt.allocPrint(testing.allocator, "{s}/open/inner", .{real});
+    defer testing.allocator.free(inner);
+    try testing.expect(!trustedAncestry(inner));
+    // A link on the way is refused.
+    try base.dir.symLink(io, real, "link", .{});
+    const linked = try fmt_rt.allocPrint(testing.allocator, "{s}/link", .{real});
+    defer testing.allocator.free(linked);
+    try testing.expect(!trustedAncestry(linked));
+    // A folder still to be made lands in this user's own.
+    const missing = try fmt_rt.allocPrint(testing.allocator, "{s}/a/b", .{real});
+    defer testing.allocator.free(missing);
+    try testing.expect(nearestOwnedByMe(missing));
 }

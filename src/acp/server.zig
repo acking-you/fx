@@ -1862,6 +1862,30 @@ pub fn awaitPermissionDecision(state: *ServerState, id: u64) types.ToolPermissio
     return parsePermissionDecision(parsed.value) orelse .deny;
 }
 
+/// fork(byok): `awaitPermissionDecision` for a command's `fxtool` call.
+/// Null when no person answered: the question was taken back, or the client
+/// answered `cancelled`, as it does once the turn is cancelled. The call then
+/// asks again in a later turn rather than reading either as a refusal.
+pub fn awaitBridgePermissionDecision(state: *ServerState, id: u64) ?types.ToolPermissionDecision {
+    var response = awaitOutboundResponse(state, id, .permission) orelse return null;
+    defer response.deinit(state.alloc);
+    if (response.cancelled) return null;
+    if (response.error_json != null) return .deny;
+    const raw = response.result_json orelse return .deny;
+    const parsed = std.json.parseFromSlice(std.json.Value, state.alloc, raw, .{}) catch return .deny;
+    defer parsed.deinit();
+    if (permissionOutcomeCancelled(parsed.value)) return null;
+    return parsePermissionDecision(parsed.value) orelse .deny;
+}
+
+fn permissionOutcomeCancelled(root: std.json.Value) bool {
+    if (root != .object) return false;
+    const outcome = root.object.get("outcome") orelse return false;
+    if (outcome != .object) return false;
+    const kind = outcome.object.get("outcome") orelse return false;
+    return kind == .string and std.mem.eql(u8, kind.string, "cancelled");
+}
+
 pub fn cancelPermissionRequest(state: *ServerState, id: u64) void {
     cancelOutboundRequest(state, id);
 }

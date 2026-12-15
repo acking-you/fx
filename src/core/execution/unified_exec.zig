@@ -197,12 +197,9 @@ pub const Manager = struct {
         /// bridge's (`tool_bridge` `Registration.environment`). Borrowed for
         /// the call.
         extra_environment: []const command_runner.EnvironmentVariable = &.{},
-        /// fork(byok): a folder put last on the command's `PATH`, such as the
-        /// one that holds `fxtool`: last, so a folder that is gone later and
-        /// made again by someone else can never stand in for another
-        /// program a command or what it left running looks up. Borrowed for
-        /// the call.
-        path_append: ?[]const u8 = null,
+        /// fork(byok): a folder put on the command's `PATH`, such as the one
+        /// that holds `fxtool`. Borrowed for the call.
+        path_folder: ?PathFolder = null,
         /// fork(byok): told once when the command's shell has ended, on every
         /// path, also when the command never starts, so access lent to the
         /// command ends with it (`tool_bridge` `commandEnded`).
@@ -765,13 +762,28 @@ const max_poll_yield_ms: u64 = 300_000;
 const claude_watchdog_ms: i64 = 5 * 60 * 1000;
 const lifecycle_retry_base_ms: i64 = 1_000;
 const lifecycle_retry_max_ms: i64 = 30_000;
+/// fork(byok): a folder a command finds programs in (`ExecRequest.path_folder`).
+pub const PathFolder = struct {
+    folder: []const u8,
+    /// First on `PATH`, so no folder of the project or a virtual environment
+    /// that holds a program of the same name stands in for it: only for a
+    /// folder no other user can change and that outlives what a command
+    /// leaves running. Otherwise last, so a folder that is gone later and
+    /// made again by someone else can never stand in for a program a command
+    /// or what it left running looks up.
+    first: bool = false,
+};
+
+/// fork(byok): the `PATH` a command gets when fx has none, before its folder.
+const default_path = "/usr/local/bin:/usr/bin:/bin";
+
 const output_limit: usize = 1024 * 1024;
 const output_projection_limit: usize = 1024 * 1024;
 const output_projection_omitted = "\n[... live output omitted while the consumer was unavailable ...]\n";
 
 /// fork(byok): the environment a command starts with: fx's own (or the scoped
 /// one a host gave this thread), then `child_env`'s variables for the agent,
-/// then `extra_environment`, then `path_append` last on `PATH`. Inherited
+/// then `extra_environment`, then `path_folder` on `PATH`. Inherited
 /// bridge variables go with `child_env`'s, so a command gets only the access
 /// this request lends it. The caller owns the map.
 fn commandEnvironment(alloc: Allocator, request: Manager.ExecRequest) !std.process.Environ.Map {
@@ -779,12 +791,16 @@ fn commandEnvironment(alloc: Allocator, request: Manager.ExecRequest) !std.proce
     errdefer environment.deinit();
     try child_env.apply(&environment, request.identity);
     for (request.extra_environment) |variable| try environment.put(variable.name, variable.value);
-    if (request.path_append) |folder| {
-        const separator: u8 = if (comptime builtin.target.os.tag == .windows) ';' else ':';
-        const path = if (environment.get("PATH")) |rest|
-            try std.mem.concat(alloc, u8, &.{ rest, &.{separator}, folder })
+    if (request.path_folder) |extra| {
+        const separator: []const u8 = if (comptime builtin.target.os.tag == .windows) ";" else ":";
+        // With no `PATH` at all, a command still finds the system's programs.
+        const rest = environment.get("PATH") orelse if (comptime builtin.target.os.tag == .windows) "" else default_path;
+        const path = if (rest.len == 0)
+            try alloc.dupe(u8, extra.folder)
+        else if (extra.first)
+            try std.mem.concat(alloc, u8, &.{ extra.folder, separator, rest })
         else
-            try alloc.dupe(u8, folder);
+            try std.mem.concat(alloc, u8, &.{ rest, separator, extra.folder });
         defer alloc.free(path);
         try environment.put("PATH", path);
     }
@@ -2569,25 +2585,34 @@ const TestEndNotice = struct {
     }
 };
 
-test "fork(byok): a command gets child_env's variables, the extra ones, and the folder last on PATH" {
+test "fork(byok): a command gets child_env's variables, the extra ones, and the folder first or last on PATH" {
     if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
     var manager = Manager.init(std.testing.allocator);
     defer manager.deinit();
     const extra = [_]command_runner.EnvironmentVariable{.{ .name = child_env.bridge_token_name, .value = "lent" }};
-    for ([_]bool{ false, true }) |tty| {
+    for ([_]bool{ false, true }) |tty| for ([_]bool{ false, true }) |first| {
         var result = try manager.exec(std.testing.allocator, .{
-            .command = "printf '%s|%s|%s|%s' \"$FX_SESSION_ID\" \"$FX_AGENT\" \"$FX_TOOL_TOKEN\" \"${PATH##*:}\"",
+            .command = "printf '%s|%s|%s|%s|%s' \"$FX_SESSION_ID\" \"$FX_AGENT\" \"$FX_TOOL_TOKEN\" \"${PATH%%:*}\" \"${PATH##*:}\"",
             .cwd = "/tmp",
             .tty = tty and pseudo_terminal.supported(),
             .yield_time_ms = 5_000,
             .identity = .{ .session_id = "chat-7", .agent = "reviewer" },
             .extra_environment = &extra,
-            .path_append = "/opt/fxtool-test-bin",
+            .path_folder = .{ .folder = "/opt/fxtool-test-bin", .first = first },
         });
         defer result.deinit(std.testing.allocator);
         try std.testing.expectEqual(Manager.Status.exited, result.status);
-        try std.testing.expectEqualStrings("chat-7|reviewer|lent|/opt/fxtool-test-bin", std.mem.trimEnd(u8, result.stdout, "\r\n"));
-    }
+        const got = std.mem.trimEnd(u8, result.stdout, "\r\n");
+        try std.testing.expect(std.mem.startsWith(u8, got, "chat-7|reviewer|lent|"));
+        const ends = got["chat-7|reviewer|lent|".len..];
+        if (first) {
+            try std.testing.expect(std.mem.startsWith(u8, ends, "/opt/fxtool-test-bin|"));
+            try std.testing.expect(!std.mem.endsWith(u8, ends, "|/opt/fxtool-test-bin"));
+        } else {
+            try std.testing.expect(std.mem.endsWith(u8, ends, "|/opt/fxtool-test-bin"));
+            try std.testing.expect(!std.mem.startsWith(u8, ends, "/opt/fxtool-test-bin|"));
+        }
+    };
 }
 
 test "fork(byok): a command gets no bridge variables that this request did not lend" {

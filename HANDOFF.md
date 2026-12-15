@@ -578,3 +578,19 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     good; `usable()` reports only the permanent state, so settings and guidance don't flip.
   - A cancelled or withdrawn request's TUI question comes down; Esc on a stale question keeps the
     turn's prompt; `/code-mode on` says when fxtool cannot run here.
+- Review round 4 (two reviewers; no use-after-free or authority escalation found):
+  - The recheck after a wait for room asks no one (`Opening.ask_person = false`, no prompt lock).
+    When it would need a person, the call runs with the earlier allow only if a person allowed
+    this very call (`Authorization.allow.person_approved`); "Allow once" is asked once.
+  - ACP: a `cancelled` answer to a command's question (sent once the turn is cancelled) is no
+    refusal; the call asks again in a later turn (`awaitBridgePermissionDecision`).
+  - Shared helper root: resolved through links, and every folder above it must be root's or this
+    user's and writable by no one else unless sticky with this user's folder below
+    (`sweep.trustedAncestry`). The cache folder is skipped when its nearest existing folder is
+    another user's (`sudo -E`).
+  - `PATH`: the shared private folder goes first (no project `fxtool` shadows it), a bridge's own
+    folder last; an unset `PATH` gets a default before the folder (`ExecRequest.path_folder`).
+  - Start failures back off 60 s doubling to 30 minutes; a shared folder that failed is retried
+    after 10 minutes; old builds' shared folders unused for 30 days are removed at a start.
+  - Text: a stopped ask has its own reason; `/code-mode on` says when starts are paused; doc
+    notes that `fx ask` bridge calls see and keep no session grants (stricter than direct).

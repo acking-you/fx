@@ -967,7 +967,8 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall) !NestedCheck 
 /// with `authority`, the outcome's own record of what the check allowed,
 /// which `executeToolCallAuthorized` requires as a direct call's does.
 pub const BridgeCheck = union(enum) {
-    allow: struct { ctx: Context, authority: command_admission.ToolExecutionAuthority },
+    /// `person_approved`: a person allowed this very call at its prompt.
+    allow: struct { ctx: Context, authority: command_admission.ToolExecutionAuthority, person_approved: bool = false },
     deny: []const u8,
     needs_person: []const u8,
 };
@@ -982,6 +983,7 @@ pub fn checkBridgeCall(ctx: Context, arena: Allocator, call: ToolCall) !BridgeCh
         .allow => |allowed| .{ .allow = .{
             .ctx = allowed.ctx,
             .authority = allowed.authority orelse return error.MissingToolExecutionAuthority,
+            .person_approved = allowed.person_approved,
         } },
         .deny => |why| .{ .deny = why },
         .needs_person => |why| .{ .needs_person = why },
@@ -989,7 +991,7 @@ pub fn checkBridgeCall(ctx: Context, arena: Allocator, call: ToolCall) !BridgeCh
 }
 
 const NestedAuthority = union(enum) {
-    allow: struct { ctx: Context, authority: ?command_admission.ToolExecutionAuthority },
+    allow: struct { ctx: Context, authority: ?command_admission.ToolExecutionAuthority, person_approved: bool = false },
     deny: []const u8,
     needs_person: []const u8,
 };
@@ -1014,7 +1016,11 @@ fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall, call
         if (outcome.decision == .always and !(caller == .bridge and bridgeRequestEnded(ctx))) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
-        return .{ .allow = .{ .ctx = check, .authority = outcome.execution_authority } };
+        return .{ .allow = .{
+            .ctx = check,
+            .authority = outcome.execution_authority,
+            .person_approved = outcome.human_approval.kind != .none,
+        } };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(

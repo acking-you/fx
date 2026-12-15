@@ -152,6 +152,9 @@ pub const Registration = struct {
     variables: [3]command_runner.EnvironmentVariable = undefined,
     /// fork(byok): the folder that holds `fxtool` (`Bridge.helper_dir_path`).
     helper_dir: []const u8 = "",
+    /// fork(byok): `helper_dir` is the shared private folder, which goes
+    /// first on `PATH`; a bridge's own folder goes last (`unified_exec`).
+    helper_first: bool = false,
     /// What `hello` and `info` answer, with owned copies of the strings.
     facts: Facts = .{},
 
@@ -161,10 +164,17 @@ pub const Registration = struct {
         return &self.variables;
     }
 
-    /// fork(byok): the folder to put last on the command's `PATH`, so it runs
+    /// fork(byok): the folder to put on the command's `PATH`, so it runs
     /// `fxtool` by name (`helper.zig`). Valid as `environment` is.
     pub fn helperDir(self: *const Registration) []const u8 {
         return self.helper_dir;
+    }
+
+    /// fork(byok): whether `helperDir` goes first on `PATH`: the shared
+    /// folder, which no other user can change and which outlives commands,
+    /// does; a bridge's own, removed when it stops, goes last.
+    pub fn helperFirst(self: *const Registration) bool {
+        return self.helper_first;
     }
 };
 
@@ -214,9 +224,10 @@ const Bridge = struct {
     /// fork(byok): the shared helper this process found running, kept across
     /// stops, so later starts neither write nor probe it again.
     shared_helper: ?SharedHelper = null,
-    /// fork(byok): set once no folder for the shared helper served, so each
-    /// start writes its own (`helperFor`).
-    shared_helper_failed: bool = false,
+    /// fork(byok): once no folder for the shared helper served, the awake
+    /// clock's millisecond before which starts write their own instead of
+    /// trying it again (`helperFor`), as one may serve later (a full disk).
+    shared_helper_retry_ms: i64 = 0,
     /// fork(byok): set once no folder fx tried could run `fxtool`, as when
     /// every temporary folder is mounted noexec. Every later `register` then
     /// fails at once, and `usable` says so, so no start spawns the probe again.
@@ -226,6 +237,9 @@ const Bridge = struct {
     /// millisecond before which no start is tried, so commands meanwhile do
     /// not pay for a failing start.
     failed_until_ms: std.atomic.Value(i64) = .init(0),
+    /// fork(byok): starts that failed in a row, which lengthen the wait
+    /// before the next (`startRetryMs`).
+    start_failures: u8 = 0,
     listener: ?sock.Listener = null,
     /// The accept loop, awaited when the bridge stops.
     accept_task: ?std.Io.Future(void) = null,
@@ -316,6 +330,7 @@ pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowT
         .{ .name = wire.bin_env, .value = bridge.helper_path.? },
     };
     registration.helper_dir = bridge.helper_dir_path.?;
+    registration.helper_first = !bridge.helper_owned;
     bridge.registrations.appendAssumeCapacity(registration);
     bridge.owner_ended = false;
     _ = step(.{ .owner_added = .{ .owner = registration.owner, .token = token, .agent = @fromBackingInt(agent.id), .session = session } });
@@ -740,17 +755,36 @@ fn startLocked(io: std.Io) !void {
         switch (err) {
             error.Canceled, error.ToolBridgeUnusable => {},
             else => {
-                bridge.failed_until_ms.store(io_mod.awakeMilliTimestamp() + start_retry_ms, .release);
-                debug_trace.logf("tool-bridge", "the bridge did not start err={s}; no start is tried for {d} ms", .{ @errorName(err), start_retry_ms });
+                const wait_ms = startRetryMs(bridge.start_failures);
+                bridge.start_failures +|= 1;
+                bridge.failed_until_ms.store(io_mod.awakeMilliTimestamp() + wait_ms, .release);
+                debug_trace.logf("tool-bridge", "the bridge did not start err={s}; no start is tried for {d} ms", .{ @errorName(err), wait_ms });
             },
         }
         return err;
     };
+    bridge.start_failures = 0;
 }
 
 /// fork(byok): how long a start that failed for a passing reason keeps the
-/// bridge off (`Bridge.failed_until_ms`).
-const start_retry_ms = 60_000;
+/// bridge off (`Bridge.failed_until_ms`): a minute, doubling with each
+/// failure in a row up to half an hour, so a start that keeps failing, as a
+/// probe that keeps timing out, costs its wait seldom.
+const start_retry_ms: i64 = 60_000;
+const start_retry_max_ms: i64 = 30 * 60_000;
+
+fn startRetryMs(failures: u8) i64 {
+    const shift: u6 = @intCast(@min(failures, 5));
+    return @min(start_retry_max_ms, start_retry_ms << shift);
+}
+
+test "a start that keeps failing waits a minute, then twice as long each time, up to half an hour" {
+    try std.testing.expectEqual(@as(i64, 60_000), startRetryMs(0));
+    try std.testing.expectEqual(@as(i64, 120_000), startRetryMs(1));
+    try std.testing.expectEqual(@as(i64, 960_000), startRetryMs(4));
+    try std.testing.expectEqual(@as(i64, 30 * 60_000), startRetryMs(5));
+    try std.testing.expectEqual(@as(i64, 30 * 60_000), startRetryMs(255));
+}
 
 fn startInBases(io: std.Io) !void {
     // fork(byok): a folder whose file system runs no programs leaves
@@ -779,6 +813,12 @@ pub fn usable() bool {
 
 /// fork(byok): whether a start that failed for a passing reason still keeps
 /// starts off (`Bridge.failed_until_ms`).
+/// fork(byok): whether a start failed a moment ago, so none is tried until
+/// its wait ends (`startRetryMs`); `usable` stays true.
+pub fn startsPaused() bool {
+    return backingOff();
+}
+
 fn backingOff() bool {
     const until = bridge.failed_until_ms.load(.acquire);
     return until != 0 and io_mod.awakeMilliTimestamp() < until;
@@ -999,7 +1039,7 @@ const shared_helper_prefix = "fx-tool-bin-";
 /// on `PATH` either way (`unified_exec`).
 fn helperFor(io: std.Io, dir_path: []const u8) !HelperPaths {
     if (comptime !sock.is_windows) {
-        if (helper.available() and !bridge.shared_helper_failed) {
+        if (helper.available() and io_mod.awakeMilliTimestamp() >= bridge.shared_helper_retry_ms) {
             if (try sharedHelper(io)) |paths| return paths;
         }
     }
@@ -1030,15 +1070,30 @@ fn sharedHelper(io: std.Io) !?HelperPaths {
         if (std.Io.Dir.path.isAbsolute(runtime)) roots[1] = try gpa.dupe(u8, runtime);
     }
     for (roots) |maybe_root| {
-        const root = maybe_root orelse continue;
+        const named = maybe_root orelse continue;
+        // The folder as no link names it, every folder above which no other
+        // user can replace (`sweep.trustedAncestry`).
+        const root = std.Io.Dir.realPathFileAbsoluteAlloc(io, named, gpa) catch |err| {
+            debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s} err={s}", .{ named, @errorName(err) });
+            continue;
+        };
+        defer gpa.free(root);
+        if (!sweep.trustedAncestry(root)) {
+            debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s}: another user can replace a folder above it", .{root});
+            continue;
+        }
         if (sharedHelperIn(io, root)) |paths| return paths else |err| switch (err) {
             error.Canceled, error.TooManyChildren, error.HelperProbeFailed, error.OutOfMemory => |e| return e,
             else => debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s} err={s}", .{ root, @errorName(err) }),
         }
     }
-    bridge.shared_helper_failed = true;
+    bridge.shared_helper_retry_ms = io_mod.awakeMilliTimestamp() + shared_helper_retry_after_ms;
     return null;
 }
+
+/// fork(byok): how long starts use their own folder after no shared one
+/// served (`Bridge.shared_helper_retry_ms`).
+const shared_helper_retry_after_ms: i64 = 10 * 60_000;
 
 /// `fx` in the user's cache folder, made private if missing; null where
 /// there is no home to find it in.
@@ -1051,6 +1106,12 @@ fn cacheRoot(io: std.Io) !?[]u8 {
         break :blk try fmt_rt.allocPrint(gpa, "{s}/{s}", .{ home, below });
     };
     defer gpa.free(base);
+    // A run as another user that keeps this environment, as `sudo -E`,
+    // makes nothing in this user's home.
+    if (!sweep.nearestOwnedByMe(base)) {
+        debug_trace.logf("tool-bridge", "cache folder for fxtool not used: not this user's", .{});
+        return null;
+    }
     std.Io.Dir.cwd().createDirPath(io, base) catch |err| {
         debug_trace.logf("tool-bridge", "no cache folder for fxtool err={s}", .{@errorName(err)});
         return null;
@@ -1089,7 +1150,66 @@ fn sharedHelperIn(io: std.Io, root: []const u8) !HelperPaths {
     if (!sharedHelperIntact(io, dir, true)) return error.SharedHelperNotPrivate;
     if (!try helperRuns(io, path)) return error.HelperNotRunnable;
     try rememberSharedHelper(dir, path);
+    markSharedHelperUsed(io, dir);
+    pruneSharedHelpers(io, root, std.Io.Dir.path.basename(dir), shared_helper_unused_ms);
     return .{ .dir = dir, .path = path, .owned = false };
+}
+
+/// fork(byok): a shared helper folder no fx has started from for this long
+/// is another build's that no fx runs any more, and goes.
+const shared_helper_unused_ms: i64 = 30 * 24 * 60 * 60 * 1000;
+const used_marker = ".used";
+
+/// Moves the folder's modification time to now, which a process's first
+/// start does once, so `pruneSharedHelpers` leaves a build in use.
+fn markSharedHelperUsed(io: std.Io, dir: []const u8) void {
+    var folder = std.Io.Dir.cwd().openDir(io, dir, .{ .follow_symlinks = false }) catch return;
+    defer folder.close(io);
+    folder.deleteFile(io, used_marker) catch {};
+    const marker = folder.createFile(io, used_marker, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch return;
+    marker.close(io);
+    folder.deleteFile(io, used_marker) catch {};
+}
+
+/// Removes other builds' `fx-tool-bin-*` folders under `root` that no fx has
+/// started from in `unused_ms`. A command an fx of that build
+/// left running loses its `fxtool`; that fx's next start writes it again.
+fn pruneSharedHelpers(io: std.Io, root: []const u8, keep: []const u8, unused_ms: i64) void {
+    var folder = std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false, .iterate = true }) catch return;
+    defer folder.close(io);
+    const now_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var entries = folder.iterate();
+    while (entries.next(io) catch null) |entry| {
+        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, shared_helper_prefix)) continue;
+        if (std.mem.eql(u8, entry.name, keep)) continue;
+        const stat = folder.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (now_ms - stat.mtime.toMilliseconds() < unused_ms) continue;
+        const name = gpa.dupe(u8, entry.name) catch return;
+        names.append(gpa, name) catch {
+            gpa.free(name);
+            return;
+        };
+    }
+    for (names.items) |name| {
+        var old = folder.openDir(io, name, .{ .follow_symlinks = false }) catch continue;
+        const own = sweep.ownPrivate(old.handle);
+        if (own) {
+            old.deleteFile(io, helper_name) catch {};
+            old.deleteFile(io, used_marker) catch {};
+        }
+        old.close(io);
+        if (!own) continue;
+        folder.deleteDir(io, name) catch |err| {
+            debug_trace.logf("tool-bridge", "old fxtool folder left name={s} err={s}", .{ name, @errorName(err) });
+            continue;
+        };
+        debug_trace.logf("tool-bridge", "old fxtool folder removed name={s}", .{name});
+    }
 }
 
 fn rememberSharedHelper(dir: []const u8, path: []const u8) !void {
@@ -1488,6 +1608,8 @@ fn requestStillAsks(id: bridge_core.RequestId) bool {
 
 const no_asker_text = "This call needs a person's approval, and no one could be asked while the agent worked. Nothing ran.";
 
+const stopped_asking_text = "This call needs a person's approval, and fx stopped asking for it: its command or fx's tool bridge ended first. Nothing ran.";
+
 const no_turn_fallback = "This call needs a person's approval, and the agent that ran this command had no turn to ask. Nothing ran.";
 
 /// What a client socket shows after a poll.
@@ -1787,7 +1909,7 @@ fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
     defer for (&check_arenas) |*check_arena| check_arena.deinit();
     var check_index: usize = 0;
     var recheck_pause_ms: i64 = turn_recheck_pause_ms;
-    var check = Check.run(check_arenas[0].allocator(), registration, request_id, request.operation, &live.cancel);
+    var check = Check.run(check_arenas[0].allocator(), registration, request_id, request.operation, &live.cancel, true);
     bridge.mutex.lockUncancelable(io);
     // Each pass is one permission check, built from the agent's state now; a
     // turn of the agent that starts while the request waits for one asks for
@@ -1852,14 +1974,14 @@ fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
             turn_waited_ms += io_mod.awakeMilliTimestamp() - started_ms;
             if (stopped or !requestStillAsks(work.id)) {
                 debug_trace.logf("tool-bridge", "request={d} stopped asking again: its client left or the bridge stopped; nothing ran", .{@backingInt(work.id)});
-                check.authorization = .{ .deny = no_asker_text };
+                check.authorization = .{ .deny = stopped_asking_text };
                 continue;
             }
         }
         bridge.mutex.unlock(io);
         check_index = 1 - check_index;
         _ = check_arenas[check_index].reset(.retain_capacity);
-        check = Check.run(check_arenas[check_index].allocator(), registration, request_id, request.operation, &live.cancel);
+        check = Check.run(check_arenas[check_index].allocator(), registration, request_id, request.operation, &live.cancel, true);
         bridge.mutex.lockUncancelable(io);
     }
     const capability = check.capability;
@@ -2003,7 +2125,9 @@ const Check = struct {
     /// metadata only, like the agent's own toolbox search, so it has no
     /// check to wait for. `cancel` is the request's, which its agent's end
     /// sets to stop the check.
-    fn run(arena: Allocator, registration: *Registration, request_id: []const u8, operation: wire.Operation, cancel: *std.atomic.Value(bool)) Check {
+    /// `ask_person` false: the check asks no one (`Opening.ask_person`),
+    /// so it neither waits for nor holds the agent's prompt.
+    fn run(arena: Allocator, registration: *Registration, request_id: []const u8, operation: wire.Operation, cancel: *std.atomic.Value(bool), ask_person: bool) Check {
         const io = io_mod.getIo();
         bridge.mutex.lockUncancelable(io);
         const row = registration.row;
@@ -2013,6 +2137,7 @@ const Check = struct {
             .row = row,
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
+            .ask_person = ask_person,
         }) catch |err| return .{
             .capability = null,
             .authorization = .{ .deny = if (err == error.AgentEnded)
@@ -2026,8 +2151,8 @@ const Check = struct {
             .capability = capability,
             .authorization = switch (operation) {
                 .call => |value| blk: {
-                    registration.prompt.lockUncancelable(io);
-                    defer registration.prompt.unlock(io);
+                    if (ask_person) registration.prompt.lockUncancelable(io);
+                    defer if (ask_person) registration.prompt.unlock(io);
                     break :blk capability.authorize(arena, request_id, value.tool, value.arguments_json) catch |err|
                         .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(value.tool), @errorName(err) }) catch "The permission check failed." };
                 },
@@ -2048,10 +2173,13 @@ const Check = struct {
 };
 
 /// fork(byok): runs a call that waited for room only if its agent still
-/// allows it now: the check runs again (the agent, CodeMode, its mode, rules
-/// and approvals may have changed meanwhile) and the call runs with what that
-/// check allowed. Otherwise nothing runs and the call fails with why. Called
-/// without the bridge mutex.
+/// allows it now. The check runs again without asking anyone (the agent,
+/// CodeMode, its mode, rules and grants may have changed meanwhile): a call
+/// it allows runs with what it allowed, and one it denies does not run. One
+/// it would now ask a person about runs with the earlier allow only when a
+/// person approved this very call then, so an "Allow once" is asked once;
+/// otherwise nothing runs and the call fails with why. Called without the
+/// bridge mutex.
 fn runAfterRoomWait(
     arena: Allocator,
     registration: *Registration,
@@ -2062,7 +2190,7 @@ fn runAfterRoomWait(
     cancel: *std.atomic.Value(bool),
 ) KeptOutcome {
     if (operation != .call) return runKeepingOutcome(capability, request_id, operation, allowed, cancel);
-    const check = Check.run(arena, registration, request_id, operation, cancel);
+    const check = Check.run(arena, registration, request_id, operation, cancel, false);
     switch (check.authorization) {
         .allow => |now_allowed| return runKeepingOutcome(check.capability.?, request_id, operation, now_allowed, cancel),
         .deny => |why| {
@@ -2070,6 +2198,7 @@ fn runAfterRoomWait(
             return .{ .status = .failed, .bytes = why, .owned = false };
         },
         .needs_turn => {
+            if (allowed.person_approved) return runKeepingOutcome(capability, request_id, operation, allowed, cancel);
             debug_trace.logf("tool-bridge", "request={s} not run after its wait for room: its check now needs a person", .{request_id});
             return .{ .status = .failed, .bytes = changed_while_waiting_text, .owned = false };
         },
@@ -2168,6 +2297,12 @@ const FakeTool = struct {
     /// Once set, the permission check denies every call, as after a switch
     /// to a mode without the tool.
     forbids: std.atomic.Value(bool) = .init(false),
+    /// While set, the permission check asks a person, who allows the call
+    /// (`asked` counts them); a check that may ask no one answers
+    /// `needs_turn` instead (`quiet_checks` counts them).
+    asks_person: std.atomic.Value(bool) = .init(false),
+    asked: std.atomic.Value(u32) = .init(0),
+    quiet_checks: std.atomic.Value(u32) = .init(0),
     /// What the last open was given as the user's requests, kept by the
     /// test's thread only after the request ends.
     last_intent: [64]u8 = undefined,
@@ -2187,7 +2322,15 @@ const FakeTool = struct {
         const intent = opening.root_user_intent_context[0..@min(opening.root_user_intent_context.len, self.last_intent.len)];
         @memcpy(self.last_intent[0..intent.len], intent);
         self.last_intent_len.store(intent.len, .release);
-        return .{ .context = raw, .authorize_fn = authorize, .call_fn = run, .lookup_fn = lookup };
+        const check_fn = if (opening.ask_person) &authorize else &authorizeAskingNoOne;
+        return .{ .context = raw, .authorize_fn = check_fn, .call_fn = run, .lookup_fn = lookup };
+    }
+
+    fn authorizeAskingNoOne(raw: *anyopaque, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8) anyerror!capability_mod.Authorization {
+        const self: *FakeTool = @ptrCast(@alignCast(raw));
+        if (!self.asks_person.load(.acquire)) return authorize(raw, arena, request_id, tool, arguments_json);
+        _ = self.quiet_checks.fetchAdd(1, .acq_rel);
+        return .needs_turn;
     }
 
     fn lookup(raw: *anyopaque, arena: Allocator, question: capability_mod.Lookup, cancel: *std.atomic.Value(bool)) anyerror!capability_mod.CallOutcome {
@@ -2209,6 +2352,10 @@ const FakeTool = struct {
         if (self.fail) return error.PermissionCheckFailed;
         if (self.needs_turn.load(.acquire)) return .needs_turn;
         if (self.forbids.load(.acquire)) return .{ .deny = "Denied by the test's mode." };
+        if (self.asks_person.load(.acquire)) {
+            _ = self.asked.fetchAdd(1, .acq_rel);
+            return .{ .allow = .{ .person_approved = true } };
+        }
         return if (self.allow) .{ .allow = .{} } else .{ .deny = "Denied by the test." };
     }
 
@@ -3495,6 +3642,64 @@ test "a call that waited for room runs nothing once its agent's tools no longer 
     try std.testing.expectEqual(@as(u32, bridge_core.default_capacity), tool.calls.load(.acquire));
 }
 
+test "a call a person allowed once that waited for room runs without asking again" {
+    if (!supported) return error.SkipZigTest;
+    var tool: FakeTool = .{};
+    tool.asks_person.store(true, .release);
+    tool.hold.store(true, .release);
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    var calls: [bridge_core.default_capacity + 1]PendingCall = undefined;
+    var threads: std.Io.Group = .init;
+    try startCalls(&calls, &threads, registration);
+    defer finishCalls(&calls, &threads);
+    errdefer releaseHold(&tool);
+
+    try waitForAtLeast(&tool.calls, bridge_core.default_capacity);
+    try waitForEntriesIn(.queued, 1);
+    releaseHold(&tool);
+    for (&calls) |*pending| try waitFor(&pending.done);
+    for (&calls) |*pending| {
+        try std.testing.expectEqual(@as(?anyerror, null), pending.err);
+        try std.testing.expectEqual(wire.Status.ok, pending.reply.?.header.status);
+    }
+    // One question for each call, and the waiting call's recheck asked no one.
+    try std.testing.expectEqual(@as(u32, calls.len), tool.asked.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), tool.quiet_checks.load(.acquire));
+    try std.testing.expectEqual(@as(u32, calls.len), tool.calls.load(.acquire));
+}
+
+test "a call no person allowed that waited for room runs nothing once its check would ask one" {
+    if (!supported) return error.SkipZigTest;
+    var tool: FakeTool = .{};
+    tool.hold.store(true, .release);
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    defer endCommandAndUnfollow(registration);
+    var calls: [bridge_core.default_capacity + 1]PendingCall = undefined;
+    var threads: std.Io.Group = .init;
+    try startCalls(&calls, &threads, registration);
+    defer finishCalls(&calls, &threads);
+    errdefer releaseHold(&tool);
+
+    try waitForAtLeast(&tool.calls, bridge_core.default_capacity);
+    try waitForEntriesIn(.queued, 1);
+    // A rule now asks a person about the tool while the last call waits.
+    tool.asks_person.store(true, .release);
+    releaseHold(&tool);
+    for (&calls) |*pending| try waitFor(&pending.done);
+    var failed: usize = 0;
+    for (&calls) |*pending| {
+        try std.testing.expectEqual(@as(?anyerror, null), pending.err);
+        if (pending.reply.?.header.status == .failed) {
+            failed += 1;
+            try std.testing.expectEqualStrings(changed_while_waiting_text, pending.reply.?.bytes);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), failed);
+    try std.testing.expectEqual(@as(u32, 0), tool.asked.load(.acquire));
+    try std.testing.expectEqual(@as(u32, bridge_core.default_capacity), tool.calls.load(.acquire));
+}
+
 test "a request that waits past the queue's limit hears busy, with the limit, and runs nothing" {
     if (!supported) return error.SkipZigTest;
     const prev_limit = test_room_wait_ms.load(.acquire);
@@ -3812,6 +4017,24 @@ test "starts share one fxtool folder per build, which is rewritten when changed 
     defer second.release(io);
     try std.testing.expectEqualStrings(first.path, second.path);
     try std.testing.expect(sharedHelperIntact(io, first.dir, true));
+
+    // Another build's folder no fx started from lately goes; one others may
+    // write is left alone, and so is this build's.
+    var root_dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_dir.close(io);
+    const old_name = shared_helper_prefix ++ "0000000000000000";
+    const foreign_name = shared_helper_prefix ++ "1111111111111111";
+    try root_dir.createDir(io, old_name, .fromMode(0o700));
+    try root_dir.writeFile(io, .{ .sub_path = old_name ++ "/" ++ helper_name, .data = "old" });
+    try root_dir.createDir(io, foreign_name, .fromMode(0o755));
+    pruneSharedHelpers(io, root, std.Io.Dir.path.basename(first.dir), 0);
+    try std.testing.expectError(error.FileNotFound, root_dir.access(io, old_name, .{}));
+    try root_dir.access(io, foreign_name, .{});
+    try std.testing.expect(sharedHelperIntact(io, first.dir, true));
+    // Folders used within the limit stay.
+    try root_dir.createDir(io, old_name, .fromMode(0o700));
+    pruneSharedHelpers(io, root, std.Io.Dir.path.basename(first.dir), shared_helper_unused_ms);
+    try root_dir.access(io, old_name, .{});
 
     // Other bytes at its name are replaced by this build's helper.
     {

@@ -98,10 +98,17 @@ A bridge call gets exactly the check a direct call by the same agent would get a
   requests do not cut it short); the pauses count toward the same 2 minutes, after which the call
   is denied. Each check opens the agent anew in one of two arenas that take turns, so a request
   keeps only its last two.
-* A call that waited for room (16 already running) runs the whole check again before it runs,
-  and runs with what that check allows: an agent that ended, CodeMode turned off, or a changed
-  mode, rule or approval decides it as it would a new call. A check that now needs a person fails
-  the call (it waited, and may wait again), and nothing runs.
+* A call that waited for room (16 already running) runs the check again before it runs, asking
+  no one (`Opening.ask_person = false`: no prompt, and it does not hold the command's prompt
+  lock), and runs with what that check allows: an agent that ended, CodeMode turned off, or a
+  changed mode, rule or grant decides it as it would a new call. A check that now would ask a
+  person runs the call with the earlier allow when a person allowed this very call at its prompt
+  (`Authorization.allow.person_approved`), so "Allow once" is asked once; otherwise the call
+  fails (nothing a person said covers it now), and nothing runs. Automatic review, which asks no
+  person, runs again in that check.
+* ACP: a client that answers a command's question with `cancelled` (as it does once the turn is
+  cancelled) refuses nothing: the call asks again in a later turn (`awaitBridgePermissionDecision`).
+  Only a person's Reject refuses it.
 
 A request's memory (the copied context with the agent's credentials, the arguments, the result)
 comes from an allocator that zeroes what it gives back.
@@ -135,9 +142,12 @@ Port upstream's bridge, generalised from MCP tools to any tool:
   every program fx starts, and from what a login shell's startup files leave behind.
   Unified Exec gains an environment per command (`ExecRequest.environment`, used by both the
   pipe and the pty spawn), built from the scoped environment plus `child_env.apply` plus the two
-  bridge variables and the helper's folder appended to `PATH` (last, so a folder that is gone
-  later and made again by someone else can never stand in for `git` or `ls` in a program a
-  command left running). As a side effect `exec_command`
+  bridge variables and the helper's folder on `PATH` (`ExecRequest.path_folder`). The shared
+  folder below goes first, so no project or virtual environment folder (or an empty `PATH`
+  entry, which means the working folder) that holds a `fxtool` stands in for it; a bridge's own
+  folder goes last, so a folder that is gone later and made again by someone else can never stand
+  in for `git` or `ls` in a program a command left running. With no `PATH` at all a command gets
+  `/usr/local/bin:/usr/bin:/bin` before the folder. As a side effect `exec_command`
   children get `FX_SESSION_ID`/`FX_AGENT` as `run_command` children already do.
 
 ## The `fxtool` helper
@@ -161,18 +171,26 @@ program). The client is a small separate executable:
   this user can write, unlike a shared `/tmp`, where another user could make the folder first or
   make it again after a cleaner removed it. Every command's `PATH` names the same folder, and a
   program a command leaves running keeps a `PATH` entry that stays. A process writes and checks it
-  once: the root, the folder and the file must be this user's with no group or other rights,
-  opened through no link, and hold this build's bytes, or fx writes the file again under a new
-  name and renames it in place. An old build's folder stays (one file, a few hundred KB). Where
-  neither root serves (no home, a `noexec` home), and on Windows (no owner check there), each
-  bridge writes its own `<bridge folder>/bin/fxtool` after the socket listens, removed when it
-  stops (or by the next sweep after a kill).
+  once: the root is taken as no link names it, and every folder from `/` down to it must be a
+  folder owned by root or this user that no one else may write, unless it is sticky (as `/tmp`)
+  and the folder below it is this user's (`sweep.trustedAncestry`); the root, the folder and the
+  file must be this user's with no group or other rights, opened through no link, and hold this
+  build's bytes, or fx writes the file again under a new name and renames it in place. The cache
+  folder is used only when the nearest existing folder at or above it is this user's, so a run as
+  another user that keeps the environment (`sudo -E`) makes nothing in this user's home. An
+  old build's folder that no fx has started from in 30 days goes at a start (each start moves its
+  own folder's time to now); a command that build's fx left running then loses `fxtool`, and
+  that fx's next start writes it again. Where neither root serves (no home, a `noexec` home), and
+  on Windows (no owner check there), each bridge writes its own `<bridge folder>/bin/fxtool`
+  after the socket listens, removed when it stops (or by the next sweep after a kill); after
+  such a failure starts try the shared folder again after 10 minutes.
 * fx runs `fxtool --help` once per process (10 s at most): on a temporary folder mounted `noexec`
   it tries `$XDG_RUNTIME_DIR`, then `/tmp`; when no folder runs it, code mode is unavailable for
   the process and nothing is lent. Only a refusal to run the file counts as that. A start that
   fails for a passing reason (a probe that timed out, no Winsock, no room for a socket) is not
-  tried again for 60 s; commands meanwhile get no `fxtool`, while the setting and the model's
-  guidance stay as they are. Mach-O output from the Zig linker is ad-hoc signed, so it runs on arm64
+  tried again for 60 s, doubling with each failure in a row up to 30 minutes; commands meanwhile
+  get no `fxtool`, while the setting and the model's guidance stay as they are, and `/code-mode
+  on` says that fxtool could not start a moment ago. Mach-O output from the Zig linker is ad-hoc signed, so it runs on arm64
   macOS.
 * The napi and wasm surfaces have no Unified Exec, so they embed nothing.
 
@@ -225,7 +243,10 @@ where the bridge runs (Linux and macOS) and the model gets `exec_command`. Surfa
   An agent runs `fx config` from its shell, so it may only turn the switch off: `fx config set
   code_mode on` and `fx config unset code_mode` (absent means on) are refused, also as `--config`.
   The person turns it back on with `/code-mode on` or in `settings.json`.
-* `fx ask`: follows the setting (`AskContext.code_mode`).
+* `fx ask`: follows the setting (`AskContext.code_mode`). A command's call sees none of the
+  run's session grants and keeps none, so it asks even where an earlier "Allow for this session"
+  covers a direct call, and that answer to a command's call covers only that call: stricter than
+  a direct call, never looser.
 * TUI: `/code-mode [on|off]` (no argument toggles it) for this session only; the setting
   decides where a new session starts. Every agent of the app lends its tools, subagents
   included. A command the agent left running may call a tool after the turn ended: a check

@@ -5255,18 +5255,25 @@ fn askAcpPermission(
         question_started = false;
         bridge.?.lease.questionShown();
     }
-    const decision = server.awaitPermissionDecision(ctx.state, request_id);
+    // fork(byok): a command's question that no person answered (taken back,
+    // or answered `cancelled` once the turn was cancelled) asks again in a
+    // later turn rather than reading as a refusal.
+    const answered = if (bridge != null)
+        server.awaitBridgePermissionDecision(ctx.state, request_id)
+    else
+        server.awaitPermissionDecision(ctx.state, request_id);
     if (bridge) |asker| if (!had_card) {
         // A failed update costs only the card's status, as below.
-        const finished = switch (decision) {
+        const finished = if (answered) |decision| switch (decision) {
             .once, .always => ctx.sendToolCallCompletedWithCommandResult(tool_call_id, "Allowed. The command's fxtool call runs.", null),
             else => ctx.sendToolCallError(tool_call_id, if (asker.lease.turnRuns(asker.turn))
                 "Refused. The command's fxtool call runs nothing."
             else
-                "The turn ended before an answer. The command's fxtool call asks again in the next turn."),
-        };
+                bridge_unanswered_text),
+        } else ctx.sendToolCallError(tool_call_id, bridge_unanswered_text);
         finished catch |err| debug_trace.logf("acp", "fxtool approval card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) });
     };
+    const decision = answered orelse return error.PermissionPromptUnavailable;
     if (for_subagent and !had_card) {
         switch (decision) {
             // A failed update costs only the card's status: the answer is
@@ -5279,6 +5286,8 @@ fn askAcpPermission(
     }
     return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
 }
+
+const bridge_unanswered_text = "The turn ended before an answer. The command's fxtool call asks again in the next turn.";
 
 fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
@@ -11615,6 +11624,8 @@ const BridgeTestClient = struct {
     state: *server.ServerState,
     permission_ids: std.ArrayList([]const u8) = .empty,
     host_calls: usize = 0,
+    /// What the client answers each permission question.
+    answer: []const u8 = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}",
 
     fn write(raw: ?*anyopaque, frame: []const u8) !void {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -11629,7 +11640,7 @@ const BridgeTestClient = struct {
             try self.permission_ids.append(alloc, try alloc.dupe(u8, card));
             server.handleClientResponse(self.state, alloc, &.{
                 .id = id,
-                .result_raw = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}",
+                .result_raw = self.answer,
             });
         } else if (std.mem.eql(u8, msg.method, "libfx/tool_call")) {
             self.host_calls += 1;
@@ -11701,6 +11712,21 @@ test "fork(byok): a session's commands reach its own and its host's tools throug
     try std.testing.expect((try asked) == .allow);
     try std.testing.expectEqual(@as(usize, 1), client.permission_ids.items.len);
     try std.testing.expectEqualStrings("fxtool-3-turn-7", client.permission_ids.items[0]);
+
+    // A client that answers `cancelled`, as it does once the turn is
+    // cancelled, refuses nothing: the call asks again in a later turn.
+    client.answer = "{\"outcome\":{\"outcome\":\"cancelled\"}}";
+    turn.start();
+    const unanswered = bridge.authorize(arena, "fxtool-4", "write_file", write_args);
+    turn.end();
+    try std.testing.expect((try unanswered) == .needs_turn);
+    try std.testing.expectEqual(@as(usize, 2), client.permission_ids.items.len);
+    // A person's Reject refuses it.
+    client.answer = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject_once\"}}";
+    turn.start();
+    const rejected = bridge.authorize(arena, "fxtool-5", "write_file", write_args);
+    turn.end();
+    try std.testing.expect((try rejected) == .deny);
 
     // The session's end ends its agent: a later request opens nothing.
     _ = state.tool_bridge_lease.endAgent();

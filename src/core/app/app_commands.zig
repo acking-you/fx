@@ -1858,6 +1858,8 @@ pub fn Handlers(comptime App: type) type {
                 .tone = .neutral,
                 .body = if (!next)
                     "Code mode disabled. New commands get no fxtool."
+                else if (tool_bridge.usable() and tool_bridge.startsPaused())
+                    "Code mode is on. fxtool could not start a moment ago, and fx tries again later."
                 else if (tool_bridge.usable())
                     "Code mode enabled. Commands the agent runs can call its other tools with fxtool."
                 else
