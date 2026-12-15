@@ -794,6 +794,7 @@ fn startInBases(io: std.Io) !void {
     for (bases[0..count]) |base| {
         if (startIn(io, base)) |_| return else |err| switch (err) {
             error.HelperNotRunnable => debug_trace.logf("tool-bridge", "fxtool does not run under base={s}", .{base}),
+            error.BaseNotPrivate => debug_trace.logf("tool-bridge", "no private folder of this user's under base={s}", .{base}),
             else => return err,
         }
     }
@@ -866,8 +867,9 @@ fn baseCandidatesFrom(tmpdir: ?[]const u8, runtime_dir: ?[]const u8, out: *[3][]
     const tmp = std.mem.trimEnd(u8, tmpdir orelse "/tmp", "/");
     const runtime = std.mem.trimEnd(u8, runtime_dir orelse "", "/");
     for ([_][]const u8{ tmp, runtime, "/tmp" }) |candidate| {
-        // A Unix socket path is at most 104 bytes on macOS.
-        if (candidate.len == 0 or candidate[0] != '/' or candidate.len + 40 >= 100) continue;
+        // A Unix socket path is at most 104 bytes on macOS; the user's folder
+        // (`userFolder`), the bridge's folder and the live file take 56.
+        if (candidate.len == 0 or candidate[0] != '/' or candidate.len + 56 >= 100) continue;
         for (out[0..count]) |listed| {
             if (std.mem.eql(u8, listed, candidate)) break;
         } else {
@@ -885,13 +887,17 @@ fn baseCandidatesFrom(tmpdir: ?[]const u8, runtime_dir: ?[]const u8, out: *[3][]
 /// Starts the bridge with its folder in `base`. Fails with
 /// `HelperNotRunnable`, having removed what it made, when `fxtool` written
 /// there does not run.
-fn startIn(io: std.Io, base: []const u8) !void {
+fn startIn(io: std.Io, shared_base: []const u8) !void {
     var suffix: [8]u8 = undefined;
     io.random(&suffix);
     const hex = std.fmt.bytesToHex(suffix, .lower);
+    var user_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const base = try userFolder(io, &user_buffer, shared_base);
     // Before its own folder, so a killed fx's folders do not pile up
-    // (upstream `tests/tla/tool_bridge/SocketSweep.tla`).
+    // (upstream `tests/tla/tool_bridge/SocketSweep.tla`). fork(byok): an
+    // older fx's folders sit straight in the shared base.
     _ = sweep.sweep(io, base);
+    if (base.ptr != shared_base.ptr) _ = sweep.sweep(io, shared_base);
     const dir_path = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ sweep.folder_prefix ++ "{s}", .{ base, &hex });
     errdefer gpa.free(dir_path);
     const socket_path = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ sweep.socket_name, .{dir_path});
@@ -954,6 +960,32 @@ fn startIn(io: std.Io, base: []const u8) !void {
     debug_trace.logf("tool-bridge", "bridge listening socket={s}", .{socket_path});
 }
 
+/// fork(byok): on POSIX, this user's own folder `fx-<uid>` in `shared_base`,
+/// made private if missing and never removed, where the bridge makes its
+/// folder. A bridge's folder goes when it stops; in a folder others may write,
+/// as `/tmp`, another user could then make one at the same name, and a program
+/// a command left running would run that user's `fxtool` or send them its
+/// token. In a folder only this user can write, no one else can. Fails with
+/// `BaseNotPrivate` when that folder is another user's or others may use it.
+/// Windows: `shared_base` itself, the user's own temporary folder.
+fn userFolder(io: std.Io, buffer: []u8, shared_base: []const u8) ![]const u8 {
+    if (comptime sock.is_windows) {
+        // `baseCandidatesWindows` lists no empty folder; the check keeps the
+        // error set the same on every target.
+        if (shared_base.len == 0) return error.BaseNotPrivate;
+        return shared_base;
+    }
+    const path = try fmt_rt.bufPrint(buffer, "{s}/fx-{d}", .{ shared_base, sweep.myUid() });
+    sock.createPrivateDir(gpa, io, path) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var folder = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch return error.BaseNotPrivate;
+    defer folder.close(io);
+    if (!sweep.ownPrivate(folder.handle)) return error.BaseNotPrivate;
+    return path;
+}
+
 /// fork(byok): whether `fxtool` at `helper_path` starts and answers
 /// `--help`. False when its folder's file system runs no programs (noexec).
 /// A spawn that meets the file still open for writing in a child another
@@ -987,14 +1019,22 @@ fn helperRuns(io: std.Io, helper_path: []const u8) error{ Canceled, TooManyChild
         };
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
+        // fork(byok): a probe that started but failed or was killed (a
+        // signal from the out-of-memory killer or a filter) says nothing of
+        // the folder either, so the start is tried again later.
         return switch (result.term) {
-            .exited => |code| code == 0,
-            else => false,
+            .exited => |code| if (code == 0) true else probeFailed("exit"),
+            else => probeFailed("signal"),
         };
     }
 }
 
 const probe_timeout_ms = 10_000;
+
+fn probeFailed(how: []const u8) error{HelperProbeFailed} {
+    debug_trace.logf("tool-bridge", "fxtool probe ended with {s}", .{how});
+    return error.HelperProbeFailed;
+}
 
 fn probeRefused(err: anyerror) bool {
     return err == error.AccessDenied or err == error.PermissionDenied or err == error.InvalidExe or
@@ -1203,10 +1243,7 @@ fn pruneSharedHelpers(io: std.Io, root: []const u8, keep: []const u8, unused_ms:
     for (names.items) |name| {
         var old = folder.openDir(io, name, .{ .follow_symlinks = false }) catch continue;
         const own = sweep.ownPrivate(old.handle);
-        if (own) {
-            old.deleteFile(io, helper_name) catch {};
-            old.deleteFile(io, used_marker) catch {};
-        }
+        if (own) deleteSharedHelperFiles(io, old);
         old.close(io);
         if (!own) continue;
         folder.deleteDir(io, name) catch |err| {
@@ -1215,6 +1252,33 @@ fn pruneSharedHelpers(io: std.Io, root: []const u8, keep: []const u8, unused_ms:
         };
         debug_trace.logf("tool-bridge", "old fxtool folder removed name={s}", .{name});
     }
+}
+
+/// Deletes what fx writes in a shared helper folder: `fxtool`, `.used`, and
+/// any `fxtool.<hex>.new` an interrupted write left. Anything else stays, so
+/// the folder's removal then fails and is logged.
+fn deleteSharedHelperFiles(io: std.Io, folder: std.Io.Dir) void {
+    folder.deleteFile(io, helper_name) catch {};
+    folder.deleteFile(io, used_marker) catch {};
+    var iterable = folder.openDir(io, ".", .{ .iterate = true }) catch return;
+    defer iterable.close(io);
+    var names: [8][64]u8 = undefined;
+    var lens: [8]usize = undefined;
+    var count: usize = 0;
+    var entries = iterable.iterate();
+    while (entries.next(io) catch null) |entry| {
+        if (count == names.len) break;
+        if (!isHelperLeftover(entry.name) or entry.name.len > names[0].len) continue;
+        @memcpy(names[count][0..entry.name.len], entry.name);
+        lens[count] = entry.name.len;
+        count += 1;
+    }
+    for (names[0..count], lens[0..count]) |*name, len| iterable.deleteFile(io, name[0..len]) catch {};
+}
+
+/// A `fxtool.<hex>.new` that `replaceSharedHelper` left when it was cut short.
+fn isHelperLeftover(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, helper_name ++ ".") and std.mem.endsWith(u8, name, ".new");
 }
 
 fn rememberSharedHelper(dir: []const u8, path: []const u8) !void {
@@ -1261,7 +1325,7 @@ fn sharedHelperOnly(io: std.Io, folder: std.Io.Dir) bool {
     var entries = folder.iterate();
     while (entries.next(io) catch return false) |entry| {
         if (std.mem.eql(u8, entry.name, helper_name) or std.mem.eql(u8, entry.name, used_marker)) continue;
-        if (std.mem.startsWith(u8, entry.name, helper_name ++ ".") and std.mem.endsWith(u8, entry.name, ".new")) continue;
+        if (isHelperLeftover(entry.name)) continue;
         debug_trace.logf("tool-bridge", "shared fxtool folder holds another entry name={s}", .{entry.name});
         return false;
     }
@@ -2081,7 +2145,12 @@ fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
         .ok => .{ .status = .ok, .bytes = kept.?.bytes },
         .tool_error => .{ .status = .tool_error, .bytes = kept.?.bytes },
         // A client from before `too_large` reads it as a failure with these words.
-        .failed => .{ .status = .failed, .too_large = kept.?.status == .too_large, .bytes = kept.?.bytes },
+        // fork(byok): a call its check denied after its wait for room ran
+        // nothing, and is told so as any denied call is.
+        .failed => if (kept.?.denied)
+            .{ .status = .denied, .bytes = kept.?.bytes }
+        else
+            .{ .status = .failed, .too_large = kept.?.status == .too_large, .bytes = kept.?.bytes },
         .denied => .{ .status = .denied, .bytes = authorization.deny },
         // Its server had no room (the call's own words), or the queue's wait ran out.
         .busy => .{ .status = .refused, .reason = .busy, .bytes = if (kept) |value| value.bytes else queueFullText(arena, wait_ms) },
@@ -2216,7 +2285,7 @@ fn runAfterRoomWait(
         .allow => |now_allowed| return runKeepingOutcome(check.capability.?, request_id, operation, now_allowed, cancel),
         .deny => |why| {
             debug_trace.logf("tool-bridge", "request={s} not run after its wait for room: its check now denies it", .{request_id});
-            return .{ .status = .failed, .bytes = why, .owned = false };
+            return .{ .status = .failed, .bytes = why, .owned = false, .denied = true };
         },
         .needs_turn => {
             if (allowed.person_approved) return runKeepingOutcome(capability, request_id, operation, allowed, cancel);
@@ -2233,6 +2302,9 @@ const KeptOutcome = struct {
     bytes: []const u8,
     /// Whether `bytes` is `bridge.request_allocator`'s, rather than a fixed message.
     owned: bool,
+    /// fork(byok): its check denied it after its wait for room, so it ran
+    /// nothing and its client is told it was denied.
+    denied: bool = false,
 
     fn deinit(self: KeptOutcome) void {
         if (self.owned) bridge.request_allocator.free(self.bytes);
@@ -3654,12 +3726,13 @@ test "a call that waited for room runs nothing once its agent's tools no longer 
     tool.forbids.store(true, .release);
     releaseHold(&tool);
     for (&calls) |*pending| try waitFor(&pending.done);
-    var failed: usize = 0;
+    var denied: usize = 0;
     for (&calls) |*pending| {
         try std.testing.expectEqual(@as(?anyerror, null), pending.err);
-        if (pending.reply.?.header.status == .failed) failed += 1;
+        // Told it was denied, as a call its first check denies is.
+        if (pending.reply.?.header.status == .denied) denied += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), failed);
+    try std.testing.expectEqual(@as(usize, 1), denied);
     try std.testing.expectEqual(@as(u32, bridge_core.default_capacity), tool.calls.load(.acquire));
 }
 
@@ -4029,6 +4102,17 @@ test "starts share one fxtool folder per build, which is rewritten when changed 
 
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
+    // The process's remembered folder comes back after, so later tests do
+    // not start from this test's removed one.
+    const remembered = bridge.shared_helper;
+    bridge.shared_helper = null;
+    defer {
+        if (bridge.shared_helper) |made| {
+            gpa.free(made.dir);
+            gpa.free(made.path);
+        }
+        bridge.shared_helper = remembered;
+    }
     const first = try sharedHelperIn(io, root);
     defer first.release(io);
     try std.testing.expect(!first.owned);
@@ -4047,6 +4131,7 @@ test "starts share one fxtool folder per build, which is rewritten when changed 
     const foreign_name = shared_helper_prefix ++ "1111111111111111";
     try root_dir.createDir(io, old_name, .fromMode(0o700));
     try root_dir.writeFile(io, .{ .sub_path = old_name ++ "/" ++ helper_name, .data = "old" });
+    try root_dir.writeFile(io, .{ .sub_path = old_name ++ "/" ++ helper_name ++ ".0011223344556677.new", .data = "cut short" });
     try root_dir.createDir(io, foreign_name, .fromMode(0o755));
     {
         // Under a umask of 077 the folder is made private, which prune removes.

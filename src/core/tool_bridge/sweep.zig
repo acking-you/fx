@@ -20,6 +20,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const wire = @import("wire.zig");
+const sock = @import("sock.zig");
 
 /// The start of each bridge folder's name; the rest is 16 hex digits.
 pub const folder_prefix = "fx-tool-";
@@ -137,19 +138,8 @@ fn ownPrivateFolder(folder: std.Io.Dir) bool {
 }
 
 /// fork(byok): whether the open file or folder on a POSIX system belongs to
-/// this user and grants nothing to anyone else.
-pub fn ownPrivate(handle: std.posix.fd_t) bool {
-    if (comptime builtin.target.os.tag == .linux) {
-        const linux = std.os.linux;
-        var buf = std.mem.zeroes(linux.Statx);
-        if (linux.errno(linux.statx(handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
-        return buf.uid == linux.geteuid() and buf.mode & 0o077 == 0;
-    } else {
-        var buf = std.mem.zeroes(std.c.Stat);
-        if (std.c.fstat(handle, &buf) != 0) return false;
-        return buf.uid == std.c.geteuid() and buf.mode & 0o077 == 0;
-    }
-}
+/// this user and grants nothing to anyone else (`sock.ownPrivate`).
+pub const ownPrivate = sock.ownPrivate;
 
 /// fork(byok): owner and mode of the entry at the absolute `path`, without
 /// following a last link; null when it cannot be read. POSIX only.
@@ -173,7 +163,7 @@ fn entryAt(path: []const u8) ?Entry {
     }
 }
 
-fn myUid() u32 {
+pub fn myUid() u32 {
     if (comptime builtin.target.os.tag == .linux) return std.os.linux.geteuid();
     return @intCast(std.c.geteuid());
 }
@@ -440,6 +430,13 @@ test "a bridge folder's name is the prefix and 16 lowercase hex digits" {
 
 test "fork(byok): a folder is trusted only when no other user can replace one on the way to it" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    // It needs the usual layout: `/` root's or this user's, and `/tmp` a
+    // sticky folder anyone may write. A user namespace or a private /tmp
+    // has neither.
+    const top = entryAt("/") orelse return error.SkipZigTest;
+    if (top.uid != 0 and top.uid != myUid()) return error.SkipZigTest;
+    const shared_tmp = entryAt("/tmp") orelse return error.SkipZigTest;
+    if (shared_tmp.mode & mode_sticky == 0 or shared_tmp.mode & 0o002 == 0) return error.SkipZigTest;
     const io = testing.io;
     var base: Base = .{};
     try base.make(io);

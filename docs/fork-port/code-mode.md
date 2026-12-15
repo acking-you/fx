@@ -165,7 +165,14 @@ program). The client is a small separate executable:
   A target where the bridge does not run (WebAssembly) gets an empty blob. On Windows it links
   no C runtime (about 480 KB), so an MSVC target builds it too.
 * The bridge's own folders are `fx-tool-<16 hex>` under `$TMPDIR` (or `/tmp`); each start sweeps
-  the ones a killed fx left, as upstream does.
+  the ones a killed fx left, as upstream does. Fork: on Linux and macOS they sit in this user's
+  own `fx-<uid>` folder there (0700, never removed; a start skips a base where that folder is
+  another user's or open to others), and each start sweeps the old place too. A bridge's folder
+  goes when it stops, and in `/tmp` another user could then make one at the same name, so that a
+  program a command left running would run their `fxtool` or send them its token; in a folder
+  only this user can write, no one else can. `fxtool` also refuses to connect unless the
+  socket's folder is this user's alone, opened through no link (`sock.connect`,
+  `error.BridgeNotPrivate`, exit 3).
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the
@@ -185,14 +192,16 @@ program). The client is a small separate executable:
   folder is used only when the nearest existing folder at or above it is this user's, so a run as
   another user that keeps the environment (`sudo -E`) makes nothing in this user's home. An
   old build's folder that no fx has started from in 30 days goes at a start (each start moves its
-  own folder's time to now, so a long-running fx keeps it); a command that build's fx left running then loses `fxtool`, and
+  own folder's time to now, so a long-running fx keeps it; a write cut short is cleaned up then
+  too); a command that build's fx left running then loses `fxtool`, and
   that fx's next start writes it again. Where neither root serves (no home, a `noexec` home), and
   on Windows (no owner check there), each bridge writes its own `<bridge folder>/bin/fxtool`
   after the socket listens, removed when it stops (or by the next sweep after a kill); after
   such a failure starts try the shared folder again after 10 minutes.
 * fx runs `fxtool --help` once per process (10 s at most): on a temporary folder mounted `noexec`
   it tries `$XDG_RUNTIME_DIR`, then `/tmp`; when no folder runs it, code mode is unavailable for
-  the process and nothing is lent. Only a refusal to run the file counts as that. A start that
+  the process and nothing is lent. Only a refusal to run the file counts as that; a probe that
+  starts but exits non-zero or is killed counts as a passing failure. A start that
   fails for a passing reason (a probe that timed out, no Winsock, no room for a socket) is not
   tried again for 60 s, doubling with each failure in a row up to 30 minutes; commands meanwhile
   get no `fxtool`, while the setting and the model's guidance stay as they are, and `/code-mode

@@ -604,3 +604,17 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     full bytes, and refuses a folder holding anything but `fxtool` and fx's own leftovers (it is
     first on `PATH`). Prune reads each entry's kind from stat.
   - Doc and text fixes (`/code-mode on` messages, `person_approved` covers hook and parent answers).
+- Review round 6 (two reviewers; permissions clean of medium/high; two medium in the temp folders):
+  - POSIX bridge folders now live in this user's own `fx-<uid>` (0700, never removed) under each
+    base, so no other user can remake a stopped bridge's folder; `fxtool` refuses a socket whose
+    folder is not this user's alone (`error.BridgeNotPrivate`).
+  - A call its recheck denies after a wait for room is told `denied`, not `failed`.
+  - With no prompter, a failed edit of a file that reading needs a person for reports
+    `permission_required`, so the new saved-rule check leaks nothing about the file.
+  - A probe that exits non-zero or is killed is a passing failure (no permanent unusable). Prune
+    removes `fxtool.<hex>.new` leftovers. Tests restore the remembered shared folder and skip the
+    ancestry test where `/` or `/tmp` are not the usual layout.
+  - Accepted: between turns in auto mode with the reviewer down, a call is refused rather than
+    waiting (fail closed); a command can drop files into the shared folder between starts (same
+    user, caught at the next start); Windows may leave a bridge folder when `fxtool.exe` is held
+    open; quiet rechecks spend review budget.

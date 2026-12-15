@@ -663,7 +663,8 @@ fn preflightPreparedFileMutation(
     // A hook's answer still prepares the change before fx reports that no prompter is present,
     // and so does a saved decision that may decide it (fork(byok): a CodeMode recheck that
     // asks no one still meets a deny saved meanwhile).
-    if (!request.can_prompt and edit_prompt_required and equality_prompt_required and !state_may_decide and !request.hook_asks and !request.hook_allows) {
+    const no_prompter = !request.can_prompt and edit_prompt_required and equality_prompt_required and !request.hook_asks and !request.hook_allows;
+    if (no_prompter and !state_may_decide) {
         input_owned = false;
         policy_targets_owned = false;
         return .{ .permission_required = authorization };
@@ -676,7 +677,13 @@ fn preflightPreparedFileMutation(
         policy_targets,
         authorization.edit_failure_detail,
     )) {
-        .semantic_failure => |reason| return .{ .tool_failure = reason },
+        // fork(byok): with no one to ask, a failed edit tells nothing of a
+        // file that reading needs a person for (whether a text is in it).
+        .semantic_failure => |reason| if (no_prompter) {
+            input_owned = false;
+            policy_targets_owned = false;
+            return .{ .permission_required = authorization };
+        } else return .{ .tool_failure = reason },
         .prepared => |value| value,
     };
     if (request.session_permission_state) |state| {

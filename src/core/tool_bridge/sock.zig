@@ -354,17 +354,43 @@ extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 /// The host a Windows bridge listens on, and the only one a client connects to.
 const endpoint_host = "127.0.0.1";
 
-pub const ConnectError = std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError || std.Io.net.IpAddress.ConnectError || std.Io.File.OpenError || std.Io.File.Reader.Error || error{ BadEndpoint, StreamTooLong, EndOfStream };
+pub const ConnectError = std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError || std.Io.net.IpAddress.ConnectError || std.Io.File.OpenError || std.Io.File.Reader.Error || error{ BadEndpoint, StreamTooLong, EndOfStream, BridgeNotPrivate };
 
 /// Connects to the bridge whose socket, or on Windows whose endpoint file,
-/// is at `socket_path`.
+/// is at `socket_path`. fork(byok): on POSIX the socket's folder must be this
+/// user's alone, opened through no link (`ownPrivate`), so a folder another
+/// user made at the same name after the bridge stopped gets no token and no
+/// arguments.
 pub fn connect(io: std.Io, socket_path: []const u8) ConnectError!std.Io.net.Stream {
     if (comptime !is_windows) {
+        if (!socketFolderPrivate(io, socket_path)) return error.BridgeNotPrivate;
         const address = try std.Io.net.UnixAddress.init(socket_path);
         return address.connect(io);
     }
     const address = try readEndpoint(io, socket_path);
     return address.connect(io, .{ .mode = .stream });
+}
+
+fn socketFolderPrivate(io: std.Io, socket_path: []const u8) bool {
+    const folder_path = std.Io.Dir.path.dirname(socket_path) orelse return false;
+    var folder = std.Io.Dir.cwd().openDir(io, folder_path, .{ .follow_symlinks = false }) catch return false;
+    defer folder.close(io);
+    return ownPrivate(folder.handle);
+}
+
+/// fork(byok): whether the open file or folder on a POSIX system belongs to
+/// this user and grants nothing to anyone else.
+pub fn ownPrivate(handle: std.posix.fd_t) bool {
+    if (comptime builtin.target.os.tag == .linux) {
+        const linux = std.os.linux;
+        var buf = std.mem.zeroes(linux.Statx);
+        if (linux.errno(linux.statx(handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
+        return buf.uid == linux.geteuid() and buf.mode & 0o077 == 0;
+    } else {
+        var buf = std.mem.zeroes(std.c.Stat);
+        if (std.c.fstat(handle, &buf) != 0) return false;
+        return buf.uid == std.c.geteuid() and buf.mode & 0o077 == 0;
+    }
 }
 
 fn readEndpoint(io: std.Io, path: []const u8) !std.Io.net.IpAddress {
@@ -569,7 +595,7 @@ test "a wake makes its read end readable, and a poll sees it" {
 
 test "a listener accepts a client's connection, and a closed client reads as gone" {
     const io = io_mod.getIo();
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buffer);
@@ -578,6 +604,12 @@ test "a listener accepts a client's connection, and a closed client reads as gon
     var listener = try Listener.listen(io, socket_path);
     defer listener.deinit(io);
     defer std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
+    if (comptime !is_windows) {
+        // A folder others may enter is refused before anything is sent.
+        try tmp.dir.setPermissions(io, .fromMode(0o755));
+        try std.testing.expectError(error.BridgeNotPrivate, connect(io, socket_path));
+        try tmp.dir.setPermissions(io, .fromMode(0o700));
+    }
 
     const client = try connect(io, socket_path);
     var fds = [_]PollFd{pollFd(listener.handle(), poll_in)};
