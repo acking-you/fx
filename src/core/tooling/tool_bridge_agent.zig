@@ -536,7 +536,7 @@ test "a host's own tool is callable from a command with its definition, and list
         }
 
         fn fmt(a: Allocator, comptime format: []const u8, args: anytype) tool_dispatch.DispatchError![]u8 {
-            return std.fmt.allocPrint(a, format, args) catch error.OutOfMemory;
+            return a.print(format, args) catch error.OutOfMemory;
         }
     };
     const parsed = try std.json.parseFromSlice(

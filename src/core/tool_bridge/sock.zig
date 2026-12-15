@@ -257,7 +257,7 @@ pub const Listener = if (is_windows) struct {
         errdefer closeSocket(bound.socket);
         try setNonBlocking(bound.socket);
         var text: [32]u8 = undefined;
-        const endpoint = std.fmt.bufPrint(&text, endpoint_host ++ ":{d}\n", .{bound.port}) catch unreachable;
+        const endpoint = std.mem.print(&text, endpoint_host ++ ":{d}\n", .{bound.port}) catch unreachable;
         const file = try std.Io.Dir.cwd().createFile(io, socket_path, .{ .exclusive = true });
         defer file.close(io);
         try file.writeStreamingAll(io, endpoint);
@@ -527,7 +527,7 @@ test "a listener accepts a client's connection, and a closed client reads as gon
     var dir_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir_len = try tmp.dir.realPath(io, &dir_buffer);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const socket_path = try std.fmt.bufPrint(&path_buffer, "{s}{c}s", .{ dir_buffer[0..dir_len], std.fs.path.sep });
+    const socket_path = try std.mem.print(&path_buffer, "{s}{c}s", .{ dir_buffer[0..dir_len], std.Io.Dir.path.sep });
     var listener = try Listener.listen(io, socket_path);
     defer listener.deinit(io);
     defer std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};

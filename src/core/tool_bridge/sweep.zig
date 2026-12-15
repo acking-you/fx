@@ -110,7 +110,7 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
     folder.deleteFile(io, socket_name) catch |err| return leftAfter(name, "socket", err);
     folder.deleteFile(io, wire.live_file) catch |err| return leftAfter(name, "live file", err);
     // fork(byok): the helper and its folder, which a stop removes before the folder.
-    folder.deleteFile(io, helper_folder ++ std.fs.path.sep_str ++ helper_name) catch |err| switch (err) {
+    folder.deleteFile(io, helper_folder ++ std.Io.Dir.path.sep_str ++ helper_name) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return leftAfter(name, "fxtool", err),
     };

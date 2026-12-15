@@ -705,7 +705,7 @@ fn nextOwnerLocked() bridge_core.OwnerId {
 }
 
 /// fork(byok): the path separator of the bridge's own paths.
-const sep = std.fs.path.sep_str;
+const sep = std.Io.Dir.path.sep_str;
 
 /// fork(byok): `mode` for a folder or file the bridge makes. Windows has no
 /// mode bits, and its default rights in the user's own temporary folder
@@ -758,7 +758,7 @@ fn baseCandidatesWindows(temp: ?[]const u8, tmp: ?[]const u8, out: *[3][]const u
     var count: usize = 0;
     for ([_]?[]const u8{ temp, tmp }) |value| {
         const candidate = std.mem.trimEnd(u8, value orelse continue, "\\/");
-        if (candidate.len == 0 or !std.fs.path.isAbsoluteWindows(candidate)) continue;
+        if (candidate.len == 0 or !std.Io.Dir.path.isAbsoluteWindows(candidate)) continue;
         for (out[0..count]) |listed| {
             if (std.ascii.eqlIgnoreCase(listed, candidate)) break;
         } else {

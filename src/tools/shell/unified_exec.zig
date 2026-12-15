@@ -424,6 +424,10 @@ const TestBridgeAgent = struct {
     }
 };
 
+// The resolved /tmp: on macOS it is a link to /private/tmp, and a command's
+// authority names its resolved working directory.
+const test_tmp = if (builtin.target.os.tag.isDarwin()) "/private/tmp" else "/tmp";
+
 test "fork(byok): an exec_command command calls the agent's tools with fxtool, and its access ends with it" {
     if (comptime !tool_bridge.supported) return error.SkipZigTest;
     if (!@import("../../core/tool_bridge/tool_bridge.zig").helper.available()) return error.SkipZigTest;
@@ -443,7 +447,7 @@ test "fork(byok): an exec_command command calls the agent's tools with fxtool, a
     const command = "fxtool read_file '{\"path\":\"a.txt\"}'; echo \" exit=$?\"; fxtool write_file '{}' 2>/dev/null; echo \"exit=$?\"; printf %s \"$FX_TOOL_TOKEN\"";
     var input: ExecInput = .{
         .cmd = try alloc.dupe(u8, command),
-        .workdir = try alloc.dupe(u8, "/tmp"),
+        .workdir = try alloc.dupe(u8, test_tmp),
         .shell = try alloc.dupe(u8, "/bin/sh"),
         .yield_time_ms = 10_000,
     };
@@ -453,13 +457,13 @@ test "fork(byok): an exec_command command calls the agent's tools with fxtool, a
     defer call_arena.deinit();
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = call_arena.allocator(),
-        .workspace_root = "/tmp",
+        .workspace_root = test_tmp,
         .unified_exec = &manager,
         .tool_bridge_agent = agent.lend(agent_id),
         .program_identity = .{ .session_id = "chat-9" },
         .execution_authority = .{ .run_command = .{ .direct_only = .{
             .command = command,
-            .resolved_cwd = "/tmp",
+            .resolved_cwd = test_tmp,
             .target_os = builtin.target.os.tag,
             .environment = .{ .user = "/bin/sh" },
             .execution_mode = .captured,

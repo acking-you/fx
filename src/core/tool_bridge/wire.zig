@@ -52,7 +52,7 @@ pub const live_file = "live";
 pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
     const dir = std.Io.Dir.path.dirname(socket_path) orelse return null;
     var writer: std.Io.Writer = .fixed(buffer);
-    fmt_rt.print(&writer, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ dir, live_file }) catch return null;
+    fmt_rt.print(&writer, "{s}" ++ std.Io.Dir.path.sep_str ++ "{s}", .{ dir, live_file }) catch return null;
     return writer.buffered();
 }
 

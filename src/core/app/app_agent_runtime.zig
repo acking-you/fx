@@ -71,7 +71,6 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const js_host_workspace = @import("../hosts/js_host_workspace.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
-const session_permission_state = @import("../permissions/session_permission_state.zig");
 const tool_bridge_agent = @import("../tooling/tool_bridge_agent.zig");
 const tool_bridge_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const tool_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
