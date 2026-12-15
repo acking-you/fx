@@ -504,4 +504,14 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   napi, libfx builds pass.
 - Dropped from the design (2026-12-15): a row per bridge call, a session log item, a `fx doctor`
   line. The command row already names each fxtool call, upstream's `fx mcp call` adds none, and
-  approvals name the tool. Next: stage 5 (infx).
+  approvals name the tool.
+- Stage 5 (infx branch `feat/code-mode` off `zig-0.17.1-fx-rebuild`, adc51a2): `Builder::code_mode`
+  (sends the runtime config `code_mode`), `Harness::code_mode` (`fx/toolMode/set {"codeMode"}`),
+  `infx --no-code-mode`, README section. `crates/infx/tests/code_mode.rs` (unix): a command calls
+  the application tool `lookup_inventory` through fxtool and pipes it; off at build and off on a
+  running harness leave no fxtool and no socket and no guidance. Checked with
+  `INFX_FX_SOURCE=<this checkout> cargo test --workspace --no-default-features --features
+  infx/build-from-source` (all green) and clippy -D warnings. infx still pins fx 0.0.22: its
+  CI runs against that pin, so the code_mode tests need the released fx; move the pin
+  (prepare-native.py --all --record, vendor/fx) after the release.
+- Next: stage 6 (Windows), then review rounds.
