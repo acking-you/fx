@@ -139,7 +139,7 @@ test "fork(byok): peekToken reads the token a request line starts with, and noth
     try writeRequest(&writer, token, .{ .call = .{ .tool = "read_file", .arguments_json = "{}" } });
     try std.testing.expectEqual(token, peekToken(writer.buffered()).?);
     const hex = tokenHex(token);
-    const shuffled = try std.fmt.bufPrint(buffer[128..], "{{\"token\":\"{s}\",\"v\":1}}", .{&hex});
+    const shuffled = try std.mem.print(buffer[128..], "{{\"token\":\"{s}\",\"v\":1}}", .{&hex});
     try std.testing.expect(peekToken(shuffled) == null);
     try std.testing.expect(peekToken("{\"v\":1,\"token\":\"abc\"}") == null);
     try std.testing.expect(peekToken("{\"v\":,\"token\":\"\"}") == null);
@@ -269,6 +269,14 @@ pub fn writeRequest(writer: *std.Io.Writer, token: bridge_core.Token, operation:
     try writer.writeAll("}\n");
 }
 
+/// fork(byok): the length of the line `writeRequest` writes, so a client can
+/// refuse a request over `max_request_bytes` before it sends any of it.
+pub fn requestBytes(token: bridge_core.Token, operation: Operation) usize {
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    writeRequest(&counter.writer, token, operation) catch unreachable;
+    return @intCast(counter.fullCount());
+}
+
 fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8) std.Io.Writer.Error!void {
     try writer.writeAll(",\"" ++ key ++ "\":");
     try text_utils.writeJsonCompact(text, writer);
@@ -377,6 +385,7 @@ test "a request line round-trips, and a bad token parses as no token" {
     const token: bridge_core.Token = @splat(0xab);
     var out: std.Io.Writer.Allocating = .init(arena);
     try writeRequest(&out.writer, token, .{ .call = .{ .tool = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" } });
+    try std.testing.expectEqual(out.written().len, requestBytes(token, .{ .call = .{ .tool = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" } }));
     const line = out.written();
     try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
     const parsed = try parseRequest(arena, line[0 .. line.len - 1]);

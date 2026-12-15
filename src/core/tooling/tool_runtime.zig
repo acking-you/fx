@@ -1028,7 +1028,11 @@ fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall, call
         } };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
-    const unreviewed = caller == .bridge_quiet and outcome.denial_reason == .review_unavailable;
+    // A review with no decision needs a person when nothing asked one (a
+    // quiet check), and a command's host tool call needs a person whenever
+    // no one could be asked now: it waits for a turn, as in ask mode.
+    const unreviewed = outcome.denial_reason == .review_unavailable and
+        (caller == .bridge_quiet or outcome.auto_review_failure == .command_host_call);
     if (outcome.decision == .permission_required or unreviewed) return .{ .needs_person = try tool_result_errors.permissionDenialText(
         arena,
         call.name,
@@ -5228,10 +5232,9 @@ test "fork(byok): a command's host tool call goes to a person, not the safety re
     const held = try checkBridgeCall(rt.context(), arena, call, true);
     try std.testing.expect(held == .needs_person);
     try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
-    // With no one to ask, it is refused and says to call the tool directly.
-    const refused = try checkBridgeCall(rt.context(), arena, call, false);
-    try std.testing.expect(refused == .deny);
-    try std.testing.expect(std.mem.indexOf(u8, refused.deny, "Call the tool directly") != null);
+    // With no one to ask now, it waits for a person, as in ask mode, and is
+    // not refused outright.
+    try std.testing.expect((try checkBridgeCall(rt.context(), arena, call, false)) == .needs_person);
     try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
 }
 

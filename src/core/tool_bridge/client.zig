@@ -330,6 +330,12 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
     };
     const socket_path = io_mod.getenv(wire.socket_env) orelse return unavailable(err);
     const token = wire.parseToken(io_mod.getenv(wire.token_env) orelse "") orelse return unavailable(err);
+    // fork(byok): the bridge reads at most this much of a request line; a
+    // longer one would be cut off while it is sent.
+    if (wire.requestBytes(token, operation) > wire.max_request_bytes) {
+        try err.print("fxtool: the request is larger than {d} bytes with its arguments. Nothing ran.\n", .{wire.max_request_bytes});
+        return exit.usage;
+    }
 
     const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
         error.OutOfMemory => return e,

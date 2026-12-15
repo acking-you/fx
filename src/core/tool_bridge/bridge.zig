@@ -331,8 +331,13 @@ fn registerLocked(io: std.Io, agent: capability_mod.AgentCapability, row: ?capab
     errdefer freeFacts(owned);
     const session = try sessionLocked(facts.chat orelse "");
     const registration = try gpa.create(Registration);
+    // fork(byok): the token is all that stands between a local user and
+    // the bridge on Windows, so it comes from the system's entropy.
     var token: bridge_core.Token = undefined;
-    io.random(&token);
+    io.randomSecure(&token) catch |err| {
+        gpa.destroy(registration);
+        return err;
+    };
     registration.* = .{
         .owner = nextOwnerLocked(),
         .agent = agent,
@@ -813,7 +818,7 @@ fn startInBases(io: std.Io) !void {
     for (bases[0..count]) |base| {
         // The helper's folder in it goes on a command's PATH, which this
         // would split.
-        if (std.mem.findScalar(u8, base, std.fs.path.delimiter) != null) {
+        if (std.mem.findScalar(u8, base, std.Io.Dir.path.delimiter) != null) {
             debug_trace.logf("tool-bridge", "base not used: its path holds the PATH separator base={s}", .{base});
             continue;
         }
@@ -997,7 +1002,7 @@ fn startIn(io: std.Io, shared_base: []const u8) !void {
     bridge.helper_path = helper_paths.path;
     bridge.helper_owned = helper_paths.owned;
     var main_token: bridge_core.Token = undefined;
-    io.random(&main_token);
+    try io.randomSecure(&main_token);
     // The bridge's own registration: no command ever receives this token, and
     // it acts for agent 0, which `nextAgentId` never gives out.
     if (bridge_state.capacity == 0) {
@@ -1224,7 +1229,7 @@ fn sharedHelper(io: std.Io) !?HelperPaths {
         };
         defer gpa.free(root);
         // Its folder goes on a command's PATH, which this would split.
-        if (std.mem.findScalar(u8, root, std.fs.path.delimiter) != null) {
+        if (std.mem.findScalar(u8, root, std.Io.Dir.path.delimiter) != null) {
             debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s}: its path holds the PATH separator", .{root});
             continue;
         }
@@ -1615,6 +1620,9 @@ fn stepNamed(event: bridge_core.Event, cause: []const u8) void {
     applyLocked(bridge_core.step(&bridge_state, event), cause);
 }
 
+/// fork(byok): how long the accept loop waits after a failed poll or accept.
+const accept_retry_ms: u32 = 100;
+
 fn acceptLoop() void {
     const io = io_mod.getIo();
     const listener = &bridge.listener.?;
@@ -1638,9 +1646,12 @@ fn acceptLoop() void {
         bridge.mutex.unlock(io);
         if (bridge.stop.load(.acquire)) return;
         var fds = [_]sock.PollFd{ sock.pollFd(listener.handle(), sock.poll_in), sock.pollFd(wake_read, sock.poll_in) };
+        // A failed poll is tried again after a pause: ending the loop would
+        // leave the bridge reading as running with no one accepting.
         const ready = sock.poll(&fds, wake_safety_poll_ms) catch |err| {
-            debug_trace.logf("tool-bridge", "bridge accept loop ended err={s}", .{@errorName(err)});
-            return;
+            debug_trace.logf("tool-bridge", "bridge accept poll failed err={s}", .{@errorName(err)});
+            io_mod.sleep(accept_retry_ms * std.time.ns_per_ms);
+            continue;
         };
         if (fds[1].revents != 0) {
             if (fds[0].revents != 0) debug_trace.logf("tool-bridge", "bridge accept loop ends on stop; a connection that arrived with the stop is not accepted", .{});
@@ -1649,7 +1660,14 @@ fn acceptLoop() void {
         if (ready == 0) continue;
         const stream = listener.accept(io) catch |err| {
             // A client that left between the poll and the accept leaves nothing to accept.
-            if (err != error.WouldBlock) debug_trace.logf("tool-bridge", "bridge accept failed err={s}", .{@errorName(err)});
+            if (err != error.WouldBlock) {
+                // A lasting failure, as with no file descriptors left, would
+                // report the same waiting connection at once: wait a little,
+                // or until a stop, before trying again.
+                debug_trace.logf("tool-bridge", "bridge accept failed err={s}", .{@errorName(err)});
+                var wake_fd = [_]sock.PollFd{sock.pollFd(wake_read, sock.poll_in)};
+                _ = sock.poll(&wake_fd, accept_retry_ms) catch io_mod.sleep(accept_retry_ms * std.time.ns_per_ms);
+            }
             continue;
         };
         // Only this loop adds a connection, and it waited for room above.

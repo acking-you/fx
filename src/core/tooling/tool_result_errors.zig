@@ -297,9 +297,6 @@ fn heldSuggestion(
         return "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action.";
     if (reason == .review_unavailable and review_cause == .turn_review_budget_exhausted)
         return "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker.";
-    // fork(byok): a command's host tool call waits for a person.
-    if (reason == .review_unavailable and review_cause == .command_host_call)
-        return "The host tool did not run because a call from a command needs a person's answer, and no one was asked. Call the tool directly instead.";
     return permissionDeniedSuggestion(reason);
 }
 

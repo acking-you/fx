@@ -664,3 +664,13 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     `code_mode` option reads On only where `fxtool` serves. Documented: a subagent's
     `write_stdin` reaches the parent's shells, review reads the root request as it stood, the
     token shows in a printed environment.
+- Review round 11 (two reviewers; no high, one medium):
+  - A subagent's command question lent to the instance screen kept the key guard's time from
+    when its worker first saw it; `lendApproval` now starts the guard when it lends.
+  - Lows fixed: in ACP auto mode a command's host tool call that no one can answer now waits
+    for a turn (as in ask mode) rather than being refused; the accept loop waits 100 ms after a
+    failed accept or poll instead of spinning or ending; fxtool refuses a request line over
+    1 MiB before it sends it (exit 2); bridge tokens come from the system's entropy
+    (`randomSecure`).
+  - Documented: exit 5 vs 3 for an agent's end, a failed registration leaves the bridge open,
+    ACP session grants stored through the open turn, no key guard after a full-screen view.

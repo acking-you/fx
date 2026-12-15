@@ -1884,6 +1884,11 @@ pub fn Runtime(comptime App: type) type {
             if (parentRoutedApproval(app, child)) return;
             std.mem.swap(@TypeOf(child.agent.approval_prompt), &borrower.approval_prompt, &child.agent.approval_prompt);
             app.approval_lender = child;
+            // fork(byok): a command's question shows on this screen only now,
+            // so keys typed for what was there before do not answer it.
+            if (comptime @hasField(@TypeOf(borrower.approval_prompt), "any_time_shown_ms")) {
+                if (borrower.approval_prompt.any_time) borrower.approval_prompt.any_time_shown_ms = io_mod.awakeMilliTimestamp();
+            }
             debug_trace.eventf("host", "approval_lent", .{}, "agent={s}", .{child.id});
         }
 

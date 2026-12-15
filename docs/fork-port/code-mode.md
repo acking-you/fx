@@ -88,8 +88,8 @@ A bridge call gets exactly the check a direct call by the same agent would get a
 * A command's call of a host tool never gets a decision from automatic review: the review sees
   only the call, not the command or the files that fed it, so a file the command read could
   steer a call such as sending mail. Where a direct call would go to review, a person is asked
-  instead (`InvalidReason.command_host_call`), or, with no one to ask, the call is refused and
-  says to call the tool directly. Built-in tools keep their review, which reads their target.
+  instead (`InvalidReason.command_host_call`); when no one can be asked now, the call waits for
+  a turn as it would in ask mode. Built-in tools keep their review, which reads their target.
 * A subagent's command acts with that subagent's identity and limits: its live authority (its
   tools and integrations, rules, approvals and permission mode), resolved when the request opens,
   as its direct call resolves it. `fxtool list` shows only what it may call.
@@ -221,6 +221,14 @@ program). The client is a small separate executable:
   opened the call, not a newer message the user sent while the command ran; and the token sits
   in the command's environment, so a command that prints its environment (`env`) shows it in
   the transcript. It stops working when the command ends.
+* Review round 11 limits: an agent's end that lands during a call's permission check exits 5
+  (denied, "has ended"), while one that lands while the call is queued exits 3; a registration
+  that fails after the bridge started (out of memory) leaves the bridge open with no command,
+  as a stop that cannot start does, for the next registration to use; in ACP an "Allow for this
+  session" answer is stored through whichever turn is open when the call finishes; in the TUI a
+  command's question that came while a full-screen view was open is not held back from keys
+  when that view closes (the key guard covers a question that appears or is lent to the
+  screen).
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the
