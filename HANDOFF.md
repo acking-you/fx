@@ -594,3 +594,13 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     after 10 minutes; old builds' shared folders unused for 30 days are removed at a start.
   - Text: a stopped ask has its own reason; `/code-mode on` says when starts are paused; doc
     notes that `fx ask` bridge calls see and keep no session grants (stricter than direct).
+- Review round 5 (two reviewers; nothing high):
+  - The quiet recheck reads a safety review with no decision as needing a person, so a call a
+    person allowed after such a review still runs (`checkBridgeCall(..., quiet)`). A file change
+    with saved session rules is prepared and checked against them even when no one can be asked.
+  - ACP: `cancelled` refuses in a turn that still runs, so a client that always answers it is not
+    asked again and again; it asks again only once the turn is cancelled or ended.
+  - Shared helper: each start marks its folder used (no prune under a long-running fx), checks the
+    full bytes, and refuses a folder holding anything but `fxtool` and fx's own leftovers (it is
+    first on `PATH`). Prune reads each entry's kind from stat.
+  - Doc and text fixes (`/code-mode on` messages, `person_approved` covers hook and parent answers).

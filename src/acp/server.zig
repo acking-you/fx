@@ -1862,20 +1862,30 @@ pub fn awaitPermissionDecision(state: *ServerState, id: u64) types.ToolPermissio
     return parsePermissionDecision(parsed.value) orelse .deny;
 }
 
-/// fork(byok): `awaitPermissionDecision` for a command's `fxtool` call.
-/// Null when no person answered: the question was taken back, or the client
-/// answered `cancelled`, as it does once the turn is cancelled. The call then
-/// asks again in a later turn rather than reading either as a refusal.
-pub fn awaitBridgePermissionDecision(state: *ServerState, id: u64) ?types.ToolPermissionDecision {
-    var response = awaitOutboundResponse(state, id, .permission) orelse return null;
+/// fork(byok): how a command's `fxtool` question ended.
+pub const BridgePermissionAnswer = union(enum) {
+    /// The client's answer, a refusal for anything other than an allow.
+    decided: types.ToolPermissionDecision,
+    /// fx took the question back, as a turn's end does: no person answered.
+    taken_back,
+    /// The client answered `cancelled`. It does so once the turn is
+    /// cancelled; in a turn that still runs the caller reads it as a refusal.
+    cancelled,
+};
+
+/// fork(byok): `awaitPermissionDecision` for a command's `fxtool` call, which
+/// tells a question no person answered from a refusal, so the call asks
+/// again in a later turn rather than failing.
+pub fn awaitBridgePermissionDecision(state: *ServerState, id: u64) BridgePermissionAnswer {
+    var response = awaitOutboundResponse(state, id, .permission) orelse return .taken_back;
     defer response.deinit(state.alloc);
-    if (response.cancelled) return null;
-    if (response.error_json != null) return .deny;
-    const raw = response.result_json orelse return .deny;
-    const parsed = std.json.parseFromSlice(std.json.Value, state.alloc, raw, .{}) catch return .deny;
+    if (response.cancelled) return .taken_back;
+    if (response.error_json != null) return .{ .decided = .deny };
+    const raw = response.result_json orelse return .{ .decided = .deny };
+    const parsed = std.json.parseFromSlice(std.json.Value, state.alloc, raw, .{}) catch return .{ .decided = .deny };
     defer parsed.deinit();
-    if (permissionOutcomeCancelled(parsed.value)) return null;
-    return parsePermissionDecision(parsed.value) orelse .deny;
+    if (permissionOutcomeCancelled(parsed.value)) return .cancelled;
+    return .{ .decided = parsePermissionDecision(parsed.value) orelse .deny };
 }
 
 fn permissionOutcomeCancelled(root: std.json.Value) bool {

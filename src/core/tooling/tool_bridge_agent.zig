@@ -214,7 +214,7 @@ fn authorize(
     if (try tool_runtime.checkToolAvailability(ctx, arena, tool_call)) |why| {
         return .{ .deny = try arena.print("{f}", .{text_utils.terminalSafe(why)}) };
     }
-    return switch (try tool_runtime.checkBridgeCall(ctx, arena, tool_call)) {
+    return switch (try tool_runtime.checkBridgeCall(ctx, arena, tool_call, !state.ask_person)) {
         .allow => |allowed| blk: {
             const kept = try arena.create(Allowed);
             kept.* = .{ .ctx = allowed.ctx, .authority = allowed.authority, .live_authority = state.live_authority };

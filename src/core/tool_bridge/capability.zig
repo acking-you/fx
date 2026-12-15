@@ -33,8 +33,10 @@ pub const max_result_bytes: usize = 16 * 1024 * 1024;
 pub const Authorization = union(enum) {
     /// The check allowed the call. `authority` is the capability's own record
     /// of what the check allowed, handed back to its `call`; it lives in the
-    /// request's arena. `person_approved`: a person allowed this very call
-    /// when the check asked, rather than a rule, a grant, or automatic review.
+    /// request's arena. `person_approved`: the check asked about this very
+    /// call and an answer allowed it, rather than a rule, a grant, or
+    /// automatic review. The answer is a person's, or, as fx counts it, a
+    /// `PermissionRequest` hook's or a subagent's parent check's.
     allow: struct { authority: ?*const anyopaque = null, person_approved: bool = false },
     /// Why not, for the client: a denial, a held review, or an unknown tool.
     deny: []const u8,

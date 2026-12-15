@@ -1859,12 +1859,12 @@ pub fn Handlers(comptime App: type) type {
                 .body = if (!next)
                     "Code mode disabled. New commands get no fxtool."
                 else if (tool_bridge.usable() and tool_bridge.startsPaused())
-                    "Code mode is on. fxtool could not start a moment ago, and fx tries again later."
+                    "Code mode enabled. fxtool could not start lately, and fx tries again later."
                 else if (tool_bridge.usable())
                     "Code mode enabled. Commands the agent runs can call its other tools with fxtool."
                 else
                     // `toolBridgeServes` lends no fxtool until the bridge runs.
-                    "Code mode is on, but fxtool cannot run on this host for now.",
+                    "Code mode enabled, but fxtool cannot run on this host for now.",
             }, true);
             app.shell.render_requests.request(.footer);
         }

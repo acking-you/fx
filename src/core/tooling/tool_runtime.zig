@@ -976,8 +976,12 @@ pub const BridgeCheck = union(enum) {
 /// fork(byok): the permission check of a CodeMode call, a command's `fxtool`
 /// call of `call.name`: `checkNestedCall`, keeping the execution authority the
 /// call then runs with (`docs/fork-port/code-mode.md`).
-pub fn checkBridgeCall(ctx: Context, arena: Allocator, call: ToolCall) !BridgeCheck {
-    return switch (try checkNestedCallAuthority(ctx, arena, call, .bridge)) {
+///
+/// `quiet`: the check asks no one (`ctx` has no prompter), so a safety review
+/// that gave no decision, which a person would be asked about, needs a person
+/// as any other ask does, rather than refusing the call.
+pub fn checkBridgeCall(ctx: Context, arena: Allocator, call: ToolCall, quiet: bool) !BridgeCheck {
+    return switch (try checkNestedCallAuthority(ctx, arena, call, if (quiet) .bridge_quiet else .bridge)) {
         // An allowed outcome names what it allowed; a direct call without one
         // fails the same way (`MissingToolExecutionAuthority`).
         .allow => |allowed| .{ .allow = .{
@@ -998,7 +1002,7 @@ const NestedAuthority = union(enum) {
 
 /// Who makes a nested call: the agent's `toolbox {run}`, or, fork(byok), a
 /// command's `fxtool` call through the bridge.
-const NestedCaller = enum { toolbox, bridge };
+const NestedCaller = enum { toolbox, bridge, bridge_quiet };
 
 fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall, caller: NestedCaller) !NestedAuthority {
     var check = ctx;
@@ -1013,7 +1017,7 @@ fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall, call
     };
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
-        if (outcome.decision == .always and !(caller == .bridge and bridgeRequestEnded(ctx))) {
+        if (outcome.decision == .always and !(caller != .toolbox and bridgeRequestEnded(ctx))) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
         return .{ .allow = .{
@@ -1023,7 +1027,8 @@ fn checkNestedCallAuthority(ctx: Context, arena: Allocator, call: ToolCall, call
         } };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
-    if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
+    const unreviewed = caller == .bridge_quiet and outcome.denial_reason == .review_unavailable;
+    if (outcome.decision == .permission_required or unreviewed) return .{ .needs_person = try tool_result_errors.permissionDenialText(
         arena,
         call.name,
         .permission_required,
@@ -5148,6 +5153,37 @@ test "disabled automatic reviewer returns a recoverable denial without a human p
     try std.testing.expect(outcome.execution_authority == null);
     try std.testing.expect(outcome.auto_review_result == null);
     try std.testing.expect(rt.worker.pending_permission_request_shared == null);
+}
+
+test "fork(byok): a CodeMode check that asks no one reads a review with no decision as needing a person" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "external");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    var rt = TestRuntime{ .workspace_root = root, .permission_mode = .auto, .interactive = false };
+    defer rt.deinit(std.testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const target = try std.Io.Dir.path.join(arena, &.{ external, "created.txt" });
+    // A change to a file outside the workspace goes to review.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "external/created.txt", .data = "before" });
+    const call: ToolCall = .{
+        .id = "fxtool-1",
+        .name = "write_file",
+        .arguments_json = try arena.print("{{\"path\":\"{s}\",\"content\":\"hello\"}}", .{target}),
+    };
+    // A check that may ask refuses what the review gave no decision on, as
+    // a direct call does here with no one to ask.
+    try std.testing.expect((try checkBridgeCall(rt.context(), arena, call, false)) == .deny);
+    // A check that asks no one, as a recheck after a wait for room, leaves
+    // the call to whatever a person said at its own prompt.
+    try std.testing.expect((try checkBridgeCall(rt.context(), arena, call, true)) == .needs_person);
 }
 
 test "web_fetch permits valid public hosts by default" {

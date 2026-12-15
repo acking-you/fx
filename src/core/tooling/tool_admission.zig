@@ -660,8 +660,10 @@ fn preflightPreparedFileMutation(
         policy_targets_owned = false;
         return .{ .allowed = authorization };
     }
-    // A hook's answer still prepares the change before fx reports that no prompter is present.
-    if (!request.can_prompt and edit_prompt_required and equality_prompt_required and !request.hook_asks and !request.hook_allows) {
+    // A hook's answer still prepares the change before fx reports that no prompter is present,
+    // and so does a saved decision that may decide it (fork(byok): a CodeMode recheck that
+    // asks no one still meets a deny saved meanwhile).
+    if (!request.can_prompt and edit_prompt_required and equality_prompt_required and !state_may_decide and !request.hook_asks and !request.hook_allows) {
         input_owned = false;
         policy_targets_owned = false;
         return .{ .permission_required = authorization };

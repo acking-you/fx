@@ -105,10 +105,13 @@ A bridge call gets exactly the check a direct call by the same agent would get a
   person runs the call with the earlier allow when a person allowed this very call at its prompt
   (`Authorization.allow.person_approved`), so "Allow once" is asked once; otherwise the call
   fails (nothing a person said covers it now), and nothing runs. Automatic review, which asks no
-  person, runs again in that check.
-* ACP: a client that answers a command's question with `cancelled` (as it does once the turn is
-  cancelled) refuses nothing: the call asks again in a later turn (`awaitBridgePermissionDecision`).
-  Only a person's Reject refuses it.
+  person, runs again in that check; a review that gives no decision there counts as a check that
+  would ask a person, so a call a person allowed after such a review still runs. A saved session
+  deny or allow still decides a file change in that check, though no one is asked.
+* ACP: a client that answers a command's question with `cancelled` once the turn is cancelled
+  refuses nothing: the call asks again in a later turn (`awaitBridgePermissionDecision`). The
+  same answer in a turn that still runs, and a person's Reject, refuse it, so a client that
+  always answers `cancelled` is not asked again and again.
 
 A request's memory (the copied context with the agent's credentials, the arguments, the result)
 comes from an allocator that zeroes what it gives back.
@@ -175,11 +178,14 @@ program). The client is a small separate executable:
   folder owned by root or this user that no one else may write, unless it is sticky (as `/tmp`)
   and the folder below it is this user's (`sweep.trustedAncestry`); the root, the folder and the
   file must be this user's with no group or other rights, opened through no link, and hold this
-  build's bytes, or fx writes the file again under a new name and renames it in place. The cache
+  build's bytes, or fx writes the file again under a new name and renames it in place. The
+  folder comes first on commands' `PATH`, so it must hold nothing but `fxtool` (and what fx
+  writes there: its `.used` marker, a `fxtool.<hex>.new` an interrupted write left); a folder
+  holding anything else is not used. Every start checks this and the bytes again. The cache
   folder is used only when the nearest existing folder at or above it is this user's, so a run as
   another user that keeps the environment (`sudo -E`) makes nothing in this user's home. An
   old build's folder that no fx has started from in 30 days goes at a start (each start moves its
-  own folder's time to now); a command that build's fx left running then loses `fxtool`, and
+  own folder's time to now, so a long-running fx keeps it); a command that build's fx left running then loses `fxtool`, and
   that fx's next start writes it again. Where neither root serves (no home, a `noexec` home), and
   on Windows (no owner check there), each bridge writes its own `<bridge folder>/bin/fxtool`
   after the socket listens, removed when it stops (or by the next sweep after a kill); after
@@ -190,7 +196,7 @@ program). The client is a small separate executable:
   fails for a passing reason (a probe that timed out, no Winsock, no room for a socket) is not
   tried again for 60 s, doubling with each failure in a row up to 30 minutes; commands meanwhile
   get no `fxtool`, while the setting and the model's guidance stay as they are, and `/code-mode
-  on` says that fxtool could not start a moment ago. Mach-O output from the Zig linker is ad-hoc signed, so it runs on arm64
+  on` says that fxtool could not start lately. Mach-O output from the Zig linker is ad-hoc signed, so it runs on arm64
   macOS.
 * The napi and wasm surfaces have no Unified Exec, so they embed nothing.
 

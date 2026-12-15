@@ -5257,11 +5257,13 @@ fn askAcpPermission(
     }
     // fork(byok): a command's question that no person answered (taken back,
     // or answered `cancelled` once the turn was cancelled) asks again in a
-    // later turn rather than reading as a refusal.
-    const answered = if (bridge != null)
-        server.awaitBridgePermissionDecision(ctx.state, request_id)
-    else
-        server.awaitPermissionDecision(ctx.state, request_id);
+    // later turn rather than reading as a refusal. A `cancelled` answer in a
+    // turn that still runs is the client's refusal, so it does not ask again.
+    const answered: ?types.ToolPermissionDecision = if (bridge) |asker| switch (server.awaitBridgePermissionDecision(ctx.state, request_id)) {
+        .decided => |decision| decision,
+        .taken_back => null,
+        .cancelled => if (asker.lease.turnRuns(asker.turn) and !server.outboundClosedOrCancelled(ctx.state)) .deny else null,
+    } else server.awaitPermissionDecision(ctx.state, request_id);
     if (bridge) |asker| if (!had_card) {
         // A failed update costs only the card's status, as below.
         const finished = if (answered) |decision| switch (decision) {
@@ -11626,6 +11628,8 @@ const BridgeTestClient = struct {
     host_calls: usize = 0,
     /// What the client answers each permission question.
     answer: []const u8 = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}",
+    /// Whether the client cancels the session's turn before it answers.
+    cancels_turn: bool = false,
 
     fn write(raw: ?*anyopaque, frame: []const u8) !void {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
@@ -11638,6 +11642,7 @@ const BridgeTestClient = struct {
             defer parsed.deinit();
             const card = parsed.value.object.get("toolCall").?.object.get("toolCallId").?.string;
             try self.permission_ids.append(alloc, try alloc.dupe(u8, card));
+            if (self.cancels_turn) self.state.active_session.?.cancel_flag.store(true, .seq_cst);
             server.handleClientResponse(self.state, alloc, &.{
                 .id = id,
                 .result_raw = self.answer,
@@ -11713,14 +11718,24 @@ test "fork(byok): a session's commands reach its own and its host's tools throug
     try std.testing.expectEqual(@as(usize, 1), client.permission_ids.items.len);
     try std.testing.expectEqualStrings("fxtool-3-turn-7", client.permission_ids.items[0]);
 
-    // A client that answers `cancelled`, as it does once the turn is
-    // cancelled, refuses nothing: the call asks again in a later turn.
+    // A client that answers `cancelled` once the turn is cancelled refuses
+    // nothing: the call asks again in a later turn.
     client.answer = "{\"outcome\":{\"outcome\":\"cancelled\"}}";
+    client.cancels_turn = true;
     turn.start();
     const unanswered = bridge.authorize(arena, "fxtool-4", "write_file", write_args);
     turn.end();
     try std.testing.expect((try unanswered) == .needs_turn);
     try std.testing.expectEqual(@as(usize, 2), client.permission_ids.items.len);
+    client.cancels_turn = false;
+    state.active_session.?.cancel_flag.store(false, .seq_cst);
+    // The same answer in a turn that still runs is the client's refusal, so
+    // the call does not ask again and again.
+    turn.start();
+    const declined = bridge.authorize(arena, "fxtool-4", "write_file", write_args);
+    turn.end();
+    try std.testing.expect((try declined) == .deny);
+    try std.testing.expectEqual(@as(usize, 3), client.permission_ids.items.len);
     // A person's Reject refuses it.
     client.answer = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject_once\"}}";
     turn.start();

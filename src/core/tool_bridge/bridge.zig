@@ -812,9 +812,8 @@ pub fn usable() bool {
 }
 
 /// fork(byok): whether a start that failed for a passing reason still keeps
-/// starts off (`Bridge.failed_until_ms`).
-/// fork(byok): whether a start failed a moment ago, so none is tried until
-/// its wait ends (`startRetryMs`); `usable` stays true.
+/// starts off until its wait ends (`Bridge.failed_until_ms`,
+/// `startRetryMs`); `usable` stays true.
 pub fn startsPaused() bool {
     return backingOff();
 }
@@ -1035,8 +1034,9 @@ const shared_helper_prefix = "fx-tool-bin-";
 /// other programs in it while a program a command left running still looks
 /// there. It is written and probed once per process. Where neither runs it,
 /// and on Windows, whose folders this code cannot check, the bridge writes
-/// its own `<dir>/bin`, removed when it stops; commands put the folder last
-/// on `PATH` either way (`unified_exec`).
+/// its own `<dir>/bin`, removed when it stops. Commands put the shared folder
+/// first on `PATH`, so an older `fxtool` elsewhere does not shadow it, and the
+/// bridge's own folder last (`Registration.helper_first`, `unified_exec`).
 fn helperFor(io: std.Io, dir_path: []const u8) !HelperPaths {
     if (comptime !sock.is_windows) {
         if (helper.available() and io_mod.awakeMilliTimestamp() >= bridge.shared_helper_retry_ms) {
@@ -1057,7 +1057,10 @@ fn helperFor(io: std.Io, dir_path: []const u8) !HelperPaths {
 /// later starts go straight to their own folder).
 fn sharedHelper(io: std.Io) !?HelperPaths {
     if (bridge.shared_helper) |known| {
-        if (sharedHelperIntact(io, known.dir, false)) {
+        if (sharedHelperIntact(io, known.dir, true)) {
+            // Each start marks it, so a long-running fx keeps its build's
+            // folder from `pruneSharedHelpers`.
+            markSharedHelperUsed(io, known.dir);
             const dir = try gpa.dupe(u8, known.dir);
             errdefer gpa.free(dir);
             return .{ .dir = dir, .path = try gpa.dupe(u8, known.path), .owned = false };
@@ -1160,8 +1163,8 @@ fn sharedHelperIn(io: std.Io, root: []const u8) !HelperPaths {
 const shared_helper_unused_ms: i64 = 30 * 24 * 60 * 60 * 1000;
 const used_marker = ".used";
 
-/// Moves the folder's modification time to now, which a process's first
-/// start does once, so `pruneSharedHelpers` leaves a build in use.
+/// Moves the folder's modification time to now, which each start does, so
+/// `pruneSharedHelpers` leaves a build in use.
 fn markSharedHelperUsed(io: std.Io, dir: []const u8) void {
     var folder = std.Io.Dir.cwd().openDir(io, dir, .{ .follow_symlinks = false }) catch return;
     defer folder.close(io);
@@ -1185,9 +1188,11 @@ fn pruneSharedHelpers(io: std.Io, root: []const u8, keep: []const u8, unused_ms:
     }
     var entries = folder.iterate();
     while (entries.next(io) catch null) |entry| {
-        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, shared_helper_prefix)) continue;
+        if (!std.mem.startsWith(u8, entry.name, shared_helper_prefix)) continue;
         if (std.mem.eql(u8, entry.name, keep)) continue;
+        // The entry's own kind, as some file systems report none in a listing.
         const stat = folder.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (stat.kind != .directory) continue;
         if (now_ms - stat.mtime.toMilliseconds() < unused_ms) continue;
         const name = gpa.dupe(u8, entry.name) catch return;
         names.append(gpa, name) catch {
@@ -1224,12 +1229,13 @@ fn rememberSharedHelper(dir: []const u8, path: []const u8) !void {
 }
 
 /// Whether `dir` and its `fxtool` are this user's alone, opened through no
-/// link, and the helper is this build's: its size, and with `compare` its
-/// bytes too.
+/// link, the folder holds nothing else a command would find on `PATH`, and
+/// the helper is this build's: its size, and with `compare` its bytes too.
 fn sharedHelperIntact(io: std.Io, dir_path: []const u8, compare: bool) bool {
-    var folder = std.Io.Dir.cwd().openDir(io, dir_path, .{ .follow_symlinks = false }) catch return false;
+    var folder = std.Io.Dir.cwd().openDir(io, dir_path, .{ .follow_symlinks = false, .iterate = true }) catch return false;
     defer folder.close(io);
     if (!sweep.ownPrivate(folder.handle)) return false;
+    if (!sharedHelperOnly(io, folder)) return false;
     const file = folder.openFile(io, helper_name, .{ .allow_directory = false, .follow_symlinks = false }) catch return false;
     defer file.close(io);
     if (!sweep.ownPrivate(file.handle)) return false;
@@ -1243,6 +1249,21 @@ fn sharedHelperIntact(io: std.Io, dir_path: []const u8, compare: bool) bool {
         const chunk = reader.interface.take(@min(buffer.len, helper.bytes.len - offset)) catch return false;
         if (!std.mem.eql(u8, chunk, helper.bytes[offset..][0..chunk.len])) return false;
         offset += chunk.len;
+    }
+    return true;
+}
+
+/// Whether the shared folder holds only what fx writes there: `fxtool`, the
+/// `.used` marker and a `fxtool.<hex>.new` a write left. The folder is first
+/// on commands' `PATH` and outlives them, so a program a command left there
+/// would shadow the user's own.
+fn sharedHelperOnly(io: std.Io, folder: std.Io.Dir) bool {
+    var entries = folder.iterate();
+    while (entries.next(io) catch return false) |entry| {
+        if (std.mem.eql(u8, entry.name, helper_name) or std.mem.eql(u8, entry.name, used_marker)) continue;
+        if (std.mem.startsWith(u8, entry.name, helper_name ++ ".") and std.mem.endsWith(u8, entry.name, ".new")) continue;
+        debug_trace.logf("tool-bridge", "shared fxtool folder holds another entry name={s}", .{entry.name});
+        return false;
     }
     return true;
 }
@@ -4027,6 +4048,12 @@ test "starts share one fxtool folder per build, which is rewritten when changed 
     try root_dir.createDir(io, old_name, .fromMode(0o700));
     try root_dir.writeFile(io, .{ .sub_path = old_name ++ "/" ++ helper_name, .data = "old" });
     try root_dir.createDir(io, foreign_name, .fromMode(0o755));
+    {
+        // Under a umask of 077 the folder is made private, which prune removes.
+        var foreign = try root_dir.openDir(io, foreign_name, .{ .iterate = true });
+        defer foreign.close(io);
+        try foreign.setPermissions(io, .fromMode(0o755));
+    }
     pruneSharedHelpers(io, root, std.Io.Dir.path.basename(first.dir), 0);
     try std.testing.expectError(error.FileNotFound, root_dir.access(io, old_name, .{}));
     try root_dir.access(io, foreign_name, .{});
@@ -4046,6 +4073,15 @@ test "starts share one fxtool folder per build, which is rewritten when changed 
     defer mended.release(io);
     try std.testing.expectEqualStrings(first.path, mended.path);
     try std.testing.expect(sharedHelperIntact(io, first.dir, true));
+
+    // A folder that holds anything else a command would find on PATH is
+    // refused.
+    var stray_buffer: [256]u8 = undefined;
+    const stray = try fmt_rt.bufPrint(&stray_buffer, "{s}/git", .{first.dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = stray, .data = "#!/bin/sh\n" });
+    try std.testing.expect(!sharedHelperIntact(io, first.dir, false));
+    try std.testing.expectError(error.SharedHelperNotPrivate, sharedHelperIn(io, root));
+    try std.Io.Dir.cwd().deleteFile(io, stray);
 
     // A folder others may write is refused, and so is a root others may write.
     {
