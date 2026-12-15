@@ -618,3 +618,12 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     waiting (fail closed); a command can drop files into the shared folder between starts (same
     user, caught at the next start); Windows may leave a bridge folder when `fxtool.exe` is held
     open; quiet rechecks spend review budget.
+- Review round 7 (two reviewers; four medium):
+  - Socket path limit is exact (`socket_suffix_max`, 103 bytes), so macOS's own `$TMPDIR` is kept.
+  - `fx-<uid>` held by another user falls back to a found or made `fx-<uid>-<8 hex>` of this
+    user's; bases with no usable folder make the start a passing failure, not "unusable".
+  - ACP: a bridge host tool call waits with its cancel flag (`awaitBridgeOutboundResponse`), so
+    a command's or a session's end cannot hang on the client (and cannot deadlock dispatch).
+  - `fxtool` reports a gone socket folder as gone, not `BridgeNotPrivate`; a shared-folder probe
+    failure falls back to the bridge's own folder; a closed stdout pipe exits 0 quietly.
+  - Accepted and documented: unknown tool exits 5; Linux never reports busy (connect waits).

@@ -166,13 +166,24 @@ program). The client is a small separate executable:
   no C runtime (about 480 KB), so an MSVC target builds it too.
 * The bridge's own folders are `fx-tool-<16 hex>` under `$TMPDIR` (or `/tmp`); each start sweeps
   the ones a killed fx left, as upstream does. Fork: on Linux and macOS they sit in this user's
-  own `fx-<uid>` folder there (0700, never removed; a start skips a base where that folder is
-  another user's or open to others), and each start sweeps the old place too. A bridge's folder
+  own `fx-<uid>` folder there (0700, never removed), and each start sweeps the old place too.
+  Where another user holds that name, or it is open to others, a folder `fx-<uid>-<8 hex>` of
+  this user's is found or made instead, so making the name first keeps no one's code mode off;
+  a base where neither can be made is skipped, and when every base is, the start is tried
+  again later. The base must leave room for the socket path (103 bytes on macOS), which fits
+  macOS's own `$TMPDIR`. A bridge's folder
   goes when it stops, and in `/tmp` another user could then make one at the same name, so that a
   program a command left running would run their `fxtool` or send them its token; in a folder
   only this user can write, no one else can. `fxtool` also refuses to connect unless the
   socket's folder is this user's alone, opened through no link (`sock.connect`,
-  `error.BridgeNotPrivate`, exit 3).
+  `error.BridgeNotPrivate`, exit 3), so `sudo fxtool` from a command is refused too.
+* ACP: a command's host tool call stops waiting for the client once its request is cancelled
+  (its command or agent ended; `awaitBridgeOutboundResponse` looks every 50 ms), takes the
+  request back and tells the client, so a command's end or the session's end never waits on
+  an answer that only the dispatch thread could read.
+* `fxtool` whose stdout reader stops reading (`fxtool list | head -1`) ends quietly with 0.
+* Known limits: an unknown tool reads as denied (exit 5); on Linux a full listen queue makes
+  `fxtool` wait in `connect` rather than exit 4 (busy).
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

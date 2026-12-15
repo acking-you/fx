@@ -2090,7 +2090,13 @@ fn callHostToolFrom(
         return .{ .failure = try alloc.dupe(u8, "Host tool request failed") };
     };
 
-    var response = server.awaitOutboundResponse(state, outbound_id, .host_tool) orelse
+    // fork(byok): a command's call also stops waiting once its request is
+    // cancelled, so its command's or agent's end, which waits for it, ends.
+    const answered = if (from_bridge)
+        server.awaitBridgeOutboundResponse(state, outbound_id, .host_tool, cancel_flag)
+    else
+        server.awaitOutboundResponse(state, outbound_id, .host_tool);
+    var response = answered orelse
         return .{ .failure = try alloc.dupe(u8, "Host tool request failed") };
     awaiting = false;
     defer response.deinit(state.alloc);

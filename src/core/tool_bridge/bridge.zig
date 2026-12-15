@@ -791,13 +791,21 @@ fn startInBases(io: std.Io) !void {
     // `fxtool` unable to start, so the next folder is tried.
     var bases: [3][]const u8 = undefined;
     const count = baseCandidates(&bases);
+    var ran_nowhere = false;
     for (bases[0..count]) |base| {
         if (startIn(io, base)) |_| return else |err| switch (err) {
-            error.HelperNotRunnable => debug_trace.logf("tool-bridge", "fxtool does not run under base={s}", .{base}),
-            error.BaseNotPrivate => debug_trace.logf("tool-bridge", "no private folder of this user's under base={s}", .{base}),
+            error.HelperNotRunnable => {
+                ran_nowhere = true;
+                debug_trace.logf("tool-bridge", "fxtool does not run under base={s}", .{base});
+            },
+            error.BaseUnusable => debug_trace.logf("tool-bridge", "no private folder of this user's under base={s}", .{base}),
             else => return err,
         }
     }
+    // fork(byok): bases that only held no folder of this user's (missing, or
+    // read-only for now) say nothing of whether fxtool runs, so the start is
+    // tried again later.
+    if (!ran_nowhere) return error.BaseUnusable;
     bridge.unusable.store(true, .release);
     debug_trace.logf("tool-bridge", "no folder runs fxtool; code mode is off for this process", .{});
     return error.ToolBridgeUnusable;
@@ -862,14 +870,17 @@ fn baseCandidatesWindows(temp: ?[]const u8, tmp: ?[]const u8, out: *[3][]const u
     return count;
 }
 
+/// fork(byok): the most a socket path adds to its base:
+/// `/fx-<uid>-<8 hex>` (`userFolder`), `/fx-tool-<16 hex>`, `/s`.
+const socket_suffix_max = "/fx-4294967295-01234567".len + 1 + sweep.folder_prefix.len + 16 + 1 + sweep.socket_name.len;
+
 fn baseCandidatesFrom(tmpdir: ?[]const u8, runtime_dir: ?[]const u8, out: *[3][]const u8) usize {
     var count: usize = 0;
     const tmp = std.mem.trimEnd(u8, tmpdir orelse "/tmp", "/");
     const runtime = std.mem.trimEnd(u8, runtime_dir orelse "", "/");
     for ([_][]const u8{ tmp, runtime, "/tmp" }) |candidate| {
-        // A Unix socket path is at most 104 bytes on macOS; the user's folder
-        // (`userFolder`), the bridge's folder and the live file take 56.
-        if (candidate.len == 0 or candidate[0] != '/' or candidate.len + 56 >= 100) continue;
+        // A Unix socket path is at most 103 bytes and its NUL on macOS.
+        if (candidate.len == 0 or candidate[0] != '/' or candidate.len + socket_suffix_max > 103) continue;
         for (out[0..count]) |listed| {
             if (std.mem.eql(u8, listed, candidate)) break;
         } else {
@@ -960,30 +971,66 @@ fn startIn(io: std.Io, shared_base: []const u8) !void {
     debug_trace.logf("tool-bridge", "bridge listening socket={s}", .{socket_path});
 }
 
-/// fork(byok): on POSIX, this user's own folder `fx-<uid>` in `shared_base`,
-/// made private if missing and never removed, where the bridge makes its
-/// folder. A bridge's folder goes when it stops; in a folder others may write,
-/// as `/tmp`, another user could then make one at the same name, and a program
-/// a command left running would run that user's `fxtool` or send them its
-/// token. In a folder only this user can write, no one else can. Fails with
-/// `BaseNotPrivate` when that folder is another user's or others may use it.
-/// Windows: `shared_base` itself, the user's own temporary folder.
+/// fork(byok): on POSIX, this user's own folder in `shared_base`, where the
+/// bridge makes its folder: `fx-<uid>`, made private if missing and never
+/// removed. A bridge's folder goes when it stops; in a folder others may
+/// write, as `/tmp`, another user could then make one at the same name, and a
+/// program a command left running would run that user's `fxtool` or send
+/// them its token. In a folder only this user can write, no one else can.
+/// When another user holds `fx-<uid>` (or it is not private), a folder
+/// `fx-<uid>-<8 hex>` of this user's is used, found or made, so no one can
+/// keep code mode off by making that name first. Fails with `BaseUnusable`
+/// when neither serves. Windows: `shared_base` itself, the user's own
+/// temporary folder.
 fn userFolder(io: std.Io, buffer: []u8, shared_base: []const u8) ![]const u8 {
     if (comptime sock.is_windows) {
         // `baseCandidatesWindows` lists no empty folder; the check keeps the
         // error set the same on every target.
-        if (shared_base.len == 0) return error.BaseNotPrivate;
+        if (shared_base.len == 0) return error.BaseUnusable;
         return shared_base;
     }
-    const path = try fmt_rt.bufPrint(buffer, "{s}/fx-{d}", .{ shared_base, sweep.myUid() });
+    const uid = sweep.myUid();
+    const plain = fmt_rt.bufPrint(buffer, "{s}/fx-{d}", .{ shared_base, uid }) catch return error.BaseUnusable;
+    if (privateFolderAt(io, plain)) return plain;
+    var prefix_buffer: [24]u8 = undefined;
+    const prefix = fmt_rt.bufPrint(&prefix_buffer, "fx-{d}-", .{uid}) catch return error.BaseUnusable;
+    if (foundSuffixedFolder(io, buffer, shared_base, prefix)) |found| return found;
+    var suffix: [4]u8 = undefined;
+    io.random(&suffix);
+    const made = fmt_rt.bufPrint(buffer, "{s}/{s}{s}", .{ shared_base, prefix, &std.fmt.bytesToHex(suffix, .lower) }) catch return error.BaseUnusable;
+    if (privateFolderAt(io, made)) return made;
+    return error.BaseUnusable;
+}
+
+/// Whether `path` is, or is made as, a folder of this user's alone, opened
+/// through no link.
+fn privateFolderAt(io: std.Io, path: []const u8) bool {
     sock.createPrivateDir(gpa, io, path) catch |err| switch (err) {
         error.PathAlreadyExists => {},
-        else => return err,
+        else => {
+            debug_trace.logf("tool-bridge", "user folder not made path={s} err={s}", .{ path, @errorName(err) });
+            return false;
+        },
     };
-    var folder = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch return error.BaseNotPrivate;
+    var folder = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch return false;
     defer folder.close(io);
-    if (!sweep.ownPrivate(folder.handle)) return error.BaseNotPrivate;
-    return path;
+    return sweep.ownPrivate(folder.handle);
+}
+
+/// A `<prefix><8 hex>` folder of this user's alone in `base`, its path
+/// written in `buffer`.
+fn foundSuffixedFolder(io: std.Io, buffer: []u8, base: []const u8, prefix: []const u8) ?[]const u8 {
+    var base_dir = std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch return null;
+    defer base_dir.close(io);
+    var entries = base_dir.iterate();
+    while (entries.next(io) catch null) |entry| {
+        if (entry.name.len != prefix.len + 8 or !std.mem.startsWith(u8, entry.name, prefix)) continue;
+        var folder = base_dir.openDir(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        defer folder.close(io);
+        if (!sweep.ownPrivate(folder.handle)) continue;
+        return fmt_rt.bufPrint(buffer, "{s}/{s}", .{ base, entry.name }) catch null;
+    }
+    return null;
 }
 
 /// fork(byok): whether `fxtool` at `helper_path` starts and answers
@@ -1126,7 +1173,7 @@ fn sharedHelper(io: std.Io) !?HelperPaths {
             continue;
         }
         if (sharedHelperIn(io, root)) |paths| return paths else |err| switch (err) {
-            error.Canceled, error.TooManyChildren, error.HelperProbeFailed, error.OutOfMemory => |e| return e,
+            error.Canceled, error.TooManyChildren, error.OutOfMemory => |e| return e,
             else => debug_trace.logf("tool-bridge", "shared fxtool folder not used under root={s} err={s}", .{ root, @errorName(err) }),
         }
     }
@@ -4046,11 +4093,54 @@ test "a start tries TMPDIR, then XDG_RUNTIME_DIR, then /tmp, each once and each 
     try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expectEqualStrings("/tmp", out[0]);
 
+    // macOS's own temporary folder fits, with this user's folder in it.
+    const mac_tmp = "/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T";
+    count = baseCandidatesFrom(mac_tmp, null, &out);
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqualStrings(mac_tmp, out[0]);
+
     // Too long for a socket path, or not absolute: left out.
     const long = "/tmp/a-folder-name-that-is-far-too-long-to-hold-a-unix-socket-path-on-macos-at-all";
     count = baseCandidatesFrom(long, "relative/dir", &out);
     try std.testing.expectEqual(@as(usize, 1), count);
     try std.testing.expectEqualStrings("/tmp", out[0]);
+}
+
+test "fork(byok): a bridge folder sits in this user's own private folder, which no one else can take" {
+    if (comptime !supported or sock.is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var suffix: [4]u8 = undefined;
+    io.random(&suffix);
+    var base_buffer: [64]u8 = undefined;
+    const base = try fmt_rt.bufPrint(&base_buffer, "/tmp/fxuf-{x}", .{suffix});
+    try std.Io.Dir.cwd().createDir(io, base, .fromMode(0o700));
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+
+    var first_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const first = try userFolder(io, &first_buffer, base);
+    var plain_buffer: [96]u8 = undefined;
+    try std.testing.expectEqualStrings(try fmt_rt.bufPrint(&plain_buffer, "{s}/fx-{d}", .{ base, sweep.myUid() }), first);
+    var again_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(first, try userFolder(io, &again_buffer, base));
+
+    // A folder at that name others may use (as one another user made would
+    // be) is passed over for one of this user's own, found again later.
+    {
+        var plain = try std.Io.Dir.cwd().openDir(io, first, .{ .iterate = true });
+        defer plain.close(io);
+        try plain.setPermissions(io, .fromMode(0o755));
+    }
+    var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const other = try userFolder(io, &other_buffer, base);
+    try std.testing.expect(!std.mem.eql(u8, first, other));
+    try std.testing.expect(std.mem.startsWith(u8, other, first));
+    {
+        var folder = try std.Io.Dir.cwd().openDir(io, other, .{ .follow_symlinks = false });
+        defer folder.close(io);
+        try std.testing.expect(sweep.ownPrivate(folder.handle));
+    }
+    var found_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(other, try userFolder(io, &found_buffer, base));
 }
 
 test "a Windows start tries TEMP, then TMP, each once and each absolute" {

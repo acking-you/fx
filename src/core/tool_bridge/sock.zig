@@ -363,7 +363,7 @@ pub const ConnectError = std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixA
 /// arguments.
 pub fn connect(io: std.Io, socket_path: []const u8) ConnectError!std.Io.net.Stream {
     if (comptime !is_windows) {
-        if (!socketFolderPrivate(io, socket_path)) return error.BridgeNotPrivate;
+        try checkSocketFolder(io, socket_path);
         const address = try std.Io.net.UnixAddress.init(socket_path);
         return address.connect(io);
     }
@@ -371,11 +371,16 @@ pub fn connect(io: std.Io, socket_path: []const u8) ConnectError!std.Io.net.Stre
     return address.connect(io, .{ .mode = .stream });
 }
 
-fn socketFolderPrivate(io: std.Io, socket_path: []const u8) bool {
-    const folder_path = std.Io.Dir.path.dirname(socket_path) orelse return false;
-    var folder = std.Io.Dir.cwd().openDir(io, folder_path, .{ .follow_symlinks = false }) catch return false;
+/// The socket's folder is this user's alone; a folder that is gone, as after
+/// its fx stopped, says so.
+fn checkSocketFolder(io: std.Io, socket_path: []const u8) error{ FileNotFound, BridgeNotPrivate }!void {
+    const folder_path = std.Io.Dir.path.dirname(socket_path) orelse return error.BridgeNotPrivate;
+    var folder = std.Io.Dir.cwd().openDir(io, folder_path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound => error.FileNotFound,
+        else => error.BridgeNotPrivate,
+    };
     defer folder.close(io);
-    return ownPrivate(folder.handle);
+    if (!ownPrivate(folder.handle)) return error.BridgeNotPrivate;
 }
 
 /// fork(byok): whether the open file or folder on a POSIX system belongs to

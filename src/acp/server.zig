@@ -1761,6 +1761,42 @@ pub fn awaitOutboundResponse(state: *ServerState, id: u64, kind: OutboundKind) ?
     }
 }
 
+/// fork(byok): `awaitOutboundResponse` for a command's `fxtool` call of a
+/// host tool, which also ends when `cancel` is set: the bridge sets it when
+/// the command or the agent ends, and both wait for the call. Nothing else
+/// wakes this wait for that flag, so it looks every
+/// `bridge_cancel_poll_ms`. A set flag takes the request back and tells the
+/// client (`$/cancel_request`); an answer that came first is kept.
+pub fn awaitBridgeOutboundResponse(state: *ServerState, id: u64, kind: OutboundKind, cancel: ?*std.atomic.Value(bool)) ?OutboundResponse {
+    const io = io_mod.getIo();
+    var took_back = false;
+    state.outbound_mutex.lockUncancelable(io);
+    const result: ?OutboundResponse = while (true) {
+        const pending = state.pending_outbound.getPtr(id) orelse break null;
+        if (pending.kind != kind) break null;
+        if (pending.response) |response| {
+            _ = state.pending_outbound.remove(id);
+            break response;
+        }
+        if (cancel) |flag| if (flag.load(.acquire)) {
+            took_back = cancelOutboundRequestLocked(state, id) or took_back;
+            continue;
+        };
+        state.outbound_cond.waitTimeout(io, &state.outbound_mutex, .{ .duration = .{
+            .raw = .fromMilliseconds(bridge_cancel_poll_ms),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => took_back = cancelOutboundRequestLocked(state, id) or took_back,
+        };
+    };
+    state.outbound_mutex.unlock(io);
+    if (took_back) publishRequestCancellation(state, id);
+    return result;
+}
+
+const bridge_cancel_poll_ms = 50;
+
 /// Takes the event of an `awaitOutboundResponse` task in `select` after
 /// `cancelOutboundRequest` made it return, and frees any response. Call when
 /// that event is the only one outstanding; `select` then has nothing left to
@@ -8102,12 +8138,22 @@ test "fork(byok): a cancel of the turn leaves a command's fxtool requests, and t
         try std.testing.expect(response.cancelled);
     }
     try std.testing.expectEqual(@as(usize, 1), state.pending_outbound.count());
+    // fork(byok): a command's host tool call whose request is cancelled (its
+    // command or agent ended) stops waiting for an answer that may never
+    // come, and the client hears it taken back.
+    const unanswered = (try beginBridgeHostToolRequest(&state)).?;
+    var stop = std.atomic.Value(bool).init(true);
+    var stopped = awaitBridgeOutboundResponse(&state, unanswered, .host_tool, &stop).?;
+    defer stopped.deinit(alloc);
+    try std.testing.expect(stopped.cancelled);
+    try std.testing.expectEqual(@as(usize, 1), state.pending_outbound.count());
+    try std.testing.expectEqual(@as(usize, 3), capture.cancels);
     // The turn's end takes back the question.
     cancelBridgePermissionRequests(&state);
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, bridge_permission));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
     // The client heard each of the command's requests taken back.
-    try std.testing.expectEqual(@as(usize, 3), capture.cancels);
+    try std.testing.expectEqual(@as(usize, 4), capture.cancels);
 
     // A closed client refuses every request.
     closeOutboundOnEof(&state);

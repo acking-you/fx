@@ -30,9 +30,19 @@ fn run(init: std.process.Init) !u8 {
     var out = std.Io.File.stdout().writer(init.io, &out_buffer);
     var err_buffer: [4096]u8 = undefined;
     var err = std.Io.File.stderr().writer(init.io, &err_buffer);
-    const code = try client.runArgs(arena, init.io, &out.interface, &err.interface, args);
+    const code = client.runArgs(arena, init.io, &out.interface, &err.interface, args) catch |e| {
+        if (e == error.WriteFailed and readerLeft(out.err)) return client.exit.ok;
+        return e;
+    };
     // stdout first: a reader of both sees the data before the summary line.
-    out.interface.flush() catch return client.exit.failed;
+    out.interface.flush() catch return if (readerLeft(out.err)) code else client.exit.failed;
     err.interface.flush() catch {};
     return code;
+}
+
+/// Whether stdout failed because its reader stopped reading, as `head` does:
+/// the reader has what it wanted, so `fxtool` ends quietly rather than as a
+/// failed call.
+fn readerLeft(failure: ?std.Io.File.Writer.Error) bool {
+    return failure != null and failure.? == error.BrokenPipe;
 }
