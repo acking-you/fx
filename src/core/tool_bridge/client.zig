@@ -29,6 +29,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const capability_mod = @import("capability.zig");
 const bridge_core = @import("core.zig");
 const wire = @import("wire.zig");
+const sock = @import("sock.zig");
 
 /// The deepest result a shape summary parses, as upstream's limit on an MCP
 /// server's JSON.
@@ -85,7 +86,7 @@ pub fn call(
     socket_path: []const u8,
     token: bridge_core.Token,
     operation: wire.Operation,
-) (CallError || std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError)!Reply {
+) (CallError || sock.ConnectError)!Reply {
     const stream = try connect(io, socket_path, capability_mod.roomWaitMs());
     defer stream.close(io);
     var write_buffer: [4096]u8 = undefined;
@@ -108,9 +109,9 @@ pub fn call(
     return .{ .header = header, .bytes = bytes };
 }
 
-/// Whether a listen queue that is full refuses a new connection, as on macOS,
-/// rather than making it wait, as on Linux.
-const full_queue_refuses = builtin.target.os.tag.isDarwin();
+/// Whether a listen queue that is full refuses a new connection, as on macOS
+/// and Windows, rather than making it wait, as on Linux.
+const full_queue_refuses = builtin.target.os.tag.isDarwin() or builtin.target.os.tag == .windows;
 
 /// The first pause before a refused connection is tried again, and the
 /// longest pause, which each pause doubles up to.
@@ -123,13 +124,12 @@ const max_connect_pause_ms: u64 = 500;
 /// a growing pause, for up to `wait_ms`, then fails with `error.FxBusy`. A
 /// socket that a killed fx left behind is refused too, and fails at once. A
 /// refused connection sent nothing, so this never sends a request twice.
-fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError || error{FxBusy})!std.Io.net.Stream {
-    const address = try std.Io.net.UnixAddress.init(socket_path);
-    if (comptime !full_queue_refuses) return address.connect(io);
+fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (sock.ConnectError || error{FxBusy})!std.Io.net.Stream {
+    if (comptime !full_queue_refuses) return sock.connect(io, socket_path);
     const started_ms = io_mod.awakeMilliTimestamp();
     var pause_ms = connect_pause_ms;
     while (true) {
-        return address.connect(io) catch |err| {
+        return sock.connect(io, socket_path) catch |err| {
             if (err != error.ConnectionRefused) return err;
             if (!bridgeRuns(io, socket_path)) return err;
             const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
@@ -238,6 +238,8 @@ test "FXC-2539: readArguments returns OutOfMemory when the JSON object check run
 }
 
 test "fxtool reads stdin from a pipe as the arguments, and an empty pipe as empty text" {
+    // fork(byok): `pipe2` is POSIX; Windows reads stdin the same way through std.
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -273,6 +275,8 @@ test "FXC-2444: readStdinArguments reads a Linux /proc file that reports size 0"
 }
 
 test "FXC-2444: readStdinArguments reads a piped object and keeps the exact request limit" {
+    // fork(byok): `pipe2` is POSIX; Windows reads stdin the same way through std.
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1100,6 +1104,8 @@ const TestBridgeDir = struct {
 };
 
 test "a socket that a killed fx left behind fails at once as unavailable, not busy after the wait" {
+    // fork(byok): a Windows bridge has no socket file (`sock.zig`).
+    if (comptime sock.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     const paths = try TestBridgeDir.make(io);
     defer paths.remove(io);
@@ -1160,7 +1166,7 @@ test "the live file counts only as a regular file read through no link, so a lin
 }
 
 test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {
-    if (comptime !full_queue_refuses) return error.SkipZigTest;
+    if (comptime !full_queue_refuses or sock.is_windows) return error.SkipZigTest;
     const io = std.testing.io;
     const paths = try TestBridgeDir.make(io);
     defer paths.remove(io);

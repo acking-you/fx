@@ -12,12 +12,16 @@ pub fn available() bool {
 
 test "the build embeds the fxtool helper where the bridge runs, as a small program" {
     const os = builtin.target.os.tag;
-    if (os != .linux and !os.isDarwin()) {
+    if (os != .linux and !os.isDarwin() and os != .windows) {
         try std.testing.expect(!available());
         return;
     }
     try std.testing.expect(available());
     try std.testing.expect(bytes.len < 512 * 1024);
-    const magic: []const u8 = if (os == .linux) "\x7fELF" else "\xcf\xfa\xed\xfe";
+    const magic: []const u8 = switch (os) {
+        .linux => "\x7fELF",
+        .windows => "MZ",
+        else => "\xcf\xfa\xed\xfe",
+    };
     try std.testing.expect(std.mem.startsWith(u8, bytes, magic));
 }

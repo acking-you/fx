@@ -19,3 +19,7 @@ snapshot round trips, rejects tampering
 device OAuth
 ACP session/remove deletes the session it just prompted
 ACP load and resume of a session another open holds are busy at once
+# fork(byok): CodeMode's fxtool bridge, over a loopback port on Windows
+# (docs/fork-port/code-mode.md "Platforms"), and fxtool.exe run from Git Bash.
+core.tool_bridge
+on Windows a Git Bash command calls the agent's tools with fxtool.exe

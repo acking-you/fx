@@ -505,3 +505,36 @@ test "fork(byok): an exec_command command calls the agent's tools with fxtool, a
     try std.testing.expectEqualStrings("exit=3\n", late.stdout);
     try std.testing.expectEqual(@as(u32, 1), agent.calls.load(.acquire));
 }
+
+test "fork(byok): on Windows a Git Bash command calls the agent's tools with fxtool.exe" {
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
+    if (!@import("../../core/tool_bridge/tool_bridge.zig").helper.available()) return error.SkipZigTest;
+    var shell_buffer: [4096]u8 = undefined;
+    const shell = shell_resolver.configuredOrDefaultLoginShellInto(&shell_buffer);
+    if (!std.ascii.eqlIgnoreCase(std.Io.Dir.path.basename(shell), "bash.exe")) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var manager = unified_exec.Manager.init(alloc);
+    defer manager.deinit();
+    // Last: collects the stop that the registration's end starts.
+    defer _ = tool_bridge.leaveStopForExit(@import("../../core/shared/io.zig").awakeMilliTimestamp() + tool_bridge.clean_end_stop_ms);
+    var agent: TestBridgeAgent = .{};
+    const agent_id = TestBridgeAgent.capability.nextAgentId();
+    defer tool_bridge.agentEnded(agent_id);
+    const registration = try tool_bridge.register(agent.lend(agent_id), null, "", .{});
+    defer tool_bridge.commandEnded(tool_bridge.commandId(registration));
+    defer tool_bridge.unfollow(registration);
+
+    var result = try manager.exec(alloc, .{
+        .command = "fxtool read_file '{\"path\":\"a.txt\"}'; echo \" exit=$?\"; fxtool write_file '{}' 2>/dev/null; echo \"exit=$?\"; \"$FX_TOOL_BIN\" list >/dev/null; echo \"bin=$?\"",
+        .cwd = ".",
+        .shell = shell,
+        .yield_time_ms = 20_000,
+        .extra_environment = registration.environment(),
+        .path_prepend = registration.helperDir(),
+    });
+    defer result.deinit(alloc);
+    errdefer std.debug.print("stdout: {s}\nstderr: {s}\n", .{ result.stdout, result.stderr });
+    try std.testing.expectEqual(unified_exec.Manager.Status.exited, result.status);
+    try std.testing.expectEqualStrings("read {\"path\":\"a.txt\"} exit=0\nexit=5\nbin=0\n", result.stdout);
+    try std.testing.expectEqual(@as(u32, 1), agent.calls.load(.acquire));
+}

@@ -27,7 +27,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const poll_once = @import("../shared/poll_once.zig");
+const sock = @import("sock.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -212,7 +212,7 @@ const Bridge = struct {
     /// every temporary folder is mounted noexec. Every later `register` then
     /// fails at once, and `usable` says so, so no start spawns the probe again.
     unusable: std.atomic.Value(bool) = .init(false),
-    listener: ?std.Io.net.Server = null,
+    listener: ?sock.Listener = null,
     /// The accept loop, awaited when the bridge stops.
     accept_task: ?std.Io.Future(void) = null,
     /// The task that stops the bridge after its last registration went
@@ -236,9 +236,9 @@ const Bridge = struct {
     live: std.ArrayList(*Live) = .empty,
     next_owner: u32 = 0,
     connections: u32 = 0,
-    /// The pipe that ends the accept loop's wait: read end, then write end.
-    /// It lives as long as the listener, and `closeListenerLocked` closes it.
-    wake: ?[2]posix.fd_t = null,
+    /// The pipe that ends the accept loop's wait (`sock.Wake`). It lives as
+    /// long as the listener, and `closeListenerLocked` closes it.
+    wake: ?sock.Wake = null,
     /// Passes of the accept loop's wait in this run. A test waits for one.
     accept_waits: u32 = 0,
     /// Passes of a request-line wait in this run. A test waits for one.
@@ -665,7 +665,7 @@ fn beginStopLocked(io: std.Io) void {
     _ = step(.stopped);
     bridge.phase = .stopping;
     bridge.stop.store(true, .release);
-    if (bridge.wake) |wake| writeWakeByte(wake[1]);
+    if (bridge.wake) |wake| writeWakeByte(wake);
     bridge.changed.broadcast(io);
 }
 
@@ -704,6 +704,16 @@ fn nextOwnerLocked() bridge_core.OwnerId {
     }
 }
 
+/// fork(byok): the path separator of the bridge's own paths.
+const sep = std.fs.path.sep_str;
+
+/// fork(byok): `mode` for a folder or file the bridge makes. Windows has no
+/// mode bits, and its default rights in the user's own temporary folder
+/// already keep other users out.
+fn privatePermissions(comptime mode: u32) std.Io.File.Permissions {
+    return if (comptime sock.is_windows) .default_file else .fromMode(mode);
+}
+
 fn startLocked(io: std.Io) !void {
     // The bridge is idle, so a closer has made it so and holds nothing more:
     // the await only collects it.
@@ -736,8 +746,27 @@ pub fn usable() bool {
 /// fork(byok): the folders a start may make its folder in, in order:
 /// `TMPDIR` (or /tmp), then `XDG_RUNTIME_DIR`, then /tmp. A path too long for
 /// a socket, or one already listed, is left out. Returns how many it wrote.
+/// On Windows: `TEMP`, then `TMP`, each when it is absolute.
 fn baseCandidates(out: *[3][]const u8) usize {
+    if (comptime sock.is_windows) return baseCandidatesWindows(io_mod.getenv("TEMP"), io_mod.getenv("TMP"), out);
     return baseCandidatesFrom(io_mod.getenv("TMPDIR"), io_mod.getenv("XDG_RUNTIME_DIR"), out);
+}
+
+/// fork(byok): Windows' temporary folders, which need no socket path limit.
+/// None at all leaves the bridge unusable, as a folder that runs no program does.
+fn baseCandidatesWindows(temp: ?[]const u8, tmp: ?[]const u8, out: *[3][]const u8) usize {
+    var count: usize = 0;
+    for ([_]?[]const u8{ temp, tmp }) |value| {
+        const candidate = std.mem.trimEnd(u8, value orelse continue, "\\/");
+        if (candidate.len == 0 or !std.fs.path.isAbsoluteWindows(candidate)) continue;
+        for (out[0..count]) |listed| {
+            if (std.ascii.eqlIgnoreCase(listed, candidate)) break;
+        } else {
+            out[count] = candidate;
+            count += 1;
+        }
+    }
+    return count;
 }
 
 fn baseCandidatesFrom(tmpdir: ?[]const u8, runtime_dir: ?[]const u8, out: *[3][]const u8) usize {
@@ -771,28 +800,27 @@ fn startIn(io: std.Io, base: []const u8) !void {
     // Before its own folder, so a killed fx's folders do not pile up
     // (upstream `tests/tla/tool_bridge/SocketSweep.tla`).
     _ = sweep.sweep(io, base);
-    const dir_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ sweep.folder_prefix ++ "{s}", .{ base, &hex });
+    const dir_path = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ sweep.folder_prefix ++ "{s}", .{ base, &hex });
     errdefer gpa.free(dir_path);
-    const socket_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ sweep.socket_name, .{dir_path});
+    const socket_path = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ sweep.socket_name, .{dir_path});
     errdefer gpa.free(socket_path);
-    try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(io, dir_path, privatePermissions(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
-    const helper_dir_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ helper_folder, .{dir_path});
+    const helper_dir_path = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ helper_folder, .{dir_path});
     errdefer gpa.free(helper_dir_path);
-    const helper_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ helper_name, .{helper_dir_path});
+    const helper_path = try fmt_rt.allocPrint(gpa, "{s}" ++ sep ++ helper_name, .{helper_dir_path});
     errdefer gpa.free(helper_path);
     var live_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = try gpa.dupe(u8, wire.livePath(&live_buffer, socket_path) orelse return error.NameTooLong);
     errdefer gpa.free(live_path);
     // Locked before the socket exists, so a client never meets a socket without it (`wire.live_file`).
-    const live_file = try std.Io.Dir.cwd().createFile(io, live_path, .{ .exclusive = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = .fromMode(0o600) });
+    const live_file = try std.Io.Dir.cwd().createFile(io, live_path, .{ .exclusive = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = privatePermissions(0o600) });
     errdefer live_file.close(io);
     // Ignored: the start already fails with its own error.
     errdefer std.Io.Dir.cwd().deleteFile(io, live_path) catch {};
-    const address = try std.Io.net.UnixAddress.init(socket_path);
     // Ignored: listen may fail before the file exists, and the start already fails with its own error.
     errdefer std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
-    var listener = try address.listen(io, .{});
+    var listener = try sock.Listener.listen(io, socket_path);
     errdefer listener.deinit(io);
     // fork(byok): `fxtool`, written after the socket exists, so a fx killed
     // at any point leaves a folder the sweep removes (a socket with a free
@@ -802,9 +830,9 @@ fn startIn(io: std.Io, base: []const u8) !void {
     errdefer removeHelper(io, helper_dir_path, helper_path);
     if (!try helperRuns(io, helper_path)) return error.HelperNotRunnable;
     // Errdefers run in reverse: the helper goes, the listener closes, then the socket file goes, then the directory, which needs to be empty.
-    // Close-on-exec, so the commands fx starts do not inherit the wake pipe.
-    const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    errdefer closeWake(wake);
+    // Passed to no child, so the commands fx starts do not inherit the wake pipe.
+    const wake = try sock.Wake.open();
+    errdefer wake.close();
     bridge.listener = listener;
     bridge.wake = wake;
     bridge.accept_waits = 0;
@@ -879,10 +907,10 @@ pub const helper_name = sweep.helper_name;
 /// without the helper (`helper.available`) writes the folder alone, so a
 /// command that runs `fxtool` hears that the shell has none.
 fn writeHelper(io: std.Io, helper_dir_path: []const u8, helper_path: []const u8) !void {
-    try std.Io.Dir.cwd().createDir(io, helper_dir_path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(io, helper_dir_path, privatePermissions(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, helper_dir_path) catch {};
     if (!helper.available()) return;
-    const file = try std.Io.Dir.cwd().createFile(io, helper_path, .{ .exclusive = true, .permissions = .fromMode(0o700) });
+    const file = try std.Io.Dir.cwd().createFile(io, helper_path, .{ .exclusive = true, .permissions = privatePermissions(0o700) });
     defer file.close(io);
     errdefer std.Io.Dir.cwd().deleteFile(io, helper_path) catch {};
     try file.writeStreamingAll(io, helper.bytes);
@@ -900,24 +928,16 @@ fn removeHelper(io: std.Io, helper_dir_path: []const u8, helper_path: []const u8
 
 /// Writes the byte that ends a wait on a wake pipe. Each pipe gets one byte, so
 /// it never fills and the write does not block. A failed write leaves the wait
-/// to its safety poll, so it is only logged, with the errno name.
-fn writeWakeByte(write_end: posix.fd_t) void {
-    const byte = [1]u8{0};
-    const rc = std.c.write(write_end, &byte, 1);
-    if (rc == 1) return;
-    const reason = if (rc < 0) @tagName(std.posix.errno(rc)) else "short write";
+/// to its safety poll, so it is only logged, with the error's name.
+fn writeWakeByte(wake: sock.Wake) void {
+    const reason = wake.signal() orelse return;
     debug_trace.logf("tool-bridge", "bridge wake not written err={s}; the wait ends at its safety poll", .{reason});
-}
-
-fn closeWake(wake: [2]posix.fd_t) void {
-    _ = std.c.close(wake[0]);
-    _ = std.c.close(wake[1]);
 }
 
 fn closeListenerLocked(io: std.Io) void {
     if (bridge.listener) |*listener| listener.deinit(io);
     bridge.listener = null;
-    if (bridge.wake) |wake| closeWake(wake);
+    if (bridge.wake) |wake| wake.close();
     bridge.wake = null;
     if (bridge.socket_path) |path| {
         std.Io.Dir.cwd().deleteFile(io, path) catch |err| debug_trace.logf("tool-bridge", "bridge socket not removed err={s}", .{@errorName(err)});
@@ -1014,7 +1034,7 @@ fn stepNamed(event: bridge_core.Event, cause: []const u8) void {
 fn acceptLoop() void {
     const io = io_mod.getIo();
     const listener = &bridge.listener.?;
-    const wake_read = bridge.wake.?[0];
+    const wake_read = bridge.wake.?.read_end;
     while (!bridge.stop.load(.acquire)) {
         bridge.mutex.lockUncancelable(io);
         // At the most connections, new clients wait in the listener's queue,
@@ -1033,11 +1053,8 @@ fn acceptLoop() void {
         bridge.changed.broadcast(io);
         bridge.mutex.unlock(io);
         if (bridge.stop.load(.acquire)) return;
-        var fds = [_]posix.pollfd{
-            .{ .fd = listener.socket.handle, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
-        };
-        const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
+        var fds = [_]sock.PollFd{ sock.pollFd(listener.handle(), sock.poll_in), sock.pollFd(wake_read, sock.poll_in) };
+        const ready = sock.poll(&fds, wake_safety_poll_ms) catch |err| {
             debug_trace.logf("tool-bridge", "bridge accept loop ended err={s}", .{@errorName(err)});
             return;
         };
@@ -1047,7 +1064,8 @@ fn acceptLoop() void {
         }
         if (ready == 0) continue;
         const stream = listener.accept(io) catch |err| {
-            debug_trace.logf("tool-bridge", "bridge accept failed err={s}", .{@errorName(err)});
+            // A client that left between the poll and the accept leaves nothing to accept.
+            if (err != error.WouldBlock) debug_trace.logf("tool-bridge", "bridge accept failed err={s}", .{@errorName(err)});
             continue;
         };
         // Only this loop adds a connection, and it waited for room above.
@@ -1062,7 +1080,7 @@ fn acceptLoop() void {
     }
 }
 
-fn finishConnection(io: std.Io, stream: std.Io.net.Stream) void {
+fn finishConnection(io: std.Io, stream: sock.Conn) void {
     stream.close(io);
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
@@ -1075,7 +1093,7 @@ const ReadError = error{ TooLarge, Silent, Closed, ReadFailed, OutOfMemory, Canc
 /// Reads one request line within the deadline, without its newline. Ends
 /// with `error.Canceled` when the bridge stops first: the wake byte that
 /// `beginStopLocked` writes ends the wait at once.
-fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) ReadError![]const u8 {
+fn readRequestLine(arena: Allocator, fd: sock.Socket, wake_read: sock.Socket) ReadError![]const u8 {
     const io = io_mod.getIo();
     var line: std.ArrayList(u8) = .empty;
     const deadline = io_mod.milliTimestamp() + request_deadline_ms;
@@ -1088,21 +1106,17 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) 
         bridge.request_polls += 1;
         bridge.changed.broadcast(io);
         bridge.mutex.unlock(io);
-        var fds = [_]posix.pollfd{
-            .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
-            .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
-        };
-        const outcome = poll_once.pollOnce(&fds, @min(remaining, wake_safety_poll_ms)) catch return error.ReadFailed;
+        var fds = [_]sock.PollFd{ sock.pollFd(fd, sock.poll_in), sock.pollFd(wake_read, sock.poll_in) };
+        const outcome = sock.pollOnce(&fds, @min(remaining, wake_safety_poll_ms)) catch return error.ReadFailed;
         if (outcome == .interrupted) continue;
         if (fds[1].revents != 0) return error.Canceled;
         if (outcome == .timed_out or fds[0].revents == 0) continue;
-        const rc = std.c.recv(fd, &chunk, chunk.len, 0);
-        if (rc < 0) {
-            if (posix.errno(rc) == .INTR or posix.errno(rc) == .AGAIN) continue;
-            return error.ReadFailed;
-        }
-        const n: usize = @intCast(rc);
-        if (n == 0) return error.Closed;
+        const n = switch (sock.recv(fd, &chunk)) {
+            .bytes => |n| n,
+            .again => continue,
+            .closed => return error.Closed,
+            .failed => return error.ReadFailed,
+        };
         if (std.mem.findScalar(u8, chunk[0..n], '\n')) |end| {
             if (line.items.len + end > wire.max_request_bytes) return error.TooLarge;
             try line.appendSlice(arena, chunk[0..end]);
@@ -1116,7 +1130,7 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) 
 /// Writes one reply. Returns whether the client got all of it: false when
 /// the client left, or when the write went `replyStallMs` without progress
 /// (upstream vercel-labs/fx `tests/tla/mcp_call/spec/McpCall.tla` ReplyDone with `delivered` false).
-fn writeReply(stream: std.Io.net.Stream, status: wire.Status, reason: ?wire.Reason, bytes: []const u8) bool {
+fn writeReply(stream: sock.Conn, status: wire.Status, reason: ?wire.Reason, bytes: []const u8) bool {
     return writeReplyAs(stream, .{ .status = status, .reason = reason }, bytes);
 }
 
@@ -1128,62 +1142,44 @@ const ReplyHead = struct {
 };
 
 /// `writeReply` with every header field.
-fn writeReplyAs(stream: std.Io.net.Stream, head: ReplyHead, bytes: []const u8) bool {
+fn writeReplyAs(stream: sock.Conn, head: ReplyHead, bytes: []const u8) bool {
     var buffer: [256]u8 = undefined;
     var header: std.Io.Writer = .fixed(&buffer);
     wire.writeHeader(&header, .{ .status = head.status, .reason = head.reason, .too_large = head.too_large, .bytes = bytes.len }) catch return false;
-    const fd = stream.socket.handle;
+    const fd = stream.handle();
     // macOS can block a large `send` on a Unix socket whose client does not
     // read, even with MSG_DONTWAIT, so the stall limit needs a non-blocking socket.
-    setNonBlocking(fd) catch |err| debug_trace.logf("tool-bridge", "reply write may block: the socket could not be made non-blocking err={s}", .{@errorName(err)});
+    sock.setNonBlocking(fd) catch |err| debug_trace.logf("tool-bridge", "reply write may block: the socket could not be made non-blocking err={s}", .{@errorName(err)});
     const stall_ms = replyStallMs();
     return sendAll(fd, header.buffered(), stall_ms) and sendAll(fd, bytes, stall_ms);
-}
-
-fn setNonBlocking(fd: posix.socket_t) error{FileControlFailed}!void {
-    const flags = while (true) {
-        const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
-        switch (posix.errno(rc)) {
-            .SUCCESS => break @as(usize, @intCast(rc)),
-            .INTR => continue,
-            else => return error.FileControlFailed,
-        }
-    };
-    const nonblock = @as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
-    while (true) switch (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, flags | nonblock))) {
-        .SUCCESS => return,
-        .INTR => continue,
-        else => return error.FileControlFailed,
-    };
 }
 
 /// Sends all of `bytes` to `fd`. Gives up when the client left, or when
 /// `stall_ms` pass with no byte taken. Uses `send` and `poll` directly,
 /// because a socket writer that waits on its own cannot be given a limit.
-fn sendAll(fd: posix.socket_t, bytes: []const u8, stall_ms: u32) bool {
+fn sendAll(fd: sock.Socket, bytes: []const u8, stall_ms: u32) bool {
     var sent: usize = 0;
     var progress_ms = io_mod.awakeMilliTimestamp();
     while (sent < bytes.len) {
-        const rc = std.c.send(fd, bytes[sent..].ptr, bytes.len - sent, posix.MSG.NOSIGNAL | posix.MSG.DONTWAIT);
-        if (rc > 0) {
-            sent += @intCast(rc);
-            progress_ms = io_mod.awakeMilliTimestamp();
-            continue;
-        }
-        if (rc < 0) switch (posix.errno(rc)) {
-            .AGAIN, .INTR => {},
-            else => |err| {
-                debug_trace.logf("tool-bridge", "reply write ended after {d} of {d} bytes err={s}", .{ sent, bytes.len, @tagName(err) });
+        switch (sock.sendNow(fd, bytes[sent..])) {
+            .bytes => |n| {
+                sent += n;
+                progress_ms = io_mod.awakeMilliTimestamp();
+                continue;
+            },
+            .again => {},
+            .failed => |err| {
+                debug_trace.logf("tool-bridge", "reply write ended after {d} of {d} bytes err={s}", .{ sent, bytes.len, err });
                 return false;
             },
-        };
+        }
         const left = @as(i64, stall_ms) - (io_mod.awakeMilliTimestamp() - progress_ms);
         if (left <= 0) {
             debug_trace.logf("tool-bridge", "reply write stalled for {d} ms after {d} of {d} bytes; the client stopped reading", .{ stall_ms, sent, bytes.len });
             return false;
         }
-        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-        _ = poll_once.pollOnce(&fds, @min(left, wake_safety_poll_ms)) catch |err| {
+        var fds = [_]sock.PollFd{sock.pollFd(fd, sock.poll_out)};
+        _ = sock.pollOnce(&fds, @min(left, wake_safety_poll_ms)) catch |err| {
             debug_trace.logf("tool-bridge", "reply write ended: poll failed err={s}", .{@errorName(err)});
             return false;
         };
@@ -1234,30 +1230,28 @@ const Peek = union(enum) {
     quiet,
     /// The client sent bytes after its request line.
     bytes,
-    /// The peek itself failed.
-    failed: posix.E,
+    /// The peek itself failed; the error's name.
+    failed: []const u8,
 };
 
 /// Peeks at client socket `fd`, given the events a poll reported on it.
-fn peekClient(fd: posix.socket_t, revents: i16) Peek {
-    if ((revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) return .gone;
-    if ((revents & posix.POLL.IN) == 0) return .quiet;
-    var probe: [1]u8 = undefined;
-    const rc = std.c.recv(fd, &probe, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT);
-    if (rc == 0) return .gone;
-    if (rc < 0) {
-        const err = posix.errno(rc);
-        return if (err == .AGAIN or err == .INTR) .quiet else .{ .failed = err };
-    }
-    return .bytes;
+fn peekClient(fd: sock.Socket, revents: i16) Peek {
+    if ((revents & sock.poll_gone) != 0) return .gone;
+    if ((revents & sock.poll_in) == 0) return .quiet;
+    return switch (sock.peekByte(fd)) {
+        .closed => .gone,
+        .again => .quiet,
+        .failed => |err| .{ .failed = err },
+        .bytes => .bytes,
+    };
 }
 
 /// Watches a served connection and reports its client leaving.
 const Watch = struct {
-    fd: posix.socket_t,
+    fd: sock.Socket,
     id: bridge_core.RequestId,
-    /// The pipe that ends `run`: read end, then write end. `serve` closes it.
-    wake: [2]posix.fd_t,
+    /// The pipe that ends `run`. `serve` closes it.
+    wake: sock.Wake,
     done: std.atomic.Value(bool) = .init(false),
     /// Set once the watch has logged why it cannot watch its client: bytes sent after the request line, or a failed peek. Each watch logs one such line.
     extra_logged: bool = false,
@@ -1265,11 +1259,8 @@ const Watch = struct {
     fn run(self: *Watch) void {
         const io = io_mod.getIo();
         while (!self.done.load(.acquire)) {
-            var fds = [_]posix.pollfd{
-                .{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 },
-                .{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 },
-            };
-            const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
+            var fds = [_]sock.PollFd{ sock.pollFd(self.fd, sock.poll_in), sock.pollFd(self.wake.read_end, sock.poll_in) };
+            const ready = sock.poll(&fds, wake_safety_poll_ms) catch |err| {
                 debug_trace.logf("tool-bridge", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
                 return;
             };
@@ -1287,12 +1278,12 @@ const Watch = struct {
             if (!self.extra_logged and seen != .quiet) {
                 self.extra_logged = true;
                 switch (seen) {
-                    .failed => |err| debug_trace.logf("tool-bridge", "request={d} disconnect watch could not peek the client err={s}; it checks again every 100 ms", .{ @backingInt(self.id), @tagName(err) }),
+                    .failed => |err| debug_trace.logf("tool-bridge", "request={d} disconnect watch could not peek the client err={s}; it checks again every 100 ms", .{ @backingInt(self.id), err }),
                     else => debug_trace.logf("tool-bridge", "request={d} client sent bytes after its request line; the watch leaves them unread", .{@backingInt(self.id)}),
                 }
             }
-            var wake_only = [_]posix.pollfd{.{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 }};
-            _ = posix.poll(&wake_only, poll_ms) catch |err| {
+            var wake_only = [_]sock.PollFd{sock.pollFd(self.wake.read_end, sock.poll_in)};
+            _ = sock.poll(&wake_only, poll_ms) catch |err| {
                 debug_trace.logf("tool-bridge", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
                 return;
             };
@@ -1310,7 +1301,7 @@ const Admitted = struct {
 
 /// Admits `request`. Returns with `bridge.mutex` held when the core admits
 /// it. Otherwise it answers the client, releases the mutex, and returns null.
-fn admit(io: std.Io, stream: std.Io.net.Stream, request: wire.Request) ?Admitted {
+fn admit(io: std.Io, stream: sock.Conn, request: wire.Request) ?Admitted {
     const token: bridge_core.Token = request.token orelse @splat(0);
     bridge.mutex.lockUncancelable(io);
     // Room for the request's entry, taken in the same lock hold as its
@@ -1346,7 +1337,7 @@ fn admit(io: std.Io, stream: std.Io.net.Stream, request: wire.Request) ?Admitted
 /// starts no check or call (upstream `tests/tla/mcp_call/spec/McpCall.tla`
 /// ContextNeverWaits, ContextNeverActs), and the answer names the token's own
 /// command (ContextNamesOwnSession).
-fn answerContext(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, request: wire.Request, op: bridge_core.ContextOp) void {
+fn answerContext(io: std.Io, arena: Allocator, stream: sock.Conn, request: wire.Request, op: bridge_core.ContextOp) void {
     const token: bridge_core.Token = request.token orelse @splat(0);
     bridge.mutex.lockUncancelable(io);
     const out = step(.{ .context_request = .{ .token = token, .version = request.version, .op = op } });
@@ -1447,20 +1438,20 @@ fn zeroingFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_ad
 }
 
 /// Answers a request the core refused, and logs why.
-fn refuse(stream: std.Io.net.Stream, operation: wire.Operation, refusal: bridge_core.Refusal) void {
+fn refuse(stream: sock.Conn, operation: wire.Operation, refusal: bridge_core.Refusal) void {
     debug_trace.logf("tool-bridge", "bridge refused op={s} reason={s}", .{ @tagName(operation), @tagName(refusal) });
     _ = writeReply(stream, .refused, wire.Reason.fromRefusal(refusal), refusalText(refusal));
 }
 
 // `closeBridge` awaits this task before closeListenerLocked closes wake_read.
-fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
+fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
     const io = io_mod.getIo();
     defer finishConnection(io, stream);
     var arena_state = std.heap.ArenaAllocator.init(bridge.request_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const line = readRequestLine(arena, stream.socket.handle, wake_read) catch |err| {
+    const line = readRequestLine(arena, stream.handle(), wake_read) catch |err| {
         debug_trace.logf("tool-bridge", "bridge request not read err={s}", .{@errorName(err)});
         if (err == error.TooLarge) _ = writeReply(stream, .refused, .too_large, refusalMessage(.too_large));
         if (err == error.Silent) _ = writeReply(stream, .refused, .malformed, refusalMessage(.malformed));
@@ -1496,13 +1487,13 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
         bridge.mutex.unlock(io);
     }
 
-    var watch: Watch = .{ .fd = stream.socket.handle, .id = work.id, .wake = undefined };
+    var watch: Watch = .{ .fd = stream.handle(), .id = work.id, .wake = undefined };
     var watcher: ?std.Io.Future(void) = null;
-    if (std.Io.Threaded.pipe2(.{ .CLOEXEC = true })) |wake| {
+    if (sock.Wake.open()) |wake| {
         watch.wake = wake;
         watcher = std.Io.concurrent(io, Watch.run, .{&watch}) catch |err| blk: {
             debug_trace.logf("tool-bridge", "request={d} runs without a disconnect watch err={s}", .{ @backingInt(work.id), @errorName(err) });
-            closeWake(wake);
+            wake.close();
             break :blk null;
         };
     } else |err| {
@@ -1510,9 +1501,9 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     }
     defer if (watcher) |*task| {
         watch.done.store(true, .release);
-        writeWakeByte(watch.wake[1]);
+        writeWakeByte(watch.wake);
         task.await(io);
-        closeWake(watch.wake);
+        watch.wake.close();
     };
 
     const request_id = fmt_rt.allocPrint(arena, "fxtool-{d}", .{@backingInt(work.id)}) catch "fxtool";
@@ -2026,8 +2017,7 @@ test "a reply that waits for its client holds one copy of its result, and nothin
     const token = wire.parseToken(variables[1].value).?;
 
     const io = std.testing.io;
-    const address = try std.Io.net.UnixAddress.init(variables[0].value);
-    const stream = try address.connect(io);
+    const stream = try sock.connect(io, variables[0].value);
     defer stream.close(io);
     var write_buffer: [1024]u8 = undefined;
     var writer = stream.writer(io, &write_buffer);
@@ -2268,8 +2258,7 @@ test "a command that leaves while its call waits for permission runs nothing" {
     tool.gate.store(true, .release);
     const registration = try register(tool.agentCapability(), null, "", .{});
     const variables = registration.environment();
-    const address = try std.Io.net.UnixAddress.init(variables[0].value);
-    const stream = try address.connect(io);
+    const stream = try sock.connect(io, variables[0].value);
     var buffer: [512]u8 = undefined;
     var writer = stream.writer(io, &buffer);
     try wire.writeRequest(&writer.interface, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "edit_file", .arguments_json = "{}" } });
@@ -2368,8 +2357,7 @@ test "the bridge stops at once, and ends a silent client's connection with it" {
     const io = std.testing.io;
     var tool: FakeTool = .{};
     const registration = try register(tool.agentCapability(), null, "", .{});
-    const address = try std.Io.net.UnixAddress.init(registration.environment()[0].value);
-    const stream = try address.connect(io);
+    const stream = try sock.connect(io, registration.environment()[0].value);
     defer stream.close(io);
     // The stop must find the connection inside its request-line wait, so wait
     // until the connection has begun one.
@@ -2396,8 +2384,7 @@ test "a client that stays connected after its lookup does not hold the bridge's 
     var stopped = false;
     errdefer if (!stopped) endCommandAndUnfollow(registration);
     const variables = registration.environment();
-    const address = try std.Io.net.UnixAddress.init(variables[0].value);
-    const stream = try address.connect(io);
+    const stream = try sock.connect(io, variables[0].value);
     defer stream.close(io);
     var write_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buffer);
@@ -2631,8 +2618,7 @@ test "a request that waits for a turn runs nothing when its command ends or its 
     const leaving = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(leaving);
     const variables = leaving.environment();
-    const address = try std.Io.net.UnixAddress.init(variables[0].value);
-    const stream = try address.connect(io);
+    const stream = try sock.connect(io, variables[0].value);
     var buffer: [512]u8 = undefined;
     var writer = stream.writer(io, &buffer);
     const before = bridge.turn_waits;
@@ -3148,12 +3134,11 @@ test "a client past the most connections the bridge serves waits until one ends,
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
-    const address = try std.Io.net.UnixAddress.init(variables[0].value);
     // Silent clients take every connection while they wait to send.
     var silent: [max_connections]std.Io.net.Stream = undefined;
     var opened: usize = 0;
     defer for (silent[0..opened]) |stream| stream.close(io);
-    while (opened < silent.len) : (opened += 1) silent[opened] = try address.connect(io);
+    while (opened < silent.len) : (opened += 1) silent[opened] = try sock.connect(io, variables[0].value);
     try waitForConnections(io, max_connections);
 
     var calls: [1]PendingCall = undefined;
@@ -3184,8 +3169,7 @@ test "a reply its client stops reading is given up after the stall limit, and fr
     const registration = try register(tool.agentCapability(), null, "", .{});
     defer endCommandAndUnfollow(registration);
     const variables = registration.environment();
-    const address = try std.Io.net.UnixAddress.init(variables[0].value);
-    const stream = try address.connect(io);
+    const stream = try sock.connect(io, variables[0].value);
     defer stream.close(io);
     var buffer: [512]u8 = undefined;
     var writer = stream.writer(io, &buffer);
@@ -3250,8 +3234,7 @@ test "a queued request whose client leaves gives up its place and never runs" {
     try waitForAtLeast(&tool.calls, bridge_core.default_capacity);
 
     const variables = registration.environment();
-    const address = try std.Io.net.UnixAddress.init(variables[0].value);
-    const stream = try address.connect(io);
+    const stream = try sock.connect(io, variables[0].value);
     var buffer: [512]u8 = undefined;
     var writer = stream.writer(io, &buffer);
     try wire.writeRequest(&writer.interface, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "edit_file", .arguments_json = "{}" } });
@@ -3289,8 +3272,7 @@ test "a queued call let go after the core starts it, but before its task runs it
     try waitForAtLeast(&tool.calls, bridge_core.default_capacity);
 
     const variables = registration.environment();
-    const address = try std.Io.net.UnixAddress.init(variables[0].value);
-    const stream = try address.connect(io);
+    const stream = try sock.connect(io, variables[0].value);
     var open = true;
     defer if (open) stream.close(io);
     var buffer: [512]u8 = undefined;
@@ -3369,8 +3351,20 @@ test "a start tries TMPDIR, then XDG_RUNTIME_DIR, then /tmp, each once and each 
     try std.testing.expectEqualStrings("/tmp", out[0]);
 }
 
+test "a Windows start tries TEMP, then TMP, each once and each absolute" {
+    var out: [3][]const u8 = undefined;
+    var count = baseCandidatesWindows("C:\\Users\\a\\AppData\\Local\\Temp\\", "c:\\users\\a\\appdata\\local\\temp", &out);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqualStrings("C:\\Users\\a\\AppData\\Local\\Temp", out[0]);
+    count = baseCandidatesWindows("relative", "D:/tmp/", &out);
+    try std.testing.expectEqual(@as(usize, 1), count);
+    try std.testing.expectEqualStrings("D:/tmp", out[0]);
+    try std.testing.expectEqual(@as(usize, 0), baseCandidatesWindows(null, null, &out));
+}
+
 test "the fxtool probe runs the helper the start wrote, and fails on a file that cannot run" {
-    if (comptime !supported) return error.SkipZigTest;
+    // Windows runs any file named .exe that it can read, so it has no noexec to stand in for.
+    if (comptime !supported or sock.is_windows) return error.SkipZigTest;
     if (!helper.available()) return error.SkipZigTest;
     const io = std.testing.io;
     var suffix: [4]u8 = undefined;
@@ -3401,6 +3395,6 @@ test "a registered command gets fxtool's absolute path beside the socket and its
     try std.testing.expectEqual(@as(usize, 3), variables.len);
     try std.testing.expectEqualStrings(wire.bin_env, variables[2].name);
     try std.testing.expect(std.mem.startsWith(u8, variables[2].value, registration.helperDir()));
-    try std.testing.expect(std.mem.endsWith(u8, variables[2].value, "/" ++ helper_name));
+    try std.testing.expect(std.mem.endsWith(u8, variables[2].value, sep ++ helper_name));
     try std.testing.expect(usable());
 }

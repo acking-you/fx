@@ -138,7 +138,8 @@ program). The client is a small separate executable:
   it for the target of each module that gets the cold blobs (`ReleaseSmall`, single threaded,
   stripped: about 180 KB on x86_64 Linux) and embeds it as `@import("fxtool_blob").bytes`, so
   fx, `libfx_core` and the unit tests carry the same helper. `zig build fxtool` builds it alone.
-  A target where the bridge does not run gets an empty blob.
+  A target where the bridge does not run (WebAssembly) gets an empty blob. On Windows it links
+  no C runtime (about 480 KB), so an MSVC target builds it too.
 * The bridge's own folders are `fx-tool-<16 hex>` under `$TMPDIR` (or `/tmp`); each start sweeps
   the ones a killed fx left, as upstream does.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
@@ -153,8 +154,31 @@ program). The client is a small separate executable:
 
 ## Platforms
 
-Linux and macOS first. Windows (owner's decision 2026-12-15: in this release) is stage 6. With a
-sandbox policy loaded `exec_command` is not offered, so CodeMode does not apply either.
+Linux, macOS and Windows (x86_64 and aarch64). With a sandbox policy loaded `exec_command` is
+not offered, so CodeMode does not apply either. `src/core/tool_bridge/sock.zig` holds what
+differs:
+
+| | Linux, macOS | Windows |
+|---|---|---|
+| Listener | Unix socket `s` in the private folder | TCP on `127.0.0.1`, a port the system picks, `SO_EXCLUSIVEADDRUSE`; `s` is a file holding `127.0.0.1:PORT` |
+| What `FX_TOOL_SOCKET` names | the socket | that file (so the live file beside it, the sweep and `fxtool` work the same) |
+| Server waits | `poll(2)` on the sockets and a wake pipe | `WSAPoll` on Winsock sockets and a wake that is a connected loopback socket pair. Winsock is loaded at run time (as `windows_clipboard.zig` loads user32), so libfx links nothing new; std's own Windows sockets are AFD handles that `WSAPoll` cannot wait on |
+| Handles a command inherits | none (close-on-exec) | none (`WSA_FLAG_NO_HANDLE_INHERIT`, and accepted sockets marked so) |
+| Client (`fxtool`) | `connect(2)` to the socket | reads the file, refuses any host but `127.0.0.1`, connects through `std.Io.net` |
+| Base folders | `$TMPDIR` (or `/tmp`), `$XDG_RUNTIME_DIR`, `/tmp` | `%TEMP%`, then `%TMP%` |
+| Helper | `bin/fxtool`, mode 0700 | `bin\fxtool.exe`, found on `PATH` by Git Bash (fx runs commands with Git Bash there, `docs/fork-port/windows.md`) |
+| Private folder | mode 0700, owner checked by the sweep | the user's own temporary folder keeps other users out; no mode bits to check |
+
+Any local program can connect to a loopback port, where only this user can reach a 0700 folder.
+The 32-byte token, which only the commands fx started get, is what admits a request on both, so
+a stranger's connection is refused as `unauthorized` and the bridge's 64-connection limit and its
+request deadline bound what silent connections can hold. A full listen queue refuses a
+connection on Windows, as on macOS, so the client tries again while the live file's lock says
+fx runs.
+
+The Windows code is checked by cross builds here and run by the fork CI's Windows job
+(`scripts/windows-ci-tests.txt` names the bridge tests and a Git Bash command that calls a tool
+through `fxtool.exe`).
 
 ## On by default, and how to turn it off
 
@@ -226,7 +250,7 @@ tools work from bash with no infx change.
 4. TUI capability and `/code-mode`. (Rows per call, a session log item and a `fx doctor`
    line were dropped; see above.)
 5. infx: `code_mode` builder option, docs, a host-tool-from-bash test; pin the new fx.
-6. Windows (decided 2026-12-15: in this release).
+6. Windows (decided 2026-12-15: in this release): loopback transport, `fxtool.exe`, Git Bash.
 
 Each stage: commit, push, note in `HANDOFF.md`. Then review rounds until one finds nothing,
 then merge into `byok` with a version bump (that releases) and move infx to it.

@@ -27,7 +27,7 @@ pub const folder_prefix = "fx-tool-";
 pub const socket_name = "s";
 /// fork(byok): the subfolder that holds `fxtool`, and its name there.
 pub const helper_folder = "bin";
-pub const helper_name = "fxtool";
+pub const helper_name = if (builtin.target.os.tag == .windows) "fxtool.exe" else "fxtool";
 const hex_len = 16;
 
 /// Sweeps the folders in `base` and returns how many it removed. A folder it
@@ -90,7 +90,9 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
         debug_trace.logf("tool-bridge", "socket sweep left name={s}: no socket", .{name});
         return false;
     };
-    if (socket.kind != .unix_domain_socket) {
+    // fork(byok): on Windows the socket is the file that names the bridge's port (`sock.zig`).
+    const socket_kind: std.Io.File.Kind = if (builtin.target.os.tag == .windows) .file else .unix_domain_socket;
+    if (socket.kind != socket_kind) {
         debug_trace.logf("tool-bridge", "socket sweep left name={s}: its socket is not one", .{name});
         return false;
     }
@@ -108,7 +110,7 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
     folder.deleteFile(io, socket_name) catch |err| return leftAfter(name, "socket", err);
     folder.deleteFile(io, wire.live_file) catch |err| return leftAfter(name, "live file", err);
     // fork(byok): the helper and its folder, which a stop removes before the folder.
-    folder.deleteFile(io, helper_folder ++ "/" ++ helper_name) catch |err| switch (err) {
+    folder.deleteFile(io, helper_folder ++ std.fs.path.sep_str ++ helper_name) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return leftAfter(name, "fxtool", err),
     };
@@ -127,7 +129,10 @@ fn leftAfter(name: []const u8, what: []const u8, err: anyerror) bool {
 }
 
 /// Whether the open folder belongs to this user and only this user can use it.
+/// fork(byok): Windows has no mode bits; the folders sit in the user's own
+/// temporary folder, which other users cannot open.
 fn ownPrivateFolder(folder: std.Io.Dir) bool {
+    if (comptime builtin.target.os.tag == .windows) return true;
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;
         var buf = std.mem.zeroes(linux.Statx);

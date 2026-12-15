@@ -1119,8 +1119,8 @@ var cached_fxtool_blobs: std.StringHashMapUnmanaged(*std.Build.Module) = .empty;
 /// command (`docs/fork-port/code-mode.md`), built small for `mod`'s own target
 /// and embedded as `@import("fxtool_blob").bytes`. Every module that gets the
 /// cold blobs gets it, so fx, libfx_core, and the unit tests carry the same
-/// helper. A target where the bridge does not run (WebAssembly, Windows) gets
-/// an empty blob, and CodeMode stays off there.
+/// helper. A target where the bridge does not run (WebAssembly) gets an
+/// empty blob, and CodeMode stays off there. Windows carries `fxtool.exe`.
 fn attachFxtool(b: *std.Build, mod: *std.Build.Module) void {
     const target = mod.resolved_target orelse b.graph.host;
     const triple = target.result.zigTriple(b.allocator) catch @panic("OOM");
@@ -1135,7 +1135,7 @@ fn attachFxtool(b: *std.Build, mod: *std.Build.Module) void {
 fn fxtoolBlobModule(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
     const wf = b.addWriteFiles();
     const os = target.result.os.tag;
-    const bridge_runs = os == .linux or os.isDarwin();
+    const bridge_runs = os == .linux or os.isDarwin() or os == .windows;
     if (!bridge_runs) {
         return b.createModule(.{ .root_source_file = wf.add("fxtool_blob.zig", "pub const bytes: []const u8 = \"\";\n") });
     }
@@ -1154,7 +1154,10 @@ fn fxtoolExecutable(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.
             .root_source_file = b.path("src/tool_client_main.zig"),
             .target = target,
             .optimize = .ReleaseSmall,
-            .link_libc = true,
+            // fork(byok): on Windows the helper needs no C runtime (std talks to
+            // kernel32/ntdll), so an MSVC target, whose libc Zig cannot provide,
+            // builds it too.
+            .link_libc = target.result.os.tag != .windows,
             .single_threaded = true,
             .strip = true,
             .unwind_tables = .none,

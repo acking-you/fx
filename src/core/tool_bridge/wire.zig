@@ -52,7 +52,7 @@ pub const live_file = "live";
 pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
     const dir = std.Io.Dir.path.dirname(socket_path) orelse return null;
     var writer: std.Io.Writer = .fixed(buffer);
-    fmt_rt.print(&writer, "{s}/{s}", .{ dir, live_file }) catch return null;
+    fmt_rt.print(&writer, "{s}" ++ std.fs.path.sep_str ++ "{s}", .{ dir, live_file }) catch return null;
     return writer.buffered();
 }
 
@@ -64,13 +64,24 @@ pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
 /// folder (`HostileUntouched`). The kind and the links are read from the open
 /// file itself, so no swap of the name between a check and the open gets past
 /// them. A bridge's own live file has one name, from its create until its
-/// stop removes it.
+/// stop removes it. fork(byok): Windows has no FIFO a file open can meet, so
+/// there the open is std's own, opening a link itself rather than its target.
 pub fn openLiveFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        const live = try dir.openFile(io, sub_path, .{ .allow_directory = false, .follow_symlinks = false });
+        errdefer live.close(io);
+        return checkedLiveFile(io, live);
+    }
     var flags: std.posix.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true };
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
     const fd = try io_mod.openat(dir.handle, sub_path, flags, 0);
     const live: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     errdefer live.close(io);
+    return checkedLiveFile(io, live);
+}
+
+/// `live` when it is a regular file with one name.
+fn checkedLiveFile(io: std.Io, live: std.Io.File) !std.Io.File {
     const stat = try live.stat(io);
     if (stat.kind != .file) return error.NotRegularFile;
     if (stat.nlink != 1) return error.OtherNames;

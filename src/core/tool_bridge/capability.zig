@@ -20,7 +20,8 @@ const Allocator = std.mem.Allocator;
 /// Where the bridge exists. Elsewhere commands get no `fxtool`, and the
 /// model is not told about it.
 pub const supported = switch (builtin.target.os.tag) {
-    .linux, .macos => true,
+    // fork(byok): Windows over a loopback port (`sock.zig`).
+    .linux, .macos, .windows => true,
     else => false,
 };
 

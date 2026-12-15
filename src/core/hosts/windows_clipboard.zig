@@ -86,7 +86,7 @@ const User32 = struct {
         var api: User32 = undefined;
         inline for (@typeInfo(User32).@"struct".field_names) |name| {
             const proc = GetProcAddress(module, name) orelse return null;
-            @field(api, name) = @ptrCast(proc);
+            @field(api, name) = @ptrCast(@alignCast(proc));
         }
         return api;
     }

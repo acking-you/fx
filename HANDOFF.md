@@ -527,5 +527,15 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   wasm core build; e2e fxtool tests (cli, acp, tui-permissions incl. Esc) pass. Pre-existing:
   tui-permissions "a shell refresh while the approval prompt is open" uses the unsupported
   `shell` tool and fails on base too.
-- Owner's decision 2026-12-15: Windows goes into this release. Next: stage 6 (Windows), then more
-  review rounds, then merge.
+- Owner's decision 2026-12-15: Windows goes into this release.
+- Stage 6, Windows: `src/core/tool_bridge/sock.zig` is the platform layer. On Windows the bridge
+  listens on 127.0.0.1 (Winsock loaded at run time, so libfx links nothing new; std's Windows
+  sockets are AFD handles WSAPoll cannot wait on) and writes `127.0.0.1:PORT` into the file
+  `FX_TOOL_SOCKET` names; `fxtool.exe` reads it and connects to loopback only. Wakes are socket
+  pairs; no handle is inherited. Base folders %TEMP% then %TMP%; no mode bits. `fxtool.exe` links no C
+  runtime, so `-msvc` targets build it. aarch64-windows needed `@alignCast` on GetProcAddress
+  results (also in `windows_clipboard.zig`, broken there before this work). Windows test: unified_exec "on Windows a Git Bash
+  command calls the agent's tools with fxtool.exe"; `scripts/windows-ci-tests.txt` adds it and
+  `core.tool_bridge`. wine does not start in the cloud container, so the Windows run is the fork
+  CI's Windows job. Platform table: `docs/fork-port/code-mode.md` Platforms. Next: more review
+  rounds, then merge.
