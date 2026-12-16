@@ -459,7 +459,7 @@ pub fn runArgs(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, args: [
             error.MissingQuery => "fxtool: search needs a query.\n",
             error.TooManyArguments => "fxtool: too many arguments. Pass a tool's arguments as one JSON object.\n",
             error.SplitWords => "fxtool: put the words in quotes, as one argument.\n",
-            error.VerbWithArguments => "fxtool: list, search, help, info, -h and --help take no JSON or stdin arguments. To run a tool named like one of them, use fxtool call NAME '<json>' (or -).\n",
+            error.VerbWithArguments => "fxtool: that looks like a tool's arguments after one of fxtool's own verbs. To run a tool named like a verb, use fxtool call NAME '<json>' (or -).\n",
             error.NotUtf8 => "fxtool: an argument is not UTF-8 text.\n",
         });
         try err.writeAll(usage_text);
@@ -524,7 +524,12 @@ fn parseArgs(args: []const []const u8) ParseError!Parsed {
         if (rest[0].len == 0) return error.MissingTool;
         return .{ .command = .{ .help = rest[0] } };
     }
-    if (std.mem.eql(u8, verb, "call")) return callOf(rest);
+    if (std.mem.eql(u8, verb, "call")) {
+        // fork(byok): `fxtool call '<json>'` or `fxtool call -` alone names no
+        // tool; it is a call of a tool named `call` (`fxtool call call ...`).
+        if (rest.len == 1 and callShaped(rest[0])) return error.VerbWithArguments;
+        return callOf(rest);
+    }
     return callOf(args);
 }
 
@@ -588,6 +593,8 @@ test "fxtool reads each form of its command line" {
     try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "help", "{\"a\":1}" }));
     try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "--help", "-" }));
     try std.testing.expectEqual(Parsed.usage, try parseArgs(&.{"-h"}));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "call", "{\"x\":1}" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "call", "-" }));
     try std.testing.expectError(error.TooManyArguments, parseArgs(&.{ "read_file", "{}", "{}" }));
     try std.testing.expectError(error.TooManyArguments, parseArgs(&.{ "info", "x" }));
 }

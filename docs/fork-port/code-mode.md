@@ -68,6 +68,7 @@ from the model (`glob_files`, `grep_files`), except those that make no sense fro
 | `read_tool_result` | reads handles of the model's own context |
 | `subagent`, `ask_user_question` | need the turn's UI and transcript; later stage if wanted |
 | `vision` | returns an image, which has no text form for stdout |
+| provider tools (such as `exa_search`) | run by the model's provider, not by fx |
 
 The set is defined once (`code_mode` front door, `callable(tool)`), read by `list`, `help` and
 the call path.
@@ -143,7 +144,8 @@ Port upstream's bridge, generalised from MCP tools to any tool:
     `help`, `info`. Reply `{"v":1,"status":"ok","bytes":N}\n<N bytes>`.
   * `bridge.zig`: the socket server and each command's registration, run as owned `std.Io`
     tasks (R3.9; no detached threads), started lazily at the first `exec_command` (R2.2), stopped
-    with the process. Stale socket folders of dead processes are swept (upstream `sweep.zig`).
+    when its last command's registration ends (the next command starts it again, in a new
+    folder) or with the process. Stale socket folders of dead processes are swept (upstream `sweep.zig`).
   * `capability.zig`: what an agent lends the bridge: `authorize`, `call`, `lookup` built from
     the agent's state at each request.
 * Environment: `child_env.zig` owns the new names `FX_TOOL_SOCKET`, `FX_TOOL_TOKEN` and
@@ -292,6 +294,14 @@ program). The client is a small separate executable:
   byte order mark, or `-` for stdin) after `list`, `search`, `info`, `-h` or `--help`, and a
   JSON object after `help`, are a usage error pointing to `fxtool call NAME`; the summary's
   leading newline is written only when stdout and stderr are one file; "1 line".
+* Review round 20 (no medium or high) changes and limits: ACP `initialize` advertises
+  `codeMode` only where `fx/toolMode/set` can turn it on; `fxtool call '<json>'` or
+  `fxtool call -` with no tool name is a usage error pointing to `fxtool call call`. Still: the
+  bridge stops when its last command ends and starts again for the next, sweeping the shared
+  base each time (on Windows it also writes `fxtool.exe` anew); in a process with two libfx
+  runtimes, the first one's destroy marks the bridge's owner ended, so after both are destroyed
+  the bridge may keep listening until the process exits; `exec_command` puts all of stderr
+  after stdout, so several calls' summary lines come together at the end, in call order.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the
@@ -372,7 +382,8 @@ through `fxtool.exe`).
 ## On by default, and how to turn it off
 
 One switch, `code_mode`, on unless set off. It lends the agent's tools to its commands only
-where the bridge runs (Linux and macOS) and the model gets `exec_command`. Surfaces:
+where the bridge runs (Linux, macOS and Windows; not WebAssembly or the N-API kernel) and the
+model gets `exec_command`. Surfaces:
 
 * settings: `code_mode` (boolean) in the profile `settings.json`; `fx config set code_mode off`.
   An agent runs `fx config` from its shell, so it may only turn the switch off: `fx config set

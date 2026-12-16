@@ -4627,7 +4627,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .provider_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .unified_exec = !host_target.is_wasm and !state.cfg.minimalKernel() and unified_exec_runtime.Manager.supported(),
         .process_control = !host_target.is_wasm and !state.cfg.minimalKernel(),
-        .code_mode = tool_bridge.supported and !state.cfg.minimalKernel(),
+        // fork(byok): advertised only where `fx/toolMode/set` can turn it on.
+        .code_mode = codeModeAvailable(state),
         .turn_steer = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .turn_status = !state.cfg.minimalKernel(),
     });

@@ -765,6 +765,13 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     kind and inode); "1 line".
   - Documented: `/code-mode off` leaves a question already on screen answerable, and an allow
     there runs that one call; in ACP a call waiting for a turn learns of it at the next turn.
+- Review round 20 (bridge reviewer with real probes and a host linked to libfx; a fresh
+  whole-diff reviewer on libfx/ACP, shell env, Windows, settings and lifetimes): no medium or
+  high on either side, so review is clean. Small lows fixed afterwards: ACP advertises
+  `codeMode` via `codeModeAvailable`; `fxtool call '<json>'` / `fxtool call -` without a tool
+  name is a usage error; doc drift (Windows support, bridge stop per last command).
+  Documented: bridge restart per command, the two-runtime owner-ended leak until process exit,
+  stderr summaries grouped after stdout in `exec_command`.
   - CI for round 17 (d12b1cb8): all 8 unit shards and builds green; "Format and source checks"
     was cancelled when Setup Zig timed out (ziglang.org download).
   - Full local unit run had 10 failures in unrelated areas (rex_rule, change_tracker as root,
