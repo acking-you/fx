@@ -278,6 +278,15 @@ program). The client is a small separate executable:
   tool's own check refused before it ran (a missing file, arguments that do not fit), not only
   a permission denial; a call still running when its command's shell ends is cancelled and its
   `fxtool` reports a lost connection (exit 1, "may have run").
+* Review round 18 changes and limits: `fxtool list` or `fxtool search` followed by a JSON
+  object is a usage error that points to `fxtool call NAME`, since a tool named like a verb
+  runs only that way, and `list`/`search` lines mark such a tool "(run with fxtool call)"; an
+  empty `list` or `search` says "no tool matches" on stderr; the summary line starts on a line
+  of its own when the result does not end in a newline, so a shared stdout and stderr pipe
+  does not glue them. Still: `search` matches description substrings, so a short word such as
+  "a" matches most tools; a subagent's commands in `fx ask` get no `fxtool` (only the TUI lends
+  a subagent its tools); a parent sees a busy subagent's command question as "waiting for an
+  approval" it cannot answer from its own route.
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the

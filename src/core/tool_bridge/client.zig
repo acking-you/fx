@@ -459,6 +459,7 @@ pub fn runArgs(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, args: [
             error.MissingQuery => "fxtool: search needs a query.\n",
             error.TooManyArguments => "fxtool: too many arguments. Pass a tool's arguments as one JSON object.\n",
             error.SplitWords => "fxtool: put the words in quotes, as one argument.\n",
+            error.VerbWithArguments => "fxtool: list and search take words, not JSON. To run a tool named like a verb, use fxtool call NAME '<json>'.\n",
             error.NotUtf8 => "fxtool: an argument is not UTF-8 text.\n",
         });
         try err.writeAll(usage_text);
@@ -487,7 +488,7 @@ const Parsed = union(enum) {
     command: Command,
 };
 
-const ParseError = error{ MissingTool, MissingQuery, TooManyArguments, SplitWords, NotUtf8 };
+const ParseError = error{ MissingTool, MissingQuery, TooManyArguments, SplitWords, NotUtf8, VerbWithArguments };
 
 fn parseArgs(args: []const []const u8) ParseError!Parsed {
     if (args.len == 0) return .usage;
@@ -502,6 +503,9 @@ fn parseArgs(args: []const []const u8) ParseError!Parsed {
         if (rest.len == 1 and std.mem.eql(u8, rest[0], "--json")) return .{ .info = true };
         return error.TooManyArguments;
     }
+    // fork(byok): JSON after list or search is a call of a tool named like
+    // the verb, which would otherwise run fxtool's own lookup and exit 0.
+    if (isAny(verb, &.{ "list", "search" }) and rest.len > 0 and looksLikeJsonObject(rest[0])) return error.VerbWithArguments;
     if (std.mem.eql(u8, verb, "list")) {
         if (rest.len > 1) return error.SplitWords;
         return .{ .command = .{ .list = if (rest.len == 1) rest[0] else "" } };
@@ -520,6 +524,11 @@ fn parseArgs(args: []const []const u8) ParseError!Parsed {
     }
     if (std.mem.eql(u8, verb, "call")) return callOf(rest);
     return callOf(args);
+}
+
+fn looksLikeJsonObject(text: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, text, &std.ascii.whitespace);
+    return trimmed.len > 0 and trimmed[0] == '{';
 }
 
 /// `TOOL [JSON | -]`.
@@ -561,6 +570,8 @@ test "fxtool reads each form of its command line" {
     try std.testing.expectError(error.MissingQuery, parseArgs(&.{"search"}));
     try std.testing.expectError(error.MissingQuery, parseArgs(&.{ "search", "" }));
     try std.testing.expectError(error.MissingTool, parseArgs(&.{ "help", "" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "search", " {\"query\":\"a\"}" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "list", "{}" }));
     try std.testing.expectError(error.TooManyArguments, parseArgs(&.{ "read_file", "{}", "{}" }));
     try std.testing.expectError(error.TooManyArguments, parseArgs(&.{ "info", "x" }));
 }
@@ -680,9 +691,17 @@ fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operatio
     switch (reply.header.status) {
         .ok => {
             try out.writeAll(reply.bytes);
+            // fork(byok): an empty list or search says so, so it never reads
+            // as a silent failure.
+            if (reply.bytes.len == 0 and (operation == .list or operation == .search)) {
+                try err.writeAll("fxtool: no tool matches.\n");
+            }
             // A lookup's text is already meant to be read.
             if (operation == .call and !stdoutIsTerminal(io)) {
-                try err.print("fxtool: {s}\n", .{try shapeSummary(arena, reply.bytes)});
+                // fork(byok): where stdout and stderr share one pipe, the line
+                // starts on its own rather than after the result's last byte.
+                const lead = if (reply.bytes.len > 0 and reply.bytes[reply.bytes.len - 1] != '\n') "\n" else "";
+                try err.print("{s}fxtool: {s}\n", .{ lead, try shapeSummary(arena, reply.bytes) });
             }
             return exit.ok;
         },

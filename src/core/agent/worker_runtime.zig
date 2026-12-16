@@ -1512,6 +1512,9 @@ pub const WorkerRuntime = struct {
         self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
         self.denyTurnPermissionLocked();
+        // fork(byok): wakes a turn's request waiting in line behind a
+        // command's question, which `denyTurnPermissionLocked` leaves alone.
+        self.worker_cond.broadcast(io_mod.getIo());
     }
 
     /// Declines the request that waits, when it is the turn's own. fork(byok):
@@ -4951,6 +4954,11 @@ pub const WorkerRuntime = struct {
         // fork(byok): tells a waiter on the worker that a request now waits
         // on a decision. The waiters already there recheck and wait on.
         self.worker_cond.broadcast(io_mod.getIo());
+        // fork(byok): a turn's own request made after its turn's cancel is
+        // denied as a stop denies one: it is registered, so whoever answers
+        // it sees it end. One the cancel finds already asked keeps its
+        // question, as before.
+        const asked_after_cancel = any_time == null and self.turn_cancel_requested.load(.seq_cst);
 
         if (observer) |value| {
             // The observer tells whoever answers the request, such as a
@@ -4979,11 +4987,6 @@ pub const WorkerRuntime = struct {
             };
         }
 
-        // fork(byok): a turn's own request made after its turn's cancel is
-        // denied as a stop denies one: it is registered, so whoever answers
-        // it sees it end. One the cancel finds already asked keeps its
-        // question, as before.
-        const asked_after_cancel = any_time == null and self.turn_cancel_requested.load(.seq_cst);
         _ = self.permission_waits.fetchAdd(1, .release);
         // fork(byok): a command's question whose request was cancelled or
         // withdrawn ends here, denied, so the screen drops it at its next

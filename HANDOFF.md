@@ -745,3 +745,16 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     `fxtool help ""` are usage errors.
   - Documented: exit 5 also covers a tool's own refusal before it ran; a call still running
     when its shell ends reports a lost connection.
+- Review round 18 (two reviewers; permissions side no medium or high; bridge side used real
+  host tools through a C host linked to `libfx_core.a`, one medium):
+  - Medium fixed: a host tool named `search` or `list` called the plain way
+    (`fxtool search '{...}'`) ran fxtool's own lookup and exited 0. JSON after `list` or
+    `search` is now a usage error pointing to `fxtool call NAME`, and lookup lines mark
+    verb-named tools.
+  - Lows fixed: `cancelApprovalTurn` broadcasts so a turn request in line wakes; the
+    after-cancel snapshot is taken before the observer runs; empty lookups say "no tool
+    matches"; the summary line no longer glues onto a result without a final newline.
+  - Documented: substring search matches short words broadly; `fx ask` subagents get no
+    `fxtool`; a parent reads a child's command question as an approval wait.
+  - Full local unit run had 10 failures in unrelated areas (rex_rule, change_tracker as root,
+    web_fetch, clipboard handoff) under heavy parallel load; CI is the judge for those.

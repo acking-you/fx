@@ -368,6 +368,8 @@ fn namesHold(name: []const u8, words: []const u8) bool {
 /// its description.
 fn writeLine(writer: *std.Io.Writer, tool: Callable) std.Io.Writer.Error!void {
     try writer.print("{f}", .{text_utils.terminalSafe(tool.name())});
+    // fork(byok): a tool named like one of fxtool's verbs runs only through `call`.
+    if (capability.namedLikeVerb(tool.name())) try writer.writeAll("  (run with fxtool call)");
     const line = toolbox.shortLine(tool.description(), line_description_bytes).text;
     if (line.len > 0) try writer.print("  {f}", .{text_utils.terminalSafe(line)});
     try writer.writeByte('\n');
