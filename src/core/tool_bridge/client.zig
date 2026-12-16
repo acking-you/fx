@@ -459,7 +459,7 @@ pub fn runArgs(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, args: [
             error.MissingQuery => "fxtool: search needs a query.\n",
             error.TooManyArguments => "fxtool: too many arguments. Pass a tool's arguments as one JSON object.\n",
             error.SplitWords => "fxtool: put the words in quotes, as one argument.\n",
-            error.VerbWithArguments => "fxtool: list and search take words, not JSON. To run a tool named like a verb, use fxtool call NAME '<json>'.\n",
+            error.VerbWithArguments => "fxtool: list, search, help, info, -h and --help take no JSON or stdin arguments. To run a tool named like one of them, use fxtool call NAME '<json>' (or -).\n",
             error.NotUtf8 => "fxtool: an argument is not UTF-8 text.\n",
         });
         try err.writeAll(usage_text);
@@ -497,15 +497,17 @@ fn parseArgs(args: []const []const u8) ParseError!Parsed {
     for (args) |arg| if (!std.unicode.utf8ValidateSlice(arg)) return error.NotUtf8;
     const verb = args[0];
     const rest = args[1..];
+    // fork(byok): arguments shaped like a call's after one of fxtool's own
+    // verbs mean a tool named like that verb, which runs only through `call`;
+    // otherwise fxtool's own verb would run and exit 0.
+    if (isAny(verb, &.{ "-h", "--help", "info", "list", "search" }) and rest.len > 0 and callShaped(rest[0])) return error.VerbWithArguments;
+    if (std.mem.eql(u8, verb, "help") and rest.len > 0 and looksLikeJsonObject(rest[0])) return error.VerbWithArguments;
     if (isAny(verb, &.{ "-h", "--help" })) return .usage;
     if (std.mem.eql(u8, verb, "info")) {
         if (rest.len == 0) return .{ .info = false };
         if (rest.len == 1 and std.mem.eql(u8, rest[0], "--json")) return .{ .info = true };
         return error.TooManyArguments;
     }
-    // fork(byok): JSON after list or search is a call of a tool named like
-    // the verb, which would otherwise run fxtool's own lookup and exit 0.
-    if (isAny(verb, &.{ "list", "search" }) and rest.len > 0 and looksLikeJsonObject(rest[0])) return error.VerbWithArguments;
     if (std.mem.eql(u8, verb, "list")) {
         if (rest.len > 1) return error.SplitWords;
         return .{ .command = .{ .list = if (rest.len == 1) rest[0] else "" } };
@@ -527,8 +529,15 @@ fn parseArgs(args: []const []const u8) ParseError!Parsed {
 }
 
 fn looksLikeJsonObject(text: []const u8) bool {
-    const trimmed = std.mem.trimStart(u8, text, &std.ascii.whitespace);
+    // A call's arguments may open with a byte order mark (`stripBom`).
+    const unmarked = if (std.mem.startsWith(u8, text, "\xEF\xBB\xBF")) text[3..] else text;
+    const trimmed = std.mem.trimStart(u8, unmarked, &std.ascii.whitespace);
     return trimmed.len > 0 and trimmed[0] == '{';
+}
+
+/// A call's arguments: a JSON object, or `-` for stdin.
+fn callShaped(text: []const u8) bool {
+    return std.mem.eql(u8, text, "-") or looksLikeJsonObject(text);
 }
 
 /// `TOOL [JSON | -]`.
@@ -572,6 +581,13 @@ test "fxtool reads each form of its command line" {
     try std.testing.expectError(error.MissingTool, parseArgs(&.{ "help", "" }));
     try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "search", " {\"query\":\"a\"}" }));
     try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "list", "{}" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "list", "-" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "search", "-" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "list", "\xEF\xBB\xBF{\"q\":1}" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "info", "{}" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "help", "{\"a\":1}" }));
+    try std.testing.expectError(error.VerbWithArguments, parseArgs(&.{ "--help", "-" }));
+    try std.testing.expectEqual(Parsed.usage, try parseArgs(&.{"-h"}));
     try std.testing.expectError(error.TooManyArguments, parseArgs(&.{ "read_file", "{}", "{}" }));
     try std.testing.expectError(error.TooManyArguments, parseArgs(&.{ "info", "x" }));
 }
@@ -700,7 +716,7 @@ fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operatio
             if (operation == .call and !stdoutIsTerminal(io)) {
                 // fork(byok): where stdout and stderr share one pipe, the line
                 // starts on its own rather than after the result's last byte.
-                const lead = if (reply.bytes.len > 0 and reply.bytes[reply.bytes.len - 1] != '\n') "\n" else "";
+                const lead = if (reply.bytes.len > 0 and reply.bytes[reply.bytes.len - 1] != '\n' and stdoutIsStderr(io)) "\n" else "";
                 try err.print("{s}fxtool: {s}\n", .{ lead, try shapeSummary(arena, reply.bytes) });
             }
             return exit.ok;
@@ -734,6 +750,15 @@ fn stdoutIsTerminal(io: std.Io) bool {
     return std.Io.File.stdout().isTty(io) catch false;
 }
 
+/// fork(byok): whether stdout and stderr are one open file, such as the one
+/// pipe a shell tool reads both from. Same kind and inode; a mistaken yes
+/// costs one newline on stderr.
+fn stdoutIsStderr(io: std.Io) bool {
+    const out = std.Io.File.stdout().stat(io) catch return false;
+    const err = std.Io.File.stderr().stat(io) catch return false;
+    return out.kind == err.kind and out.inode == err.inode;
+}
+
 /// The most a shape summary prints.
 const max_summary_chars = 1500;
 /// How deep a shape summary follows nested lists and objects.
@@ -756,7 +781,7 @@ pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             const lines = std.mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n');
-            return arena.print("wrote {d} bytes of text in {d} lines", .{ bytes.len, lines });
+            return arena.print("wrote {d} bytes of text in {d} {s}", .{ bytes.len, lines, if (lines == 1) "line" else "lines" });
         },
     };
     // A full buffer stops the walk, so a huge result costs no more than the line.

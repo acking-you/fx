@@ -756,5 +756,16 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     matches"; the summary line no longer glues onto a result without a final newline.
   - Documented: substring search matches short words broadly; `fx ask` subagents get no
     `fxtool`; a parent reads a child's command question as an approval wait.
+- Review round 19 (two reviewers; permissions side no medium or high; bridge side one medium):
+  - Medium fixed: round 18's check missed the stdin form (`echo '{..}' | fxtool search -`) and a
+    leading byte order mark, so a verb-named host tool still ran fxtool's lookup with exit 0.
+    Call-shaped arguments (`-`, or a JSON object after an optional BOM) after `list`, `search`,
+    `info`, `-h`, `--help`, and JSON after `help`, are now a usage error.
+  - Lows fixed: the summary's leading newline only when stdout and stderr are one file (same
+    kind and inode); "1 line".
+  - Documented: `/code-mode off` leaves a question already on screen answerable, and an allow
+    there runs that one call; in ACP a call waiting for a turn learns of it at the next turn.
+  - CI for round 17 (d12b1cb8): all 8 unit shards and builds green; "Format and source checks"
+    was cancelled when Setup Zig timed out (ziglang.org download).
   - Full local unit run had 10 failures in unrelated areas (rex_rule, change_tracker as root,
     web_fetch, clipboard handoff) under heavy parallel load; CI is the judge for those.

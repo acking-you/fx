@@ -282,11 +282,16 @@ program). The client is a small separate executable:
   object is a usage error that points to `fxtool call NAME`, since a tool named like a verb
   runs only that way, and `list`/`search` lines mark such a tool "(run with fxtool call)"; an
   empty `list` or `search` says "no tool matches" on stderr; the summary line starts on a line
-  of its own when the result does not end in a newline, so a shared stdout and stderr pipe
+  of its own when the result does not end in a newline (round 19: only when stdout and
+  stderr are one file), so a shared stdout and stderr pipe
   does not glue them. Still: `search` matches description substrings, so a short word such as
   "a" matches most tools; a subagent's commands in `fx ask` get no `fxtool` (only the TUI lends
   a subagent its tools); a parent sees a busy subagent's command question as "waiting for an
   approval" it cannot answer from its own route.
+* Review round 19 changes: arguments shaped like a call's (a JSON object, with or without a
+  byte order mark, or `-` for stdin) after `list`, `search`, `info`, `-h` or `--help`, and a
+  JSON object after `help`, are a usage error pointing to `fxtool call NAME`; the summary's
+  leading newline is written only when stdout and stderr are one file; "1 line".
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the
@@ -398,7 +403,9 @@ gets `exec_command`.
 
 Off means: no bridge variables in commands, no `fxtool` on `PATH`, no model guidance, and the
 bridge refuses that agent's requests at once, also those of commands started while it was on
-("Code mode is off for this session now ... Nothing ran."). It is a kill switch.
+("Code mode is off for this session now ... Nothing ran."). A question already on screen
+when it goes off stays, and an allow there still runs that one call; in ACP a call that waits
+for a turn learns it is off at the next turn, or exits 3 after its two-minute wait.
 
 In the TUI a command's question is not the turn's: Esc on it refuses that call (`fxtool` exits
 5) and cancels no turn. In ACP a turn's cancel does not answer a command's question for the
