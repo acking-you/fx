@@ -772,6 +772,9 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   name is a usage error; doc drift (Windows support, bridge stop per last command).
   Documented: bridge restart per command, the two-runtime owner-ended leak until process exit,
   stderr summaries grouped after stdout in `exec_command`.
+- Release: CI green on 281731e9 (run 49698964946); version bumped to 0.0.23 and byok
+  fast-forwarded to this branch, which releases fx v0.0.23 with CodeMode on by default.
+  Next: move infx feat/code-mode to v0.0.23 (prepare-native.py --all --record, vendor/fx).
   - CI for round 17 (d12b1cb8): all 8 unit shards and builds green; "Format and source checks"
     was cancelled when Setup Zig timed out (ziglang.org download).
   - Full local unit run had 10 failures in unrelated areas (rex_rule, change_tracker as root,
