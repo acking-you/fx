@@ -444,6 +444,7 @@ pub const usage_text =
     \\       fxtool info [--json]        the session, agent, and folder this command acts for
     \\
     \\JSON is the tool's arguments as one object; - reads it from stdin; none means {}.
+    \\A relative path in JSON is read from the workspace root, not the current folder.
     \\stdout holds only the tool's result. Exit codes: 0 ok, 1 failed, 2 usage,
     \\3 unavailable, 4 busy, 5 denied, 6 tool error, 7 result too large.
     \\
@@ -506,13 +507,15 @@ fn parseArgs(args: []const []const u8) ParseError!Parsed {
         return .{ .command = .{ .list = if (rest.len == 1) rest[0] else "" } };
     }
     if (std.mem.eql(u8, verb, "search")) {
-        if (rest.len == 0) return error.MissingQuery;
+        if (rest.len == 0 or rest[0].len == 0) return error.MissingQuery;
         if (rest.len > 1) return error.SplitWords;
         return .{ .command = .{ .search = rest[0] } };
     }
     if (std.mem.eql(u8, verb, "help")) {
         if (rest.len == 0) return .usage;
         if (rest.len > 1) return error.TooManyArguments;
+        // fork(byok): the bridge refuses an empty name as a request it does not know.
+        if (rest[0].len == 0) return error.MissingTool;
         return .{ .command = .{ .help = rest[0] } };
     }
     if (std.mem.eql(u8, verb, "call")) return callOf(rest);
@@ -556,6 +559,8 @@ test "fxtool reads each form of its command line" {
     }
     try std.testing.expectError(error.MissingTool, parseArgs(&.{"call"}));
     try std.testing.expectError(error.MissingQuery, parseArgs(&.{"search"}));
+    try std.testing.expectError(error.MissingQuery, parseArgs(&.{ "search", "" }));
+    try std.testing.expectError(error.MissingTool, parseArgs(&.{ "help", "" }));
     try std.testing.expectError(error.TooManyArguments, parseArgs(&.{ "read_file", "{}", "{}" }));
     try std.testing.expectError(error.TooManyArguments, parseArgs(&.{ "info", "x" }));
 }

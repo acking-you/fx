@@ -727,3 +727,21 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     wording only says the tool ran for a call (`client.callsTool`) and drops the buffered
     summary line.
   - Documented: `fxtool` file changes are not tracked for `/undo`.
+- Review round 17 (two reviewers; bridge side used through real `fx ask` probes; one medium each):
+  - Medium fixed: a cancelled turn's own permission request waiting in line behind a command's
+    open `fxtool` question stayed blocked until a person answered that question, so a stop of a
+    subagent's turn hung on it. `requestPermissionWhen`'s line wait now ends once the turn is
+    cancelled; the request is denied and the command's question stays.
+  - Medium addressed by documentation: a relative path in a call's arguments resolves against
+    the workspace root, not the command's current folder (after `cd sub`, `read_file` printed
+    the root's file). Calls run as direct calls do, so this is the contract; the model guidance
+    and `fxtool --help` now say it.
+  - Regression from round 16 fixed (CI unit shard 2 failed at b713315e): a turn's request made
+    after its turn's cancel was denied before it was registered, so a subagent's parent never
+    saw the approval start and end (`managed_owner` cancellation join tests). It is now
+    registered and denied at once, as a stop's is; one already asked when the cancel lands keeps
+    its question.
+  - Lows fixed: `cancelApprovalWait` ignores a command's question; `fxtool search ""` and
+    `fxtool help ""` are usage errors.
+  - Documented: exit 5 also covers a tool's own refusal before it ran; a call still running
+    when its shell ends reports a lost connection.

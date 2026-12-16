@@ -1617,7 +1617,8 @@ pub const WorkerRuntime = struct {
     pub fn cancelApprovalWait(self: *WorkerRuntime, keep: CancelKeep) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.permissionRequestAwaitingDecisionLocked()) return false;
+        // fork(byok): a command's fxtool question is not the turn's request.
+        if (!self.permissionRequestAwaitingDecisionLocked() or self.pending_permission_any_time) return false;
         return self.cancelRunningTurnLocked(self.active_turn_id, keep, .approval);
     }
 
@@ -4913,7 +4914,12 @@ pub const WorkerRuntime = struct {
         _ = self.permission_requests_in_line.fetchAdd(1, .release);
         // Tells a waiter on the worker that one more request is in line.
         self.worker_cond.broadcast(io_mod.getIo());
-        while (self.pending_permission_waiting and !self.worker_stop_requested and !anyTimeCancelled(any_time)) {
+        // fork(byok): a turn's own request stops waiting once its turn is
+        // cancelled, so a command's open question never holds a cancelled
+        // turn (the cancel broadcasts `worker_cond`).
+        while (self.pending_permission_waiting and !self.worker_stop_requested and !anyTimeCancelled(any_time) and
+            !(any_time == null and self.turn_cancel_requested.load(.seq_cst)))
+        {
             self.waitForPermissionChange(any_time) catch break;
         }
         _ = self.permission_requests_in_line.fetchSub(1, .release);
@@ -4924,10 +4930,7 @@ pub const WorkerRuntime = struct {
         // fork(byok): checked under the lock that registers it, so a chat's
         // end never misses a question of its commands.
         const any_time_asker: ?u32 = if (any_time) |value| value.asker else null;
-        // fork(byok): a turn's own request that waited in line behind a
-        // command's question while its turn was cancelled asks no one.
-        const turn_cancelled = any_time == null and self.turn_cancel_requested.load(.seq_cst);
-        if (self.pending_permission_waiting or turn_cancelled or self.anyTimeAskerRetiredLocked(any_time_asker) or anyTimeCancelled(any_time)) {
+        if (self.pending_permission_waiting or self.anyTimeAskerRetiredLocked(any_time_asker) or anyTimeCancelled(any_time)) {
             shared_request.?.deinit(alloc);
             shared_request = null;
             return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
@@ -4976,11 +4979,16 @@ pub const WorkerRuntime = struct {
             };
         }
 
+        // fork(byok): a turn's own request made after its turn's cancel is
+        // denied as a stop denies one: it is registered, so whoever answers
+        // it sees it end. One the cancel finds already asked keeps its
+        // question, as before.
+        const asked_after_cancel = any_time == null and self.turn_cancel_requested.load(.seq_cst);
         _ = self.permission_waits.fetchAdd(1, .release);
         // fork(byok): a command's question whose request was cancelled or
         // withdrawn ends here, denied, so the screen drops it at its next
         // pass and the turn's own questions can show.
-        while (self.pending_permission_response == null and !self.worker_stop_requested and !anyTimeCancelled(any_time)) {
+        while (self.pending_permission_response == null and !self.worker_stop_requested and !anyTimeCancelled(any_time) and !asked_after_cancel) {
             self.waitForPermissionChange(any_time) catch break;
         }
         _ = self.permission_waits.fetchSub(1, .release);
@@ -11893,6 +11901,32 @@ test "fork(byok): a cancel of a command's fxtool request takes its question down
     runAnyTimePermissionRequest(&late, &runtime, "Allow fxtool call?");
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), late.decision);
     try std.testing.expect(runtime.pending_permission_request_shared == null);
+}
+
+test "fork(byok): a cancelled turn's request in line behind a command's question is denied at once, and the question stays" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 5;
+
+    var command = PermissionThreadState{};
+    const asking = try std.Thread.spawn(.{}, runAnyTimePermissionRequest, .{ &command, &runtime, "Allow fxtool call?" });
+    const command_id = try waitForPermissionLabel(&runtime, "Allow fxtool call?");
+    var turn = PermissionThreadState{};
+    const turn_thread = try std.Thread.spawn(.{}, runPermissionRequest, .{ &turn, &runtime, "Allow turn?" });
+    try waitForPermissionsInLine(&runtime, 1);
+    // Not the turn's request: the route's cancel leaves the turn alone.
+    try std.testing.expect(!runtime.cancelApprovalWait(.not_kept));
+
+    try std.testing.expectEqual(TurnStop.running, runtime.stopTurn(5, .not_kept));
+    // The turn's request returns without the command's question answered.
+    turn_thread.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), turn.decision);
+    try std.testing.expectEqual(command_id, try waitForPermissionLabel(&runtime, "Allow fxtool call?"));
+    try std.testing.expectEqual(PermissionSubmissionResult.accepted, submitPermissionDecisionForTest(&runtime, command_id, .once));
+    asking.join();
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), command.decision);
 }
 
 test "fork(byok): a chat's end denies its commands' fxtool question and every later one, not the next chat's" {

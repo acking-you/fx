@@ -45,7 +45,7 @@ fxtool info                      # session, agent, limits, protocol version
   filter a file without reading it first.
 * Exit codes (upstream's table): 0 ok, 1 failed or connection lost, 2 usage, 3 no session to
   reach (outside fx, the command already ended, another protocol version), 4 busy (nothing
-  ran), 5 permission denied (nothing ran), 6 the tool returned an error, 7 result too large.
+  ran), 5 denied (nothing ran: a permission denial, or the tool's own check refused the call), 6 the tool returned an error, 7 result too large.
 
 The model is told in the `exec_command` guidance, next to the default-shell and bash-first
 sentences (`tool_projection.zig`), in about three lines: what `fxtool` does, `list`/`help`,
@@ -269,6 +269,15 @@ program). The client is a small separate executable:
   a command changes through `fxtool` is not tracked for the TUI's `/undo`, as a change by
   `sed -i` is not, so `/undo` of an earlier direct edit to that file restores the content from
   before it and drops the command's change.
+* Review round 17 changes and limits: a cancelled turn's own request waiting in line behind a
+  command's open question returns at once, denied, so a stop of the turn never waits on that
+  question, and one made after the cancel is registered and denied at once, as a stop's is; the route cancel of a subagent's approval leaves a command's question alone;
+  `fxtool search ""` and `fxtool help ""` are usage errors. Still: a relative path in a call's
+  arguments resolves against the workspace root, as for a direct call, never against the
+  command's current folder (the guidance and `--help` say so); exit 5 also covers a call the
+  tool's own check refused before it ran (a missing file, arguments that do not fit), not only
+  a permission denial; a call still running when its command's shell ends is cancelled and its
+  `fxtool` reports a lost connection (exit 1, "may have run").
 * `scripts/check-tool-bridge-boundary.sh` keeps `src/core/tool_bridge` behind its front door and
   limits what it imports, so the helper stays small.
 * On Linux and macOS fx keeps one helper per user and fx build, `fx-tool-bin-<16 hex of the
