@@ -12,6 +12,8 @@
 const std = @import("std");
 const tool_runtime = @import("tool_runtime.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
+const tool_projection = @import("tool_projection.zig");
+const host_tool_runtime = @import("host_tool_runtime.zig");
 const toolbox = @import("toolbox.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
@@ -190,21 +192,44 @@ pub fn callable(registry: tool_dispatch.Registry, host_tools: []const DynamicFun
 /// call of the tool goes to no review, where a person would be asked instead
 /// (`docs/fork-port/code-mode.md`, Permissions). A host tool's name is
 /// `[A-Za-z0-9_-]{1,128}` (`host_tool_runtime.validName`), so it needs no
-/// quoting in a command. The names are borrowed from `host_tools`; the slice
-/// is `arena`'s.
+/// quoting in a command. CodeMode's guidance names the same tools, each with
+/// its `loopKey`. The names and keys are borrowed from `host_tools`; the
+/// slice is `arena`'s.
 pub fn rerunnableHostTools(
     arena: Allocator,
     registry: tool_dispatch.Registry,
     host_tools: []const DynamicFunctionTool,
-) Allocator.Error![]const []const u8 {
-    var names: std.ArrayList([]const u8) = .empty;
+) Allocator.Error![]const tool_projection.CodeModeTool {
+    var tools: std.ArrayList(tool_projection.CodeModeTool) = .empty;
     for (host_tools) |definition| {
         const found = callable(registry, host_tools, definition.name) orelse continue;
         if (found != .host) continue;
         const tool = registry.lookup(definition.name) orelse continue;
-        if (tool.host_idempotent and !tool.requires_approval) try names.append(arena, definition.name);
+        if (!tool.host_idempotent or tool.requires_approval) continue;
+        try tools.append(arena, .{ .name = definition.name, .key = loopKey(definition.input_schema) });
     }
-    return names.items;
+    return tools.items;
+}
+
+/// fork(byok): the argument CodeMode's guidance fills in its loop over many
+/// inputs: the first name in the schema's `required` whose property is
+/// `"type": "string"`. Null when there is none, or when that name would need
+/// quoting in a command (the rule for a host tool's name). Borrowed from
+/// `schema`.
+fn loopKey(schema: std.json.Value) ?[]const u8 {
+    if (schema != .object) return null;
+    const required = schema.object.get("required") orelse return null;
+    const properties = schema.object.get("properties") orelse return null;
+    if (required != .array or properties != .object) return null;
+    for (required.array.items) |name| {
+        if (name != .string) continue;
+        const property = properties.object.get(name.string) orelse continue;
+        if (property != .object) continue;
+        const kind = property.object.get("type") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "string")) continue;
+        return if (host_tool_runtime.validName(name.string)) name.string else null;
+    }
+    return null;
 }
 
 /// Every tool this agent may call from a command, in registry order.
@@ -418,7 +443,6 @@ fn writeHelp(arena: Allocator, writer: *std.Io.Writer, tool: Callable) !void {
 
 const testing = std.testing;
 const io_mod = @import("../shared/io.zig");
-const host_tool_runtime = @import("host_tool_runtime.zig");
 
 fn testOpen(arena: Allocator, built: BridgeContext) !capability.Capability {
     return openBridgeRequest(arena, built, .{ .agent_id = 1 });
@@ -708,10 +732,10 @@ test "fork(byok): only host tools that are safe to run again and need no approva
     const parsed = try std.json.parseFromSlice(
         std.json.Value,
         alloc,
-        \\[{"name":"list_orders","description":"List","inputSchema":{"type":"object"},"idempotent":true,"writes":false,"readOnly":true},
-        \\ {"name":"refund_order","description":"Refund","inputSchema":{"type":"object"},"readOnly":false},
+        \\[{"name":"list_orders","description":"List","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"month":{"type":"string"}},"required":["limit","month"]},"idempotent":true,"writes":false,"readOnly":true},
+        \\ {"name":"refund_order","description":"Refund","inputSchema":{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]},"readOnly":false},
         \\ {"name":"plain","description":"Plain","inputSchema":{"type":"object"}},
-        \\ {"name":"get_order","description":"Get","inputSchema":{"type":"object"},"idempotent":true},
+        \\ {"name":"get_order","description":"Get","inputSchema":{"type":"object","properties":{"order_id":{"type":"string"}}},"idempotent":true},
         \\ {"name":"approved_lookup","description":"Ask first","inputSchema":{"type":"object"},"idempotent":true,"readOnly":false}]
     ,
         .{},
@@ -726,18 +750,38 @@ test "fork(byok): only host tools that are safe to run again and need no approva
     const arena = arena_state.allocator();
 
     // A built-in such as read_file is never listed: only a host says a tool
-    // of its own is safe to run again.
-    const names = try rerunnableHostTools(arena, registry, host_tools.dynamic_tools);
-    try testing.expectEqual(@as(usize, 2), names.len);
-    try testing.expectEqualStrings("list_orders", names[0]);
-    try testing.expectEqualStrings("get_order", names[1]);
+    // of its own is safe to run again. Each tool carries the string argument
+    // a loop fills, when it requires one.
+    const tools = try rerunnableHostTools(arena, registry, host_tools.dynamic_tools);
+    try testing.expectEqual(@as(usize, 2), tools.len);
+    try testing.expectEqualStrings("list_orders", tools[0].name);
+    try testing.expectEqualStrings("month", tools[0].key.?);
+    try testing.expectEqualStrings("get_order", tools[1].name);
+    try testing.expectEqual(@as(?[]const u8, null), tools[1].key);
 
     // A tool the registry holds without its definition is not callable from
     // a command, so no hint names it.
     const without_get_order = try rerunnableHostTools(arena, registry, host_tools.dynamic_tools[0..3]);
     try testing.expectEqual(@as(usize, 1), without_get_order.len);
-    try testing.expectEqualStrings("list_orders", without_get_order[0]);
+    try testing.expectEqualStrings("list_orders", without_get_order[0].name);
     try testing.expectEqual(@as(usize, 0), (try rerunnableHostTools(arena, registry, &.{})).len);
+}
+
+test "fork(byok): a loop's key is the first required string argument whose name needs no quoting" {
+    const cases = [_]struct { schema: []const u8, key: ?[]const u8 }{
+        .{ .schema = "{\"properties\":{\"n\":{\"type\":\"integer\"},\"sku\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"}},\"required\":[\"n\",\"missing\",\"sku\",\"id\"]}", .key = "sku" },
+        .{ .schema = "{\"properties\":{\"id\":{\"type\":\"string\"}}}", .key = null },
+        .{ .schema = "{\"properties\":{\"id\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"id\"]}", .key = null },
+        .{ .schema = "{\"properties\":{\"order id\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"}},\"required\":[\"order id\",\"id\"]}", .key = null },
+        .{ .schema = "{\"properties\":{\"$x\":{\"type\":\"string\"}},\"required\":[\"$x\"]}", .key = null },
+        .{ .schema = "[]", .key = null },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, case.schema, .{});
+        defer parsed.deinit();
+        const key = loopKey(parsed.value);
+        if (case.key) |expected| try testing.expectEqualStrings(expected, key.?) else try testing.expectEqual(@as(?[]const u8, null), key);
+    }
 }
 
 test "fork(byok): a mode's read-only policy limits what a command may list and call" {

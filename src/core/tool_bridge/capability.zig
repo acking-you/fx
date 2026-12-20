@@ -60,6 +60,18 @@ pub fn namedLikeVerb(name: []const u8) bool {
     return false;
 }
 
+/// fork(byok): the words a command runs to call the tool `tool`, written with
+/// `{f}`: `fxtool NAME`, or `fxtool call NAME` for a tool named like a verb.
+/// CodeMode's guidance and hints write their examples with it.
+pub const Invocation = struct {
+    tool: []const u8,
+
+    pub fn format(self: Invocation, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll(if (namedLikeVerb(self.tool)) "fxtool call " else "fxtool ");
+        try writer.writeAll(self.tool);
+    }
+};
+
 /// How long a request may wait for room in the bridge's queue for a call in
 /// flight.
 pub const room_wait_ms: u32 = 120_000;

@@ -3484,6 +3484,13 @@ pub fn handlePromptWithInputId(
         try session.sink.openTurn();
     }
 
+    // The arena lives to the end of the prompt, past the report turns that
+    // reuse `agent_config`.
+    var dynamic_tool_arena = std.heap.ArenaAllocator.init(alloc);
+    scope.dynamic_tool_arena = &dynamic_tool_arena;
+    const initial_dynamic_tools = try initialDynamicTools(&ctx, dynamic_tool_arena.allocator());
+    const code_mode = toolBridgeServes(state);
+    const code_mode_tools = try codeModeTools(dynamic_tool_arena.allocator(), state, code_mode, initial_dynamic_tools);
     const web_search_options = webSearchProjectionOptions(state, session.provider, session.model);
     var tool_projection = try shell_projection.buildModelToolProjection(alloc, state.cfg.mode_registry, activeToolSet(state), captured_mode, .{
         .permission_mode = captured_permission_mode,
@@ -3493,7 +3500,8 @@ pub fn handlePromptWithInputId(
         .bash_first = captured_bash_first,
         .web_search_available = web_search_options.available,
         .web_search_function = web_search_options.function,
-        .code_mode = toolBridgeServes(state),
+        .code_mode = code_mode,
+        .code_mode_tools = code_mode_tools,
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
 
@@ -3571,9 +3579,6 @@ pub fn handlePromptWithInputId(
     // A turn whose completions report no tokens sends no `usage_update`.
     session.context_used.store(0, .release);
     const deps = agentRuntimeDeps(&ctx);
-    var dynamic_tool_arena = std.heap.ArenaAllocator.init(alloc);
-    scope.dynamic_tool_arena = &dynamic_tool_arena;
-    const initial_dynamic_tools = try initialDynamicTools(&ctx, dynamic_tool_arena.allocator());
     var agent_config = buildAgentConfig(state, session, .{
         .skill_catalog = .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
         .host_instructions = host_instructions,
@@ -3584,7 +3589,7 @@ pub fn handlePromptWithInputId(
     });
     agent_config.session_child_capability = sessionChildCapability(session);
     agent_config.toolbox_behind = tool_projection.toolbox_builtins;
-    agent_config.code_mode_hint_tools = try codeModeHintTools(dynamic_tool_arena.allocator(), state, &tool_projection, initial_dynamic_tools);
+    agent_config.code_mode_hint_tools = try codeModeHintTools(dynamic_tool_arena.allocator(), &tool_projection, code_mode_tools);
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
     scope.unused_v2_input_id = null;
@@ -3920,19 +3925,33 @@ fn initialDynamicTools(
     return ctx.state.host_tools.dynamic_tools;
 }
 
-/// fork(byok): the host tools whose direct results may carry a CodeMode hint
-/// this turn (`Config.code_mode_hint_tools`): none unless the model was told
-/// about `fxtool` and shown the Bash and Zsh idioms the hints write, and then
-/// only the host's tools that a command may run again without asking anyone.
-/// The slice is `arena`'s; the names are `host_tools`' own.
-fn codeModeHintTools(
+/// fork(byok): the host's tools that a command may run again without asking
+/// anyone, which CodeMode's guidance names and whose direct results may carry
+/// a hint; none when code mode is off. The slice is `arena`'s; the names are
+/// `host_tools`' own.
+fn codeModeTools(
     arena: Allocator,
     state: *const server.ServerState,
-    projection: *const tool_projection_mod.EffectiveToolProjection,
+    code_mode: bool,
     host_tools: []const agent_stream_provider.DynamicFunctionTool,
+) Allocator.Error![]const tool_projection_mod.CodeModeTool {
+    if (!code_mode) return &.{};
+    return tool_bridge_agent.rerunnableHostTools(arena, activeToolSet(state).registry, host_tools);
+}
+
+/// fork(byok): the tools whose direct results may carry a CodeMode hint this
+/// turn (`Config.code_mode_hint_tools`): the names of `tools` when the model
+/// was told about `fxtool` and shown the Bash and Zsh idioms the hints write,
+/// and none otherwise. The slice is `arena`'s; the names are `tools`' own.
+fn codeModeHintTools(
+    arena: Allocator,
+    projection: *const tool_projection_mod.EffectiveToolProjection,
+    tools: []const tool_projection_mod.CodeModeTool,
 ) Allocator.Error![]const []const u8 {
     if (!projection.code_mode_idioms) return &.{};
-    return tool_bridge_agent.rerunnableHostTools(arena, activeToolSet(state).registry, host_tools);
+    const names = try arena.alloc([]const u8, tools.len);
+    for (tools, names) |tool, *name| name.* = tool.name;
+    return names;
 }
 
 const AgentConfigSections = struct {
@@ -11708,7 +11727,7 @@ const BridgeTestClient = struct {
     }
 };
 
-test "fork(byok): a turn's CodeMode hints name only the host's rerunnable tools, and none where the idioms were not shown" {
+test "fork(byok): a turn's CodeMode guidance and hints name only the host's rerunnable tools" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11716,8 +11735,8 @@ test "fork(byok): a turn's CodeMode hints name only the host's rerunnable tools,
         std.json.Value,
         arena,
         \\[{"name":"list_orders","description":"List orders.","inputSchema":{"type":"object"},"idempotent":true,"writes":false,"readOnly":true},
-        \\ {"name":"refund_order","description":"Refund an order.","inputSchema":{"type":"object"},"readOnly":false},
-        \\ {"name":"get_order","description":"Get an order.","inputSchema":{"type":"object"},"idempotent":true,"writes":false,"readOnly":true}]
+        \\ {"name":"refund_order","description":"Refund an order.","inputSchema":{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]},"readOnly":false},
+        \\ {"name":"get_order","description":"Get an order.","inputSchema":{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]},"idempotent":true,"writes":false,"readOnly":true}]
     ,
         .{},
     );
@@ -11725,23 +11744,39 @@ test "fork(byok): a turn's CodeMode hints name only the host's rerunnable tools,
     defer state.deinit();
     state.host_tools = try host_tool_runtime.Runtime.init(std.testing.allocator, parsed.value);
     try state.host_tools.combineWithNative(builtin_tools.advertisement_set);
-    var no_guidance: [0]u8 = .{};
-    var projection: tool_projection_mod.EffectiveToolProjection = .{
-        .advertised_names = &.{},
-        .advertised_functions = &.{},
-        .custom_guidance = &no_guidance,
-        .toolbox_builtins = &.{},
-        .code_mode_idioms = true,
-    };
 
-    const names = try codeModeHintTools(arena, &state, &projection, state.host_tools.dynamic_tools);
-    try std.testing.expectEqual(@as(usize, 2), names.len);
-    try std.testing.expectEqualStrings("list_orders", names[0]);
-    try std.testing.expectEqualStrings("get_order", names[1]);
+    const tools = try codeModeTools(arena, &state, true, state.host_tools.dynamic_tools);
+    try std.testing.expectEqual(@as(usize, 2), tools.len);
+    try std.testing.expectEqualStrings("list_orders", tools[0].name);
+    try std.testing.expectEqualStrings("get_order", tools[1].name);
+    // Code mode off: none, and the projection is told of none.
+    try std.testing.expectEqual(@as(usize, 0), (try codeModeTools(arena, &state, false, state.host_tools.dynamic_tools)).len);
 
+    // The guidance names exactly these tools, never one that is not
+    // read-only and idempotent, and loops over the one with a key.
+    var projection = try tool_projection_mod.buildModelToolProjectionForSet(std.testing.allocator, activeToolSet(&state), .{
+        .code_mode = true,
+        .code_mode_tools = tools,
+    });
+    defer projection.deinit(std.testing.allocator);
+    try std.testing.expect(tool_projection_mod.containsName(projection.advertised_names, "exec_command"));
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "the application tools list_orders and get_order, whose") != null);
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "refund_order") == null);
+    if (projection.code_mode_idioms) {
+        try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "do fxtool get_order \"{\\\"order_id\\\":\\\"$x\\\"}\"; done") != null);
+    }
+
+    // The hints go to the same tools, and only where the model was shown the
+    // Bash and Zsh idioms they write.
+    const names = try codeModeHintTools(arena, &projection, tools);
+    try std.testing.expectEqual(@as(usize, if (projection.code_mode_idioms) 2 else 0), names.len);
+    if (names.len > 0) {
+        try std.testing.expectEqualStrings("list_orders", names[0]);
+        try std.testing.expectEqualStrings("get_order", names[1]);
+    }
     // Code mode off, no exec_command, or a cmd.exe or PowerShell default shell.
     projection.code_mode_idioms = false;
-    try std.testing.expectEqual(@as(usize, 0), (try codeModeHintTools(arena, &state, &projection, state.host_tools.dynamic_tools)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try codeModeHintTools(arena, &projection, tools)).len);
 }
 
 test "fork(byok): a session's commands reach its own and its host's tools through fxtool, and ask only in a running turn" {

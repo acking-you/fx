@@ -10,6 +10,7 @@ const tool_set_contract = @import("tool_set.zig");
 const types = @import("../shared/types.zig");
 const builtin = @import("builtin");
 const exec_shell = @import("../execution/exec_shell.zig");
+const capability = @import("../tool_bridge/tool_bridge.zig").capability;
 
 const Allocator = std.mem.Allocator;
 
@@ -43,22 +44,72 @@ pub const Options = struct {
     /// fork(byok): bash-first CodeMode. The caller lends the agent's tools to
     /// the commands it runs (`tool_bridge_capability.AgentCapability`), so
     /// `fxtool` inside an `exec_command` command can call them. The model is
-    /// told so whenever it gets `exec_command` (`code_mode_guidance`).
+    /// told so whenever it gets `exec_command` (`codeModeGuidance`).
     code_mode: bool = false,
+    /// fork(byok): the host's tools that a command may run again without
+    /// asking anyone (`tool_bridge_agent.rerunnableHostTools`), which the
+    /// CodeMode guidance names as the tools `fxtool` suits. Borrowed.
+    code_mode_tools: []const CodeModeTool = &.{},
 
     pub fn bashFirstEffective(self: Options) bool {
         return self.bash_first.resolve(self.permission_mode);
     }
 };
 
+/// fork(byok): a host tool the CodeMode guidance names.
+pub const CodeModeTool = struct {
+    /// `[A-Za-z0-9_-]{1,128}` (`host_tool_runtime`), so a command needs no
+    /// quoting for it.
+    name: []const u8,
+    /// The argument a loop over many inputs fills, by the same rule as the
+    /// name; null when the tool has none (`tool_bridge_agent.loopKey`).
+    key: ?[]const u8 = null,
+};
+
 // fork(byok)
 const bash_first_guidance =
     "Bash-first mode is active. Use exec_command for workspace discovery and code search; prefer `rg` for text and `rg --files` for file lists (fall back only when rg is unavailable). Specialized workspace discovery tools are intentionally hidden in this mode.";
 
-// fork(byok): CodeMode (`docs/fork-port/code-mode.md`). Kept in step with
-// `tool_bridge/client.zig`'s `usage_text`.
-const code_mode_guidance =
-    "Code mode is active: commands you run with exec_command can call your other tools with `fxtool`. `fxtool TOOL '<json arguments>'` runs a tool and prints only its result on stdout (`-` reads the arguments from stdin); `fxtool list [WORDS]` and `fxtool search QUERY` find the tools you may call, and `fxtool help TOOL` shows a tool's arguments (a tool named like one of these verbs runs as `fxtool call TOOL '<json>'`). Use it to chain tool calls, loop over many inputs, or filter a large result with shell tools before you read it. A call needs the same approval as a direct call, and a relative path in its arguments resolves against the workspace root, not the command's current folder. If a shell's startup files reset PATH, run \"$FX_TOOL_BIN\" in place of `fxtool`. Exit codes: 0 ok, 1 failed, 2 usage, 3 unavailable, 4 busy, 5 denied, 6 tool error, 7 result too large.";
+// fork(byok): CodeMode's standing guidance (`docs/fork-port/code-mode.md`),
+// model-visible. It says when and how to use `fxtool`; the command's own
+// reference is `fxtool --help` (`tool_bridge/client.zig`'s `usage_text`).
+// Bash and Zsh get the shell's idioms: the named text when the host has
+// tools `fxtool` suits, which a measured run showed the model then uses from
+// its first step, and the compact text otherwise. cmd.exe and PowerShell get
+// no idioms. `{[list]f}` is `ApplicationTools`, `{[first]f}` and `{[loop]f}`
+// are `capability.Invocation`, and `{[key]s}` is the loop tool's key. Every
+// text opens with "Code mode is active", which `tests/e2e/cli.test.ts` and
+// infx pin.
+const code_mode_posix_opening =
+    "Code mode is active: a command run with exec_command can call your other tools, and fxtool exists only there. `fxtool TOOL '<json arguments>'` takes a tool's name and arguments as a direct call does and prints only its result";
+const code_mode_posix_closing =
+    " Approval is as for a direct call. Relative paths in arguments resolve against the workspace root. `fxtool --help` shows more; if `fxtool` is not found, run \"$FX_TOOL_BIN\".";
+const code_mode_named_text = code_mode_posix_opening ++
+    ". This suits {[list]f}, whose results can be large. Call a tool directly only when you want one small result whole. When a result may be large, when you need only part of it, or when you need one tool for many inputs, do not call it directly: run it inside one exec_command call and filter or loop there, as in `{[first]f} '<json>' | jq '<filter>'` or `for x in A B C; do {[loop]f} \"{{\\\"{[key]s}\\\":\\\"$x\\\"}}\"; done`. You then read only what the command prints." ++
+    code_mode_posix_closing;
+const code_mode_compact_text = code_mode_posix_opening ++
+    ", so a command can filter a large result (`fxtool TOOL '<json>' | rg '<pattern>'`) or run one tool for many inputs in a loop. For workspace files and searches use the shell's own commands." ++
+    code_mode_posix_closing;
+const code_mode_other_shell_opening =
+    "Code mode is active: a command run with exec_command can call your other tools. `fxtool TOOL JSON` takes a tool's name and arguments (one JSON object, quoted for this shell; `-` reads it from stdin) as a direct call does and prints only its result.";
+const code_mode_other_shell_closing =
+    " Call a tool directly when you want one small result whole. Use fxtool when a result is large or you need only part of it (pipe it through a filter), or to run one tool for many inputs in one loop: you then read only what the command prints. Approval is as for a direct call. Relative paths in arguments resolve against the workspace root. `fxtool --help` shows more; if `fxtool` is not found, run the program the FX_TOOL_BIN variable names.";
+const code_mode_other_shell_text = code_mode_other_shell_opening ++ code_mode_other_shell_closing;
+const code_mode_other_shell_named_text = code_mode_other_shell_opening ++
+    " This suits {[list]f}, whose results can be large." ++ code_mode_other_shell_closing;
+/// fork(byok): the longest CodeMode guidance. A text that names the host's
+/// tools lists fewer of them to stay within it, and none when not even one
+/// fits.
+const code_mode_guidance_max_bytes: usize = 1200;
+/// fork(byok): the most host tools the CodeMode guidance names; it counts
+/// the rest.
+const code_mode_max_named_tools: usize = 8;
+
+comptime {
+    if (code_mode_compact_text.len > code_mode_guidance_max_bytes or code_mode_other_shell_text.len > code_mode_guidance_max_bytes) {
+        @compileError("CodeMode guidance exceeds code_mode_guidance_max_bytes");
+    }
+}
 
 /// The longest profile description shown to the model, on one line.
 const max_profile_description_bytes = 160;
@@ -447,7 +498,7 @@ pub const EffectiveToolProjection = struct {
     /// names; the slice storage is owned by this projection.
     toolbox_builtins: []const []const u8,
     /// fork(byok): the model was told its commands can call its tools
-    /// (`code_mode_guidance`) and its default shell is Bash or Zsh, whose
+    /// (`codeModeGuidance`) and its default shell is Bash or Zsh, whose
     /// idioms CodeMode's just-in-time hints write
     /// (`agent/runtime/code_mode_hint.zig`).
     code_mode_idioms: bool = false,
@@ -576,7 +627,8 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
     const code_mode_told = options.code_mode and exec_advertised;
     if (code_mode_told) {
         if (!first_custom_guidance) try guidance_out.writer.writeAll("\n\n");
-        try guidance_out.writer.writeAll(code_mode_guidance);
+        var code_mode_buffer: [code_mode_guidance_max_bytes]u8 = undefined;
+        try guidance_out.writer.writeAll(codeModeGuidance(&code_mode_buffer, posix_shell, options.code_mode_tools));
     }
 
     const custom_guidance = try guidance_out.toOwnedSlice();
@@ -621,6 +673,56 @@ fn writeDefaultShell(writer: *std.Io.Writer, first_custom_guidance: *bool) !exec
     );
     return syntax;
 }
+
+/// fork(byok): the CodeMode guidance for a default shell that is Bash or Zsh
+/// (`posix`) or not, naming as many of `tools` as fit in `buffer`, at most
+/// `code_mode_max_named_tools`, and the text without names when none fit.
+/// The result is `buffer`'s or a constant.
+fn codeModeGuidance(buffer: *[code_mode_guidance_max_bytes]u8, posix: bool, tools: []const CodeModeTool) []const u8 {
+    var shown = @min(tools.len, code_mode_max_named_tools);
+    while (shown > 0) : (shown -= 1) {
+        var writer: std.Io.Writer = .fixed(buffer);
+        printNamedGuidance(&writer, posix, tools, shown) catch continue;
+        return writer.buffered();
+    }
+    return if (posix) code_mode_compact_text else code_mode_other_shell_text;
+}
+
+/// The CodeMode guidance that names the first `shown` of `tools`. Its
+/// examples call the first of them, and loop over the first of them that
+/// has a key, or over the first one with the placeholder `KEY`.
+fn printNamedGuidance(writer: *std.Io.Writer, posix: bool, tools: []const CodeModeTool, shown: usize) std.Io.Writer.Error!void {
+    const list: ApplicationTools = .{ .tools = tools, .shown = shown };
+    if (!posix) return writer.print(code_mode_other_shell_named_text, .{ .list = list });
+    const loop = for (tools[0..shown]) |tool| {
+        if (tool.key != null) break tool;
+    } else CodeModeTool{ .name = tools[0].name, .key = "KEY" };
+    try writer.print(code_mode_named_text, .{
+        .list = list,
+        .first = capability.Invocation{ .tool = tools[0].name },
+        .loop = capability.Invocation{ .tool = loop.name },
+        .key = loop.key.?,
+    });
+}
+
+/// fork(byok): "the application tools a, b and c", or "the application tool
+/// a" for one, written with `{f}`. Past `shown` names it counts the rest:
+/// "a, b and 3 more".
+const ApplicationTools = struct {
+    tools: []const CodeModeTool,
+    shown: usize,
+
+    pub fn format(self: ApplicationTools, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.tools.len == 1) return writer.print("the application tool {s}", .{self.tools[0].name});
+        try writer.writeAll("the application tools ");
+        const hidden = self.tools.len - self.shown;
+        for (self.tools[0..self.shown], 0..) |tool, index| {
+            if (index > 0) try writer.writeAll(if (hidden == 0 and index + 1 == self.shown) " and " else ", ");
+            try writer.writeAll(tool.name);
+        }
+        if (hidden > 0) try writer.print(" and {d} more", .{hidden});
+    }
+};
 
 /// The names in `options.behind_toolbox` whose tools this agent is offered,
 /// by the same rule as a direct tool (`builtinOffered`). Caller frees the
@@ -1130,30 +1232,111 @@ fn buildTestExecProjection(alloc: Allocator, options: Options) !EffectiveToolPro
 }
 
 test "fork(byok): code mode tells a model that runs commands how to call its tools with fxtool" {
-    var projection = try buildTestExecProjection(std.testing.allocator, .{ .code_mode = true, .bash_first = .on });
-    defer projection.deinit(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    const tools = [_]CodeModeTool{ .{ .name = "list_orders" }, .{ .name = "get_order", .key = "order_id" } };
+    var projection = try buildTestExecProjection(alloc, .{ .code_mode = true, .bash_first = .on, .code_mode_tools = &tools });
+    defer projection.deinit(alloc);
     try expectContainsName(projection.advertised_names, "exec_command");
     try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "Bash-first mode") != null);
-    for ([_][]const u8{ "Code mode is active", "fxtool TOOL '<json arguments>'", "fxtool list", "fxtool search", "fxtool help TOOL", "5 denied" }) |text| {
-        try std.testing.expect(std.mem.find(u8, projection.custom_guidance, text) != null);
-    }
+    // The last paragraph, worded for the default shell the model was named.
+    const posix = testDefaultShellSyntax().posix();
+    var buffer: [code_mode_guidance_max_bytes]u8 = undefined;
+    const guidance = codeModeGuidance(&buffer, posix, &tools);
+    try std.testing.expect(std.mem.endsWith(u8, projection.custom_guidance, guidance));
+    try std.testing.expect(std.mem.startsWith(u8, guidance, "Code mode is active"));
+    try std.testing.expect(std.mem.find(u8, guidance, "the application tools list_orders and get_order, whose results can be large") != null);
+    try std.testing.expect(std.ascii.findIgnoreCase(guidance, "call a tool directly") != null);
 
     // The just-in-time hints write Bash and Zsh idioms, so they follow the
     // default shell the model was named.
-    try std.testing.expectEqual(testDefaultShellSyntax().posix(), projection.code_mode_idioms);
+    try std.testing.expectEqual(posix, projection.code_mode_idioms);
 
-    var off = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .on });
-    defer off.deinit(std.testing.allocator);
+    // Off: no word of fxtool anywhere the model reads, whatever tools the
+    // host has.
+    var off = try buildTestExecProjection(alloc, .{ .bash_first = .on, .code_mode_tools = &tools });
+    defer off.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, off.custom_guidance, "fxtool") == null);
+    for (off.advertised_functions) |function| try std.testing.expect(std.mem.find(u8, function.description, "fxtool") == null);
     try std.testing.expectEqualDeep(projection.advertised_names, off.advertised_names);
     try std.testing.expect(!off.code_mode_idioms);
 
     // Without exec_command the model cannot run fxtool, so it is not told about it.
-    var no_exec = try buildTestModelToolProjection(std.testing.allocator, .{ .code_mode = true });
-    defer no_exec.deinit(std.testing.allocator);
+    var no_exec = try buildTestModelToolProjection(alloc, .{ .code_mode = true, .code_mode_tools = &tools });
+    defer no_exec.deinit(alloc);
     try expectNotContainsName(no_exec.advertised_names, "exec_command");
     try std.testing.expect(std.mem.find(u8, no_exec.custom_guidance, "fxtool") == null);
     try std.testing.expect(!no_exec.code_mode_idioms);
+}
+
+test "fork(byok): the CodeMode guidance names the host's tools and calls a real one in each example" {
+    const tools = [_]CodeModeTool{ .{ .name = "list_orders" }, .{ .name = "get_order", .key = "order_id" } };
+    var buffer: [code_mode_guidance_max_bytes]u8 = undefined;
+    const named = codeModeGuidance(&buffer, true, &tools);
+    try std.testing.expectEqualStrings(
+        "Code mode is active: a command run with exec_command can call your other tools, and fxtool exists only there. `fxtool TOOL '<json arguments>'` takes a tool's name and arguments as a direct call does and prints only its result. This suits the application tools list_orders and get_order, whose results can be large. Call a tool directly only when you want one small result whole. When a result may be large, when you need only part of it, or when you need one tool for many inputs, do not call it directly: run it inside one exec_command call and filter or loop there, as in `fxtool list_orders '<json>' | jq '<filter>'` or `for x in A B C; do fxtool get_order \"{\\\"order_id\\\":\\\"$x\\\"}\"; done`. You then read only what the command prints. Approval is as for a direct call. Relative paths in arguments resolve against the workspace root. `fxtool --help` shows more; if `fxtool` is not found, run \"$FX_TOOL_BIN\".",
+        named,
+    );
+    try std.testing.expectEqual(@as(usize, 907), named.len);
+
+    // cmd.exe and PowerShell: the same names, and no shell idioms.
+    const other = codeModeGuidance(&buffer, false, &tools);
+    try std.testing.expectEqualStrings(
+        "Code mode is active: a command run with exec_command can call your other tools. `fxtool TOOL JSON` takes a tool's name and arguments (one JSON object, quoted for this shell; `-` reads it from stdin) as a direct call does and prints only its result. This suits the application tools list_orders and get_order, whose results can be large. Call a tool directly when you want one small result whole. Use fxtool when a result is large or you need only part of it (pipe it through a filter), or to run one tool for many inputs in one loop: you then read only what the command prints. Approval is as for a direct call. Relative paths in arguments resolve against the workspace root. `fxtool --help` shows more; if `fxtool` is not found, run the program the FX_TOOL_BIN variable names.",
+        other,
+    );
+    try std.testing.expectEqual(@as(usize, 777), other.len);
+
+    // One tool named like an fxtool verb: `fxtool call`, in both examples.
+    const verb = codeModeGuidance(&buffer, true, &.{.{ .name = "search", .key = "query" }});
+    for ([_][]const u8{ "the application tool search, whose", "`fxtool call search '<json>'", "do fxtool call search \"{\\\"query\\\":" }) |text| {
+        try std.testing.expect(std.mem.find(u8, verb, text) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, verb, "fxtool search") == null);
+
+    // No tool has a key: the loop calls the first tool with the placeholder.
+    const keyless = codeModeGuidance(&buffer, true, &.{ .{ .name = "alpha" }, .{ .name = "beta" } });
+    try std.testing.expect(std.mem.find(u8, keyless, "do fxtool alpha \"{\\\"KEY\\\":\\\"$x\\\"}\"; done") != null);
+}
+
+test "fork(byok): the CodeMode guidance stays within its cap by naming fewer tools" {
+    var buffer: [code_mode_guidance_max_bytes]u8 = undefined;
+    // Without the host's tools: the compact text, which names none.
+    const compact = codeModeGuidance(&buffer, true, &.{});
+    try std.testing.expectEqualStrings(code_mode_compact_text, compact);
+    try std.testing.expectEqual(@as(usize, 585), compact.len);
+    try std.testing.expect(std.mem.find(u8, compact, "application tool") == null);
+    try std.testing.expectEqualStrings(code_mode_other_shell_text, codeModeGuidance(&buffer, false, &.{}));
+    try std.testing.expectEqual(@as(usize, 689), code_mode_other_shell_text.len);
+    for ([_][]const u8{ "$x", " do ", "'<json" }) |idiom| {
+        try std.testing.expect(std.mem.find(u8, code_mode_other_shell_text, idiom) == null);
+        try std.testing.expect(std.mem.find(u8, code_mode_other_shell_named_text, idiom) == null);
+    }
+
+    var storage: [20][128]u8 = undefined;
+    var tools: [20]CodeModeTool = undefined;
+    for (&storage, &tools, 0..) |*bytes, *tool, index| {
+        bytes.* = @splat('x');
+        _ = try std.mem.print(bytes, "tool_{d:0>2}", .{index});
+        tool.* = .{ .name = bytes[0..7] };
+    }
+    // At most eight names, then a count.
+    const short = codeModeGuidance(&buffer, true, &tools);
+    try std.testing.expect(std.mem.find(u8, short, "tool_06 and tool_07") == null);
+    try std.testing.expect(std.mem.find(u8, short, "tool_06, tool_07 and 12 more, whose") != null);
+
+    // 40-byte names: six fit.
+    for (&storage, &tools) |*bytes, *tool| tool.* = .{ .name = bytes[0..40] };
+    const medium = codeModeGuidance(&buffer, true, &tools);
+    try std.testing.expect(medium.len <= code_mode_guidance_max_bytes);
+    try std.testing.expect(std.mem.find(u8, medium, " and 14 more, whose") != null);
+
+    // The longest names a host may declare: three fit beside cmd.exe's text,
+    // and not one beside the Bash examples, which then name none.
+    for (&storage, &tools) |*bytes, *tool| tool.* = .{ .name = bytes, .key = bytes };
+    const long_other = codeModeGuidance(&buffer, false, &tools);
+    try std.testing.expect(long_other.len <= code_mode_guidance_max_bytes);
+    try std.testing.expect(std.mem.find(u8, long_other, " and 17 more, whose") != null);
+    try std.testing.expectEqualStrings(code_mode_compact_text, codeModeGuidance(&buffer, true, &tools));
 }
 
 /// The syntax of the shell the projection names as the host's default.

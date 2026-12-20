@@ -244,7 +244,9 @@ const RawInput = struct {
     json: []u8,
 };
 
-fn validName(name: []const u8) bool {
+/// fork(byok): pub, since CodeMode's guidance writes a tool's argument name
+/// into a command by the same rule (`tool_bridge_agent.loopKey`).
+pub fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name_bytes) return false;
     for (name) |byte| switch (byte) {
         'a'...'z', 'A'...'Z', '0'...'9', '_', '-' => {},

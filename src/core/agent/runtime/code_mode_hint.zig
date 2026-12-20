@@ -25,16 +25,17 @@ pub const hint_max_bytes: usize = 512;
 
 // The hints' words, model-visible, kept here in one place so a live run can
 // tune them without touching `decide` or `TurnHints`. `{[name]s}` is the
-// tool's name and `{[fxtool]s}` the words that call it (`fxtoolWords`); fx
-// inserts nothing else. The arguments stay a placeholder: the model holds
-// them in the call above the result, and fx puts no text it did not write
-// into a command (R4.4). Both name `exec_command`, since a model otherwise
-// tries `fxtool` in a shell of its provider's, where it does not exist.
+// tool's name and `{[call]f}` the words that call it
+// (`capability.Invocation`); fx inserts nothing else. The arguments stay a
+// placeholder: the model holds them in the call above the result, and fx
+// puts no text it did not write into a command (R4.4). Both name
+// `exec_command`, since a model otherwise tries `fxtool` in a shell of its
+// provider's, where it does not exist.
 const whole_result_text =
-    "Code mode: to filter or total the whole result without reading it, run the tool inside an exec_command call (fxtool exists only there): `{[fxtool]s} {[name]s} '<same JSON arguments>' | jq '<filter>'`, or pipe it to rg, wc or head. Only what the command prints reaches you.";
+    "Code mode: to filter or total the whole result without reading it, run the tool inside an exec_command call (fxtool exists only there): `{[call]f} '<same JSON arguments>' | jq '<filter>'`, or pipe it to rg, wc or head. Only what the command prints reaches you.";
 const many_steps_text =
     "Code mode: {[name]s} was called directly in " ++ std.fmt.comptimePrint("{d}", .{repeat_hint_after_steps}) ++
-    " steps of this turn. To make the remaining calls in one step, loop inside one exec_command call (fxtool exists only there) and print only what you need: `for x in A B C; do {[fxtool]s} {[name]s} \"{{\\\"KEY\\\":\\\"$x\\\"}}\"; done`.";
+    " steps of this turn. To make the remaining calls in one step, loop inside one exec_command call (fxtool exists only there) and print only what you need: `for x in A B C; do {[call]f} \"{{\\\"KEY\\\":\\\"$x\\\"}}\"; done`.";
 /// What stands between a result and its hint.
 const separator = "\n\n";
 
@@ -142,18 +143,12 @@ pub const TurnHints = struct {
     }
 };
 
-/// How a command calls `tool`: a tool named like one of fxtool's verbs runs
-/// only through `call`.
-fn fxtoolWords(tool: []const u8) []const u8 {
-    return if (capability.namedLikeVerb(tool)) "fxtool call" else "fxtool";
-}
-
 /// Writes the hint's text.
 pub fn write(writer: *std.Io.Writer, hint: Hint) std.Io.Writer.Error!void {
-    const words = .{ .fxtool = fxtoolWords(hint.tool), .name = hint.tool };
+    const call: capability.Invocation = .{ .tool = hint.tool };
     switch (hint.kind) {
-        .whole_result => try writer.print(whole_result_text, words),
-        .many_steps => try writer.print(many_steps_text, words),
+        .whole_result => try writer.print(whole_result_text, .{ .call = call }),
+        .many_steps => try writer.print(many_steps_text, .{ .call = call, .name = hint.tool }),
     }
 }
 

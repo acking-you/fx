@@ -47,10 +47,32 @@ fxtool info                      # session, agent, limits, protocol version
   reach (outside fx, the command already ended, another protocol version), 4 busy (nothing
   ran), 5 denied (nothing ran: a permission denial, or the tool's own check refused the call), 6 the tool returned an error, 7 result too large.
 
-The model is told in the `exec_command` guidance, next to the default-shell and bash-first
-sentences (`tool_projection.zig`), in about three lines: what `fxtool` does, `list`/`help`,
-and to use it for large or filtered results and loops, and a direct tool call for a small
-answer.
+The model is told in the last paragraph of the tool guidance, after the default-shell and
+bash-first sentences (`tool_projection.codeModeGuidance`). It says that `fxtool` exists only
+inside an `exec_command` command, how a call is written, when to use it in place of a direct
+call, that approval is as for a direct call, and that relative paths resolve against the
+workspace root. `fxtool --help` has the rest: `list`, `search`, `help`, and the exit codes.
+The paragraph has three variants:
+
+* Bash or Zsh default shell, and the host has tools a command may run again without asking
+  anyone (the same tools as the hints below): it names them as the tools `fxtool` suits, says
+  not to call them directly when a result may be large, when only part of it is needed, or
+  when one tool runs for many inputs, and shows a `jq` filter and a `for` loop that call real
+  tools. The loop fills the tool's first required argument of type string
+  (`tool_bridge_agent.loopKey`), or the placeholder `KEY` when no named tool has one.
+* Bash or Zsh, and no such tools (`fx ask`, the TUI, a subagent, a host without them): a
+  compact text with an `rg` filter and a loop, which points to the shell's own commands for
+  workspace files.
+* cmd.exe or PowerShell: no shell idioms. The host's tools are named when there are any.
+
+Naming the tools is what made a model use `fxtool` from its first step. Measured on eight
+host tool tasks with the hints present: a generic text cut model requests by 45 to 55
+percent, and the text that names the tools cut them by 85 percent, with every answer correct.
+
+The paragraph stays within 1,200 bytes (`code_mode_guidance_max_bytes`). It names at most 8
+tools and counts the rest ("and 3 more"), names fewer when long names would pass the limit,
+and uses the variant without names when not even one fits. A tool named like one of fxtool's
+verbs is written as `fxtool call NAME`.
 
 Name: `fxtool`, not `fx`. A libfx host such as infx has no `fx` binary, and an `fx` shim on
 `PATH` would shadow a user's real fx CLI inside commands.
@@ -89,8 +111,10 @@ Which results carry a hint:
   (`EffectiveToolProjection.code_mode_idioms`). With a `cmd.exe` or PowerShell default shell
   there are no hints.
 * Only in a session with host tools, which today is an ACP session of a libfx or infx host
-  (`acp/prompt.zig`, `codeModeHintTools`). A subagent's turn, `fx ask` and the TUI get none,
-  and run no hint code.
+  (`acp/prompt.zig`). `codeModeTools` lists them before the tool guidance is built, so the
+  guidance names the same tools, and `codeModeHintTools` keeps them for the turn when the
+  projection sets `code_mode_idioms`. A subagent's turn, `fx ask` and the TUI get none, and
+  run no hint code.
 
 fx writes the tool's name into the command and nothing else. The arguments stay a placeholder:
 the model holds them in the call above the result, and fx puts no text it did not write into a
@@ -471,7 +495,7 @@ model gets `exec_command`. Surfaces:
   updates gets the session's options again.
 * libfx runtime config (`fx_runtime_create`): `code_mode` boolean; null follows the setting.
 
-The model is told (`tool_projection.code_mode_guidance`) only when the switch is on and it
+The model is told (`tool_projection.codeModeGuidance`) only when the switch is on and it
 gets `exec_command`. The just-in-time hints need both as well, and a Bash or Zsh default shell.
 
 Off means: no bridge variables in commands, no `fxtool` on `PATH`, no model guidance, no
@@ -513,6 +537,9 @@ tools work from bash with no infx change.
 * Hints: `code_mode_hint.zig` (which results earn a hint, a turn's step count, the exact
   texts), `tool_bridge_agent.zig` (which host tools may carry one), `tool_batch.zig` and
   `tests/tool_flow.zig` (a turn's results with and without hints, and the row without them).
+* Guidance: `tool_projection.zig` (the three variants, their exact texts, the byte limit with
+  128-byte names), `tool_bridge_agent.zig` (each tool's loop key), and `acp/prompt.zig` (the
+  guidance and the hints name the same tools, never one that needs approval).
 * End to end: `fx ask` against the fake gateway, where the model runs
   `fxtool read_file ... | wc -c`; ACP with a permission prompt answered by the client; infx: a
   host tool called through `fxtool` from a command.
