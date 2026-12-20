@@ -1,8 +1,37 @@
 # fx
 
-## 0.0.22
+## 0.0.24
 
 <!-- release:start -->
+
+**Models now use CodeMode: fx names an app's tools and repeats the `fxtool` command where it pays. Commands report their end and exit code, and an embedded runtime keeps its home and key from the programs it starts.**
+
+### New Features
+
+- In CodeMode, fx names an app's read-only tools in its guidance and adds the `fxtool` command to large or repeated tool results, so models filter and loop in one command.
+
+### Fixes
+
+- A command that `exec_command` runs without a terminal has no input: its stdin reads end-of-file, so `cat`, `rg PATTERN` and `fxtool TOOL -` no longer wait for the yield window.
+- Command results now start with the exit code or session and keep both the start and end of long output, with a count of what was left out and how to read it.
+- ACP clients get a running command's output at most every 100 ms instead of once per chunk.
+- A command that calls `fxtool` in a loop gets a summary line for its first three results only, not one for every call.
+- Programs an embedded runtime starts keep the host's `HOME` and environment, and no longer receive the runtime's API key, base URL, or provider variables.
+- A base URL fx cannot use is refused, with the reason, when an embedded runtime is created and by `fx/provider/configure`, instead of the key going to `api.openai.com`.
+- An app that embeds fx as a library is no longer started a second time when the agent runs a routine command such as `git status` in auto mode.
+- In auto mode, a command that names its own shell always goes to the safety review, and fx no longer starts that shell before the review.
+
+<!-- release:end -->
+
+## 0.0.23
+
+**CodeMode: a command the agent runs can call the agent's tools with `fxtool`.**
+
+### New Features
+
+- A command that `exec_command` runs can call every tool of the session, including a libfx host's tools, with `fxtool TOOL JSON`, and the result goes to the command's standard output. CodeMode is on by default; `/code-mode off`, the `code_mode` setting, or libfx's `code_mode` config turns it off.
+
+## 0.0.22
 
 **fx is safer to embed: libfx no longer ends a runtime when the host reads slowly, and an embedded runtime keeps to its own keys.**
 
@@ -21,8 +50,6 @@
 ### Release
 
 - A release builds only after the whole CI suite passes, takes the libfx archives that CI built, and the GitHub release creates its tag on the released commit.
-
-<!-- release:end -->
 
 ## 0.0.21
 

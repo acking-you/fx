@@ -775,6 +775,41 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
 - Release: CI green on 281731e9 (run 49698964946); version bumped to 0.0.23 and byok
   fast-forwarded to this branch, which releases fx v0.0.23 with CodeMode on by default.
   Next: move infx feat/code-mode to v0.0.23 (prepare-native.py --all --record, vendor/fx).
+- CodeMode measured on a Grok model, and what it fixed (2026-12-21, PRs 53 to 58):
+  - Method: infx drove this engine over ACP against a local Responses gateway to grok-4.7, full
+    access, CodeMode on. 8 host tool tasks, 6 held-out host tool tasks that were not used to
+    choose any wording, and 12 repository tasks, each graded against fixed answers or tests.
+    A scripted model reproduced every defect before its fix.
+  - Found on 0.0.23: the model never called `fxtool` (0 calls in 16 task runs); a command
+    without a tty waited 10 s on an open stdin pipe; a long result hid its end and exit code;
+    an ACP exec card sent its whole output with every chunk (109 MB for 70 KB); an embedded
+    runtime gave its programs its state folder as HOME and its API key; a base URL fx would
+    not use fell back to api.openai.com with the host's key; a libfx host was started a second
+    time by the routine command check; a command that named its own shell skipped the review;
+    a loop of `fxtool` calls filled its result with summary lines.
+  - After: 8 host tool tasks went from 250 and 155 model requests (two baseline rounds) to 25,
+    392 s and 381 s to 195 s, 4.39M and 3.48M tokens to 1.09M; the 6 held-out tasks from 228
+    requests to 29, 475 s to 171 s, 3.52M tokens to 1.37M; every answer correct before and
+    after. The 12 repository tasks, which have no host tools, went from 1917 s to 1269 s and
+    11.67M tokens to 9.83M; 10 and 9 of 12 got full marks, and the one that differs passes 5 of
+    7 runs on 0.0.23 and 3 of 8 after, with the model undecided in both about one `export`.
+  - In auto mode the same host tool tasks went from 164 requests to 48 and 3.22M tokens to
+    1.37M, but wall time did not improve: 339 s before, 378 s after, and 309 s in an earlier
+    run of the stack. In a libfx host every `exec_command` call is reviewed, and each review
+    is a full request to the session's model: with `FX_REVIEW_MODEL` set, the review request
+    of a `byok` connection still names the session's model (scripted model, 2026-12-21). A
+    reviewer model for `byok` is the next step for auto mode, and is not built.
+  - Not done, by decision: no new review-free command form (`docs/fork-port/exec-tools.md`);
+    bash-first `auto` still follows the permission mode as before, and turning it on only in
+    full access waits for the owner; a retry budget for an embedded runtime's model requests
+    is designed and not built; zsh's `=cmd` gap in the routine command parity tests is open.
+  - A full local unit run on the stack: 20058 pass, 31 skip, 2 fail. Both failures are this
+    machine's: "doctor reports command auth program resolution" also fails on 0.0.23 here, and
+    a `tool_bridge/sock.zig` test's socket path is over macOS's 104 bytes in a deep worktree.
+- Release: CI green on 09a31b23 (runs 50668689888 and 50668684382), the top of the stack of
+  PRs 53 to 58; version bumped to 0.0.24 and byok fast-forwarded to this branch, which
+  releases fx v0.0.24. Next: move infx to v0.0.24 (prepare-native.py --all --record,
+  vendor/fx) and release it as 0.3.0.
   - CI for round 17 (d12b1cb8): all 8 unit shards and builds green; "Format and source checks"
     was cancelled when Setup Zig timed out (ziglang.org download).
   - Full local unit run had 10 failures in unrelated areas (rex_rule, change_tracker as root,
