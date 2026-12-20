@@ -264,6 +264,14 @@ cmd `/D /S /C`, powershell `-NoLogo [-NoProfile] -NonInteractive -Command`). Reu
    * `permissionNameForTool`: `exec_command` keeps `target_kind == .command_cwd` →
      `"run_command"` (already the first line) so existing `run_command` permission rules
      apply; `write_stdin` → its own name, `requires_approval=false`.
+   * `routineInFxShell`: in auto mode a routine command
+     (`command_effect.knownReversibleAutoCommand`) skips the safety review only in the shell
+     fx picks, which is the call without a `shell` argument. A call that names a `shell`, even
+     the user's own, goes to review (`execCallNamesShell`). The model chooses that path, and it
+     can be any file named `bash` or `zsh`: on the routine path admission would start it as a
+     login shell to read its names, before any decision, and the command would then run in it
+     unreviewed. Upstream's `shell` tool takes a shell only for a tty run, which never takes
+     the routine path.
 6. `LabelArgKind` (tool_dispatch.zig ~line 450): upstream has `.session_id`/`.action` but
    no `.cmd` — add `.cmd` and teach `tool_specs.toolLabelValue` + `tool_presentation`
    `formatPlainAction` to read `args.cmd` (byok versions); `.session_id` must render

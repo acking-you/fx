@@ -1576,13 +1576,9 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto) {
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
-            if (command.execution_mode == .captured and
-                try command_effect.knownReversibleAutoCommand(
-                    arena,
-                    command.command,
-                    false,
-                ))
-            {
+            // fork(byok): upstream's test of a captured routine command, less
+            // an `exec_command` call that names its own shell.
+            if (try routineInFxShell(input, arena, call, command)) {
                 switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
                     .clear => |grant_epoch| return withShellGrantEpoch(
                         shellPermissionOutcome(command, .once, .auto_mode),
@@ -3225,7 +3221,7 @@ fn execCommandContext(
         try pathing.resolveWorkspaceOrExternalPath(arena, input.workspace_root, cwd_arg);
     var login_shell_buffer: [4096]u8 = undefined;
     const configured = exec_shell.configuredOrDefaultLoginShellInto(&login_shell_buffer);
-    const requested = tool_args.nullablePlaceholderStringArg(args, "shell") orelse configured;
+    const requested = execShellArg(args) orelse configured;
     return .{
         .command = command,
         .resolved_cwd = cwd,
@@ -3239,6 +3235,38 @@ fn execCommandContext(
 fn isExecCommandCall(input: Input, call: ToolCall) bool {
     const tool = registeredTool(input, call.name) orelse return false;
     return tool.executor_kind == .exec_command;
+}
+
+/// fork(byok): the shell an `exec_command` call names for itself, or null
+/// when it leaves the choice to fx.
+fn execShellArg(args: std.json.ObjectMap) ?[]const u8 {
+    return tool_args.nullablePlaceholderStringArg(args, "shell");
+}
+
+/// fork(byok): whether the call is an `exec_command` call that names its own
+/// shell, which can be any file named like a shell.
+fn execCallNamesShell(input: Input, arena: Allocator, call: ToolCall) !bool {
+    if (!isExecCommandCall(input, call)) return false;
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    return execShellArg(args) != null;
+}
+
+/// fork(byok): whether a command may take the routine path that skips review
+/// in auto mode: a captured command of a routine form, in the shell fx
+/// picks. A shell the model names never takes it, even the user's own: the
+/// path's name check would start that program as a login shell before any
+/// decision, and the command would then run in it unreviewed (R4.4, R4.5).
+/// The test "a routine exec_command that names its own shell goes to review
+/// and starts no capture" pins it.
+fn routineInFxShell(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    command: command_admission.CommandContext,
+) !bool {
+    if (command.execution_mode != .captured) return false;
+    if (try execCallNamesShell(input, arena, call)) return false;
+    return command_effect.knownReversibleAutoCommand(arena, command.command, false);
 }
 
 pub const PlaceError = sandbox_policy.PlaceError;
@@ -13219,6 +13247,96 @@ test "fork(byok): exec_command is refused before any permission step while the s
     input.sandbox_policy = null;
     const off = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expect(off.tool_failure == null);
+}
+
+/// fork(byok): a shell path only the model would name, and how many captures
+/// `recordingSnapshotCapture` ran, in all and for that path. The capture runs
+/// on the snapshot owner's thread.
+const model_named_shell = "/Users/example/tools/bash";
+var recorded_captures: std.atomic.Value(usize) = .init(0);
+var recorded_model_shell_captures: std.atomic.Value(usize) = .init(0);
+
+fn recordingSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    _ = recorded_captures.fetchAdd(1, .monotonic);
+    if (std.mem.eql(u8, request.shell_path, model_named_shell)) {
+        _ = recorded_model_shell_captures.fetchAdd(1, .monotonic);
+    }
+    return noNamesSnapshotCapture(request);
+}
+
+test "fork(byok): a routine exec_command that names its own shell goes to review and starts no capture" {
+    if (comptime !command_runner.runs_from_snapshot) return error.SkipZigTest;
+    recorded_captures.store(0, .monotonic);
+    recorded_model_shell_captures.store(0, .monotonic);
+    shell_snapshot.resetProcessOwnerForTest(recordingSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const named = try requestPermissionOutcome(input, arena, .{
+        .id = "model-shell",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"git status --short\",\"shell\":\"" ++ model_named_shell ++ "\"}",
+    }, .auto, &.{});
+    // Admission starts no program for a shell the model names.
+    try std.testing.expectEqual(@as(usize, 0), recorded_captures.load(.monotonic));
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        named.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    // Without `shell` the same command runs in the shell fx picks and still skips review.
+    const picked = try requestPermissionOutcome(input, arena, .{
+        .id = "fx-shell",
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"git status --short\"}",
+    }, .auto, &.{});
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_mode,
+        picked.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(@as(usize, 1), recorded_captures.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), recorded_model_shell_captures.load(.monotonic));
+}
+
+test "fork(byok): only an exec_command call with a shell path in its arguments names its own shell" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    const cases = [_]struct { name: []const u8, arguments_json: []const u8, names_shell: bool }{
+        .{ .name = "exec_command", .arguments_json = "{\"cmd\":\"ls\",\"shell\":\"" ++ model_named_shell ++ "\"}", .names_shell = true },
+        // Even the shell fx would pick: the call, not fx, chose it.
+        .{ .name = "exec_command", .arguments_json = "{\"cmd\":\"ls\",\"shell\":\"/bin/zsh\"}", .names_shell = true },
+        .{ .name = "exec_command", .arguments_json = "{\"cmd\":\"ls\"}", .names_shell = false },
+        // What `execCommandContext` reads as no shell: admission binds fx's
+        // pick, and Unified Exec refuses to run anything else under it.
+        .{ .name = "exec_command", .arguments_json = "{\"cmd\":\"ls\",\"shell\":null}", .names_shell = false },
+        .{ .name = "exec_command", .arguments_json = "{\"cmd\":\"ls\",\"shell\":\"null\"}", .names_shell = false },
+        .{ .name = "exec_command", .arguments_json = "{\"cmd\":\"ls\",\"shell\":7}", .names_shell = false },
+        // Upstream's `shell` tool takes a shell only for a tty run, which never skips review.
+        .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"shell\":\"/bin/bash\"}", .names_shell = false },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "names-shell", .name = case.name, .arguments_json = case.arguments_json };
+        try std.testing.expectEqual(case.names_shell, try execCallNamesShell(input, arena, call));
+    }
 }
 
 test "command admission default cwd recovery still requires permission" {
