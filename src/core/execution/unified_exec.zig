@@ -2020,13 +2020,14 @@ test "fork(byok): a command without a terminal reads end-of-file on stdin" {
 }
 
 test "non-tty write_stdin accepts polling and control-c only" {
-    if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (!Manager.supported()) return error.SkipZigTest;
+    const windows = builtin.target.os.tag == .windows;
     var manager = Manager.init(std.testing.allocator);
     defer manager.deinit();
     var first = try manager.exec(std.testing.allocator, .{
-        .command = "sleep 30",
-        .cwd = "/tmp",
-        .yield_time_ms = 250,
+        .command = if (windows) "Start-Sleep -Seconds 30" else "sleep 30",
+        .cwd = if (windows) "." else "/tmp",
+        .yield_time_ms = if (windows) 1_000 else 250,
     });
     const process_id = first.process_id.?;
     first.deinit(std.testing.allocator);
@@ -2034,10 +2035,12 @@ test "non-tty write_stdin accepts polling and control-c only" {
         std.testing.allocator,
         .{ .process_id = process_id, .chars = "input" },
     ));
+    // fork(byok): control-C needs no stdin. On Windows it ends the command's
+    // job, and this is the test of that branch of `Process.write`.
     var interrupted = try manager.writeStdin(std.testing.allocator, .{
         .process_id = process_id,
         .chars = "\x03",
-        .yield_time_ms = 2_000,
+        .yield_time_ms = if (windows) 5_000 else 2_000,
     });
     defer interrupted.deinit(std.testing.allocator);
     try std.testing.expectEqual(Manager.Status.exited, interrupted.status);
