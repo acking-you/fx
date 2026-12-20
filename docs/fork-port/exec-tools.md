@@ -72,14 +72,44 @@ stdin is the null device (`/dev/null`, `NUL` on Windows), so a read ends at once
 Descriptions: byok's `exec_command_description` / `write_stdin_description`, except for
 the stdin wording. byok said `tty=false` "uses plain pipes" and called the session "a pipe
 session"; this tree says the command gets no input and its stdin reads end-of-file.
+byok's exec_command description ended with "Output is continuously drained, bounded, and
+UTF-8 safe."; this tree says what a result starts with and that long output keeps its start
+and end around a counted marker. Both tools' `max_output_tokens` says it is the bytes kept of
+each stream, 4 a token, in place of byok's "Output token budget".
 
 Model result body (both tools), `formatResult`:
 ```json
-{"chunk_id":"a1b2c3","wall_time_seconds":0.412,"output":"<stdout>\n<stderr>",
- "exit_code":0,"signal":null,"session_id":7,"original_token_count":12}
+{"exit_code":0,"wall_time_seconds":0.412,"chunk_id":"a1b2c3","original_token_count":12,
+ "output":"<stdout>\n<stderr>"}
 ```
-`exit_code`/`signal` only when exited, `session_id` only while running. A `.failure`
-result is returned when exited with nonzero code or a signal (same body).
+The state comes first and `output` last. The state is one key: `session_id` while the
+command runs (even when its snapshot already carries an exit code), and once it has ended
+`signal` when a signal ended it, else `exit_code`, which is `null` when the code is unknown.
+A `.failure` result is returned when exited with nonzero code or a signal (same body).
+
+Each stream is a snapshot that keeps `max_output_tokens` at 4 bytes a token (default 10000
+tokens, at most 1 MiB), its first and last halves around a counted marker past that (see
+`fx/unifiedExec/writeStdin` below). The body is at most `min(max_tool_result_bytes, 16 KiB)`,
+the size the result store keeps inline, so the generic 4 KiB preview never replaces it. When
+the output does not fit, or fx cut a stream, the body shows the output's start and end, each
+edge on a code point boundary, around one marker. Its count is the command's total bytes
+less the bytes shown, exact for UTF-8 output. The whole joined output first goes to the
+session's tool results (`result_store.storeLargeResultManaged`, or `storeLargeResult` for a
+legacy folder) when the session keeps them, the text has no NUL byte, and it is at most
+8 MiB. The marker then has one of three wordings:
+
+* `\n[... N bytes omitted; read_tool_result with handle H reads the whole output, K bytes ...]\n`
+  when fx kept every byte of both streams.
+* `\n[... N bytes omitted; read_tool_result with handle H reads the K bytes fx kept (its
+  start and end); for the rest rerun the command with a filter or redirect its output to a
+  file ...]\n` when fx cut a stream; the stored text holds that stream's own marker.
+* `\n[... N bytes omitted and not kept; rerun the command with a filter or redirect its
+  output to a file ...]\n` when nothing was stored.
+
+A view of a stream fx cut shows at most `max_output_tokens * 4 - 8` bytes, so it never
+reaches that stream's own marker and the model sees one marker. When even the marker does
+not fit (a `max_tool_result_bytes` near zero), the body passes the budget and the result
+pipeline previews it, still with the state first.
 Side channels: `ToolResultMemory{command_artifact_handle, command_process_presentation}`
 via `tool_dispatch.reportToolResultMemory`; `ctx.command_result_json_sink` gets
 `CommandResult.foreground{command,cwd,exit_code,signal,duration_ms,stdout_bytes,stderr_bytes,

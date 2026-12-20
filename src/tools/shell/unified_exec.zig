@@ -3,6 +3,8 @@ const builtin = @import("builtin");
 const command_admission = @import("../../core/permissions/command_admission.zig");
 const command_contract = @import("../../core/execution/command_contract.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
+const result_store = @import("../../core/session/result_store.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const shell_resolver = @import("../../core/execution/exec_shell.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -203,7 +205,7 @@ pub fn callExec(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolIn
     if (ctx.command_result_json_sink) |sink| {
         sink.* = commandResultJson(ctx.allocator, input.cmd, cwd, result) catch return error.OutOfMemory;
     }
-    const body = formatResult(ctx.allocator, result) catch return error.OutOfMemory;
+    const body = formatResult(ctx, result, input.max_output_tokens) catch return error.OutOfMemory;
     return if (result.status == .exited and
         ((result.exit_code orelse 0) != 0 or result.signal != null))
         .{ .failure = body }
@@ -235,7 +237,7 @@ pub fn callWrite(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolI
             result,
         ) catch return error.OutOfMemory;
     }
-    const body = formatResult(ctx.allocator, result) catch return error.OutOfMemory;
+    const body = formatResult(ctx, result, input.max_output_tokens) catch return error.OutOfMemory;
     return if (result.status == .exited and
         ((result.exit_code orelse 0) != 0 or result.signal != null))
         .{ .failure = body }
@@ -315,30 +317,223 @@ fn commandResultJson(alloc: Allocator, command: []const u8, cwd: []const u8, res
     return foreground.toJson(alloc);
 }
 
-fn formatResult(alloc: Allocator, result: unified_exec.Manager.Result) ![]u8 {
+/// fork(byok): the closing of a result body after its output's text.
+const body_end = "\"}";
+
+/// fork(byok): bytes kept between a view's shown halves and the markers fx
+/// put in a stream it cut. That stream's kept halves are at least
+/// `limit / 2 - 3` bytes, and a view of at most `limit - marker_guard_bytes`
+/// shows at most `limit / 2 - 4` from each end, so it never reaches them.
+const marker_guard_bytes: usize = 8;
+
+/// fork(byok): the model's view of a command result. The state comes first
+/// (`session_id` while the command runs, `exit_code` or `signal` once it has
+/// ended), then `wall_time_seconds`, `chunk_id`, `original_token_count`, and
+/// `output` last. The body stays within `inlineResultBytes`, so the generic
+/// 4 KiB preview of a stored result never replaces it: output that does not
+/// fit keeps its start and end around one marker that counts the bytes left
+/// out and says how to read them. Caller owns the body.
+fn formatResult(ctx: tool_dispatch.DispatchContext, result: unified_exec.Manager.Result, max_output_tokens: ?u64) ![]u8 {
+    const alloc = ctx.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.writeByte('{');
-    var combined: std.ArrayList(u8) = .empty;
-    defer combined.deinit(alloc);
-    try combined.appendSlice(alloc, result.stdout);
-    if (result.stderr.len > 0) {
-        if (combined.items.len > 0) try combined.append(alloc, '\n');
-        try combined.appendSlice(alloc, result.stderr);
+    const joined = try joinOutput(alloc, result);
+    defer alloc.free(joined);
+    try writeHeader(&out.writer, result);
+    const fixed_bytes = out.written().len + body_end.len;
+    const budget = inlineResultBytes(ctx);
+    const core_cut = result.stdout_truncated or result.stderr_truncated;
+    if (!core_cut and fixed_bytes + encodedBytes(joined) <= budget) {
+        try std.json.Stringify.encodeJsonStringChars(joined, .{}, &out.writer);
+    } else {
+        try writeCutOutput(ctx, &out.writer, result, joined, .{
+            .room = budget -| fixed_bytes,
+            .max_content = if (core_cut) unified_exec.maxOutputBytes(max_output_tokens) -| marker_guard_bytes else joined.len,
+        });
     }
-    if (result.chunk_id) |chunk_id| {
-        try out.writer.writeAll("\"chunk_id\":");
-        try std.json.Stringify.value(chunk_id[0..], .{}, &out.writer);
-        try out.writer.writeByte(',');
-    }
-    try out.writer.print("\"wall_time_seconds\":{d:.3},\"output\":", .{result.wall_time_seconds});
-    try std.json.Stringify.value(combined.items, .{}, &out.writer);
-    if (result.exit_code) |code| try out.writer.print(",\"exit_code\":{d}", .{code});
-    if (result.signal) |signal| try out.writer.print(",\"signal\":{d}", .{signal});
-    if (result.process_id) |id| try out.writer.print(",\"session_id\":{d}", .{id});
-    const original_token_count = (result.stdout_bytes +| result.stderr_bytes +| 3) / 4;
-    try out.writer.print(",\"original_token_count\":{d}}}", .{original_token_count});
+    try out.writer.writeAll(body_end);
     return out.toOwnedSlice();
+}
+
+/// fork(byok): stdout, then a newline and stderr when both have text.
+/// Caller owns the text.
+fn joinOutput(alloc: Allocator, result: unified_exec.Manager.Result) ![]u8 {
+    if (result.stdout.len == 0 or result.stderr.len == 0) return std.mem.concat(alloc, u8, &.{ result.stdout, result.stderr });
+    return std.mem.concat(alloc, u8, &.{ result.stdout, "\n", result.stderr });
+}
+
+/// fork(byok): every key of a result body up to the opening quote of
+/// `output`'s text.
+fn writeHeader(writer: *std.Io.Writer, result: unified_exec.Manager.Result) !void {
+    try writer.writeByte('{');
+    try writeState(writer, result);
+    try writer.print(",\"wall_time_seconds\":{d:.3}", .{result.wall_time_seconds});
+    if (result.chunk_id) |chunk_id| {
+        try writer.writeAll(",\"chunk_id\":");
+        try std.json.Stringify.value(chunk_id[0..], .{}, writer);
+    }
+    const original_token_count = (result.stdout_bytes +| result.stderr_bytes +| 3) / 4;
+    try writer.print(",\"original_token_count\":{d},\"output\":\"", .{original_token_count});
+}
+
+/// fork(byok): a running command's session, or how an ended one ended. A
+/// snapshot of a running command can carry an exit code; the model gets it
+/// with the poll that reports the end.
+fn writeState(writer: *std.Io.Writer, result: unified_exec.Manager.Result) !void {
+    switch (result.status) {
+        .running => if (result.process_id) |id|
+            try writer.print("\"session_id\":{d}", .{id})
+        else
+            try writer.writeAll("\"session_id\":null"),
+        .exited => if (result.signal) |signal|
+            try writer.print("\"signal\":{d}", .{signal})
+        else if (result.exit_code) |code|
+            try writer.print("\"exit_code\":{d}", .{code})
+        else
+            try writer.writeAll("\"exit_code\":null"),
+    }
+}
+
+/// fork(byok): the most bytes a command result body may take: the session's
+/// tool result limit, and never more than the result store keeps inline.
+fn inlineResultBytes(ctx: tool_dispatch.DispatchContext) usize {
+    return @min(ctx.max_tool_result_bytes, result_store.large_result_threshold_bytes);
+}
+
+/// fork(byok): bytes `text` takes as JSON string characters.
+fn encodedBytes(text: []const u8) usize {
+    var buffer: [64]u8 = undefined;
+    var counter: std.Io.Writer.Discarding = .init(&buffer);
+    // A discarding writer never fails.
+    std.json.Stringify.encodeJsonStringChars(text, .{}, &counter.writer) catch unreachable;
+    return @intCast(counter.fullCount());
+}
+
+/// fork(byok): how much of a command's output a cut view may show:
+/// `max_content` bytes of content, encoded in at most `room` bytes with the
+/// marker.
+const ViewLimits = struct { room: usize, max_content: usize };
+
+/// fork(byok): writes a view of `joined` that keeps its start and end around
+/// one marker. The whole output goes to the session's tool results first, so
+/// the marker can name the handle that reads it. When even the marker does
+/// not fit, the body passes the budget and the pipeline previews it; the
+/// state still comes first.
+fn writeCutOutput(
+    ctx: tool_dispatch.DispatchContext,
+    writer: *std.Io.Writer,
+    result: unified_exec.Manager.Result,
+    joined: []const u8,
+    limits: ViewLimits,
+) !void {
+    const handle = try keepOutput(ctx, joined);
+    defer if (handle) |value| ctx.allocator.free(value);
+    var notice: ViewNotice = .{
+        .omitted_bytes = result.stdout_bytes +| result.stderr_bytes,
+        .handle = handle,
+        .kept_bytes = joined.len,
+        .core_cut = result.stdout_truncated or result.stderr_truncated,
+    };
+    const widest_marker = try encodedMarkerBytes(ctx.allocator, notice);
+    const shown = fitEnds(joined, limits.max_content, limits.room -| widest_marker);
+    notice.omitted_bytes = omittedBytes(result, shown, joined.len);
+    var marker: std.Io.Writer.Allocating = .init(ctx.allocator);
+    defer marker.deinit();
+    try writeViewMarker(&marker.writer, notice);
+    try std.json.Stringify.encodeJsonStringChars(shown.head, .{}, writer);
+    try std.json.Stringify.encodeJsonStringChars(marker.written(), .{}, writer);
+    try std.json.Stringify.encodeJsonStringChars(shown.tail, .{}, writer);
+}
+
+/// fork(byok): the largest start and end of `text` that `unified_exec.ends`
+/// keeps for a content size of at most `max_content` and whose JSON encoding
+/// fits in `room` bytes; empty ends when nothing fits. Pure. The encoded size
+/// only grows with the content size, so a binary search finds it.
+fn fitEnds(text: []const u8, max_content: usize, room: usize) unified_exec.Ends {
+    // A shown byte takes at least one encoded byte and each edge moves at
+    // most a character's worth, so a larger content size cannot fit.
+    var low: usize = 0;
+    var high: usize = @min(max_content, room +| 2 * text_utils.max_incomplete_utf8_tail);
+    while (low < high) {
+        const middle = low + (high - low + 1) / 2;
+        if (endsEncodedBytes(unified_exec.ends(text, middle)) <= room) low = middle else high = middle - 1;
+    }
+    const shown = unified_exec.ends(text, low);
+    if (endsEncodedBytes(shown) > room) return .{ .head = "", .tail = "" };
+    return shown;
+}
+
+fn endsEncodedBytes(shown: unified_exec.Ends) usize {
+    return encodedBytes(shown.head) +| encodedBytes(shown.tail);
+}
+
+/// fork(byok): the command's bytes a view leaves out: its totals less the
+/// bytes it shows, not counting the newline that joins stdout and stderr.
+/// Exact for UTF-8 output; a byte shown as `\xNN` counts as four.
+fn omittedBytes(result: unified_exec.Manager.Result, shown: unified_exec.Ends, joined_len: usize) usize {
+    var shown_bytes = shown.head.len + shown.tail.len;
+    if (result.stdout.len > 0 and result.stderr.len > 0) {
+        const newline = result.stdout.len;
+        const in_tail = shown.tail.len > 0 and newline >= joined_len - shown.tail.len;
+        if (newline < shown.head.len or in_tail) shown_bytes -= 1;
+    }
+    return (result.stdout_bytes +| result.stderr_bytes) -| shown_bytes;
+}
+
+/// fork(byok): keeps a command's whole joined output in the session's tool
+/// results, so read_tool_result can read what a view leaves out. Null when
+/// the session keeps no tool results, when the text is not model-safe (a NUL
+/// byte), or when it is longer than the store takes. Caller owns the handle.
+fn keepOutput(ctx: tool_dispatch.DispatchContext, output: []const u8) error{OutOfMemory}!?[]u8 {
+    if (ctx.session_child_capability == null and ctx.tool_result_dir == null) return null;
+    if (!text_utils.isModelSafeText(output) or output.len > result_store.stored_text_max_bytes) return null;
+    const stored = if (ctx.session_child_capability) |capability|
+        result_store.storeLargeResultManaged(ctx.allocator, capability, ctx.tool_call_id, ctx.tool_call_name, output)
+    else
+        result_store.storeLargeResult(ctx.allocator, ctx.tool_result_dir.?, ctx.tool_call_id, ctx.tool_call_name, output);
+    return stored catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        // Safe to go on: the view's marker then says the bytes were not kept.
+        debug_trace.logf("tools", "exec output not kept err={s} bytes={d}", .{ @errorName(err), output.len });
+        return null;
+    };
+}
+
+/// fork(byok): what a view's marker says: the bytes it left out, and where
+/// to read them when the session kept the output.
+const ViewNotice = struct {
+    omitted_bytes: usize,
+    handle: ?[]const u8,
+    /// Bytes under `handle`: the whole output, or what fx kept of a stream
+    /// it cut when `core_cut`.
+    kept_bytes: usize,
+    core_cut: bool,
+};
+
+/// fork(byok): the one marker a view shows the model, in one of three
+/// wordings: the handle reads the whole output, the handle reads what fx
+/// kept of it, or nothing was kept.
+fn writeViewMarker(writer: *std.Io.Writer, notice: ViewNotice) !void {
+    const rerun = "rerun the command with a filter or redirect its output to a file";
+    const handle = notice.handle orelse
+        return writer.print("\n[... {d} bytes omitted and not kept; " ++ rerun ++ " ...]\n", .{notice.omitted_bytes});
+    if (!notice.core_cut) return writer.print(
+        "\n[... {d} bytes omitted; read_tool_result with handle {s} reads the whole output, {d} bytes ...]\n",
+        .{ notice.omitted_bytes, handle, notice.kept_bytes },
+    );
+    return writer.print(
+        "\n[... {d} bytes omitted; read_tool_result with handle {s} reads the {d} bytes fx kept (its start and end); for the rest " ++ rerun ++ " ...]\n",
+        .{ notice.omitted_bytes, handle, notice.kept_bytes },
+    );
+}
+
+/// fork(byok): bytes the marker takes as JSON string characters with its
+/// count at its widest.
+fn encodedMarkerBytes(alloc: Allocator, notice: ViewNotice) !usize {
+    var marker: std.Io.Writer.Allocating = .init(alloc);
+    defer marker.deinit();
+    try writeViewMarker(&marker.writer, notice);
+    return encodedBytes(marker.written());
 }
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -361,13 +556,304 @@ test "unified exec tool formats a completed result" {
         .stderr_truncated = false,
     };
     defer result.deinit(std.testing.allocator);
-    const body = try formatResult(std.testing.allocator, result);
+    const body = try formatResult(.{ .allocator = std.testing.allocator }, result, null);
     defer std.testing.allocator.free(body);
     try std.testing.expect(std.mem.find(u8, body, "\"exit_code\":0") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"chunk_id\":\"a1b2c3\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"output\":\"ok\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"wall_time_seconds\":0.000") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"original_token_count\":1") != null);
+}
+
+/// fork(byok): a result as the manager returns it, owning copies of the
+/// streams, with `stdout_bytes` and `stderr_bytes` set to their lengths.
+fn testResult(alloc: Allocator, stdout: []const u8, stderr: []const u8) !unified_exec.Manager.Result {
+    const out = try alloc.dupe(u8, stdout);
+    errdefer alloc.free(out);
+    return .{
+        .stdout = out,
+        .stderr = try alloc.dupe(u8, stderr),
+        .stdout_bytes = stdout.len,
+        .stderr_bytes = stderr.len,
+        .stdout_truncated = false,
+        .stderr_truncated = false,
+    };
+}
+
+/// fork(byok): 2,400 numbered lines and a verdict, like the command whose
+/// verdict line the model never saw. Caller owns the text.
+fn testVerdictOutput(alloc: Allocator) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    for (1..2401) |line| try out.writer.print("line {d} ......................\n", .{line});
+    try out.writer.writeAll("FINAL_VERDICT_OK\n");
+    return out.toOwnedSlice();
+}
+
+/// fork(byok): the exec_command body of that verdict output with exit code
+/// 3, formatted with no store. Caller owns the body.
+fn testVerdictBody(alloc: Allocator) ![]u8 {
+    const stdout = try testVerdictOutput(alloc);
+    defer alloc.free(stdout);
+    var result = try testResult(alloc, stdout, "");
+    defer result.deinit(alloc);
+    result.exit_code = 3;
+    return formatResult(.{ .allocator = alloc }, result, null);
+}
+
+/// fork(byok): a cut view's start, the count its one marker gives, the
+/// marker, and its end.
+const TestView = struct { head: []const u8, omitted: usize, marker: []const u8, tail: []const u8 };
+
+fn testView(output: []const u8) !TestView {
+    const open = "\n[... ";
+    const close = " ...]\n";
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "bytes omitted"));
+    const start = std.mem.find(u8, output, open) orelse return error.TestExpectedMarker;
+    const end = (std.mem.findPos(u8, output, start, close) orelse return error.TestExpectedMarker) + close.len;
+    const count_end = std.mem.findScalarPos(u8, output, start + open.len, ' ') orelse return error.TestExpectedMarker;
+    return .{
+        .head = output[0..start],
+        .omitted = try std.fmt.parseInt(usize, output[start + open.len .. count_end], 10),
+        .marker = output[start..end],
+        .tail = output[end..],
+    };
+}
+
+/// fork(byok): the handle a view's marker names.
+fn testHandle(marker: []const u8) ![]const u8 {
+    const before = "read_tool_result with handle ";
+    const start = (std.mem.find(u8, marker, before) orelse return error.TestExpectedHandle) + before.len;
+    const end = std.mem.findScalarPos(u8, marker, start, ' ') orelse return error.TestExpectedHandle;
+    return marker[start..end];
+}
+
+test "fork(byok): the state of an exec result comes before its output" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        status: unified_exec.Manager.Status,
+        exit_code: ?i32 = null,
+        signal: ?u8 = null,
+        process_id: ?u64 = null,
+        state: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .status = .exited, .exit_code = 3, .state = "{\"exit_code\":3," },
+        .{ .status = .exited, .signal = 9, .state = "{\"signal\":9," },
+        .{ .status = .running, .process_id = 7, .state = "{\"session_id\":7," },
+        .{ .status = .exited, .state = "{\"exit_code\":null," },
+        // A running command's snapshot can carry an exit code it has not
+        // reported yet; while it runs the model sees only its session.
+        .{ .status = .running, .exit_code = 0, .process_id = 7, .state = "{\"session_id\":7," },
+    };
+    for (cases) |case| {
+        var result = try testResult(alloc, "ok", "");
+        defer result.deinit(alloc);
+        result.status = case.status;
+        result.exit_code = case.exit_code;
+        result.signal = case.signal;
+        result.process_id = case.process_id;
+        const body = try formatResult(.{ .allocator = alloc }, result, null);
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.startsWith(u8, body, case.state));
+        try std.testing.expect(std.mem.endsWith(u8, body, ",\"output\":\"ok\"}"));
+        const states = std.mem.count(u8, body, "\"exit_code\"") + std.mem.count(u8, body, "\"signal\"") +
+            std.mem.count(u8, body, "\"session_id\"");
+        try std.testing.expectEqual(@as(usize, 1), states);
+    }
+}
+
+test "fork(byok): an exec result larger than the inline size shows its state, start and end" {
+    const alloc = std.testing.allocator;
+    const body = try testVerdictBody(alloc);
+    defer alloc.free(body);
+    try std.testing.expect(body.len <= result_store.large_result_threshold_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, body, "{\"exit_code\":3,"));
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const output = parsed.value.object.get("output").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, output, "line 1 ......................\n"));
+    try std.testing.expect(std.mem.endsWith(u8, output, "line 2400 ......................\nFINAL_VERDICT_OK\n"));
+    const view = try testView(output);
+    const stdout = try testVerdictOutput(alloc);
+    defer alloc.free(stdout);
+    try std.testing.expectEqual(stdout.len - view.head.len - view.tail.len, view.omitted);
+    // The view uses the inline size, not the 4 KiB preview of a stored result.
+    try std.testing.expect(view.head.len + view.tail.len > 12_000);
+    try std.testing.expect(std.mem.find(u8, view.marker, " bytes omitted and not kept; rerun the command") != null);
+}
+
+test "fork(byok): the result store keeps an exec result whole" {
+    const alloc = std.testing.allocator;
+    const body = try testVerdictBody(alloc);
+    defer alloc.free(body);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const inline_cap = (tool_dispatch.DispatchContext{ .allocator = alloc }).max_tool_result_bytes;
+    const prepared = try result_store.prepare(alloc, dir, "call_1", "exec_command", body.len, body, inline_cap);
+    defer alloc.free(@constCast(prepared.model_output));
+    defer if (prepared.memory.output_handle) |handle| alloc.free(@constCast(handle));
+    defer if (prepared.memory.preview) |preview| alloc.free(@constCast(preview));
+    try std.testing.expect(!prepared.memory.truncated);
+    try std.testing.expectEqualStrings(body, prepared.model_output);
+}
+
+/// fork(byok): formats `result` and returns its parsed body; the caller
+/// deinits it. The output is `.object.get("output").?.string`.
+fn testParsedBody(ctx: tool_dispatch.DispatchContext, result: unified_exec.Manager.Result, max_output_tokens: ?u64) !std.json.Parsed(std.json.Value) {
+    const body = try formatResult(ctx, result, max_output_tokens);
+    defer ctx.allocator.free(body);
+    return std.json.parseFromSlice(std.json.Value, ctx.allocator, body, .{});
+}
+
+test "fork(byok): the kept output of an exec result is read back by its handle" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try @import("../../core/shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .tool_result_dir = dir,
+        .tool_call_id = "call_1",
+        .tool_call_name = "exec_command",
+    };
+    const stdout = try testVerdictOutput(alloc);
+    defer alloc.free(stdout);
+
+    var whole = try testResult(alloc, stdout, "warning\n");
+    defer whole.deinit(alloc);
+    var whole_body = try testParsedBody(ctx, whole, null);
+    defer whole_body.deinit();
+    const whole_view = try testView(whole_body.value.object.get("output").?.string);
+    // The joining newline is shown at the start of the view's end.
+    try std.testing.expectEqual(stdout.len + 8 - (whole_view.head.len + whole_view.tail.len - 1), whole_view.omitted);
+    const whole_wording = try alloc.print(" reads the whole output, {d} bytes ...]\n", .{stdout.len + 1 + 8});
+    defer alloc.free(whole_wording);
+    try std.testing.expect(std.mem.endsWith(u8, whole_view.marker, whole_wording));
+    const handle = try testHandle(whole_view.marker);
+    try std.testing.expect(std.mem.find(u8, whole_view.head, "line 600 ") == null);
+    const found = try result_store.searchByQuery(alloc, dir, handle, "line 600 ");
+    defer alloc.free(found);
+    try std.testing.expect(std.mem.find(u8, found, "line 600 ......................") != null);
+    const range = try result_store.readByRange(alloc, dir, handle, 0, 64);
+    defer alloc.free(range);
+    try std.testing.expect(std.mem.find(u8, range, "line 1 ......................\nline 2 ") != null);
+
+    // A command that fx itself cut: the handle reads what fx kept.
+    const kept = try std.mem.concat(alloc, u8, &.{ stdout[0..2_000], "\n[... 73017 bytes omitted ...]\n", stdout[stdout.len - 2_000 ..] });
+    defer alloc.free(kept);
+    var cut = try testResult(alloc, kept, "");
+    defer cut.deinit(alloc);
+    cut.stdout_bytes = stdout.len;
+    cut.stdout_truncated = true;
+    var cut_body = try testParsedBody(ctx, cut, 1_000);
+    defer cut_body.deinit();
+    const cut_view = try testView(cut_body.value.object.get("output").?.string);
+    const cut_wording = try alloc.print(" reads the {d} bytes fx kept (its start and end); for the rest rerun the command", .{kept.len});
+    defer alloc.free(cut_wording);
+    try std.testing.expect(std.mem.find(u8, cut_view.marker, cut_wording) != null);
+    try std.testing.expectEqual(stdout.len - cut_view.head.len - cut_view.tail.len, cut_view.omitted);
+
+    // Text the store does not take, such as a NUL byte, is not kept.
+    stdout[10] = 0;
+    var nul = try testResult(alloc, stdout, "");
+    defer nul.deinit(alloc);
+    var nul_body = try testParsedBody(ctx, nul, null);
+    defer nul_body.deinit();
+    const nul_view = try testView(nul_body.value.object.get("output").?.string);
+    try std.testing.expect(std.mem.find(u8, nul_view.marker, " bytes omitted and not kept; rerun the command") != null);
+    try std.testing.expect(std.mem.find(u8, nul_view.marker, "read_tool_result") == null);
+}
+
+test "fork(byok): an exec view fits its budget for any text and any limit" {
+    const alloc = std.testing.allocator;
+    const plain = try testVerdictOutput(alloc);
+    defer alloc.free(plain);
+    const quotes = try alloc.alloc(u8, 20_000);
+    defer alloc.free(quotes);
+    @memset(quotes, '"');
+    const controls = try alloc.alloc(u8, 20_000);
+    defer alloc.free(controls);
+    @memset(controls, 0x01);
+    for ([_][]const u8{ plain, quotes, controls }) |text| {
+        var previous: usize = 0;
+        var room: usize = 0;
+        while (room <= 20_000) : (room += 997) {
+            const shown = fitEnds(text, text.len, room);
+            try std.testing.expect(encodedBytes(shown.head) + encodedBytes(shown.tail) <= room);
+            try std.testing.expect(shown.head.len + shown.tail.len >= previous);
+            previous = shown.head.len + shown.tail.len;
+        }
+    }
+    for ([_]?u64{ 0, 1, 2 }) |tokens| for ([_]usize{ 0, 1024 }) |max_bytes| for ([_]bool{ false, true }) |core_cut| {
+        var result = try testResult(alloc, plain, "");
+        defer result.deinit(alloc);
+        result.exit_code = 0;
+        result.stdout_truncated = core_cut;
+        const body = try formatResult(.{ .allocator = alloc, .max_tool_result_bytes = max_bytes }, result, tokens);
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.startsWith(u8, body, "{\"exit_code\":0,"));
+        if (max_bytes == 1024) try std.testing.expect(body.len <= 1024);
+    };
+
+    // fx kept 4,000 bytes for 1,000 tokens; the view shows no more of them.
+    const kept = try std.mem.concat(alloc, u8, &.{ plain[0..2_000], "\n[... 73017 bytes omitted ...]\n", plain[plain.len - 2_000 ..] });
+    defer alloc.free(kept);
+    var cut = try testResult(alloc, kept, "");
+    defer cut.deinit(alloc);
+    cut.stdout_bytes = plain.len;
+    cut.stdout_truncated = true;
+    var cut_body = try testParsedBody(.{ .allocator = alloc }, cut, 1_000);
+    defer cut_body.deinit();
+    const view = try testView(cut_body.value.object.get("output").?.string);
+    try std.testing.expect(view.head.len + view.tail.len <= 4_000);
+}
+
+test "fork(byok): an exec_command call that cuts two large streams shows one marker" {
+    if (builtin.target.os.tag == .windows or !unified_exec.Manager.supported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var manager = unified_exec.Manager.init(alloc);
+    defer manager.deinit();
+    const command = "yes out | head -n 20000; yes err | head -n 20000 >&2";
+    for ([_]u64{ 100, 1_000, 3_000 }) |tokens| {
+        var input: ExecInput = .{
+            .cmd = try alloc.dupe(u8, command),
+            .workdir = try alloc.dupe(u8, test_tmp),
+            .shell = try alloc.dupe(u8, "/bin/sh"),
+            .yield_time_ms = 10_000,
+            .max_output_tokens = tokens,
+        };
+        defer input.deinit(alloc);
+        var call_arena = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena.deinit();
+        const ctx: tool_dispatch.DispatchContext = .{
+            .allocator = call_arena.allocator(),
+            .workspace_root = test_tmp,
+            .unified_exec = &manager,
+            .execution_authority = .{ .run_command = .{ .direct_only = .{
+                .command = command,
+                .resolved_cwd = test_tmp,
+                .target_os = builtin.target.os.tag,
+                .environment = .{ .user = "/bin/sh" },
+                .execution_mode = .captured,
+                .placement = .local,
+            } } },
+        };
+        const body = switch (try callExec(ctx, .{ .ptr = @ptrCast(&input), .deinit_fn = deinitExec })) {
+            .success => |text| text,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expect(std.mem.startsWith(u8, body, "{\"exit_code\":0,"));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const output = parsed.value.object.get("output").?.string;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, output, "bytes omitted"));
+        try std.testing.expect(std.mem.startsWith(u8, output, "out\n"));
+        try std.testing.expect(std.mem.endsWith(u8, output, "err\n"));
+    }
 }
 
 test "write stdin presentation distinguishes polling from interaction" {

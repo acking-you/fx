@@ -21,6 +21,9 @@ What it buys:
   result is cut to 64 KiB and anything over 16 KiB becomes a 4 KiB preview plus a
   `read_tool_result` handle (`tool_result_limits.zig`, `session/result_store.zig`). Through
   bash the command gets the whole result, and the model sees only what the command prints.
+  `exec_command`'s own result is at most the 16 KiB inline size and is never replaced by
+  the 4 KiB preview: it starts with the command's state, and long output keeps its start
+  and end around a marker that counts the bytes left out.
 * Loops and fan-out in one turn: `for f in $(rg -l TODO); do fxtool read_file ...; done`.
 * Composition with host tools: an infx host tool's output can be filtered with `jq` before the
   model sees it.

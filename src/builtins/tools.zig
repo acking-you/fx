@@ -73,12 +73,12 @@ const web_search_function_description =
 // `write_stdin`); upstream's `shell` and `monitor` stay defined but are not
 // registered.
 const exec_command_description =
-    "Run a shell command in the workspace unless workdir is explicitly provided. Use paths from current runtime context or observed tool results; do not guess container paths. Match commands to the reported operating system and shell. Short commands return output immediately; a command that exceeds the yield window remains alive under a numeric session id. Use write_stdin with empty chars to poll it. Set tty=true when the command needs interactive input; false or omitted gives the command no input: its stdin reads end-of-file. The shell defaults to the user's supported configured shell or the platform fallback. fx does not install an apply_patch shell command. Output is continuously drained, bounded, and UTF-8 safe.";
+    "Run a shell command in the workspace unless workdir is explicitly provided. Use paths from current runtime context or observed tool results; do not guess container paths. Match commands to the reported operating system and shell. Short commands return output immediately; a command that exceeds the yield window remains alive under a numeric session id. Use write_stdin with empty chars to poll it. Set tty=true when the command needs interactive input; false or omitted gives the command no input: its stdin reads end-of-file. The shell defaults to the user's supported configured shell or the platform fallback. fx does not install an apply_patch shell command. A result starts with session_id while the command runs, or exit_code or signal once it has ended. Long output keeps its start and end around a marker that counts the omitted bytes and says how to read them.";
 // fork(byok): what `exec_command` says when the model is told about CodeMode
 // (`tool_projection.codeModeGuidance`). The sentence is the same for every
 // shell, so it shows no shell's quoting.
 const exec_command_code_mode_description = exec_command_description ++
-    " A command can call your other tools: `fxtool TOOL JSON` prints only that tool's result, so pipe a large result through a filter or loop over many inputs there.";
+    " A command can call your other tools: `fxtool TOOL JSON` prints only that tool's result, so filter a large result or loop over many inputs there.";
 const write_stdin_description =
     "Poll or interact with an existing Unified Exec session and return recent output. Empty chars only waits for more output. Non-empty chars writes to a tty=true session; a session without a tty has no stdin and accepts only control-C.";
 
@@ -230,7 +230,7 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "login", .json_type = .boolean, .description = "Run the shell as a login shell; defaults to false." },
             .{ .name = "tty", .json_type = .boolean, .description = "True allocates a PTY for commands that require interactive input; defaults to false." },
             .{ .name = "yield_time_ms", .json_type = .integer, .description = "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms." },
-            .{ .name = "max_output_tokens", .json_type = .integer, .description = "Output token budget. Defaults to 10000 tokens; larger requests are capped at 1 MiB." },
+            .{ .name = "max_output_tokens", .json_type = .integer, .description = "Bytes kept of each output stream, 4 a token: its first and last halves. Defaults to 10000 tokens, at most 1 MiB. The result shows what fits inline and says how to read the rest." },
         },
         .required = &.{"cmd"},
         .additional_properties = false,
@@ -240,7 +240,7 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "session_id", .json_type = .integer, .description = "Numeric id returned by exec_command." },
             .{ .name = "chars", .json_type = .string, .description = "Bytes to write to a tty=true session; empty only polls. A non-TTY session accepts control-C only." },
             .{ .name = "yield_time_ms", .json_type = .integer, .description = "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms." },
-            .{ .name = "max_output_tokens", .json_type = .integer, .description = "Output token budget. Defaults to 10000 tokens; larger requests are capped at 1 MiB." },
+            .{ .name = "max_output_tokens", .json_type = .integer, .description = "Bytes kept of each output stream, 4 a token: its first and last halves. Defaults to 10000 tokens, at most 1 MiB. The result shows what fits inline and says how to read the rest." },
         },
         .required = &.{"session_id"},
         .additional_properties = false,
@@ -1084,9 +1084,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "cc8d130d82c466331e23bfe7e50c5771373e93a4b11f3ca840e1e55d54191976"
+            "45b7ce57d38c0a61a089a5aac3bc5bf4bc54a10b1a9f19ff3cb670397aff95be"
         else
-            "1a2673396e29c0be24b25ba490b30d9147cadfb366467db8cf65c130e4faa646",
+            "73ac93fbe5853349080f0bf97ec77531dfb1bb915c3e5e4192cf9df4aee366db",
         &actual_hex,
     );
 }
@@ -1095,7 +1095,7 @@ test "fork(byok): exec_command tells a model told about CodeMode that its comman
     const text = exec_command.code_mode_description.?;
     try std.testing.expect(std.mem.startsWith(u8, text, exec_command_description));
     try std.testing.expect(std.mem.find(u8, text, "fxtool TOOL JSON") != null);
-    try std.testing.expectEqual(@as(usize, 880), text.len);
+    try std.testing.expectEqual(@as(usize, 1015), text.len);
     try std.testing.expect(text.len <= model_tool_schema.description_max_bytes);
     // The description a model gets without CodeMode is unchanged.
     try std.testing.expectEqualStrings(exec_command_description, exec_command.model_schema.description);

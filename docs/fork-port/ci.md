@@ -133,9 +133,10 @@ write_stdin accepts polling and control-c only" (control-C ends the command's
 job; no other test runs that branch).
 
 Added by the fork for Unified Exec's output: "a snapshot under its limit
-keeps every byte" and "a cut snapshot keeps the first and the last bytes"
-(a stream's start, its end, and the count of what was left out; pure, so
-they hold on every platform).
+keeps every byte", "a cut snapshot keeps the first and the last bytes"
+(a stream's start, its end, and the count of what was left out), and "the
+state of an exec result comes before its output" (exit_code, signal, or
+session_id first). They are pure, so they hold on every platform.
 
 Dropped because no test of that name exists in this tree (byok's Windows code
 they tested was not carried over, see `windows.md`): "resolver builds Windows
