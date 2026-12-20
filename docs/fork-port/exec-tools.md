@@ -64,10 +64,14 @@ Validation: non-empty cmd/shell, `isSupportedShell(shell)` (absolute + bash/zsh/
 `session_id` ≥ 1. Empty `chars` = poll: yield default 250 but clamped to [5000, 300000].
 Non-empty chars: yield clamped [250, 30000], 100 ms reaction sleep after a TTY write.
 Pipe (non-tty) processes accept only `"\x03"` → `kill(-pgid, SIGINT)` (Windows: job
-terminate); anything else → `ProcessStdinClosed`. `writePresentation` labels:
-empty chars → `Waiting for`/`Waited for`; else `Interacting with`/`Interacted with`
-(arg kind `.session_id`, default `exec session`). Descriptions: copy byok
-`exec_command_description` / `write_stdin_description` verbatim.
+terminate); anything else → `ProcessStdinClosed`. A non-tty process has no input: its
+stdin is the null device (`/dev/null`, `NUL` on Windows), so a read ends at once, and
+`rg PATTERN` with no path, which reads stdin when stdin is a pipe, searches the folder.
+`writePresentation` labels: empty chars → `Waiting for`/`Waited for`; else
+`Interacting with`/`Interacted with` (arg kind `.session_id`, default `exec session`).
+Descriptions: byok's `exec_command_description` / `write_stdin_description`, except for
+the stdin wording. byok said `tty=false` "uses plain pipes" and called the session "a pipe
+session"; this tree says the command gets no input and its stdin reads end-of-file.
 
 Model result body (both tools), `formatResult`:
 ```json
@@ -86,9 +90,10 @@ truncated,process_id,output_file,stdout_file,stderr_file}`.
 * One `Manager` per owner: ACP `ServerState.unified_exec`, TUI `App.unified_exec`
   (`src/main.zig`), `fx ask` (`src/core/cli/cli_ask.zig`). Max 64 processes; ids are u64
   from 1, never reused within a generation.
-* `exec`: spawn (pipes, or `forkpty` when tty) in its own process group / Windows job;
-  wait `yield_ms`; if exited → join readers, finalize artifact, return `.exited` and drop
-  the entry; else `markBackgrounded()` and return `.running` with `process_id`.
+* `exec`: spawn (stdout and stderr pipes with stdin on the null device, or `forkpty` when
+  tty) in its own process group / Windows job; wait `yield_ms`; if exited → join readers,
+  finalize artifact, return `.exited` and drop the entry; else `markBackgrounded()` and
+  return `.running` with `process_id`.
   Cancellation during the wait: give one more 250 ms wait, then leave the process alive and
   addressable (cancel never kills).
 * `writeStdin` (model path): `acquire(id)` or `UnknownProcessId`; write; wait; drain the

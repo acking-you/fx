@@ -19,6 +19,8 @@ snapshot round trips, rejects tampering
 device OAuth
 ACP session/remove deletes the session it just prompted
 ACP load and resume of a session another open holds are busy at once
+# fork(byok): a command without a terminal has no input
+a command without a terminal reads end-of-file on stdin
 # fork(byok): CodeMode's fxtool bridge, over a loopback port on Windows
 # (docs/fork-port/code-mode.md "Platforms"), and fxtool.exe run from Git Bash.
 a shell call's command reaches its tool, and a forged token reaches nothing

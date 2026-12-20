@@ -46,6 +46,9 @@ fxtool info                      # session, agent, limits, protocol version
 * Exit codes (upstream's table): 0 ok, 1 failed or connection lost, 2 usage, 3 no session to
   reach (outside fx, the command already ended, another protocol version), 4 busy (nothing
   ran), 5 denied (nothing ran: a permission denial, or the tool's own check refused the call), 6 the tool returned an error, 7 result too large.
+* In an `exec_command` command without a tty, standard input is the null device
+  (`exec-tools.md` §1.2). `fxtool TOOL -` with nothing piped to it reads empty arguments
+  there and fails at once with exit 2.
 
 The model is told in the last paragraph of the tool guidance, after the default-shell and
 bash-first sentences (`tool_projection.codeModeGuidance`). It says that `fxtool` exists only

@@ -73,14 +73,14 @@ const web_search_function_description =
 // `write_stdin`); upstream's `shell` and `monitor` stay defined but are not
 // registered.
 const exec_command_description =
-    "Run a shell command in the workspace unless workdir is explicitly provided. Use paths from current runtime context or observed tool results; do not guess container paths. Match commands to the reported operating system and shell. Short commands return output immediately; a command that exceeds the yield window remains alive under a numeric session id. Use write_stdin with empty chars to poll it. Set tty=true when the command needs interactive input; false or omitted uses plain pipes. The shell defaults to the user's supported configured shell or the platform fallback. fx does not install an apply_patch shell command. Output is continuously drained, bounded, and UTF-8 safe.";
+    "Run a shell command in the workspace unless workdir is explicitly provided. Use paths from current runtime context or observed tool results; do not guess container paths. Match commands to the reported operating system and shell. Short commands return output immediately; a command that exceeds the yield window remains alive under a numeric session id. Use write_stdin with empty chars to poll it. Set tty=true when the command needs interactive input; false or omitted gives the command no input: its stdin reads end-of-file. The shell defaults to the user's supported configured shell or the platform fallback. fx does not install an apply_patch shell command. Output is continuously drained, bounded, and UTF-8 safe.";
 // fork(byok): what `exec_command` says when the model is told about CodeMode
 // (`tool_projection.codeModeGuidance`). The sentence is the same for every
 // shell, so it shows no shell's quoting.
 const exec_command_code_mode_description = exec_command_description ++
     " A command can call your other tools: `fxtool TOOL JSON` prints only that tool's result, so pipe a large result through a filter or loop over many inputs there.";
 const write_stdin_description =
-    "Poll or interact with an existing Unified Exec session and return recent output. Empty chars only waits for more output. Non-empty chars writes to a tty=true session; a pipe session accepts only control-C.";
+    "Poll or interact with an existing Unified Exec session and return recent output. Empty chars only waits for more output. Non-empty chars writes to a tty=true session; a session without a tty has no stdin and accepts only control-C.";
 
 /// How the shell description starts a service that outlives fx. macOS ships no
 /// `setsid` command, so it uses Perl's POSIX module; the fork keeps setsid from
@@ -1084,9 +1084,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "715e1b2152de582f4f7f9ef8c9ae12a9b71deaec55eb46d999425934e415a217"
+            "cc8d130d82c466331e23bfe7e50c5771373e93a4b11f3ca840e1e55d54191976"
         else
-            "9f69aa7d120f3f02c2eba8520daf804b532db206faa386760c6a17e513634dea",
+            "1a2673396e29c0be24b25ba490b30d9147cadfb366467db8cf65c130e4faa646",
         &actual_hex,
     );
 }
@@ -1095,7 +1095,7 @@ test "fork(byok): exec_command tells a model told about CodeMode that its comman
     const text = exec_command.code_mode_description.?;
     try std.testing.expect(std.mem.startsWith(u8, text, exec_command_description));
     try std.testing.expect(std.mem.find(u8, text, "fxtool TOOL JSON") != null);
-    try std.testing.expectEqual(@as(usize, 841), text.len);
+    try std.testing.expectEqual(@as(usize, 880), text.len);
     try std.testing.expect(text.len <= model_tool_schema.description_max_bytes);
     // The description a model gets without CodeMode is unchanged.
     try std.testing.expectEqualStrings(exec_command_description, exec_command.model_schema.description);

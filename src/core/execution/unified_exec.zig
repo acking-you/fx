@@ -559,7 +559,11 @@ pub const Manager = struct {
                 .argv = invocation.argv(),
                 .cwd = .{ .path = request.cwd },
                 .environ_map = &environment,
-                .stdin = .pipe,
+                // fork(byok): a command without a terminal has no input. Its
+                // stdin is the null device, so a read ends at once and a tool
+                // that asks whether stdin is a pipe (rg PATTERN) searches the
+                // folder. Process.write interrupts it without stdin.
+                .stdin = .ignore,
                 .stdout = .pipe,
                 .stderr = .pipe,
                 .pgid = if (comptime builtin.target.os.tag == .windows) null else 0,
@@ -577,10 +581,10 @@ pub const Manager = struct {
         var windows_job_owned = true;
         errdefer if (windows_job_owned and comptime builtin.target.os.tag == .windows)
             windows_job.deinit();
-        const stdin = if (pty) |pair|
+        const stdin: ?std.Io.File = if (pty) |pair|
             pseudo_terminal.file(try pseudo_terminal.duplicate(pair.master), true)
         else
-            child.stdin orelse return error.SpawnFailed;
+            null;
         const stdout = if (pty) |pair|
             pseudo_terminal.file(pair.master, true)
         else
@@ -588,12 +592,11 @@ pub const Manager = struct {
         const stderr = if (request.tty) null else child.stderr orelse return error.SpawnFailed;
         var process_io_owned = true;
         errdefer if (process_io_owned) {
-            stdin.close(zio);
+            if (stdin) |file| file.close(zio);
             stdout.close(zio);
             if (stderr) |file| file.close(zio);
         };
-        try setNonblocking(stdin.handle);
-        child.stdin = null;
+        if (stdin) |file| try setNonblocking(file.handle);
         child.stdout = null;
         child.stderr = null;
         if (request.tty) pty_master_owned = false;
@@ -878,6 +881,8 @@ const Process = struct {
     pid: std.process.Child.Id,
     child: std.process.Child,
     windows_job: WindowsJob,
+    /// The terminal's input side. Null for a command without a terminal, whose
+    /// stdin is the null device.
     stdin: ?std.Io.File,
     stdout: std.Io.File,
     stderr: ?std.Io.File,
@@ -933,7 +938,7 @@ const Process = struct {
         id: u64,
         pid: std.process.Child.Id,
         child: std.process.Child,
-        stdin: std.Io.File,
+        stdin: ?std.Io.File,
         stdout: std.Io.File,
         stderr: ?std.Io.File,
         windows_job: WindowsJob,
@@ -1989,6 +1994,29 @@ test "terminate all discards lifecycle events from the prior session" {
     var events = manager.takeLifecycleEventsAt(std.math.maxInt(i64));
     defer events.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), events.items.len);
+}
+
+test "fork(byok): a command without a terminal reads end-of-file on stdin" {
+    if (!Manager.supported()) return error.SkipZigTest;
+    const windows = builtin.target.os.tag == .windows;
+    var manager = Manager.init(std.testing.allocator);
+    defer manager.deinit();
+    // `cat` ends only when its input ends. A closed pipe would end it too, so
+    // the `-p` branch pins the null device, which `rg PATTERN` needs to search
+    // the folder instead of an empty stdin.
+    var result = try manager.exec(std.testing.allocator, .{
+        .command = if (windows)
+            "$line = [Console]::In.ReadLine(); if ($null -eq $line) { [Console]::Out.Write('eof') } else { [Console]::Out.Write('line') }"
+        else
+            "cat; if [ -p /dev/stdin ]; then printf pipe; else printf eof; fi",
+        .cwd = if (windows) "." else "/tmp",
+        .yield_time_ms = if (windows) 20_000 else 5_000,
+    });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Manager.Status.exited, result.status);
+    try std.testing.expect(result.process_id == null);
+    try std.testing.expectEqualStrings("eof", result.stdout);
+    try std.testing.expectEqual(@as(?i32, 0), result.exit_code);
 }
 
 test "non-tty write_stdin accepts polling and control-c only" {

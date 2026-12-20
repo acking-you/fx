@@ -126,6 +126,10 @@ session another open holds are busy at once" (the lock file names its
 holder's PID). The Windows job also runs the store's own tests, `zig build
 test-session-manager`, with and without its fault hooks.
 
+Added by the fork for Unified Exec's standard input: "a command without a
+terminal reads end-of-file on stdin" (a PowerShell command's read of standard
+input ends at once, because the command's stdin is `NUL`).
+
 Dropped because no test of that name exists in this tree (byok's Windows code
 they tested was not carried over, see `windows.md`): "resolver builds Windows
 command invocations", "Windows shell discovery prefers Git Bash installations

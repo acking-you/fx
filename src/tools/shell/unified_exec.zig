@@ -508,6 +508,19 @@ test "fork(byok): an exec_command command calls the agent's tools with fxtool, a
     defer late.deinit(alloc);
     try std.testing.expectEqualStrings("exit=3\n", late.stdout);
     try std.testing.expectEqual(@as(u32, 1), agent.calls.load(.acquire));
+
+    // A command without a terminal has no input, so arguments asked from
+    // stdin with nothing piped are empty: a usage mistake at once, not a wait.
+    var no_input = try manager.exec(alloc, .{
+        .command = "fxtool read_file - 2>/dev/null; echo \"exit=$?\"",
+        .cwd = "/tmp",
+        .yield_time_ms = 10_000,
+        .extra_environment = keeper.environment(),
+        .path_folder = .{ .folder = keeper.helperDir() },
+    });
+    defer no_input.deinit(alloc);
+    try std.testing.expectEqualStrings("exit=2\n", no_input.stdout);
+    try std.testing.expectEqual(@as(u32, 1), agent.calls.load(.acquire));
 }
 
 test "fork(byok): on Windows a Git Bash command calls the agent's tools with fxtool.exe" {
