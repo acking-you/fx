@@ -88,6 +88,7 @@ const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const tool_runtime = @import("../core/tooling/tool_runtime.zig");
 const unified_exec_runtime = @import("../core/execution/unified_exec.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
+const exec_output_preview = @import("exec_output_preview.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
 const shell_projection = @import("../builtins/shell_projection.zig");
@@ -277,92 +278,6 @@ const PublishedToolCall = struct {
     /// lifecycle title with the result (`AcpToolTerminal`).
     exec_presentation: bool = false,
 };
-
-// fork(byok): Unified Exec card presentation.
-const max_acp_command_preview_bytes: usize = 64 * 1024;
-
-const AcpCommandOutputSink = struct {
-    alloc: Allocator,
-    bytes: *std.ArrayList(u8),
-
-    pub fn appendText(self: *AcpCommandOutputSink, text: []const u8) !void {
-        try self.bytes.appendSlice(self.alloc, text);
-    }
-
-    pub fn finishLine(self: *AcpCommandOutputSink) !void {
-        try self.bytes.append(self.alloc, '\n');
-    }
-
-    pub fn replaceLine(self: *AcpCommandOutputSink) !void {
-        try self.bytes.append(self.alloc, '\r');
-    }
-};
-
-const AcpCommandOutputPreview = struct {
-    bytes: std.ArrayList(u8) = .empty,
-    decoders: [2]command_output_content.Decoder = .{ .{}, .{} },
-    truncated: bool = false,
-
-    fn deinit(self: *AcpCommandOutputPreview, alloc: Allocator) void {
-        self.bytes.deinit(alloc);
-        self.* = undefined;
-    }
-
-    fn decode(
-        self: *AcpCommandOutputPreview,
-        alloc: Allocator,
-        stream: command_output_content.Stream,
-        raw: []const u8,
-    ) ![]u8 {
-        var visible: std.ArrayList(u8) = .empty;
-        errdefer visible.deinit(alloc);
-        var sink = AcpCommandOutputSink{ .alloc = alloc, .bytes = &visible };
-        try self.decoders[@backingInt(stream)].append(raw, &sink);
-        return visible.toOwnedSlice(alloc);
-    }
-
-    fn finishDecoder(
-        self: *AcpCommandOutputPreview,
-        alloc: Allocator,
-        stream: command_output_content.Stream,
-    ) ![]u8 {
-        var visible: std.ArrayList(u8) = .empty;
-        errdefer visible.deinit(alloc);
-        var sink = AcpCommandOutputSink{ .alloc = alloc, .bytes = &visible };
-        try self.decoders[@backingInt(stream)].finish(&sink);
-        return visible.toOwnedSlice(alloc);
-    }
-
-    fn appendVisible(self: *AcpCommandOutputPreview, alloc: Allocator, chunk: []const u8) !void {
-        if (chunk.len >= max_acp_command_preview_bytes) {
-            self.bytes.clearRetainingCapacity();
-            var start = chunk.len - max_acp_command_preview_bytes;
-            while (start < chunk.len and isUtf8Continuation(chunk[start])) : (start += 1) {}
-            try self.bytes.appendSlice(
-                alloc,
-                chunk[start..],
-            );
-            self.truncated = true;
-            return;
-        }
-        const overflow = self.bytes.items.len +| chunk.len -| max_acp_command_preview_bytes;
-        if (overflow > 0) {
-            var drop = overflow;
-            while (drop < self.bytes.items.len and isUtf8Continuation(self.bytes.items[drop])) : (drop += 1) {}
-            @memmove(
-                self.bytes.items[0 .. self.bytes.items.len - drop],
-                self.bytes.items[drop..],
-            );
-            self.bytes.items.len -= drop;
-            self.truncated = true;
-        }
-        try self.bytes.appendSlice(alloc, chunk);
-    }
-};
-
-fn isUtf8Continuation(byte: u8) bool {
-    return byte & 0xc0 == 0x80;
-}
 
 const AcpToolTerminal = struct {
     title: ?[]const u8 = null,
@@ -654,10 +569,11 @@ const AcpContext = struct {
     /// `published_tool_calls_mutex`; no code holds one while it takes the other.
     command_output_tails: std.ArrayList(CommandOutputTail) = .empty,
     command_output_mutex: std.Io.Mutex = .init,
-    /// fork(byok): bounded accumulated output of Unified Exec cards for
-    /// ACP's replace-semantics `content`. Keys borrow `published_tool_calls`
-    /// keys. Guarded by `command_output_mutex`.
-    command_output_previews: std.StringHashMapUnmanaged(AcpCommandOutputPreview) = .empty,
+    /// fork(byok): the newest output of each Unified Exec card, for ACP's
+    /// replace-semantics `content`, and what of it no update carried yet.
+    /// Keys borrow `published_tool_calls` keys. Guarded by
+    /// `command_output_mutex`.
+    command_output_previews: std.StringHashMapUnmanaged(exec_output_preview.Preview) = .empty,
     /// fork(byok): one terminal update per Unified Exec card, merged from
     /// the lifecycle's final title and the transport's result, either of
     /// which may arrive first. Keys borrow `published_tool_calls` keys.
@@ -1186,7 +1102,10 @@ const AcpContext = struct {
         return entry.key_ptr.*;
     }
 
-    fn sendCommandOutputDelta(
+    /// fork(byok): keeps a chunk of an exec card's output in its preview
+    /// and sends nothing; the drain tick (`refreshCommandOutputPreview`) and
+    /// the card's end (`finishCommandOutputPreview`) send it.
+    fn appendCommandOutput(
         self: *AcpContext,
         stable_id: []const u8,
         stream: command_output_content.Stream,
@@ -1197,36 +1116,45 @@ const AcpContext = struct {
         defer self.command_output_mutex.unlock(io);
         const entry = try self.command_output_previews.getOrPut(self.alloc, stable_id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
-        const visible = try entry.value_ptr.decode(self.alloc, stream, chunk);
-        defer self.alloc.free(visible);
-        if (visible.len == 0) return;
-        try self.sendVisibleCommandOutputDelta(stable_id, stream, visible, entry.value_ptr);
+        try entry.value_ptr.append(self.alloc, stream, chunk);
     }
 
-    /// Caller holds `command_output_mutex`.
-    fn sendVisibleCommandOutputDelta(
-        self: *AcpContext,
-        stable_id: []const u8,
-        stream: command_output_content.Stream,
-        visible: []const u8,
-        preview: *AcpCommandOutputPreview,
-    ) !void {
-        try preview.appendVisible(self.alloc, visible);
+    /// fork(byok): sends an exec card's new output when it is due
+    /// (`exec_output_preview.refreshDue`) at `now_ms`, the drain tick's
+    /// clock. A failed send is still stamped, so the next try waits an
+    /// interval, and its text stays unsent.
+    fn refreshCommandOutputPreview(self: *AcpContext, call_id: []const u8, now_ms: u64) !void {
+        const io = io_mod.getIo();
+        self.command_output_mutex.lockUncancelable(io);
+        defer self.command_output_mutex.unlock(io);
+        const entry = self.command_output_previews.getEntry(call_id) orelse return;
+        const preview = entry.value_ptr;
+        if (!exec_output_preview.refreshDue(preview.unsent_len, preview.last_update_ms, now_ms)) return;
+        self.sendCommandOutputPreview(entry.key_ptr.*, preview) catch |err| {
+            preview.markUpdate(now_ms, false);
+            return err;
+        };
+        preview.markUpdate(now_ms, true);
+    }
 
+    /// fork(byok): one output update with the card's preview and the text
+    /// added since its previous update. Caller holds `command_output_mutex`.
+    fn sendCommandOutputPreview(self: *AcpContext, tool_call_id: []const u8, preview: *const exec_output_preview.Preview) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         try acp_types.writeCommandOutputUpdate(
             &out.writer,
-            stable_id,
-            @tagName(stream),
-            visible,
+            tool_call_id,
+            @tagName(preview.newest_stream),
+            preview.unsent(),
             preview.bytes.items,
             preview.truncated,
         );
         try self.sendUpdate(out.writer.buffered());
     }
 
-    /// Sends what the decoders held back and drops the card's preview.
+    /// Sends what the card's preview has not sent, with what the decoders
+    /// held back, and drops the preview.
     fn finishCommandOutputPreview(self: *AcpContext, stable_id: []const u8) !void {
         const io = io_mod.getIo();
         self.command_output_mutex.lockUncancelable(io);
@@ -1238,12 +1166,18 @@ const AcpContext = struct {
                 owned.deinit(self.alloc);
             }
         }
-        for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
-            const visible = try preview.finishDecoder(self.alloc, stream);
-            defer self.alloc.free(visible);
-            if (visible.len == 0) continue;
-            try self.sendVisibleCommandOutputDelta(stable_id, stream, visible, preview);
-        }
+        try preview.finish(self.alloc);
+        if (preview.unsent_len > 0) try self.sendCommandOutputPreview(stable_id, preview);
+    }
+
+    /// fork(byok): the card's last output update before its terminal one.
+    /// That frame is display only, and the terminal update that follows
+    /// replaces the card's content, so a failure is traced and dropped
+    /// rather than holding back the result.
+    fn flushCommandOutputPreview(self: *AcpContext, stable_id: []const u8) void {
+        self.finishCommandOutputPreview(stable_id) catch |err| {
+            debug_trace.logf("acp", "exec card output flush failed err={s}", .{@errorName(err)});
+        };
     }
 
     fn sendToolCallTerminalPresentation(
@@ -1373,7 +1307,7 @@ const AcpContext = struct {
 
     fn sendToolCallCompletedWithCommandResult(self: *AcpContext, tool_call_id: []const u8, result_text: ?[]const u8, command_result_json: ?[]const u8) !void {
         if (self.execCardId(tool_call_id)) |stable_id| {
-            try self.finishCommandOutputPreview(stable_id);
+            self.flushCommandOutputPreview(stable_id);
             return self.stageToolTerminalResult(stable_id, .completed, result_text, command_result_json);
         }
         try self.finishCommandOutput(tool_call_id);
@@ -1390,7 +1324,7 @@ const AcpContext = struct {
 
     fn sendToolCallErrorWithCommandResult(self: *AcpContext, tool_call_id: []const u8, err_text: []const u8, command_result_json: ?[]const u8) !void {
         if (self.execCardId(tool_call_id)) |stable_id| {
-            try self.finishCommandOutputPreview(stable_id);
+            self.flushCommandOutputPreview(stable_id);
             return self.stageToolTerminalResult(stable_id, .failed, err_text, command_result_json);
         }
         try self.finishCommandOutput(tool_call_id);
@@ -1549,6 +1483,7 @@ const AcpContext = struct {
             .context_registry = self.state.cfg.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
+            .on_output_drained = onCommandOutputDrained,
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -6593,8 +6528,19 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
 fn onCommandOutputChunk(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, chunk: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const id = lifecycle_id orelse return;
-    if (ctx.execCardId(id.call_id)) |stable_id| return ctx.sendCommandOutputDelta(stable_id, stream, chunk);
+    if (ctx.execCardId(id.call_id)) |stable_id| return ctx.appendCommandOutput(stable_id, stream, chunk);
     try ctx.sendCommandOutput(id.call_id, stream, chunk);
+}
+
+/// fork(byok): the drain tick of a Unified Exec command
+/// (`unified_exec.Manager.OutputDrained`): sends its card's new output when
+/// it is due. Runs on the thread that waits for the command.
+fn onCommandOutputDrained(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const id = lifecycle_id orelse return;
+    ctx.refreshCommandOutputPreview(id.call_id, io_mod.monotonicMillis(io_mod.getIo())) catch |err| {
+        debug_trace.logf("acp", "exec card output update failed err={s}", .{@errorName(err)});
+    };
 }
 
 pub const mapToolKind = tool_call_presentation.mapToolKind;
@@ -11393,64 +11339,6 @@ test "ACP recognizes the exact local process status command" {
     )));
 }
 
-test "ACP command output preview repairs split and invalid UTF-8" {
-    const alloc = std.testing.allocator;
-    var preview = AcpCommandOutputPreview{};
-    defer preview.deinit(alloc);
-
-    const partial = try preview.decode(alloc, .stdout, "\xe4\xb8");
-    defer alloc.free(partial);
-    try std.testing.expectEqual(@as(usize, 0), partial.len);
-
-    const completed = try preview.decode(alloc, .stdout, "\xad\xff");
-    defer alloc.free(completed);
-    try std.testing.expectEqualStrings("中\\xff", completed);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(completed));
-    try preview.appendVisible(alloc, completed);
-    var notification: std.Io.Writer.Allocating = .init(alloc);
-    defer notification.deinit();
-    try acp_types.writeCommandOutputUpdate(
-        &notification.writer,
-        "call_utf8",
-        "stdout",
-        completed,
-        preview.bytes.items,
-        preview.truncated,
-    );
-    var parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        alloc,
-        notification.written(),
-        .{},
-    );
-    defer parsed.deinit();
-
-    const trailing = try preview.decode(alloc, .stderr, "\xe4");
-    defer alloc.free(trailing);
-    try std.testing.expectEqual(@as(usize, 0), trailing.len);
-    const flushed = try preview.finishDecoder(alloc, .stderr);
-    defer alloc.free(flushed);
-    try std.testing.expectEqualStrings("\\xe4", flushed);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(flushed));
-}
-
-test "ACP command output preview truncates only at UTF-8 boundaries" {
-    const alloc = std.testing.allocator;
-    var preview = AcpCommandOutputPreview{};
-    defer preview.deinit(alloc);
-    const repeated_len = ((max_acp_command_preview_bytes / 3) + 2) * 3;
-    const repeated = try alloc.alloc(u8, repeated_len);
-    defer alloc.free(repeated);
-    var index: usize = 0;
-    while (index < repeated.len) : (index += 3) {
-        @memcpy(repeated[index .. index + 3], "中");
-    }
-    try preview.appendVisible(alloc, repeated);
-    try std.testing.expect(preview.truncated);
-    try std.testing.expect(preview.bytes.items.len <= max_acp_command_preview_bytes);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(preview.bytes.items));
-}
-
 test "ACP Unified Exec card streams an aggregate and sends one merged terminal update" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -11486,6 +11374,7 @@ test "ACP Unified Exec card streams an aggregate and sends one merged terminal u
     var aggregate_buf: std.ArrayList(u8) = .empty;
     defer aggregate_buf.deinit(alloc);
     var terminals: usize = 0;
+    var output_updates: usize = 0;
     while (frames.next()) |frame| {
         if (frame.len == 0) continue;
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
@@ -11500,9 +11389,12 @@ test "ACP Unified Exec card streams an aggregate and sends one merged terminal u
         }
         const status = update.get("status").?.string;
         if (std.mem.eql(u8, status, "in_progress")) {
+            output_updates += 1;
             const raw = update.get("rawOutput").?.object;
+            const preview = update.get("content").?.array.items[0].object.get("content").?.object.get("text").?.string;
+            try std.testing.expectEqualStrings(preview, raw.get("aggregatedOutput").?.string);
             aggregate_buf.clearRetainingCapacity();
-            try aggregate_buf.appendSlice(alloc, raw.get("aggregatedOutput").?.string);
+            try aggregate_buf.appendSlice(alloc, preview);
             last_aggregate = aggregate_buf.items;
             continue;
         }
@@ -11514,8 +11406,268 @@ test "ACP Unified Exec card streams an aggregate and sends one merged terminal u
     }
     try std.testing.expect(started);
     try std.testing.expectEqual(@as(usize, 1), terminals);
+    // fork(byok): with no drain tick between them, both chunks go out in the
+    // one update the card's end sends.
+    try std.testing.expectEqual(@as(usize, 1), output_updates);
     // The decoder escapes the cut character when the card ends.
     try std.testing.expectEqualStrings("one\ntwo\\xe4", last_aggregate);
+}
+
+/// fork(byok): what the captured frames sent for one exec card's output.
+/// Each output update is checked as it is read: its preview is at most
+/// 64 KiB of valid UTF-8, `rawOutput.chunk` is a suffix of it, and
+/// `rawOutput.aggregatedOutput` repeats it.
+const TestExecOutput = struct {
+    updates: usize = 0,
+    update_bytes: usize = 0,
+    /// Preview, chunk, and aggregated text of every update, summed.
+    text_bytes: usize = 0,
+    chunks: std.ArrayList(u8) = .empty,
+    last_preview: std.ArrayList(u8) = .empty,
+    last_chunk: std.ArrayList(u8) = .empty,
+    last_truncated: bool = false,
+    terminals: usize = 0,
+
+    fn deinit(self: *TestExecOutput, alloc: Allocator) void {
+        self.chunks.deinit(alloc);
+        self.last_preview.deinit(alloc);
+        self.last_chunk.deinit(alloc);
+    }
+
+    fn read(alloc: Allocator, frames_text: []const u8) !TestExecOutput {
+        var result: TestExecOutput = .{};
+        errdefer result.deinit(alloc);
+        var frames = std.mem.splitScalar(u8, frames_text, '\n');
+        while (frames.next()) |frame| {
+            if (frame.len == 0) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+            defer parsed.deinit();
+            const update = parsed.value.object.get("params").?.object.get("update").?.object;
+            if (!std.mem.eql(u8, update.get("sessionUpdate").?.string, "tool_call_update")) continue;
+            const status = update.get("status").?.string;
+            if (!std.mem.eql(u8, status, "in_progress")) {
+                result.terminals += 1;
+                continue;
+            }
+            try result.add(alloc, update, frame.len);
+        }
+        return result;
+    }
+
+    fn add(self: *TestExecOutput, alloc: Allocator, update: std.json.ObjectMap, frame_bytes: usize) !void {
+        const raw = update.get("rawOutput").?.object;
+        const preview = update.get("content").?.array.items[0].object.get("content").?.object.get("text").?.string;
+        const chunk = raw.get("chunk").?.string;
+        try std.testing.expect(preview.len <= 64 * 1024);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(preview));
+        try std.testing.expect(std.mem.endsWith(u8, preview, chunk));
+        try std.testing.expectEqualStrings(preview, raw.get("aggregatedOutput").?.string);
+        self.updates += 1;
+        self.update_bytes += frame_bytes;
+        self.text_bytes += 2 * preview.len + chunk.len;
+        try self.chunks.appendSlice(alloc, chunk);
+        self.last_preview.clearRetainingCapacity();
+        try self.last_preview.appendSlice(alloc, preview);
+        self.last_chunk.clearRetainingCapacity();
+        try self.last_chunk.appendSlice(alloc, chunk);
+        self.last_truncated = raw.get("truncated").?.bool;
+    }
+};
+
+/// fork(byok): a published exec_command card on a context whose frames go
+/// to `capture`.
+fn testExecCard(ctx: *AcpContext, arena: Allocator, call_id: []const u8) !void {
+    _ = try ctx.sendToolCallPending(arena, .{
+        .id = call_id,
+        .name = "exec_command",
+        .arguments_json = "{\"cmd\":\"seq\"}",
+    });
+}
+
+test "fork(byok): an ACP Unified Exec card sends its output once per refresh, not once per chunk" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_exec" };
+    try testExecCard(&ctx, arena_state.allocator(), id.call_id);
+
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    var line_buffer: [64]u8 = undefined;
+    for (0..400) |number| {
+        const line = try std.mem.print(&line_buffer, "line {d} ......................\n", .{number});
+        try expected.appendSlice(alloc, line);
+        try onCommandOutputChunk(&ctx, id, .stdout, line);
+    }
+    try ctx.sendToolCallCompletedWithCommandResult(id.call_id, "done", "{\"kind\":\"command\"}");
+    try pushToolLifecycle(&ctx, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Ran seq" } } });
+
+    var output = try TestExecOutput.read(alloc, capture.out.items);
+    defer output.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), output.updates);
+    try std.testing.expectEqualStrings(expected.items, output.last_preview.items);
+    try std.testing.expectEqualStrings(expected.items, output.last_chunk.items);
+    // The preview, aggregatedOutput, and the chunk each carry the text once;
+    // JSON escapes each line's newline.
+    try std.testing.expect(output.update_bytes <= 4 * expected.items.len);
+    try std.testing.expectEqual(@as(usize, 1), output.terminals);
+}
+
+test "fork(byok): ACP Unified Exec output updates keep their interval under a flood and end with everything" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_exec" };
+    try testExecCard(&ctx, arena_state.allocator(), id.call_id);
+
+    // 2,400 lines of 30 bytes, a drain tick after each, the clock 1 ms on
+    // every 10 lines: 0 to 239 ms.
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    var line_buffer: [64]u8 = undefined;
+    for (0..2_400) |number| {
+        const line = try std.mem.print(&line_buffer, "line {d:0>4} ...................\n", .{number});
+        try std.testing.expectEqual(@as(usize, 30), line.len);
+        try expected.appendSlice(alloc, line);
+        try onCommandOutputChunk(&ctx, id, .stdout, line);
+        try ctx.refreshCommandOutputPreview(id.call_id, number / 10);
+    }
+    try ctx.sendToolCallCompletedWithCommandResult(id.call_id, "done", "{\"kind\":\"command\"}");
+    try pushToolLifecycle(&ctx, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Ran seq" } } });
+
+    var output = try TestExecOutput.read(alloc, capture.out.items);
+    defer output.deinit(alloc);
+    // At 0, 100 and 200 ms, and the last one at the card's end.
+    try std.testing.expectEqual(@as(usize, 4), output.updates);
+    try std.testing.expectEqualStrings(expected.items, output.chunks.items);
+    const max_preview = exec_output_preview.max_preview_bytes;
+    try std.testing.expectEqualStrings(expected.items[expected.items.len - max_preview ..], output.last_preview.items);
+    try std.testing.expect(output.last_truncated);
+    // Each update's preview is sent twice (content and aggregatedOutput);
+    // the chunks carry the output once.
+    try std.testing.expect(output.text_bytes <= 4 * 2 * max_preview + expected.items.len);
+    try std.testing.expectEqual(@as(usize, 1), output.terminals);
+}
+
+test "fork(byok): ACP Unified Exec output held back by the interval goes out when the interval ends, with no new output" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_exec" };
+    try testExecCard(&ctx, arena_state.allocator(), id.call_id);
+
+    try onCommandOutputChunk(&ctx, id, .stdout, "A\n");
+    try ctx.refreshCommandOutputPreview(id.call_id, 0);
+    try onCommandOutputChunk(&ctx, id, .stderr, "B\n");
+    try ctx.refreshCommandOutputPreview(id.call_id, 10);
+    try ctx.refreshCommandOutputPreview(id.call_id, 99);
+    {
+        var output = try TestExecOutput.read(alloc, capture.out.items);
+        defer output.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), output.updates);
+        try std.testing.expectEqualStrings("A\n", output.last_chunk.items);
+    }
+    try ctx.refreshCommandOutputPreview(id.call_id, 100);
+    try ctx.refreshCommandOutputPreview(id.call_id, 250);
+    var output = try TestExecOutput.read(alloc, capture.out.items);
+    defer output.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), output.updates);
+    try std.testing.expectEqualStrings("A\nB\n", output.last_preview.items);
+    try std.testing.expectEqualStrings("B\n", output.last_chunk.items);
+}
+
+test "fork(byok): ACP lends its tools the drain tick of an exec card" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const tool_ctx = try ctx.toolContext(arena_state.allocator());
+    try std.testing.expect(tool_ctx.on_output_drained.? == onCommandOutputDrained);
+
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_exec" };
+    try testExecCard(&ctx, arena_state.allocator(), id.call_id);
+    try onCommandOutputChunk(&ctx, id, .stdout, "ready\n");
+    onCommandOutputDrained(&ctx, id);
+    // Nothing new is unsent, so a tick at once sends nothing.
+    onCommandOutputDrained(&ctx, id);
+    var output = try TestExecOutput.read(alloc, capture.out.items);
+    defer output.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), output.updates);
+    try std.testing.expectEqualStrings("ready\n", output.last_preview.items);
+}
+
+/// fork(byok): a client connection that fails every output update and takes
+/// every other frame.
+const FailingOutputCapture = struct {
+    capture: ProgressCapture,
+
+    fn write(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *FailingOutputCapture = @ptrCast(@alignCast(raw.?));
+        if (std.mem.find(u8, bytes, "\"status\":\"in_progress\"") != null) return error.BrokenPipe;
+        try ProgressCapture.write(&self.capture, bytes);
+    }
+};
+
+test "fork(byok): a failed output flush does not hold back an exec card's final update" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var failing: FailingOutputCapture = .{ .capture = .{ .alloc = alloc } };
+    defer failing.capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&failing, FailingOutputCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_exec" };
+    try testExecCard(&ctx, arena_state.allocator(), id.call_id);
+
+    // The decoder holds the cut character, so the card's end has output to
+    // flush, and that flush fails.
+    onCommandOutputChunk(&ctx, id, .stdout, "x\xe4") catch {}; // An output frame may fail here; the test is about the end.
+    try ctx.sendToolCallCompletedWithCommandResult(id.call_id, "done", "{\"kind\":\"command\"}");
+    try pushToolLifecycle(&ctx, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Ran seq" } } });
+
+    var frames = std.mem.splitScalar(u8, failing.capture.out.items, '\n');
+    var terminals: usize = 0;
+    while (frames.next()) |frame| {
+        if (frame.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+        defer parsed.deinit();
+        const update = parsed.value.object.get("params").?.object.get("update").?.object;
+        const status = update.get("status") orelse continue;
+        if (!std.mem.eql(u8, status.string, "completed")) continue;
+        terminals += 1;
+        try std.testing.expectEqualStrings("done", update.get("rawOutput").?.object.get("output").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), terminals);
 }
 
 test "ACP Unified Exec process control rejects malformed params with fork error codes" {

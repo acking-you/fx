@@ -229,7 +229,16 @@ pub const Manager = struct {
         context: *anyopaque,
         lifecycle_id: ?types.ToolLifecycleId = null,
         callback: command_contract.CommandOutputCallback,
+        /// fork(byok): told after each drain; see `OutputDrained`.
+        drained: ?OutputDrained = null,
     };
+
+    /// fork(byok): called on the thread that waits for the command each time
+    /// it has handed the queued output to `OutputSink.callback`, also when
+    /// there was none, about every `output_drain_interval_ms`. A consumer that
+    /// sends output less often than it arrives uses it as its clock. Never
+    /// called after the operation returns.
+    pub const OutputDrained = *const fn (context: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) void;
 
     pub const Result = struct {
         chunk_id: ?[6]u8 = null,
@@ -761,6 +770,9 @@ pub const Manager = struct {
 
 const initial_min_yield_ms: u64 = 250;
 const empty_min_yield_ms: u64 = 5_000;
+/// fork(byok): how often a waiting operation drains a command's queued
+/// output (`OutputSink.drained`).
+const output_drain_interval_ms: u64 = 5;
 const max_yield_ms: u64 = 30_000;
 const max_poll_yield_ms: u64 = 300_000;
 const claude_watchdog_ms: i64 = 5 * 60 * 1000;
@@ -1017,7 +1029,7 @@ const Process = struct {
             if (finished) return true;
             if (cancel_flag) |flag| if (flag.load(.seq_cst)) return false;
             if (io_mod.milliTimestamp() >= deadline) return false;
-            io_mod.sleep(5 * std.time.ns_per_ms);
+            io_mod.sleep(output_drain_interval_ms * std.time.ns_per_ms);
         }
     }
 
@@ -1192,6 +1204,8 @@ const Process = struct {
         var batch = self.takeOutputProjectionLocked();
         self.mutex.unlock(io_mod.getIo());
         self.emitOutputProjection(sink, &batch);
+        // fork(byok): outside the process lock, like the chunks.
+        if (sink.drained) |drained| drained(sink.context, sink.lifecycle_id);
     }
 
     fn queueReplayBufferLocked(
@@ -1961,6 +1975,18 @@ const TestOutputCapture = struct {
     bytes: [4096]u8 = undefined,
     len: usize = 0,
     saw_expected_lifecycle: bool = false,
+    /// fork(byok): drain ticks seen, and whether each named the lifecycle.
+    drains: std.atomic.Value(u32) = .init(0),
+    drains_saw_lifecycle: bool = true,
+
+    fn drained(raw: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) void {
+        const self: *TestOutputCapture = @ptrCast(@alignCast(raw));
+        self.mutex.lockUncancelable(std.testing.io);
+        defer self.mutex.unlock(std.testing.io);
+        const id = lifecycle_id orelse types.ToolLifecycleId{ .turn_id = 0, .call_id = "" };
+        if (id.turn_id != 7 or !std.mem.eql(u8, id.call_id, "command-7")) self.drains_saw_lifecycle = false;
+        _ = self.drains.fetchAdd(1, .acq_rel);
+    }
 
     fn callback(
         raw: *anyopaque,
@@ -2299,6 +2325,44 @@ test "tty control-c interrupts the foreground process group" {
     });
     defer interrupted.deinit(std.testing.allocator);
     try std.testing.expectEqual(Manager.Status.exited, interrupted.status);
+}
+
+test "fork(byok): unified exec tells its sink after each drain, also an empty one" {
+    if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var manager = Manager.init(std.testing.allocator);
+    defer manager.deinit();
+    var capture = TestOutputCapture{};
+    const sink: Manager.OutputSink = .{
+        .context = @ptrCast(&capture),
+        .lifecycle_id = .{ .turn_id = 7, .call_id = "command-7" },
+        .callback = TestOutputCapture.callback,
+        .drained = TestOutputCapture.drained,
+    };
+    var quiet = try manager.exec(std.testing.allocator, .{
+        .command = "true",
+        .cwd = "/tmp",
+        .yield_time_ms = 10_000,
+        .output_sink = sink,
+    });
+    defer quiet.deinit(std.testing.allocator);
+    const quiet_drains = capture.drains.load(.acquire);
+    try std.testing.expect(quiet_drains >= 1);
+    try capture.expect("");
+    try std.testing.expect(capture.drains_saw_lifecycle);
+    // Never called after the operation returns.
+    try std.testing.expectEqual(quiet_drains, capture.drains.load(.acquire));
+
+    capture.reset();
+    capture.drains.store(0, .release);
+    var printed = try manager.exec(std.testing.allocator, .{
+        .command = "printf ready",
+        .cwd = "/tmp",
+        .yield_time_ms = 250,
+        .output_sink = sink,
+    });
+    defer printed.deinit(std.testing.allocator);
+    try capture.expect("ready");
+    try std.testing.expect(capture.drains.load(.acquire) >= 1);
 }
 
 test "unified exec projects live and between-poll output through one sink" {

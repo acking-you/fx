@@ -135,6 +135,13 @@ truncated,process_id,output_file,stdout_file,stderr_file}`.
   ACP session change/close; `deinit` on shutdown.
 * Readers queue bounded owned chunks; the calling tool operation drains them and invokes
   `OutputSink.callback(ctx, lifecycle_id, stream, chunk)` outside process locks.
+  After each drain while it waits, every `output_drain_interval_ms` (5 ms) and also when
+  there was no output, it calls the optional `OutputSink.drained(ctx, lifecycle_id)`, the
+  drain tick, on the same thread. The tick never comes after the operation returns; the
+  chunks that `finishOutputProjection` hands over at the end have no tick after them.
+  `DispatchContext.on_output_drained` and `tool_runtime.Context.on_output_drained` carry
+  it to the exec tools; a subagent's tool context sets it to null, since its
+  `output_chunk_ctx` is the subagent's adapter.
 * Lifecycle events (`takeLifecycleEvents`, watchdog every 5 min) are consumed only by the
   TUI in claude mode (`App.queueBackgroundContinuation` + `lifecycle_prompt.format`).
 * `snapshotProcesses` feeds `/ps` (ACP prompt `/ps`, TUI) and `fx/backgroundTerminals/list`.
@@ -144,13 +151,30 @@ truncated,process_id,output_file,stdout_file,stderr_file}`.
 1. Start: `{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"exec_command",
    "title":"Running `npm test`","kind":"execute","status":"pending","rawInput":{...}}`
    (title from `tool_presentation.formatPlainAction` for exec/write tools; kind `execute`).
-2. Each output chunk (`AcpContext.sendCommandOutputDelta` → `acp_types.writeCommandOutputUpdate`),
-   decoded through `command_output_content.Decoder` per stream (UTF-8 safe, CR handling):
+2. Output (`src/acp/exec_output_preview.zig`, `AcpContext.appendCommandOutput`,
+   `refreshCommandOutputPreview`, `finishCommandOutputPreview`). Each chunk is decoded
+   through `command_output_content.Decoder` per stream (UTF-8 safe, CR handling) into the
+   card's preview, the newest 64 KiB (`max_preview_bytes`) of visible output cut at a UTF-8
+   boundary, and sends nothing. The drain tick sends one update when the card has text no
+   update carried and either sent none yet or its last one was at least 100 ms ago
+   (`refresh_interval_ms`, on the awake clock; `refreshDue` decides with plain integers).
+   The card's end, before its terminal result is staged, sends one last update with what is
+   unsent, including what the decoders held back; a failure there is traced and dropped,
+   since the terminal update replaces the card's content.
    ```json
    {"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"in_progress",
-    "content":[{"type":"content","content":{"type":"text","text":"<aggregated>"}}],
-    "rawOutput":{"stream":"stdout","chunk":"<visible delta>","aggregatedOutput":"<aggregated>","truncated":false}}
+    "content":[{"type":"content","content":{"type":"text","text":"<preview>"}}],
+    "rawOutput":{"stream":"stdout","chunk":"<new text>","aggregatedOutput":"<preview>","truncated":false}}
    ```
+   `content` and `aggregatedOutput` both hold the preview. `chunk` is the visible text added
+   since the card's previous delivered update, both streams in arrival order: a suffix of
+   the preview, at most 64 KiB. `stream` names the stream that wrote the newest bytes, and
+   `truncated` is true once the preview has dropped older text. Per call with V visible
+   bytes and C non-empty decoded chunks, over D ms from its first to its last output
+   update, the card sends at most min(C + 1, D / 100 + 2) output updates, each at most
+   2 x 64 KiB of preview and 64 KiB of chunk before JSON escaping. A command that keeps
+   printing after its preview is full costs up to 10 updates of that size a second while
+   the call waits.
 3. Terminal (`stageToolTerminalResult` + `sendToolCallTerminalPresentation` merged in
    `AcpToolTerminal`, emitted once both arrive or on `flushToolTerminals`):
    ```json
@@ -327,13 +351,14 @@ cmd `/D /S /C`, powershell `-NoLogo [-NoProfile] -NonInteractive -Command`). Reu
    appends `,"unifiedExec":{"writeStdin":true,"kill":true},"toolModes":{"bashFirst":true},
    "processStatusCommand":"/ps"` inside `_meta.fx`.
 9. ACP `src/acp/prompt.zig`
-   * `AcpContext`: add `command_output_previews` (map id → `AcpCommandOutputPreview`) and
+   * `AcpContext`: add `command_output_previews` (map id → `exec_output_preview.Preview`) and
      `tool_terminals` (map id → `AcpToolTerminal{title,lifecycle_status,content_text,
      command_result_json,result_status,emitted}`) from byok:104-140, 320-505. Route
-     `onCommandOutputChunk` for exec/write calls to `sendCommandOutputDelta` (aggregate +
-     rawOutput); keep upstream `sendCommandOutput` for anything else.
-     `sendToolCallCompletedWithCommandResult`/`Error…` for exec/write: flush decoder, then
-     `stageToolTerminalResult`; the tool-end lifecycle callback calls
+     `onCommandOutputChunk` for exec/write calls to `appendCommandOutput`, and the drain
+     tick `onCommandOutputDrained` to `refreshCommandOutputPreview`; keep upstream
+     `sendCommandOutput` for anything else.
+     `sendToolCallCompletedWithCommandResult`/`Error…` for exec/write: flush the preview
+     (`flushCommandOutputPreview`), then `stageToolTerminalResult`; the tool-end lifecycle callback calls
      `sendToolCallTerminalPresentation(outcome)` with the `Ran …` summary; flush leftovers in
      `deinitPublishedToolCalls`.
    * Tool context: `.unified_exec = &self.state.unified_exec` (byok:621).

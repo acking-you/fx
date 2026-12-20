@@ -278,6 +278,7 @@ fn outputSink(ctx: tool_dispatch.DispatchContext) ?unified_exec.Manager.OutputSi
         .context = context,
         .lifecycle_id = ctx.output_chunk_lifecycle_id,
         .callback = callback,
+        .drained = ctx.on_output_drained,
     };
 }
 
@@ -661,6 +662,23 @@ test "fork(byok): the state of an exec result comes before its output" {
             std.mem.count(u8, body, "\"session_id\"");
         try std.testing.expectEqual(@as(usize, 1), states);
     }
+}
+
+test "fork(byok): an exec call's output sink carries the drain tick" {
+    const Hooks = struct {
+        fn chunk(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_contract.CommandOutputStream, _: []const u8) anyerror!void {}
+        fn drained(_: *anyopaque, _: ?types.ToolLifecycleId) void {}
+    };
+    var context: u8 = 0;
+    var ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .output_chunk_ctx = @ptrCast(&context),
+        .on_output_chunk = Hooks.chunk,
+        .on_output_drained = Hooks.drained,
+    };
+    try std.testing.expect(outputSink(ctx).?.drained.? == Hooks.drained);
+    ctx.on_output_drained = null;
+    try std.testing.expect(outputSink(ctx).?.drained == null);
 }
 
 test "fork(byok): an exec result larger than the inline size shows its state, start and end" {

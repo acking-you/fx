@@ -140,6 +140,9 @@ const Context = struct {
         result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
+        // fork(byok): the parent's drain tick takes the parent's context, and
+        // `output_chunk_ctx` is now this adapter.
+        result.on_output_drained = null;
         result.web_search_progress_ctx = null;
         result.on_web_search_progress = null;
         result.web_fetch_progress_ctx = null;
@@ -681,6 +684,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
             return if (std.mem.eql(u8, model, "child-model")) .{ .supports_vision = true, .image_input_support = .native } else .{};
         }
         fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+        fn drained(_: *anyopaque, _: ?types.ToolLifecycleId) void {}
     };
     const alloc = std.testing.allocator;
     var parent: child_state.TestParent = undefined;
@@ -724,6 +728,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
                 .context_registry = registry,
                 .output_chunk_ctx = &fixture,
                 .on_output_chunk = Fixture.output,
+                .on_output_drained = Fixture.drained,
                 .cancel_flag = &parent_cancel,
             },
             .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{}, .google = .{} },
@@ -748,6 +753,8 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), child.cancel_intent.load(.acquire));
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
+    // fork(byok): nor the parent's drain tick, which takes the parent's context.
+    try std.testing.expect(context.toolContext().on_output_drained == null);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, try deps.resolve_model_capabilities(deps.ctx, alloc, "legacy-fast"));

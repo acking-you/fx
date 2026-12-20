@@ -199,6 +199,9 @@ pub const Context = struct {
     output_chunk_presentation_group_id: ?types.ToolPresentationGroupId = null,
     output_chunk_ctx: *anyopaque,
     on_output_chunk: command_contract.CommandOutputCallback,
+    /// fork(byok): the drain tick of a Unified Exec command, called with
+    /// `output_chunk_ctx`.
+    on_output_drained: ?unified_exec_runtime.Manager.OutputDrained = null,
     command_artifact_dir: ?[]const u8 = null,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,
@@ -1382,6 +1385,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
+        .on_output_drained = ctx.on_output_drained,
         .command_timeout_ms = ctx.command_timeout_ms,
         .ask_question_ctx = if (builtin_tools_built and ctx.interactive) ctx.worker else null,
         .ask_question_batch = if (builtin_tools_built and ctx.interactive) requestQuestionBatchWithWorker else null,
@@ -3377,6 +3381,8 @@ fn setTestHome(home: ?[]const u8) !void {
     io_mod.setEnvironMap(map);
 }
 
+fn testOutputDrained(_: *anyopaque, _: ?types.ToolLifecycleId) void {}
+
 test "tool runtime explicit cancellation source overrides worker fallback" {
     var cancel_flag = std.atomic.Value(bool).init(false);
     var rt = TestRuntime{ .cancel_flag = &cancel_flag };
@@ -3385,6 +3391,10 @@ test "tool runtime explicit cancellation source overrides worker fallback" {
     defer arena_state.deinit();
 
     try std.testing.expect(typedDispatchContext(rt.context(), arena_state.allocator()).cancel_flag.? == &cancel_flag);
+    // fork(byok): the drain tick of a Unified Exec command reaches the tool.
+    var ticked = rt.context();
+    ticked.on_output_drained = testOutputDrained;
+    try std.testing.expect(typedDispatchContext(ticked, arena_state.allocator()).on_output_drained.? == testOutputDrained);
 }
 
 test "agent terminal lease cleanup ignores preexisting turn cancellation" {

@@ -313,6 +313,9 @@ pub const DispatchContext = struct {
     output_chunk_lifecycle_id: ?core_types.ToolLifecycleId = null,
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
+    /// fork(byok): the drain tick of a Unified Exec command, called with
+    /// `output_chunk_ctx` (`unified_exec.Manager.OutputDrained`).
+    on_output_drained: ?unified_exec_runtime.Manager.OutputDrained = null,
     command_artifact_dir: ?[]const u8 = null,
     managed_executions: ?*managed_execution.Runtime = null,
     /// fork(byok): the owner's Unified Exec process table (`exec_command`,
