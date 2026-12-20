@@ -1,5 +1,6 @@
 #include "fx.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -47,8 +48,23 @@ static int bridge(fx_runtime *runtime) {
     return result;
 }
 
+/* libfx must never start its host program again. Only fx's own binary
+   answers an argument that starts with "__fx_", so a host that gets one was
+   started by the library. Record it for scripts/smoke-native-reexec.py. */
+static int started_by_the_library(int argc, char **argv) {
+    if (argc < 2 || strncmp(argv[1], "__fx_", 5) != 0) return 0;
+    const char *marker = getenv("NATIVE_SMOKE_REEXEC_MARKER");
+    FILE *file = marker ? fopen(marker, "a") : NULL;
+    if (file) {
+        fprintf(file, "%s\n", argv[1]);
+        fclose(file);
+    }
+    return 1;
+}
+
 /* Exercise the public header and archive from an ordinary C host. */
 int main(int argc, char **argv) {
+    if (started_by_the_library(argc, argv)) return 9;
     const int use_bridge = argc == 4 && strcmp(argv[3], "--bridge") == 0;
     if ((argc != 3 && !use_bridge) || fx_abi_version() != 1 || strcmp(fx_revision(), argv[2]) != 0)
         return 1;

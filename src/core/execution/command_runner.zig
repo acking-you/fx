@@ -1,6 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
@@ -1018,7 +1019,20 @@ pub fn executeRunnerLaunch(
 /// Whether this build runs `user` profile commands from the shell snapshot at
 /// all. A build without it, such as the single-threaded WebAssembly one,
 /// never starts a capture.
-pub const runs_from_snapshot = shell_snapshot.isSupported() and supports_foreground_session;
+pub const runs_from_snapshot = snapshotRuns(
+    build_options.libfx,
+    shell_snapshot.isSupported(),
+    supports_foreground_session,
+);
+
+/// fork(byok): the capture shell and every command restored from the snapshot
+/// start through the foreground supervisor, a second copy of the running
+/// program that only fx's own `main` answers (`foreground_session_token`).
+/// In libfx the running program is the host's, so a libfx build never runs
+/// from the snapshot and never starts that copy.
+fn snapshotRuns(libfx: bool, snapshot_supported: bool, foreground_session: bool) bool {
+    return !libfx and snapshot_supported and foreground_session;
+}
 
 /// Whether a `user` profile command runs in a shell restored from the
 /// snapshot. Any other runs the startup files in full.
@@ -1028,6 +1042,21 @@ pub fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
     // which rejects it at spawn.
     return shell_resolver.shellKind(shell_path) != null and
         std.mem.findScalar(u8, command, 0) == null;
+}
+
+test "fork(byok): a libfx build never runs a command from the shell snapshot" {
+    // In libfx the supervisor would be the host's own program.
+    try std.testing.expect(!snapshotRuns(true, true, true));
+    try std.testing.expect(snapshotRuns(false, true, true));
+    // A target without the snapshot, or without the supervisor that starts
+    // its shell, such as Windows and WASI.
+    try std.testing.expect(!snapshotRuns(false, false, true));
+    try std.testing.expect(!snapshotRuns(false, true, false));
+    // The build's own answer comes from that rule and the build's libfx flag.
+    try std.testing.expectEqual(
+        snapshotRuns(build_options.libfx, shell_snapshot.isSupported(), supports_foreground_session),
+        runs_from_snapshot,
+    );
 }
 
 /// What a command whose approval predates a shell refresh prints instead of

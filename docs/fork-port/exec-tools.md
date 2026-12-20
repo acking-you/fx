@@ -312,6 +312,18 @@ cmd `/D /S /C`, powershell `-NoLogo [-NoProfile] -NonInteractive -Command`). Reu
 13. Subagents: child tool contexts get the parent's `unified_exec` and
     `exec_mode.forPersistentChild()` (= codex).
 14. `src/unit_test_files.zig`: add the five new files.
+15. `src/core/execution/command_runner.zig`, `src/core/terminal/shell_snapshot.zig`: a libfx
+    build never runs from the shell snapshot (`runs_from_snapshot`, decided by `snapshotRuns`).
+    Upstream lets a routine command (`command_effect.knownReversibleAutoCommand`) skip the
+    safety review in auto mode once it knows the user's startup files redefine none of the
+    command's words. It reads those names from a login shell that it starts through its
+    foreground supervisor: a second copy of the running program (`self_exe`), which only fx's
+    own `main` answers. In libfx the running program is the host's, so the capture would start
+    the embedding application again. With `runs_from_snapshot` false, `startupNamesForAuto`
+    returns before any capture and the capture itself refuses to start, so in a libfx build
+    every `exec_command` call that rules and grants leave unresolved in auto mode goes to
+    review. `scripts/smoke-native-reexec.py` checks this through the C ABI: its host records
+    any start with an `__fx_` argument.
 
 ### 3.4 Tests to port
 

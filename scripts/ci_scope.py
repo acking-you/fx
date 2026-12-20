@@ -124,6 +124,7 @@ NATIVE_PATHS = (
     "scripts/package-native.py",
     "scripts/native-smoke.c",
     "scripts/smoke-native-cancel.py",
+    "scripts/smoke-native-reexec.py",
 )
 INERT_PREFIXES = ("docs/", "examples/")
 INERT_FILES = frozenset({"LICENSE", ".gitignore"})
