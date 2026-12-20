@@ -55,6 +55,7 @@ const auto_classifier_context = @import("../../permissions/auto_classifier_conte
 const subagent_reports = @import("../../subagent/reports.zig");
 
 const runtime_config = @import("config.zig");
+const code_mode_hint = @import("code_mode_hint.zig");
 const cache_warming = @import("cache_warming.zig");
 const runtime_finalization = @import("finalization.zig");
 const runtime_deps = @import("deps.zig");
@@ -10766,6 +10767,8 @@ fn processQueuedPromptLoop(
     var terminal_validation_retry: runtime_tool_admission.TerminalValidationRetryState = .{};
     var shell_execution_failure_retry: runtime_tool_admission.ShellExecutionFailureRetryState = .{};
     var identical_failure_escalation: runtime_tool_admission.IdenticalFailureEscalationState = .{};
+    // fork(byok): the turn's CodeMode hint state. It owns no memory.
+    var code_mode_hints: code_mode_hint.TurnHints = .{ .tools = config.code_mode_hint_tools };
     var malformed_arguments_retry: runtime_tool_admission.MalformedArgumentsRetryState = .{};
     var active_compaction_handoff: ?ChatMessage = null;
     var active_compaction_history_tail: []const ChatMessage = &.{};
@@ -14556,10 +14559,13 @@ fn processQueuedPromptLoop(
         var step_batch = runtime_tool_batch.StepBatchState{
             .observer = deps.observer,
             .identical_failure_escalation = &identical_failure_escalation,
+            // fork(byok): a turn whose surface lists no tool runs no hint code.
+            .code_mode_hints = if (config.code_mode_hint_tools.len > 0) &code_mode_hints else null,
         };
         terminal_validation_retry.beginBatch();
         shell_execution_failure_retry.beginBatch();
         malformed_arguments_retry.beginBatch();
+        if (step_batch.code_mode_hints) |hints| hints.beginStep();
         for (effective_tool_calls) |tool_call| {
             malformed_arguments_retry.observe(tool_call);
         }

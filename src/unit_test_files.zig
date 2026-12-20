@@ -49,6 +49,7 @@ test {
     _ = @import("core/agent/runtime/cache_warming.zig");
     _ = @import("core/agent/runtime/checkpoint.zig");
     _ = @import("core/agent/runtime/closer.zig");
+    _ = @import("core/agent/runtime/code_mode_hint.zig");
     _ = @import("core/agent/runtime/compaction_note.zig");
     _ = @import("core/agent/runtime/config.zig");
     _ = @import("core/agent/runtime/credential_renewal.zig");

@@ -8,6 +8,7 @@ const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const result_store = @import("../../session/result_store.zig");
 
+const code_mode_hint = @import("code_mode_hint.zig");
 const runtime_config = @import("config.zig");
 const runtime_execution_memory = @import("execution_memory.zig");
 const runtime_deps = @import("deps.zig");
@@ -38,6 +39,9 @@ pub const StepBatchState = struct {
     /// Turn-scoped identical-failure tracker owned by the orchestrator step
     /// loop. Null disables escalation (tests and non-turn callers).
     identical_failure_escalation: ?*runtime_tool_admission.IdenticalFailureEscalationState = null,
+    /// fork(byok): the turn's CodeMode hint state, owned by the orchestrator
+    /// step loop. Null means no result of the turn carries a hint.
+    code_mode_hints: ?*code_mode_hint.TurnHints = null,
 
     pub fn allToolResultsFailed(self: StepBatchState) bool {
         return self.step_total_count > 0 and self.step_error_count == self.step_total_count;
@@ -96,6 +100,9 @@ pub fn appendToolResultContent(
             }
         }
     }
+    if (batch.code_mode_hints) |hints| {
+        content = try withCodeModeHint(arena, hints, tool_call, model_output, result_memory, result_status, content);
+    }
     try within_turn_suffix.append(arena, .{
         .role = .tool,
         .content = content,
@@ -116,6 +123,32 @@ pub fn appendToolResultContent(
         .output = content,
         .status = result_status,
     } });
+}
+
+/// fork(byok): `content` with CodeMode's hint after it when this result earns
+/// one this turn (`code_mode_hint.zig`), and `content` itself otherwise. The
+/// facts come from the result as the model gets it: `model_output` before any
+/// escalation line, and the status it is saved with. Guidance only, as the
+/// escalation is: the tool already ran, and the rows the user sees were
+/// given its plain output before this.
+fn withCodeModeHint(
+    arena: Allocator,
+    hints: *code_mode_hint.TurnHints,
+    tool_call: ToolCall,
+    model_output: []const u8,
+    memory: ?types.ToolResultMemory,
+    status: types.PersistedToolStatus,
+    content: []const u8,
+) Allocator.Error![]const u8 {
+    const hint = hints.after(.{
+        .tool = tool_call.name,
+        .direct = tool_call.provider_result == null and tool_call.argument_integrity == .valid,
+        .succeeded = status == .success,
+        .partial = if (memory) |kept| kept.truncated else false,
+        .over_limit = std.mem.eql(u8, model_output, tool_dispatch.host_result_over_limit_text),
+        .image = if (memory) |kept| kept.tool_images.len > 0 or kept.tool_image_handle != null else false,
+    }) orelse return content;
+    return code_mode_hint.append(arena, content, hint);
 }
 
 pub fn appendPermissionFeedback(
@@ -844,4 +877,118 @@ test "malformed argument rejections never escalate through the identical failure
         try std.testing.expectEqualStrings(rejected_output, message.content.?);
     }
     try std.testing.expectEqual(@as(usize, 0), escalation.counts.items.len);
+}
+
+/// The text of `kind`'s hint for `tool`, as `code_mode_hint.write` words it.
+fn testHintText(buffer: []u8, kind: code_mode_hint.Kind, tool: []const u8) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    try code_mode_hint.write(&writer, .{ .kind = kind, .tool = tool });
+    return writer.buffered();
+}
+
+/// `content` is `model_output`, a blank line, and `hint`, which names the tool's `fxtool` call.
+fn expectHinted(model_output: []const u8, hint: []const u8, content: []const u8) !void {
+    try std.testing.expect(std.mem.find(u8, hint, "exec_command") != null);
+    try std.testing.expectEqual(model_output.len + "\n\n".len + hint.len, content.len);
+    try std.testing.expectEqualStrings(model_output, content[0..model_output.len]);
+    try std.testing.expectEqualStrings("\n\n", content[model_output.len..][0..2]);
+    try std.testing.expectEqualStrings(hint, content[model_output.len + 2 ..]);
+}
+
+const test_stored_preview = "<tool_result_preview handle=\"h\" stored_bytes=\"20000\">\nrows\n</tool_result_preview>\n<tool_result_handle>h</tool_result_handle>\nFull result is stored.";
+
+test "fork(byok): a cut result and an over-limit refusal of a hintable tool end with the whole-result hint" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    var completed_tool_names: std.ArrayList([]u8) = .empty;
+    const tools = [_][]const u8{ "list_orders", "get_order" };
+    var hints: code_mode_hint.TurnHints = .{ .tools = &tools };
+    var escalation: runtime_tool_admission.IdenticalFailureEscalationState = .{};
+    var buffer: [code_mode_hint.hint_max_bytes]u8 = undefined;
+    const whole = try testHintText(&buffer, .whole_result, "list_orders");
+    try std.testing.expect(std.mem.find(u8, whole, "fxtool list_orders '") != null);
+    const call: ToolCall = .{ .id = "call-1", .name = "list_orders", .arguments_json = "{}" };
+    const cut: types.ToolResultMemory = .{ .truncated = true };
+    const over_limit = tool_dispatch.host_result_over_limit_text;
+
+    hints.beginStep();
+    var batch: StepBatchState = .{ .identical_failure_escalation = &escalation, .code_mode_hints = &hints };
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, call, test_stored_preview, cut, .{ .record_completion = true });
+    try expectHinted(test_stored_preview, whole, suffix.items[0].content.?);
+
+    // The host's result was over the limit: the tool ran, and a command can take what the turn could not.
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, call, over_limit, null, .{ .increment_error = true, .status = .failure });
+    try expectHinted(over_limit, whole, suffix.items[1].content.?);
+    // The same refusal again: the escalation line, then the hint.
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, call, over_limit, null, .{ .increment_error = true, .status = .failure });
+    const repeated = suffix.items[2].content.?;
+    const escalated = std.mem.find(u8, repeated, "already failed 2 times this turn") orelse return error.TestExpectedEscalation;
+    try std.testing.expect(std.mem.startsWith(u8, repeated, over_limit));
+    try std.testing.expect(std.mem.endsWith(u8, repeated, whole));
+    try std.testing.expect(escalated < repeated.len - whole.len);
+
+    // No hint: a stored failure's preview is an error to read, an image has
+    // no text for a command, and the provider's own result was not fx's call.
+    const other_arguments: ToolCall = .{ .id = "call-2", .name = "list_orders", .arguments_json = "{\"month\":\"2026-09\"}" };
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, other_arguments, test_stored_preview, cut, .{ .increment_error = true, .status = .failure });
+    const image: types.ToolResultMemory = .{ .truncated = true, .tool_image_handle = "image-handle" };
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, call, test_stored_preview, image, .{});
+    var provider_ran = call;
+    provider_ran.provider_result = "rows";
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, provider_ran, test_stored_preview, cut, .{});
+    // Nor for a tool the surface did not list.
+    const unlisted: ToolCall = .{ .id = "call-3", .name = "refund_order", .arguments_json = "{}" };
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, unlisted, test_stored_preview, cut, .{});
+    for (suffix.items[3..]) |message| try std.testing.expectEqualStrings(test_stored_preview, message.content.?);
+    try std.testing.expectEqual(@as(usize, 7), suffix.items.len);
+}
+
+test "fork(byok): the third step of direct calls to one tool carries the loop hint, once" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    var completed_tool_names: std.ArrayList([]u8) = .empty;
+    const tools = [_][]const u8{ "list_orders", "get_order" };
+    var hints: code_mode_hint.TurnHints = .{ .tools = &tools };
+    var buffer: [code_mode_hint.hint_max_bytes]u8 = undefined;
+    const many = try testHintText(&buffer, .many_steps, "get_order");
+    try std.testing.expect(std.mem.find(u8, many, "do fxtool get_order \"") != null);
+    const call: ToolCall = .{ .id = "call-1", .name = "get_order", .arguments_json = "{\"id\":1}" };
+
+    // A refused call is a failure by its status, whatever the step counts as
+    // an error, and never a step toward the hint.
+    for (0..3) |_| {
+        hints.beginStep();
+        var batch: StepBatchState = .{ .code_mode_hints = &hints };
+        try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, call, "Permission denied", null, .{ .increment_total = false, .status = .failure });
+    }
+    for (0..4) |_| {
+        hints.beginStep();
+        var batch: StepBatchState = .{ .code_mode_hints = &hints };
+        try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, call, "order 1", null, .{ .record_completion = true });
+    }
+
+    try std.testing.expectEqual(@as(usize, 7), suffix.items.len);
+    for (suffix.items[0..3]) |message| try std.testing.expectEqualStrings("Permission denied", message.content.?);
+    try std.testing.expectEqualStrings("order 1", suffix.items[3].content.?);
+    try std.testing.expectEqualStrings("order 1", suffix.items[4].content.?);
+    try expectHinted("order 1", many, suffix.items[5].content.?);
+    try std.testing.expectEqualStrings("order 1", suffix.items[6].content.?);
+}
+
+test "fork(byok): without hint state a cut result and an over-limit refusal stay as they are" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    var completed_tool_names: std.ArrayList([]u8) = .empty;
+    const call: ToolCall = .{ .id = "call-1", .name = "list_orders", .arguments_json = "{}" };
+    var batch: StepBatchState = .{};
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, call, test_stored_preview, .{ .truncated = true }, .{});
+    try appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, call, tool_dispatch.host_result_over_limit_text, null, .{ .increment_error = true, .status = .failure });
+    try std.testing.expectEqualStrings(test_stored_preview, suffix.items[0].content.?);
+    try std.testing.expectEqualStrings(tool_dispatch.host_result_over_limit_text, suffix.items[1].content.?);
 }

@@ -9,7 +9,21 @@ const shell_resolver = @import("../terminal/shell_resolver.zig");
 
 pub const ResolveError = shell_resolver.ResolveError;
 
-pub const CommandSyntax = enum { bash, zsh, cmd, powershell };
+pub const CommandSyntax = enum {
+    bash,
+    zsh,
+    cmd,
+    powershell,
+
+    /// Whether commands in this syntax take single quotes, `$x`, and
+    /// `for ... do ... done`, as Bash and Zsh do.
+    pub fn posix(self: CommandSyntax) bool {
+        return switch (self) {
+            .bash, .zsh => true,
+            .cmd, .powershell => false,
+        };
+    }
+};
 
 pub fn commandSyntax(path: []const u8) ?CommandSyntax {
     const basename = std.Io.Dir.path.basename(path);
@@ -107,6 +121,13 @@ test "unified exec invocation uses sh-compatible flags and names the script" {
     try std.testing.expect(isSupportedShell("/bin/bash"));
     try std.testing.expect(!isSupportedShell("bash"));
     try std.testing.expect(!isSupportedShell("/bin/fish"));
+}
+
+test "only the Bash and Zsh command syntaxes are posix" {
+    try std.testing.expect(CommandSyntax.bash.posix());
+    try std.testing.expect(CommandSyntax.zsh.posix());
+    try std.testing.expect(!CommandSyntax.cmd.posix());
+    try std.testing.expect(!CommandSyntax.powershell.posix());
 }
 
 test "resolver preserves generic Unix command invocations" {

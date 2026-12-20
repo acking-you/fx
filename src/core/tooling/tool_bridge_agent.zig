@@ -132,7 +132,7 @@ fn liveAllows(live: ?tool_contracts.LiveToolAuthority, name: []const u8) bool {
 fn callableHere(state: *const State, name: []const u8) ?Callable {
     if (!liveAllows(state.live_authority, name)) return null;
     if (state.mode_policy) |policy| if (!policy.allows(name)) return null;
-    return callable(state.runtime, state.host_tools, name);
+    return callable(state.runtime.tool_registry, state.host_tools, name);
 }
 
 /// A tool a command may call: a built-in with its registry entry, or a host's
@@ -170,8 +170,8 @@ pub fn excluded(tool: *const tool_dispatch.Tool) bool {
 }
 
 /// The tool named `name` if this agent may call it from a command.
-pub fn callable(ctx: Context, host_tools: []const DynamicFunctionTool, name: []const u8) ?Callable {
-    const tool = ctx.tool_registry.lookup(name) orelse return null;
+pub fn callable(registry: tool_dispatch.Registry, host_tools: []const DynamicFunctionTool, name: []const u8) ?Callable {
+    const tool = registry.lookup(name) orelse return null;
     if (excluded(tool)) return null;
     if (tool.executor_kind == .host) {
         for (host_tools) |definition| {
@@ -181,6 +181,30 @@ pub fn callable(ctx: Context, host_tools: []const DynamicFunctionTool, name: []c
     }
     if (!tool.model_visible) return null;
     return .{ .builtin = tool };
+}
+
+/// fork(byok): the host tools fx may tell the model to call again from a
+/// command (CodeMode's just-in-time hints, `agent/runtime/code_mode_hint.zig`),
+/// in `host_tools` order. A second run is safe by the host's own declaration
+/// (`host_idempotent`, R3.3). A direct call needs no approval, so a command's
+/// call of the tool goes to no review, where a person would be asked instead
+/// (`docs/fork-port/code-mode.md`, Permissions). A host tool's name is
+/// `[A-Za-z0-9_-]{1,128}` (`host_tool_runtime.validName`), so it needs no
+/// quoting in a command. The names are borrowed from `host_tools`; the slice
+/// is `arena`'s.
+pub fn rerunnableHostTools(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    host_tools: []const DynamicFunctionTool,
+) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (host_tools) |definition| {
+        const found = callable(registry, host_tools, definition.name) orelse continue;
+        if (found != .host) continue;
+        const tool = registry.lookup(definition.name) orelse continue;
+        if (tool.host_idempotent and !tool.requires_approval) try names.append(arena, definition.name);
+    }
+    return names.items;
 }
 
 /// Every tool this agent may call from a command, in registry order.
@@ -206,7 +230,7 @@ fn authorize(
 ) anyerror!capability.Authorization {
     const state: *State = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    if (state.mode_policy) |policy| if (!policy.allows(tool) and callable(ctx, state.host_tools, tool) != null) {
+    if (state.mode_policy) |policy| if (!policy.allows(tool) and callable(ctx.tool_registry, state.host_tools, tool) != null) {
         return .{ .deny = try arena.print("{f}", .{text_utils.terminalSafe(policy.denial)}) };
     };
     if (callableHere(state, tool) == null) return .{ .deny = try unknownToolText(arena, tool) };
@@ -677,6 +701,43 @@ test "a host's own tool is callable from a command with its definition, and list
     try testing.expectEqual(capability.CallStatus.ok, answer.status);
     try testing.expectEqualStrings("lookup_sku {\"sku\":\"A1\"}", answer.bytes);
     try testing.expectEqual(@as(usize, 1), host.calls);
+}
+
+test "fork(byok): only host tools that are safe to run again and need no approval may carry a CodeMode hint" {
+    const alloc = testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"list_orders","description":"List","inputSchema":{"type":"object"},"idempotent":true,"writes":false,"readOnly":true},
+        \\ {"name":"refund_order","description":"Refund","inputSchema":{"type":"object"},"readOnly":false},
+        \\ {"name":"plain","description":"Plain","inputSchema":{"type":"object"}},
+        \\ {"name":"get_order","description":"Get","inputSchema":{"type":"object"},"idempotent":true},
+        \\ {"name":"approved_lookup","description":"Ask first","inputSchema":{"type":"object"},"idempotent":true,"readOnly":false}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+    try host_tools.combineWithNative(@import("../../builtins/tools.zig").advertisement_set);
+    const registry = host_tools.toolSet().registry;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A built-in such as read_file is never listed: only a host says a tool
+    // of its own is safe to run again.
+    const names = try rerunnableHostTools(arena, registry, host_tools.dynamic_tools);
+    try testing.expectEqual(@as(usize, 2), names.len);
+    try testing.expectEqualStrings("list_orders", names[0]);
+    try testing.expectEqualStrings("get_order", names[1]);
+
+    // A tool the registry holds without its definition is not callable from
+    // a command, so no hint names it.
+    const without_get_order = try rerunnableHostTools(arena, registry, host_tools.dynamic_tools[0..3]);
+    try testing.expectEqual(@as(usize, 1), without_get_order.len);
+    try testing.expectEqualStrings("list_orders", without_get_order[0]);
+    try testing.expectEqual(@as(usize, 0), (try rerunnableHostTools(arena, registry, &.{})).len);
 }
 
 test "fork(byok): a mode's read-only policy limits what a command may list and call" {

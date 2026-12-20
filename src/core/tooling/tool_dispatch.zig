@@ -218,6 +218,11 @@ pub const HostToolProvider = struct {
     }
 };
 
+/// fork(byok): what a host tool's result reads as when it is larger than the
+/// turn takes. Every surface that refuses such a result says it in these
+/// words, which CodeMode's hint reads (`agent/runtime/tool_batch.zig`).
+pub const host_result_over_limit_text = "Host tool result exceeded the configured limit";
+
 /// Result of decoding a raw JSON argument buffer into a typed input.
 pub const DecodeResult = union(enum) {
     input: ToolInput,

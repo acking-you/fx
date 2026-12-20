@@ -2153,7 +2153,7 @@ fn callHostToolFrom(
     }
     if (content != .string) return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
     if (content.string.len > limit and !from_bridge) {
-        return .{ .failure = try alloc.dupe(u8, "Host tool result exceeded the configured limit") };
+        return .{ .failure = try alloc.dupe(u8, tool_dispatch.host_result_over_limit_text) };
     }
     const owned = try alloc.dupe(u8, content.string);
     const is_error = if (parsed.value.object.get("isError")) |value|
@@ -2187,7 +2187,7 @@ fn infxHostToolResult(
     const output = parsed.value.object.get("output") orelse return .{ .failure = try alloc.dupe(u8, request_failed) };
     if (output != .string) return .{ .failure = try alloc.dupe(u8, request_failed) };
     if (output.string.len > limit and !from_bridge) {
-        return .{ .failure = try alloc.dupe(u8, "Host tool result exceeded the configured limit") };
+        return .{ .failure = try alloc.dupe(u8, tool_dispatch.host_result_over_limit_text) };
     }
     const is_error = if (parsed.value.object.get("is_error")) |value| value == .bool and value.bool else false;
     const owned = try alloc.dupe(u8, output.string);
@@ -3584,6 +3584,7 @@ pub fn handlePromptWithInputId(
     });
     agent_config.session_child_capability = sessionChildCapability(session);
     agent_config.toolbox_behind = tool_projection.toolbox_builtins;
+    agent_config.code_mode_hint_tools = try codeModeHintTools(dynamic_tool_arena.allocator(), state, &tool_projection, initial_dynamic_tools);
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
     scope.unused_v2_input_id = null;
@@ -3917,6 +3918,21 @@ fn initialDynamicTools(
     _: Allocator,
 ) ![]const agent_stream_provider.DynamicFunctionTool {
     return ctx.state.host_tools.dynamic_tools;
+}
+
+/// fork(byok): the host tools whose direct results may carry a CodeMode hint
+/// this turn (`Config.code_mode_hint_tools`): none unless the model was told
+/// about `fxtool` and shown the Bash and Zsh idioms the hints write, and then
+/// only the host's tools that a command may run again without asking anyone.
+/// The slice is `arena`'s; the names are `host_tools`' own.
+fn codeModeHintTools(
+    arena: Allocator,
+    state: *const server.ServerState,
+    projection: *const tool_projection_mod.EffectiveToolProjection,
+    host_tools: []const agent_stream_provider.DynamicFunctionTool,
+) Allocator.Error![]const []const u8 {
+    if (!projection.code_mode_idioms) return &.{};
+    return tool_bridge_agent.rerunnableHostTools(arena, activeToolSet(state).registry, host_tools);
 }
 
 const AgentConfigSections = struct {
@@ -11691,6 +11707,42 @@ const BridgeTestClient = struct {
         }
     }
 };
+
+test "fork(byok): a turn's CodeMode hints name only the host's rerunnable tools, and none where the idioms were not shown" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        arena,
+        \\[{"name":"list_orders","description":"List orders.","inputSchema":{"type":"object"},"idempotent":true,"writes":false,"readOnly":true},
+        \\ {"name":"refund_order","description":"Refund an order.","inputSchema":{"type":"object"},"readOnly":false},
+        \\ {"name":"get_order","description":"Get an order.","inputSchema":{"type":"object"},"idempotent":true,"writes":false,"readOnly":true}]
+    ,
+        .{},
+    );
+    var state = try initTestAcpState(arena, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.host_tools = try host_tool_runtime.Runtime.init(std.testing.allocator, parsed.value);
+    try state.host_tools.combineWithNative(builtin_tools.advertisement_set);
+    var no_guidance: [0]u8 = .{};
+    var projection: tool_projection_mod.EffectiveToolProjection = .{
+        .advertised_names = &.{},
+        .advertised_functions = &.{},
+        .custom_guidance = &no_guidance,
+        .toolbox_builtins = &.{},
+        .code_mode_idioms = true,
+    };
+
+    const names = try codeModeHintTools(arena, &state, &projection, state.host_tools.dynamic_tools);
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+    try std.testing.expectEqualStrings("list_orders", names[0]);
+    try std.testing.expectEqualStrings("get_order", names[1]);
+
+    // Code mode off, no exec_command, or a cmd.exe or PowerShell default shell.
+    projection.code_mode_idioms = false;
+    try std.testing.expectEqual(@as(usize, 0), (try codeModeHintTools(arena, &state, &projection, state.host_tools.dynamic_tools)).len);
+}
 
 test "fork(byok): a session's commands reach its own and its host's tools through fxtool, and ask only in a running turn" {
     if (comptime !tool_bridge.supported) return error.SkipZigTest;

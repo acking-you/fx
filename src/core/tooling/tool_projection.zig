@@ -446,6 +446,11 @@ pub const EffectiveToolProjection = struct {
     /// direct. Toolbox lists, searches, opens, and runs only these. Borrowed
     /// names; the slice storage is owned by this projection.
     toolbox_builtins: []const []const u8,
+    /// fork(byok): the model was told its commands can call its tools
+    /// (`code_mode_guidance`) and its default shell is Bash or Zsh, whose
+    /// idioms CodeMode's just-in-time hints write
+    /// (`agent/runtime/code_mode_hint.zig`).
+    code_mode_idioms: bool = false,
 
     pub fn deinit(self: *EffectiveToolProjection, alloc: Allocator) void {
         alloc.free(self.advertised_names);
@@ -555,29 +560,11 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
     }
 
     // fork(byok): name the default shell whenever the model gets exec_command.
-    if (containsName(advertised_names.items, "exec_command")) {
-        if (!first_custom_guidance) try guidance_out.writer.writeAll("\n\n");
-        first_custom_guidance = false;
-        var shell_buffer: [4096]u8 = undefined;
-        const shell = exec_shell.configuredOrDefaultLoginShellInto(&shell_buffer);
-        const syntax = exec_shell.commandSyntax(shell) orelse return error.UnsupportedShell;
-        const shell_name: []const u8 = switch (syntax) {
-            .bash => if (builtin.target.os.tag == .windows) "Git Bash" else "Bash",
-            .zsh => "Zsh",
-            .cmd => "Command Prompt",
-            .powershell => "PowerShell",
-        };
-        const syntax_name: []const u8 = switch (syntax) {
-            .bash => "Bash",
-            .zsh => "Zsh",
-            .cmd => "cmd.exe",
-            .powershell => "PowerShell",
-        };
-        try guidance_out.writer.print(
-            "The default shell for exec_command on this host is {s} ({s} syntax). Generate compatible cmd text unless the call explicitly supplies a different absolute shell path.",
-            .{ shell_name, syntax_name },
-        );
-    }
+    const exec_advertised = containsName(advertised_names.items, "exec_command");
+    const posix_shell = if (exec_advertised)
+        (try writeDefaultShell(&guidance_out.writer, &first_custom_guidance)).posix()
+    else
+        false;
 
     if (bash_first_active) {
         if (!first_custom_guidance) try guidance_out.writer.writeAll("\n\n");
@@ -586,7 +573,8 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
     }
 
     // fork(byok): CodeMode only helps a model that can run commands.
-    if (options.code_mode and containsName(advertised_names.items, "exec_command")) {
+    const code_mode_told = options.code_mode and exec_advertised;
+    if (code_mode_told) {
         if (!first_custom_guidance) try guidance_out.writer.writeAll("\n\n");
         try guidance_out.writer.writeAll(code_mode_guidance);
     }
@@ -603,7 +591,35 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
         .advertised_functions = functions,
         .custom_guidance = custom_guidance,
         .toolbox_builtins = toolbox_builtins,
+        .code_mode_idioms = code_mode_told and posix_shell,
     };
+}
+
+/// fork(byok): writes the sentence that names the host's default shell for
+/// `exec_command`, as its own paragraph, and returns that shell's syntax.
+fn writeDefaultShell(writer: *std.Io.Writer, first_custom_guidance: *bool) !exec_shell.CommandSyntax {
+    if (!first_custom_guidance.*) try writer.writeAll("\n\n");
+    first_custom_guidance.* = false;
+    var shell_buffer: [4096]u8 = undefined;
+    const shell = exec_shell.configuredOrDefaultLoginShellInto(&shell_buffer);
+    const syntax = exec_shell.commandSyntax(shell) orelse return error.UnsupportedShell;
+    const shell_name: []const u8 = switch (syntax) {
+        .bash => if (builtin.target.os.tag == .windows) "Git Bash" else "Bash",
+        .zsh => "Zsh",
+        .cmd => "Command Prompt",
+        .powershell => "PowerShell",
+    };
+    const syntax_name: []const u8 = switch (syntax) {
+        .bash => "Bash",
+        .zsh => "Zsh",
+        .cmd => "cmd.exe",
+        .powershell => "PowerShell",
+    };
+    try writer.print(
+        "The default shell for exec_command on this host is {s} ({s} syntax). Generate compatible cmd text unless the call explicitly supplies a different absolute shell path.",
+        .{ shell_name, syntax_name },
+    );
+    return syntax;
 }
 
 /// The names in `options.behind_toolbox` whose tools this agent is offered,
@@ -1122,16 +1138,28 @@ test "fork(byok): code mode tells a model that runs commands how to call its too
         try std.testing.expect(std.mem.find(u8, projection.custom_guidance, text) != null);
     }
 
+    // The just-in-time hints write Bash and Zsh idioms, so they follow the
+    // default shell the model was named.
+    try std.testing.expectEqual(testDefaultShellSyntax().posix(), projection.code_mode_idioms);
+
     var off = try buildTestExecProjection(std.testing.allocator, .{ .bash_first = .on });
     defer off.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, off.custom_guidance, "fxtool") == null);
     try std.testing.expectEqualDeep(projection.advertised_names, off.advertised_names);
+    try std.testing.expect(!off.code_mode_idioms);
 
     // Without exec_command the model cannot run fxtool, so it is not told about it.
     var no_exec = try buildTestModelToolProjection(std.testing.allocator, .{ .code_mode = true });
     defer no_exec.deinit(std.testing.allocator);
     try expectNotContainsName(no_exec.advertised_names, "exec_command");
     try std.testing.expect(std.mem.find(u8, no_exec.custom_guidance, "fxtool") == null);
+    try std.testing.expect(!no_exec.code_mode_idioms);
+}
+
+/// The syntax of the shell the projection names as the host's default.
+fn testDefaultShellSyntax() exec_shell.CommandSyntax {
+    var shell_buffer: [4096]u8 = undefined;
+    return exec_shell.commandSyntax(exec_shell.configuredOrDefaultLoginShellInto(&shell_buffer)).?;
 }
 
 test "bash-first projection hides overlapping discovery tools and guides rg" {

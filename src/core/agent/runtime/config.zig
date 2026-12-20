@@ -35,6 +35,12 @@ pub const Config = struct {
         .vision_fallback = true,
     },
     custom_tool_guidance: []const u8 = "",
+    /// fork(byok): the host tools whose direct results may carry a CodeMode
+    /// hint this turn (`code_mode_hint.zig`). Empty means none, and the turn
+    /// then runs no hint code. The surface fills it from
+    /// `tool_bridge_agent.rerunnableHostTools` when its projection's
+    /// `code_mode_idioms` is set.
+    code_mode_hint_tools: []const []const u8 = &.{},
     agent_step_limit: usize,
     step_limit_notice: []const u8 = default_step_limit_notice,
     cancel_flag: *std.atomic.Value(bool),

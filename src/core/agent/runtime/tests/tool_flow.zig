@@ -12644,3 +12644,101 @@ test "a turn never looks up a child's live permission mode" {
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), child.mode_lookups);
 }
+
+/// fork(byok): a tool that answers every call with `output`, for the
+/// CodeMode hint tests. The runtime trusts the surface's list of hintable
+/// tools, so a built-in of the test registry stands in for a host's tool.
+const CodeModeHintTool = struct {
+    output: []const u8,
+
+    fn run(raw: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return .{ .model_output = self.output };
+    }
+};
+
+/// More than a result keeps inline (`result_store.large_result_threshold_bytes`).
+const code_mode_hint_large_result: [20 * 1024]u8 = @splat('r');
+
+test "fork(byok): a hintable tool's stored preview reaches the model with the fxtool command, and the row without it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const calls = [_]ToolCall{toolCall("call_big", "web_fetch", "{\"url\":\"https://example.com\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Done" },
+    };
+    var tool: CodeModeHintTool = .{ .output = &code_mode_hint_large_result };
+    for ([_][]const []const u8{ &.{"web_fetch"}, &.{} }) |hint_tools| {
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &tool, .execute_fn = CodeModeHintTool.run };
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.tool_result_dir = result_dir;
+        config.code_mode_hint_tools = hint_tools;
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+        try expectBodyContains(&gateway, 1, "<tool_result_preview");
+        if (hint_tools.len > 0) {
+            try expectBodyContainsInOrder(&gateway, 1, &.{ "<tool_result_preview", "Code mode: ", "exec_command", "fxtool web_fetch " });
+        } else {
+            // A turn whose surface lists no tool is as it was before the hints.
+            try expectBodyNotContains(&gateway, 1, "Code mode: ");
+            try expectBodyNotContains(&gateway, 1, "fxtool");
+        }
+        // The row shows the tool's result, not fx's words to the model.
+        const shown = terminalResultFor(hooks.lifecycle_events.items, "call_big").?;
+        try std.testing.expect(std.mem.find(u8, shown, "<tool_result_preview") != null);
+        try std.testing.expect(std.mem.find(u8, shown, "Code mode:") == null);
+        try std.testing.expect(std.mem.find(u8, shown, "fxtool") == null);
+        // The turn keeps what the model received, so the session's next
+        // request sends the same bytes.
+        const saved = savedResultFor(&hooks, "call_big").?;
+        try std.testing.expectEqual(hint_tools.len > 0, std.mem.find(u8, saved.output, "Code mode: ") != null);
+        try std.testing.expect(saved.truncated and saved.output_handle != null);
+    }
+}
+
+test "fork(byok): the third step that calls a hintable tool directly carries the loop command, once" {
+    const alloc = std.testing.allocator;
+    const first = [_]ToolCall{toolCall("call_1", "web_fetch", "{\"url\":\"https://example.com/1\"}")};
+    const second = [_]ToolCall{toolCall("call_2", "web_fetch", "{\"url\":\"https://example.com/2\"}")};
+    const third = [_]ToolCall{toolCall("call_3", "web_fetch", "{\"url\":\"https://example.com/3\"}")};
+    const fourth = [_]ToolCall{toolCall("call_4", "web_fetch", "{\"url\":\"https://example.com/4\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &first },
+        .{ .tool_calls = &second },
+        .{ .tool_calls = &third },
+        .{ .tool_calls = &fourth },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var tool: CodeModeHintTool = .{ .output = "one page" };
+    hooks.tool_execution_override = .{ .context = &tool, .execute_fn = CodeModeHintTool.run };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.code_mode_hint_tools = &.{"web_fetch"};
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    // The loop counts the turn's steps: nothing after the first two, the
+    // command with the third result, and no second copy with the fourth.
+    const loop = "for x in A B C; do fxtool web_fetch ";
+    try std.testing.expectEqual(@as(usize, 5), gateway.request_bodies.items.len);
+    try expectBodyNotContains(&gateway, 1, "Code mode: ");
+    try expectBodyNotContains(&gateway, 2, "Code mode: ");
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[3], loop));
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[4], loop));
+    try std.testing.expectEqual(@as(usize, 1), countNeedle(gateway.request_bodies.items[4], "Code mode: "));
+    try expectBodyContainsInOrder(&gateway, 4, &.{ "call_3", loop, "call_4" });
+}

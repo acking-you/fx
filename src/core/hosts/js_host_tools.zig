@@ -62,7 +62,7 @@ fn call(
     }
     if (raw < 0) {
         return .{ .failure = try alloc.dupe(u8, switch (raw) {
-            -3 => "Host tool result exceeded the configured limit",
+            -3 => tool_dispatch.host_result_over_limit_text,
             else => "Host tool failed",
         }) };
     }

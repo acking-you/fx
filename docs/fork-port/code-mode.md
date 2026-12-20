@@ -55,6 +55,62 @@ answer.
 Name: `fxtool`, not `fx`. A libfx host such as infx has no `fx` binary, and an `fx` shim on
 `PATH` would shadow a user's real fx CLI inside commands.
 
+## Just-in-time hints
+
+The model reads the standing guidance once, at the top of its context, and can still make
+dozens of direct calls where one command would do. So fx repeats the command on the result
+where it pays (`agent/runtime/code_mode_hint.zig`). A hint is one paragraph that starts with
+`Code mode:`, added after a blank line to the result text the model receives:
+
+* A result too large to read whole. A direct call returned a stored preview or a cut result,
+  or the host's result was refused as over the limit (`Host tool result exceeded the configured
+  limit`). The hint gives `fxtool NAME '<same JSON arguments>' | jq '<filter>'`, or a pipe to
+  `rg`, `wc` or `head`. A failed call gets it only for the over-limit refusal: a stored
+  failure's preview is an error to read, not a result to filter.
+* A third step of direct calls. The model called one tool directly in three steps of a turn.
+  The first result of that tool in the third step gives
+  `for x in A B C; do fxtool NAME "{\"KEY\":\"$x\"}"; done`, once for each tool in a turn.
+  Calls in one step count once. Failed calls and image results do not count. A turn counts
+  the steps of the first 16 hintable tools only.
+
+Both say to run the command inside an `exec_command` call and that `fxtool` exists only there.
+Without those words a model tried `fxtool` in its provider's own shell, where it does not
+exist.
+
+Which results carry a hint:
+
+* Only a host tool's, and only when a command may run the tool again without asking anyone:
+  the host declared it idempotent, and its direct call needs no approval
+  (`tool_bridge_agent.rerunnableHostTools`). An infx host declares both with `read_only: true`.
+  The whole-result hint runs the tool a second time, which is why the declaration is required
+  (R3.3). A built-in tool's result never carries one.
+* Only where the model was told about `fxtool` (the switch is on and it gets `exec_command`)
+  and the host's default shell is Bash or Zsh, whose quoting and loop the hints write
+  (`EffectiveToolProjection.code_mode_idioms`). With a `cmd.exe` or PowerShell default shell
+  there are no hints.
+* Only in a session with host tools, which today is an ACP session of a libfx or infx host
+  (`acp/prompt.zig`, `codeModeHintTools`). A subagent's turn, `fx ask` and the TUI get none,
+  and run no hint code.
+
+fx writes the tool's name into the command and nothing else. The arguments stay a placeholder:
+the model holds them in the call above the result, and fx puts no text it did not write into a
+command (R4.4). A host tool's name is `[A-Za-z0-9_-]{1,128}`, so it needs no quoting, and a
+hint is at most 512 bytes (`hint_max_bytes`). A tool named like one of fxtool's verbs is written
+as `fxtool call NAME`.
+
+A hint is fx's words to the model, not part of the tool's result. The row a person sees shows
+the result without it, and the result store keeps the result without it. The turn keeps the
+text the model received, so later requests of the session send the same bytes. A session opened
+again from its saved log rebuilds a stored result from the result store, without the hint.
+libfx's `tool.result` observation carries the text as the model received it.
+
+The words of both hints are two constants at the top of `code_mode_hint.zig`, apart from the
+rules that decide when a hint is given, so they can be tuned after a run against a real model.
+
+Known limits: `jq` may be missing on a host; in ask mode the hinted command asks a person, as
+any `exec_command` call does; a loop of `fxtool` calls prints one summary line on standard
+error for each call.
+
 ## Which tools
 
 Every tool in the calling agent's active tool set (`tool_call_presentation.activeToolSet`
@@ -416,10 +472,11 @@ model gets `exec_command`. Surfaces:
 * libfx runtime config (`fx_runtime_create`): `code_mode` boolean; null follows the setting.
 
 The model is told (`tool_projection.code_mode_guidance`) only when the switch is on and it
-gets `exec_command`.
+gets `exec_command`. The just-in-time hints need both as well, and a Bash or Zsh default shell.
 
-Off means: no bridge variables in commands, no `fxtool` on `PATH`, no model guidance, and the
-bridge refuses that agent's requests at once, also those of commands started while it was on
+Off means: no bridge variables in commands, no `fxtool` on `PATH`, no model guidance, no
+hints, and the bridge refuses that agent's requests at once, also those of commands started
+while it was on
 ("Code mode is off for this session now ... Nothing ran."). A question already on screen
 when it goes off stays, and an allow there still runs that one call; in ACP a call that waits
 for a turn learns it is off at the next turn, or exits 3 after its two-minute wait.
@@ -453,6 +510,9 @@ tools work from bash with no infx change.
   `too_large`, busy queue.
 * Unified Exec: a command's environment carries the token and `PATH`; a second command gets
   another token; the token stops working when the command ends.
+* Hints: `code_mode_hint.zig` (which results earn a hint, a turn's step count, the exact
+  texts), `tool_bridge_agent.zig` (which host tools may carry one), `tool_batch.zig` and
+  `tests/tool_flow.zig` (a turn's results with and without hints, and the row without them).
 * End to end: `fx ask` against the fake gateway, where the model runs
   `fxtool read_file ... | wc -c`; ACP with a permission prompt answered by the client; infx: a
   host tool called through `fxtool` from a command.
