@@ -23,6 +23,10 @@ ACP load and resume of a session another open holds are busy at once
 # it through its job
 a command without a terminal reads end-of-file on stdin
 non-tty write_stdin accepts polling and control-c only
+# fork(byok): a command's output keeps its start and its end around a
+# counted marker; pure, so they run everywhere
+a snapshot under its limit keeps every byte
+a cut snapshot keeps the first and the last bytes
 # fork(byok): CodeMode's fxtool bridge, over a loopback port on Windows
 # (docs/fork-port/code-mode.md "Platforms"), and fxtool.exe run from Git Bash.
 a shell call's command reaches its tool, and a forged token reaches nothing

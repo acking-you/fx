@@ -145,6 +145,12 @@ yieldTimeMs?:int≥0 (validated, ignored), maxOutputTokens?:int≥0}` → result
  "exitCode":null,"signal":null,"stdoutBytes":12,"stderrBytes":0,"truncated":false,
  "command":"python3","cwd":"/w"}
 ```
+`output` is stdout, a newline, and stderr. Each stream is a snapshot cut to `maxOutputTokens`
+at 4 bytes a token (at most 1 MiB): past that it keeps its first and last halves, each edge
+on a code point boundary, around one marker that counts the bytes left out,
+`\n[... N bytes omitted ...]\n`. The joined text is cut the same way past the preview size
+(at most 40,000 bytes), and that marker's count is of the joined text; `stdoutBytes` and
+`stderrBytes` give the command's totals. A byte that is not UTF-8 shows as `\xNN`.
 `fx/unifiedExec/kill` params `{sessionId, processId}` → `{"sessionId":"s1","processId":7,"terminated":true}`.
 Errors (`writeUnifiedExecError`): code -32600 `invalid_request` for `No active session`,
 `Session does not match the active session`, `Unknown Unified Exec process id`,

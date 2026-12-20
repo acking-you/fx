@@ -132,6 +132,11 @@ input ends at once, because the command's stdin is `NUL`) and "non-tty
 write_stdin accepts polling and control-c only" (control-C ends the command's
 job; no other test runs that branch).
 
+Added by the fork for Unified Exec's output: "a snapshot under its limit
+keeps every byte" and "a cut snapshot keeps the first and the last bytes"
+(a stream's start, its end, and the count of what was left out; pure, so
+they hold on every platform).
+
 Dropped because no test of that name exists in this tree (byok's Windows code
 they tested was not carried over, see `windows.md`): "resolver builds Windows
 command invocations", "Windows shell discovery prefers Git Bash installations

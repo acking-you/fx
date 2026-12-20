@@ -10,6 +10,7 @@ const command_artifact = @import("command_artifact.zig");
 const exec_mode = @import("exec_mode.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const shell_resolver = @import("exec_shell.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1592,19 +1593,62 @@ const HeadTailBuffer = struct {
         try self.tail.appendSlice(alloc, tail_input);
     }
 
+    /// fork(byok): the whole stream when it fits in `requested_limit` (at
+    /// most `output_limit`); otherwise its first `limit / 2` and last
+    /// `limit - limit / 2` bytes, each edge moved to a code point boundary,
+    /// around one marker that counts every byte left out. The text is valid
+    /// UTF-8, with `\xNN` for each byte that is not, so a snapshot is the
+    /// limit plus one marker for UTF-8 output and at most four times that for
+    /// other bytes. Caller owns `bytes`.
     fn snapshot(self: *const HeadTailBuffer, alloc: Allocator, requested_limit: usize) !Snapshot {
         const limit = @max(@as(usize, 1), @min(output_limit, requested_limit));
-        const omitted = self.total > limit;
-        const marker = if (omitted) "\n[... output truncated ...]\n" else "";
-        const head_limit = limit / 2;
-        const tail_limit = limit - head_limit;
-        const head = utf8SafeHead(self.head.items, head_limit);
-        const tail = utf8SafeTail(self.tail.items, tail_limit);
-        const bytes = try alloc.alloc(u8, head.len + marker.len + tail.len);
-        @memcpy(bytes[0..head.len], head);
-        @memcpy(bytes[head.len .. head.len + marker.len], marker);
-        @memcpy(bytes[head.len + marker.len ..], tail);
-        return .{ .bytes = bytes, .total = self.total, .truncated = omitted };
+        const head = self.head.items;
+        const tail = self.tail.items;
+        if (self.total <= limit and head.len + tail.len == self.total) {
+            const bytes = try alloc.alloc(u8, self.total);
+            @memcpy(bytes[0..head.len], head);
+            @memcpy(bytes[head.len..], tail);
+            return .{ .bytes = try ownedValidUtf8(alloc, bytes), .total = self.total, .truncated = false };
+        }
+        const head_kept = head[0..@min(limit / 2, head.len)];
+        const shown_head = head_kept[0..headEnd(head_kept)];
+        // The stored suffix reaches back into `head` only when no failed
+        // append left a gap between them; a gap counts as omitted bytes.
+        const suffix_start = self.total -| tail.len;
+        const first_kept = @max(
+            self.total -| (limit - limit / 2),
+            if (suffix_start == head.len) head_kept.len else suffix_start,
+        );
+        var edge: [text_utils.max_incomplete_utf8_tail]u8 = undefined;
+        const edge_len = @min(edge.len, self.total -| first_kept);
+        self.copyRange(edge[0..edge_len], first_kept);
+        const shown_from = first_kept + tailStart(edge[0..edge_len]);
+        var marker_buffer: [max_cut_marker_bytes]u8 = undefined;
+        const marker = cutMarker(&marker_buffer, shown_from -| shown_head.len);
+        const bytes = try alloc.alloc(u8, shown_head.len + marker.len + (self.total -| shown_from));
+        @memcpy(bytes[0..shown_head.len], shown_head);
+        @memcpy(bytes[shown_head.len..][0..marker.len], marker);
+        self.copyRange(bytes[shown_head.len + marker.len ..], shown_from);
+        return .{
+            .bytes = try ownedValidUtf8(alloc, bytes),
+            .total = self.total,
+            .truncated = shown_from > shown_head.len,
+        };
+    }
+
+    /// fork(byok): copies the stream's bytes from `start` on into `dest`.
+    /// Bytes before the stored suffix come from `head`, so a caller copies
+    /// only a range that is stored without a gap; every index is clamped.
+    fn copyRange(self: *const HeadTailBuffer, dest: []u8, start: usize) void {
+        const suffix_start = self.total -| self.tail.items.len;
+        const head_end = @min(suffix_start, self.head.items.len);
+        const in_head = self.head.items[@min(start, head_end)..head_end];
+        const from_head = @min(in_head.len, dest.len);
+        @memcpy(dest[0..from_head], in_head[0..from_head]);
+        const in_tail = self.tail.items[@min((start + from_head) -| suffix_start, self.tail.items.len)..];
+        const from_tail = @min(in_tail.len, dest.len - from_head);
+        @memcpy(dest[from_head..][0..from_tail], in_tail[0..from_tail]);
+        std.debug.assert(from_head + from_tail == dest.len);
     }
 
     fn clone(self: *const HeadTailBuffer, alloc: Allocator) !HeadTailBuffer {
@@ -1627,10 +1671,61 @@ const HeadTailBuffer = struct {
 /// left out, 10,000 tokens at 4 bytes each.
 pub const default_preview_bytes: usize = maxOutputBytes(null);
 
+/// fork(byok): the marker a cut leaves where it left bytes out.
+const cut_marker_format = "\n[... {d} bytes omitted ...]\n";
+
+/// fork(byok): the longest marker a cut leaves (46 bytes on 64-bit).
+pub const max_cut_marker_bytes: usize = std.fmt.count(cut_marker_format, .{std.math.maxInt(usize)});
+
+fn cutMarker(buffer: *[max_cut_marker_bytes]u8, omitted_bytes: usize) []const u8 {
+    // The buffer holds the marker with the widest count, so this cannot fail.
+    return std.mem.print(buffer, cut_marker_format, .{omitted_bytes}) catch unreachable;
+}
+
+/// fork(byok): the start and the end of a text that a cut keeps; slices of
+/// the text given to `ends`.
+pub const Ends = struct { head: []const u8, tail: []const u8 };
+
+/// fork(byok): the one cut rule. The whole `text` as `head` when it fits in
+/// `content_bytes`; otherwise its first `content_bytes / 2` bytes and its last
+/// `content_bytes - content_bytes / 2`, each edge moved to a code point
+/// boundary (at most 3 bytes). Pure: no allocation.
+pub fn ends(text: []const u8, content_bytes: usize) Ends {
+    if (text.len <= content_bytes) return .{ .head = text, .tail = "" };
+    const head = text[0 .. content_bytes / 2];
+    const tail = text[text.len - (content_bytes - content_bytes / 2) ..];
+    return .{ .head = head[0..headEnd(head)], .tail = tail[tailStart(tail)..] };
+}
+
+/// fork(byok): where a kept start ends so it holds no part of a character.
+fn headEnd(bytes: []const u8) usize {
+    return bytes.len - text_utils.incompleteUtf8Tail(bytes);
+}
+
+/// fork(byok): where a kept end starts so it holds no part of a character:
+/// past its leading continuation bytes, at most a character's worth.
+fn tailStart(bytes: []const u8) usize {
+    const limit = @min(bytes.len, text_utils.max_incomplete_utf8_tail);
+    var start: usize = 0;
+    while (start < limit and bytes[start] & 0b1100_0000 == 0b1000_0000) start += 1;
+    return start;
+}
+
+/// fork(byok): `bytes` itself when it is valid UTF-8; otherwise a copy with
+/// `\xNN` for each byte that is not, and `bytes` is freed. Takes ownership of
+/// `bytes`; the caller owns the result.
+fn ownedValidUtf8(alloc: Allocator, bytes: []u8) error{OutOfMemory}![]u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    defer alloc.free(bytes);
+    return text_utils.dupeValidUtf8(alloc, bytes);
+}
+
 /// fork(byok): stdout and stderr joined as the model sees them (stdout, a
 /// newline, stderr), cut to `max_output_tokens`' preview size and never past
-/// `default_preview_bytes`. A cut keeps the head and the tail around the same
-/// marker the streams use. `truncated` is set when bytes were left out.
+/// `default_preview_bytes`. A cut keeps the head and the tail around one
+/// marker; its count is of this joined text, and `stdoutBytes` and
+/// `stderrBytes` give the command's totals. `truncated` is set when bytes were
+/// left out.
 pub fn combinedPreview(
     alloc: Allocator,
     stdout: []const u8,
@@ -1646,19 +1741,12 @@ pub fn combinedPreview(
         try combined.appendSlice(alloc, stderr);
     }
     const limit = @max(@as(usize, 1), @min(default_preview_bytes, maxOutputBytes(max_output_tokens)));
-    if (combined.items.len <= limit) {
-        truncated.* = false;
-        return combined.toOwnedSlice(alloc);
-    }
-    truncated.* = true;
-    const marker = "\n[... output truncated ...]\n";
-    const head = utf8SafeHead(combined.items, limit / 2);
-    const tail = utf8SafeTail(combined.items, limit - limit / 2);
-    const bytes = try alloc.alloc(u8, head.len + marker.len + tail.len);
-    @memcpy(bytes[0..head.len], head);
-    @memcpy(bytes[head.len..][0..marker.len], marker);
-    @memcpy(bytes[head.len + marker.len ..], tail);
-    return bytes;
+    const shown = ends(combined.items, limit);
+    truncated.* = shown.head.len != combined.items.len;
+    if (!truncated.*) return combined.toOwnedSlice(alloc);
+    var marker_buffer: [max_cut_marker_bytes]u8 = undefined;
+    const marker = cutMarker(&marker_buffer, combined.items.len - shown.head.len - shown.tail.len);
+    return std.mem.concat(alloc, u8, &.{ shown.head, marker, shown.tail });
 }
 
 test "fork(byok): a combined preview stays within the default preview size" {
@@ -1679,16 +1767,173 @@ test "fork(byok): a combined preview stays within the default preview size" {
     const capped = try combinedPreview(alloc, big_out, big_err, 1_000_000, &truncated);
     defer alloc.free(capped);
     try std.testing.expect(truncated);
-    try std.testing.expect(capped.len <= default_preview_bytes + "\n[... output truncated ...]\n".len);
+    try std.testing.expect(capped.len <= default_preview_bytes + max_cut_marker_bytes);
     try std.testing.expect(std.mem.startsWith(u8, capped, "ooo"));
     try std.testing.expect(std.mem.endsWith(u8, capped, "eee"));
     // A smaller request is honoured.
     const smaller = try combinedPreview(alloc, big_out, "", 10, &truncated);
     defer alloc.free(smaller);
-    try std.testing.expect(smaller.len <= 40 + "\n[... output truncated ...]\n".len);
+    try std.testing.expect(smaller.len <= 40 + max_cut_marker_bytes);
 }
 
-fn maxOutputBytes(max_output_tokens: ?u64) usize {
+/// fork(byok): printable ASCII that differs from byte to byte, with no
+/// newline, so a marker in a test's text can only come from the cut.
+fn fillTestText(bytes: []u8) void {
+    for (bytes, 0..) |*byte, index| byte.* = '!' + @as(u8, @intCast(index % 89));
+}
+
+/// fork(byok): checks that `text` is a prefix of `input`, one counted marker,
+/// and a suffix of `input`, and that the count is exactly what is missing.
+fn expectCountedCut(input: []const u8, text: []const u8) !usize {
+    const open = "\n[... ";
+    const close = " bytes omitted ...]\n";
+    const start = std.mem.find(u8, text, open) orelse return error.TestExpectedMarker;
+    const count_end = std.mem.findPos(u8, text, start, close) orelse return error.TestExpectedMarker;
+    const omitted = try std.fmt.parseInt(usize, text[start + open.len .. count_end], 10);
+    const head = text[0..start];
+    const tail = text[count_end + close.len ..];
+    try std.testing.expect(std.mem.find(u8, tail, open) == null);
+    try std.testing.expect(std.mem.startsWith(u8, input, head));
+    try std.testing.expect(std.mem.endsWith(u8, input, tail));
+    try std.testing.expectEqual(input.len, head.len + omitted + tail.len);
+    return omitted;
+}
+
+fn testSnapshot(alloc: Allocator, input: []const u8, limit: usize) !HeadTailBuffer.Snapshot {
+    var buffer: HeadTailBuffer = .{};
+    defer buffer.deinit(alloc);
+    try buffer.append(alloc, input);
+    return buffer.snapshot(alloc, limit);
+}
+
+test "fork(byok): a snapshot under its limit keeps every byte" {
+    const alloc = std.testing.allocator;
+    const input = try alloc.alloc(u8, 30_000);
+    defer alloc.free(input);
+    fillTestText(input);
+    const snap = try testSnapshot(alloc, input, 40_000);
+    defer alloc.free(snap.bytes);
+    try std.testing.expectEqualStrings(input, snap.bytes);
+    try std.testing.expect(!snap.truncated);
+    try std.testing.expectEqual(@as(usize, 30_000), snap.total);
+}
+
+test "fork(byok): a cut snapshot keeps the first and the last bytes" {
+    const alloc = std.testing.allocator;
+    const input = try alloc.alloc(u8, 70_000);
+    defer alloc.free(input);
+    fillTestText(input);
+    @memcpy(input[0..4], "HEAD");
+    @memcpy(input[input.len - 4 ..], "TAIL");
+    const snap = try testSnapshot(alloc, input, 40_000);
+    defer alloc.free(snap.bytes);
+    const marker = "\n[... 30000 bytes omitted ...]\n";
+    try std.testing.expect(std.mem.startsWith(u8, snap.bytes, "HEAD"));
+    try std.testing.expect(std.mem.endsWith(u8, snap.bytes, "TAIL"));
+    try std.testing.expect(std.mem.find(u8, snap.bytes, marker) != null);
+    try std.testing.expectEqual(@as(usize, 40_000 + marker.len), snap.bytes.len);
+    try std.testing.expect(snap.truncated);
+}
+
+test "fork(byok): the last bytes of a snapshot span both stored halves" {
+    const alloc = std.testing.allocator;
+    const input = try alloc.alloc(u8, output_limit / 2 + 100);
+    defer alloc.free(input);
+    fillTestText(input);
+    const snap = try testSnapshot(alloc, input, 40_000);
+    defer alloc.free(snap.bytes);
+    try std.testing.expect(std.mem.endsWith(u8, snap.bytes, input[input.len - 20_000 ..]));
+    _ = try expectCountedCut(input, snap.bytes);
+}
+
+test "fork(byok): every snapshot size keeps a prefix, a suffix, and an exact count" {
+    const alloc = std.testing.allocator;
+    const sizes = [_]usize{
+        0,                1,            19_999,           20_000,               20_001,
+        39_999,           40_000,       40_001,           output_limit / 2 - 1, output_limit / 2 + 1,
+        output_limit - 1, output_limit, output_limit + 1,
+    };
+    const limits = [_]usize{ 0, 1, 2, 40_000, output_limit };
+    const input = try alloc.alloc(u8, output_limit + 1);
+    defer alloc.free(input);
+    fillTestText(input);
+    for (sizes) |size| for (limits) |limit| {
+        const snap = try testSnapshot(alloc, input[0..size], limit);
+        defer alloc.free(snap.bytes);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(snap.bytes));
+        try std.testing.expectEqual(size, snap.total);
+        if (!snap.truncated) {
+            try std.testing.expectEqualStrings(input[0..size], snap.bytes);
+            continue;
+        }
+        const omitted = try expectCountedCut(input[0..size], snap.bytes);
+        try std.testing.expectEqual(size -| @max(@as(usize, 1), limit), omitted);
+    };
+}
+
+test "fork(byok): bytes that are not UTF-8 do not end a snapshot" {
+    const alloc = std.testing.allocator;
+    const invalid = try testSnapshot(alloc, "start\xffmiddle\xc0end", 40_000);
+    defer alloc.free(invalid.bytes);
+    try std.testing.expectEqualStrings("start\\xffmiddle\\xc0end", invalid.bytes);
+    try std.testing.expect(!invalid.truncated);
+
+    // A run of continuation bytes at the tail's cut edge moves it 3 bytes.
+    const run = try alloc.alloc(u8, 80_000);
+    defer alloc.free(run);
+    @memset(run[0..55_000], 'a');
+    @memset(run[55_000..65_000], 0x80);
+    @memset(run[65_000..], 'b');
+    const moved = try testSnapshot(alloc, run, 40_000);
+    defer alloc.free(moved.bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(moved.bytes));
+    try std.testing.expect(std.mem.find(u8, moved.bytes, "\n[... 40003 bytes omitted ...]\n") != null);
+    const moved_tail = moved.bytes[moved.bytes.len - 15_000 ..];
+    try std.testing.expect(std.mem.allEqual(u8, moved_tail, 'b'));
+    try std.testing.expect(std.mem.endsWith(u8, moved.bytes[0 .. moved.bytes.len - 15_000], "\\x80"));
+
+    // A character cut at either edge leaves no part of it.
+    const wide = try alloc.alloc(u8, 90_000);
+    defer alloc.free(wide);
+    for (0..30_000) |index| @memcpy(wide[index * 3 ..][0..3], "\u{4e2d}");
+    const whole_chars = try testSnapshot(alloc, wide, 40_000);
+    defer alloc.free(whole_chars.bytes);
+    try std.testing.expect(std.mem.find(u8, whole_chars.bytes, "\\x") == null);
+    _ = try expectCountedCut(wide, whole_chars.bytes);
+    try std.testing.expectEqual(@as(usize, 19_998), std.mem.find(u8, whole_chars.bytes, "\n[...").?);
+}
+
+test "fork(byok): ends keeps a whole text or its halves on code point boundaries" {
+    const whole = ends("short", 5);
+    try std.testing.expectEqualStrings("short", whole.head);
+    try std.testing.expectEqualStrings("", whole.tail);
+
+    const halves = ends("abcdefghij", 4);
+    try std.testing.expectEqualStrings("ab", halves.head);
+    try std.testing.expectEqualStrings("ij", halves.tail);
+
+    // "x" then three 3-byte characters then "y": the halves leave the cut
+    // characters out instead of keeping a part of them.
+    const text = "x\u{4e2d}\u{4e2d}\u{4e2d}y";
+    const wide = ends(text, 6);
+    try std.testing.expectEqualStrings("x", wide.head);
+    try std.testing.expectEqualStrings("y", wide.tail);
+    const wider = ends(text, 9);
+    try std.testing.expectEqualStrings("x\u{4e2d}", wider.head);
+    try std.testing.expectEqualStrings("\u{4e2d}y", wider.tail);
+
+    const none = ends("abc", 0);
+    try std.testing.expectEqualStrings("", none.head);
+    try std.testing.expectEqualStrings("", none.tail);
+    const one = ends("abc", 1);
+    try std.testing.expectEqualStrings("", one.head);
+    try std.testing.expectEqualStrings("c", one.tail);
+}
+
+/// fork(byok): the bytes a snapshot keeps of each stream for
+/// `max_output_tokens` (10,000 when left out), at 4 bytes a token and at most
+/// `output_limit`.
+pub fn maxOutputBytes(max_output_tokens: ?u64) usize {
     const tokens = max_output_tokens orelse 10_000;
     const bytes = std.math.mul(usize, std.math.cast(usize, tokens) orelse output_limit, 4) catch output_limit;
     return @min(output_limit, bytes);
@@ -1709,18 +1954,6 @@ fn setNonblocking(fd: std.Io.File.Handle) !void {
             else => return error.SpawnFailed,
         }
     }
-}
-
-fn utf8SafeHead(bytes: []const u8, limit: usize) []const u8 {
-    var end = @min(bytes.len, limit);
-    while (end > 0 and !std.unicode.utf8ValidateSlice(bytes[0..end])) : (end -= 1) {}
-    return bytes[0..end];
-}
-
-fn utf8SafeTail(bytes: []const u8, limit: usize) []const u8 {
-    var start = bytes.len -| @min(bytes.len, limit);
-    while (start < bytes.len and !std.unicode.utf8ValidateSlice(bytes[start..])) : (start += 1) {}
-    return bytes[start..];
 }
 
 const TestOutputCapture = struct {
@@ -2594,6 +2827,36 @@ test "unified exec drains large output without unbounded retained memory" {
     try std.testing.expect(result.stdout_truncated);
 }
 
+test "fork(byok): a command's output keeps its start, its end, and its exit code" {
+    if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var manager = Manager.init(std.testing.allocator);
+    defer manager.deinit();
+    var short = try manager.exec(std.testing.allocator, .{
+        .command = "yes 0123456789 | head -n 3000",
+        .cwd = "/tmp",
+        .yield_time_ms = 10_000,
+    });
+    defer short.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Manager.Status.exited, short.status);
+    try std.testing.expectEqual(@as(usize, 33_000), short.stdout.len);
+    try std.testing.expect(!short.stdout_truncated);
+
+    var long = try manager.exec(std.testing.allocator, .{
+        .command = "yes 0123456789 | head -n 7000; echo FINAL_VERDICT_OK; exit 3",
+        .cwd = "/tmp",
+        .yield_time_ms = 10_000,
+    });
+    defer long.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Manager.Status.exited, long.status);
+    try std.testing.expectEqual(@as(?i32, 3), long.exit_code);
+    try std.testing.expectEqual(@as(usize, 77_017), long.stdout_bytes);
+    try std.testing.expect(long.stdout_truncated);
+    try std.testing.expect(std.mem.startsWith(u8, long.stdout, "0123456789\n"));
+    try std.testing.expect(std.mem.endsWith(u8, long.stdout, "0123456789\nFINAL_VERDICT_OK\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, long.stdout, " bytes omitted ...]\n"));
+    try std.testing.expect(std.mem.find(u8, long.stdout, "\n[... 37017 bytes omitted ...]\n") != null);
+}
+
 /// fork(byok): counts the end notices a test's commands give.
 const TestEndNotice = struct {
     var ids: [4]u64 = .{ 0, 0, 0, 0 };
@@ -2635,13 +2898,13 @@ test "fork(byok): a command gets child_env's variables, the extra ones, and the 
         try std.testing.expectEqual(Manager.Status.exited, result.status);
         const got = std.mem.trimEnd(u8, result.stdout, "\r\n");
         try std.testing.expect(std.mem.startsWith(u8, got, "chat-7|reviewer|lent|"));
-        const ends = got["chat-7|reviewer|lent|".len..];
+        const path_ends = got["chat-7|reviewer|lent|".len..];
         if (first) {
-            try std.testing.expect(std.mem.startsWith(u8, ends, "/opt/fxtool-test-bin|"));
-            try std.testing.expect(!std.mem.endsWith(u8, ends, "|/opt/fxtool-test-bin"));
+            try std.testing.expect(std.mem.startsWith(u8, path_ends, "/opt/fxtool-test-bin|"));
+            try std.testing.expect(!std.mem.endsWith(u8, path_ends, "|/opt/fxtool-test-bin"));
         } else {
-            try std.testing.expect(std.mem.endsWith(u8, ends, "|/opt/fxtool-test-bin"));
-            try std.testing.expect(!std.mem.startsWith(u8, ends, "/opt/fxtool-test-bin|"));
+            try std.testing.expect(std.mem.endsWith(u8, path_ends, "|/opt/fxtool-test-bin"));
+            try std.testing.expect(!std.mem.startsWith(u8, path_ends, "/opt/fxtool-test-bin|"));
         }
     };
 }

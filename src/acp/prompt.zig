@@ -11572,7 +11572,7 @@ test "fork(byok): an fx/unifiedExec/writeStdin result keeps stdout and stderr wi
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.writer.buffered(), .{});
     defer parsed.deinit();
     const output = parsed.value.object.get("output").?.string;
-    try std.testing.expect(output.len <= limit + "\n[... output truncated ...]\n".len);
+    try std.testing.expect(output.len <= limit + unified_exec_runtime.max_cut_marker_bytes);
     try std.testing.expect(parsed.value.object.get("truncated").?.bool);
     try std.testing.expectEqual(@as(i64, @intCast(limit)), parsed.value.object.get("stdoutBytes").?.integer);
 }
