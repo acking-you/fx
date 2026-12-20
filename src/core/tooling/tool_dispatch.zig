@@ -577,6 +577,10 @@ pub const Tool = struct {
     name: []const u8,
     description: []const u8,
     model_schema: model_tool_schema.FunctionSchema,
+    /// fork(byok): sent in place of `model_schema.description` when the
+    /// projection tells the model about CodeMode (`tool_projection`'s
+    /// `appendBuiltinTool`). Only `exec_command` has one.
+    code_mode_description: ?[]const u8 = null,
     model_visible: bool = true,
     /// fx's own discovery or bookkeeping step rather than work the user asked
     /// for. Hosts may hide these calls.

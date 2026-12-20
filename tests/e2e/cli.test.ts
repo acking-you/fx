@@ -15766,8 +15766,10 @@ describe("cli: fx ask lends its commands fxtool", () => {
         expect(answered).toContain("read_file  ");
         expect(answered).toContain("No tool named no_such_tool can be called from a command.");
         expect(answered).toContain("denied=5");
-        // The model is told how to use fxtool.
+        // The model is told how to use fxtool, and exec_command says so too.
         expect(bodies[0]).toContain("Code mode is active");
+        const firstRequest = JSON.parse(bodies[0]!) as { tools: Array<{ name: string; description?: string }> };
+        expect(firstRequest.tools.find(({ name }) => name === "exec_command")?.description).toContain("fxtool TOOL JSON");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -15815,6 +15817,11 @@ describe("cli: fx ask lends its commands fxtool", () => {
         expect(stdout).toContain("FXTOOL_OFF_DONE");
         const bodies = gateway.requests.map((request) => request.body);
         expect(bodies[0]).not.toContain("Code mode is active");
+        // The prompt names fxtool, so only exec_command's own description is checked.
+        const firstRequest = JSON.parse(bodies[0]!) as { tools: Array<{ name: string; description?: string }> };
+        const execDescription = firstRequest.tools.find(({ name }) => name === "exec_command")?.description;
+        expect(execDescription).toBeDefined();
+        expect(execDescription).not.toContain("fxtool");
         const answered = bodies.find((body) => body.includes("fxtool_off_call") && body.includes("found="));
         expect(answered, bodies.join("\n---\n")).toBeDefined();
         // No bridge was lent: no socket and no helper path. (An fxtool of

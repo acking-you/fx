@@ -496,11 +496,15 @@ model gets `exec_command`. Surfaces:
 * libfx runtime config (`fx_runtime_create`): `code_mode` boolean; null follows the setting.
 
 The model is told (`tool_projection.codeModeGuidance`) only when the switch is on and it
-gets `exec_command`. The just-in-time hints need both as well, and a Bash or Zsh default shell.
+gets `exec_command`. Then `exec_command`'s own description also ends with one sentence that
+is the same for every shell: a command can call the other tools, and `fxtool TOOL JSON`
+prints only that tool's result, so a large result can go through a filter, or one tool can
+loop over many inputs (`exec_command_code_mode_description` in `builtins/tools.zig`). The
+just-in-time hints need both as well, and a Bash or Zsh default shell.
 
 Off means: no bridge variables in commands, no `fxtool` on `PATH`, no model guidance, no
-hints, and the bridge refuses that agent's requests at once, also those of commands started
-while it was on
+`fxtool` sentence in `exec_command`'s description, no hints, and the bridge refuses that
+agent's requests at once, also those of commands started while it was on
 ("Code mode is off for this session now ... Nothing ran."). A question already on screen
 when it goes off stays, and an allow there still runs that one call; in ACP a call that waits
 for a turn learns it is off at the next turn, or exits 3 after its two-minute wait.

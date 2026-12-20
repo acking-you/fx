@@ -787,7 +787,13 @@ fn appendBuiltinTool(
     if (toolNameInSet(options.behind_toolbox, tool.name)) return;
     try advertised_names.append(alloc, tool.name);
     if (!providerOwned(tool, options)) {
-        try advertised_functions.append(alloc, tool.model_schema);
+        var schema = tool.model_schema;
+        // fork(byok): only exec_command has one, and it is advertised here,
+        // so this is when the model is told about CodeMode (`code_mode_told`).
+        if (options.code_mode) if (tool.code_mode_description) |text| {
+            schema.description = text;
+        };
+        try advertised_functions.append(alloc, schema);
     }
     if (std.mem.eql(u8, tool.name, "subagent") and options.subagent_profiles.len > 0) {
         if (first_custom_guidance.*) {
@@ -1205,6 +1211,7 @@ const test_exec_command = blk: {
             .additional_properties = false,
         }),
     };
+    spec.code_mode_description = "Test exec command. A command can call your other tools: `fxtool TOOL JSON`.";
     spec.executor_kind = .exec_command;
     spec.activity_kind = .command;
     spec.requires_approval = true;
@@ -1266,6 +1273,28 @@ test "fork(byok): code mode tells a model that runs commands how to call its too
     try expectNotContainsName(no_exec.advertised_names, "exec_command");
     try std.testing.expect(std.mem.find(u8, no_exec.custom_guidance, "fxtool") == null);
     try std.testing.expect(!no_exec.code_mode_idioms);
+}
+
+test "fork(byok): exec_command's description says commands call tools exactly when the model is told about CodeMode" {
+    const alloc = std.testing.allocator;
+    var on = try buildTestExecProjection(alloc, .{ .code_mode = true });
+    defer on.deinit(alloc);
+    var off = try buildTestExecProjection(alloc, .{});
+    defer off.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, on.custom_guidance, "Code mode is active") != null);
+    try std.testing.expectEqual(on.advertised_functions.len, off.advertised_functions.len);
+    var exec_seen = false;
+    for (on.advertised_functions, off.advertised_functions) |told, plain| {
+        try std.testing.expectEqualStrings(told.name, plain.name);
+        if (!std.mem.eql(u8, told.name, "exec_command")) {
+            try std.testing.expectEqualStrings(plain.description, told.description);
+            continue;
+        }
+        exec_seen = true;
+        try std.testing.expectEqualStrings(test_exec_command.code_mode_description.?, told.description);
+        try std.testing.expectEqualStrings(test_exec_command.model_schema.description, plain.description);
+    }
+    try std.testing.expect(exec_seen);
 }
 
 test "fork(byok): the CodeMode guidance names the host's tools and calls a real one in each example" {

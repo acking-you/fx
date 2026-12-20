@@ -74,6 +74,11 @@ const web_search_function_description =
 // registered.
 const exec_command_description =
     "Run a shell command in the workspace unless workdir is explicitly provided. Use paths from current runtime context or observed tool results; do not guess container paths. Match commands to the reported operating system and shell. Short commands return output immediately; a command that exceeds the yield window remains alive under a numeric session id. Use write_stdin with empty chars to poll it. Set tty=true when the command needs interactive input; false or omitted uses plain pipes. The shell defaults to the user's supported configured shell or the platform fallback. fx does not install an apply_patch shell command. Output is continuously drained, bounded, and UTF-8 safe.";
+// fork(byok): what `exec_command` says when the model is told about CodeMode
+// (`tool_projection.codeModeGuidance`). The sentence is the same for every
+// shell, so it shows no shell's quoting.
+const exec_command_code_mode_description = exec_command_description ++
+    " A command can call your other tools: `fxtool TOOL JSON` prints only that tool's result, so pipe a large result through a filter or loop over many inputs there.";
 const write_stdin_description =
     "Poll or interact with an existing Unified Exec session and return recent output. Empty chars only waits for more output. Non-empty chars writes to a tty=true session; a pipe session accepts only control-C.";
 
@@ -88,6 +93,7 @@ else
 comptime {
     // A longer description is cut before it reaches the model.
     if (shell_description.len > model_tool_schema.description_max_bytes) @compileError("shell description exceeds the tool description limit");
+    if (exec_command_code_mode_description.len > model_tool_schema.description_max_bytes) @compileError("exec_command's code mode description exceeds the tool description limit");
 }
 
 const shell_base_description =
@@ -607,6 +613,7 @@ pub const exec_command = ToolSpec{
         .description = exec_command_description,
         .input_schema = packed_schemas.exec_command,
     },
+    .code_mode_description = exec_command_code_mode_description,
     .executor_kind = .exec_command,
     .activity_kind = .command,
     .requires_approval = true,
@@ -1082,6 +1089,19 @@ test "built-in model-facing tool contract stays byte exact" {
             "9f69aa7d120f3f02c2eba8520daf804b532db206faa386760c6a17e513634dea",
         &actual_hex,
     );
+}
+
+test "fork(byok): exec_command tells a model told about CodeMode that its commands can call its tools" {
+    const text = exec_command.code_mode_description.?;
+    try std.testing.expect(std.mem.startsWith(u8, text, exec_command_description));
+    try std.testing.expect(std.mem.find(u8, text, "fxtool TOOL JSON") != null);
+    try std.testing.expectEqual(@as(usize, 841), text.len);
+    try std.testing.expect(text.len <= model_tool_schema.description_max_bytes);
+    // The description a model gets without CodeMode is unchanged.
+    try std.testing.expectEqualStrings(exec_command_description, exec_command.model_schema.description);
+    inline for (all) |tool| {
+        if (comptime !std.mem.eql(u8, tool.name, "exec_command")) try std.testing.expect(tool.code_mode_description == null);
+    }
 }
 
 test "shell runner variants add exactly the runner property to their off variant" {
