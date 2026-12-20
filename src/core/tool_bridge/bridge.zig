@@ -1173,7 +1173,11 @@ const shared_helper_prefix = "fx-tool-bin-";
 /// `~/.cache/fx`, `~/Library/Caches/fx`) or else `$XDG_RUNTIME_DIR`: folders
 /// only this user can write, so no one can remove it and make it again with
 /// other programs in it while a program a command left running still looks
-/// there. It is written and probed once per process. Where neither runs it,
+/// there. In an embedded runtime `~` is the host user's home, not the
+/// runtime's own (`cacheRoot`): the bridge is one per process and user, so
+/// every runtime in the process and the fx CLI share the folder, and it does
+/// not go away with the state folder of the runtime that started the bridge.
+/// It is written and probed once per process. Where neither runs it,
 /// and on Windows, whose folders this code cannot check, the bridge writes
 /// its own `<dir>/bin`, removed when it stops, and probes it only the first
 /// time in each base (`Bridge.own_helper_ran_in`). Commands put the shared folder
@@ -1260,11 +1264,13 @@ fn sharedHelper(io: std.Io) !?HelperPaths {
 const shared_helper_retry_after_ms: i64 = 10 * 60_000;
 
 /// `fx` in the user's cache folder, made private if missing; null where
-/// there is no home to find it in.
+/// there is no home to find it in. fork(byok): the home is the one a command
+/// has (`io.childGetenv`), because the bridge and its helper belong to the
+/// process and its user, not to the embedded runtime that started them.
 fn cacheRoot(io: std.Io) !?[]u8 {
     const cache = if (io_mod.getenv("XDG_CACHE_HOME")) |value| (if (std.Io.Dir.path.isAbsolute(value)) try gpa.dupe(u8, value) else null) else null;
     const base = cache orelse blk: {
-        const home = io_mod.getenv("HOME") orelse return null;
+        const home = io_mod.childGetenv("HOME") orelse return null;
         if (!std.Io.Dir.path.isAbsolute(home)) return null;
         const below = if (comptime builtin.target.os.tag.isDarwin()) "Library/Caches" else ".cache";
         break :blk try fmt_rt.allocPrint(gpa, "{s}/{s}", .{ home, below });
@@ -4396,6 +4402,35 @@ test "starts share one fxtool folder per build, which is rewritten when changed 
         try folder.setPermissions(io, .fromMode(0o755));
     }
     try std.testing.expectError(error.SharedHelperNotPrivate, sharedHelperIn(io, root));
+}
+
+test "fork(byok): an embedded runtime keeps the shared fxtool in the host user's cache folder, not in its own home" {
+    // Windows keeps fxtool in each bridge's own folder (`helperFor`).
+    if (comptime !supported or sock.is_windows) return error.SkipZigTest;
+    const environment_scope = @import("../shared/environment_scope.zig");
+    const io = std.testing.io;
+    var suffix: [4]u8 = undefined;
+    io.random(&suffix);
+    var base_buffer: [64]u8 = undefined;
+    const base = try fmt_rt.bufPrint(&base_buffer, "/tmp/fxch-{x}", .{suffix});
+    try std.Io.Dir.cwd().createDir(io, base, .fromMode(0o700));
+    // A folder left behind in /tmp fails no test.
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    var host_buffer: [80]u8 = undefined;
+    const host_home = try fmt_rt.bufPrint(&host_buffer, "{s}/host", .{base});
+    var state_buffer: [80]u8 = undefined;
+    const state_home = try fmt_rt.bufPrint(&state_buffer, "{s}/state", .{base});
+
+    const environment = try environment_scope.createSplitForTest(std.testing.allocator, &.{.{ "HOME", host_home }}, &.{.{ "HOME", state_home }});
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+    const root = (try cacheRoot(io)).?;
+    defer gpa.free(root);
+    const below = if (comptime builtin.target.os.tag.isDarwin()) "Library/Caches" else ".cache";
+    var expected_buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(try fmt_rt.bufPrint(&expected_buffer, "{s}/{s}/fx", .{ host_home, below }), root);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, state_home, .{}));
 }
 
 test "a registered command gets fxtool's absolute path and its token" {

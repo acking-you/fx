@@ -549,6 +549,19 @@ In a browser build, `createFxAgent` and `createFxEngine` load `fx-core.wasm`, an
 
 If a CDN serves the `.wasm` files, for example through Next.js's `assetPrefix`, it must send `Content-Type: application/wasm` so the browser can compile while it downloads. Otherwise libfx downloads the whole file before compiling it. When the files come from a different origin than the page, the response also needs CORS headers, such as `Access-Control-Allow-Origin`, or the browser blocks the request.
 
+### The embedded C runtime
+
+This fork also embeds fx in a native program through the C ABI in `include/fx.h`. `fx_runtime_create` takes a JSON config with `home`, `workspace_root`, an optional `api_key` and `responses_base_url`, and `environment` entries, and each runtime keeps two environments without changing the host process's own:
+
+- fx reads its own values first: `HOME` set to `home`, so settings, sessions, and credentials live under `<home>/.fx`, `api_key` as `OPENAI_API_KEY`, `responses_base_url` as `FX_RESPONSES_BASE_URL`, every `environment` entry, and the host's provider variables when `inherit_provider_environment` is true.
+- A program the runtime starts, such as a shell command, inherits the host's environment as it was at create, without the names that have a provider prefix (`FX_`, `OPENAI_`, `GROK_`, `CODEX_`, `AI_GATEWAY_`, `VERCEL_`, `GEMINI_`, `GOOGLE_`, `XAI_`, `OPENROUTER_`), plus the `environment` entries without such a prefix. It keeps the host's `HOME`, so `git`, `rustup`, and other tools find the user's configuration, and it never gets the runtime's key or base URL. A `~` in a file tool's path and the home directory the model is told follow the same `HOME`.
+
+An `environment` entry replaces the host's value for fx and its programs, so an entry with an empty value hides a host variable, such as the variable an application reads its own key from. Give a key that only fx should read a name with a provider prefix, such as `FX_`.
+
+Without `XDG_CACHE_HOME`, the `fxtool` helper that commands use to call the agent's tools lives in the host user's cache folder (`~/Library/Caches/fx` on macOS, `~/.cache/fx` on Linux), which every runtime in the process and the fx CLI share.
+
+Up to fx 0.0.23, a program got `HOME` set to the runtime's `home`, the runtime's key and base URL, `FX_EMBEDDED_RUNTIME`, every `environment` entry, and with `inherit_provider_environment` the host's provider variables, and `fxtool` lived under `home`. To give programs the runtime's `home` again, add `{"key": "HOME", "value": "<home>"}` to `environment`.
+
 ## The fx terminal in a browser
 
 ```js

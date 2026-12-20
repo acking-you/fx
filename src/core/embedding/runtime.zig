@@ -62,7 +62,8 @@ pub const EnvironmentEntry = struct {
 /// refused, so a host built for another ABI fails at once.
 pub const Config = struct {
     /// The folder fx treats as home: settings, sessions and credentials live
-    /// under `<home>/.fx`.
+    /// under `<home>/.fx`. fork(byok): the programs fx starts keep the host's
+    /// `HOME`, and so do `~` paths and the home the model is told.
     home: []const u8,
     workspace_root: []const u8,
     model: ?[]const u8 = null,
@@ -72,12 +73,15 @@ pub const Config = struct {
     /// settings.
     provider: ?[]const u8 = null,
     /// The host's key for `gateway`: this runtime's `OPENAI_API_KEY`.
+    /// fork(byok): only fx reads it; no program fx starts gets it.
     api_key: ?[]const u8 = null,
     /// The host's Responses base URL for `gateway`, such as
     /// `https://api.openai.com/v1`: this runtime's `FX_RESPONSES_BASE_URL`.
+    /// fork(byok): only fx reads it; no program fx starts gets it.
     responses_base_url: ?[]const u8 = null,
-    /// Keeps the host's `FX_*`, `OPENAI_*`, `GROK_*` and `CODEX_*` variables,
+    /// Lets fx read the host's provider variables (`provider_prefixes`),
     /// which are left out by default so one runtime's settings stay its own.
+    /// fork(byok): no program fx starts gets them either way.
     inherit_provider_environment: bool = false,
     /// Replaces fx's own system prompt.
     instructions: ?[]const u8 = null,
@@ -95,8 +99,12 @@ pub const Config = struct {
     /// The mode every new session starts in, as `FX_PERMISSION_MODE` takes
     /// it (`ask`, `auto`, `yolo`). Null starts in the saved mode.
     permission: ?[]const u8 = null,
-    /// Entries added to the environment fx reads and gives the programs it
-    /// starts. The host's own environment is left unchanged.
+    /// Entries added to the environment fx reads. fork(byok): the programs
+    /// fx starts get the entries whose name has no provider prefix
+    /// (`provider_prefixes`). An entry replaces the host's value, so an
+    /// empty value blanks a host variable for fx and its programs; give a
+    /// connection's key variable an `FX_` name to keep it from programs.
+    /// The host's own environment is left unchanged.
     environment: []const EnvironmentEntry = &.{},
 };
 
@@ -107,7 +115,9 @@ pub const Runtime = struct {
     permission: ?types.PermissionMode,
     /// This runtime's environment. Its threads read it in place of the
     /// process's (`environment_scope`), so runtimes in one process keep
-    /// their own keys and endpoints.
+    /// their own keys and endpoints. fork(byok): it holds two maps
+    /// (`Environments`): what a program this runtime starts inherits, and
+    /// what only fx reads.
     environment: *environment_scope.Environment,
     /// `tools` in `host_tool_runtime`'s JSON shape, or null when none.
     tools_json: ?[]u8,
@@ -156,9 +166,9 @@ pub const Runtime = struct {
 
         // libc's environment is copied once, so the host may change its own
         // later without moving memory fx still reads.
-        var values = try runtimeEnvironment(allocator, config);
-        const environment = environment_scope.Environment.create(allocator, values) catch |err| {
-            values.deinit();
+        var environments = try runtimeEnvironments(allocator, try io_mod.cloneEnvironMap(allocator), config);
+        const environment = environment_scope.Environment.createSplit(allocator, environments.inherited, environments.own) catch |err| {
+            environments.deinit();
             return err;
         };
         errdefer environment.release();
@@ -304,32 +314,59 @@ const environment_aliases = [_]struct { []const u8, []const u8 }{
     .{ "FX_CODEX_ACCOUNT_BASE_URL", "FX_TEST_CHATGPT_ORIGIN" },
 };
 
-/// The environment a runtime's threads read: the host's, less its provider
-/// variables unless `inherit_provider_environment`, then the config's own
-/// entries, then the values fx derives from the config.
-fn runtimeEnvironment(allocator: std.mem.Allocator, config: Config) !std.process.Environ.Map {
-    var environment = try io_mod.cloneEnvironMap(allocator);
-    errdefer environment.deinit();
-    if (!config.inherit_provider_environment) {
-        var names: std.ArrayList([]const u8) = .empty;
-        defer names.deinit(allocator);
-        var iterator = environment.iterator();
-        while (iterator.next()) |entry| {
-            if (isProviderVariable(entry.key_ptr.*)) try names.append(allocator, entry.key_ptr.*);
-        }
-        // `swapRemove` frees the key, so the names are copied first.
-        var copied: usize = 0;
-        defer for (names.items[0..copied]) |name| allocator.free(name);
-        while (copied < names.items.len) : (copied += 1) names.items[copied] = try allocator.dupe(u8, names.items[copied]);
-        for (names.items) |name| _ = environment.swapRemove(name);
+/// fork(byok): a runtime's two environments. A program the runtime starts
+/// gets `inherited`, and fx reads it for every name `own` lacks. Only fx
+/// reads `own`, so the runtime's home, key and endpoint reach no program.
+const Environments = struct {
+    inherited: std.process.Environ.Map,
+    own: std.process.Environ.Map,
+
+    fn deinit(self: *Environments) void {
+        self.inherited.deinit();
+        self.own.deinit();
     }
-    for (config.environment) |entry| try environment.put(entry.key, entry.value);
-    for (config.environment) |entry| try putAlias(allocator, &environment, entry.key, entry.value);
-    try environment.put("HOME", config.home);
-    try environment.put("FX_EMBEDDED_RUNTIME", "1");
-    if (config.api_key) |key| try environment.put("OPENAI_API_KEY", key);
-    if (config.responses_base_url) |url| try environment.put("FX_RESPONSES_BASE_URL", url);
-    return environment;
+};
+
+/// fork(byok): `host` split in two. `inherited` is the host's environment
+/// less its provider variables, then the config's entries without a provider
+/// prefix. `own` is the host's provider variables when
+/// `inherit_provider_environment`, then the config's entries with a provider
+/// prefix, then the values fx derives from the config. Takes `host`; the
+/// caller owns the result. No I/O, so it tests without the process's
+/// environment.
+fn runtimeEnvironments(allocator: std.mem.Allocator, host_map: std.process.Environ.Map, config: Config) !Environments {
+    var environments: Environments = .{ .inherited = host_map, .own = .init(allocator) };
+    errdefer environments.deinit();
+    try moveProviderVariables(allocator, &environments, config.inherit_provider_environment);
+    for (config.environment) |entry| {
+        const target = if (isProviderVariable(entry.key)) &environments.own else &environments.inherited;
+        try target.put(entry.key, entry.value);
+    }
+    for (config.environment) |entry| try putAlias(allocator, &environments.own, entry.key, entry.value);
+    try environments.own.put("HOME", config.home);
+    try environments.own.put("FX_EMBEDDED_RUNTIME", "1");
+    if (config.api_key) |key| try environments.own.put("OPENAI_API_KEY", key);
+    if (config.responses_base_url) |url| try environments.own.put("FX_RESPONSES_BASE_URL", url);
+    return environments;
+}
+
+/// fork(byok): takes the host's provider variables out of `inherited`, so no
+/// program gets them. With `keep` they become fx's own.
+fn moveProviderVariables(allocator: std.mem.Allocator, environments: *Environments, keep: bool) !void {
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(allocator);
+    var iterator = environments.inherited.iterator();
+    while (iterator.next()) |entry| {
+        if (isProviderVariable(entry.key_ptr.*)) try names.append(allocator, entry.key_ptr.*);
+    }
+    // `swapRemove` frees the key, so the names are copied first.
+    var copied: usize = 0;
+    defer for (names.items[0..copied]) |name| allocator.free(name);
+    while (copied < names.items.len) : (copied += 1) names.items[copied] = try allocator.dupe(u8, names.items[copied]);
+    for (names.items) |name| {
+        if (keep) try environments.own.put(name, environments.inherited.get(name).?);
+        _ = environments.inherited.swapRemove(name);
+    }
 }
 
 /// Adds the name fx reads for an older fixture name (`FX_E2E_*` reads as
@@ -417,7 +454,8 @@ fn ensureIo() void {
     if (io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
         // This process-wide driver outlives every runtime.
         threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{ .async_limit = io_mod.process_async_limit });
-        // A program fx starts gets the starting runtime's environment.
+        // A program fx starts gets what the starting runtime's programs
+        // inherit (`Environments.inherited`), never the runtime's own values.
         io_mod.setIo(environment_scope.wrapIo(threaded_io.?.io()));
         // The host owns libc's environment and may change it at any time.
         io_mod.setLibcEnviron();
@@ -491,6 +529,24 @@ test "fork(byok): an embedded runtime drops the host's provider variables and ke
         try std.testing.expect(!isProviderVariable(name));
 }
 
+/// A host's environment for the tests below. `runtimeEnvironments` takes it.
+fn testHostEnvironment(allocator: std.mem.Allocator) !std.process.Environ.Map {
+    var host_map = std.process.Environ.Map.init(allocator);
+    errdefer host_map.deinit();
+    for ([_][2][]const u8{
+        .{ "HOME", "/Users/example" },                .{ "PATH", "/usr/bin" },
+        .{ "HTTPS_PROXY", "http://127.0.0.1:3128" },  .{ "OPENAI_API_KEY", "host-key" },
+        .{ "OPENAI_BASE_URL", "http://127.0.0.1:5" }, .{ "GROK_API_KEY", "host-grok" },
+        .{ "MY_KEY", "host-secret" },
+    }) |pair| try host_map.put(pair[0], pair[1]);
+    return host_map;
+}
+
+fn expectNoProviderVariable(environment: *const std.process.Environ.Map) !void {
+    var iterator = environment.iterator();
+    while (iterator.next()) |entry| try std.testing.expect(!isProviderVariable(entry.key_ptr.*));
+}
+
 test "embedded environment keeps its own provider settings and maps fixture names" {
     const alloc = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(Config, alloc,
@@ -500,17 +556,76 @@ test "embedded environment keeps its own provider settings and maps fixture name
         \\                {"key":"FX_CODEX_ACCOUNT_BASE_URL","value":"http://127.0.0.1:8"}]}
     , .{ .allocate = .alloc_always });
     defer parsed.deinit();
-    var environment = try runtimeEnvironment(alloc, parsed.value);
-    defer environment.deinit();
-    try std.testing.expectEqualStrings("/state/a", environment.get("HOME").?);
-    try std.testing.expectEqualStrings("key-a", environment.get("OPENAI_API_KEY").?);
-    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", environment.get("FX_RESPONSES_BASE_URL").?);
-    try std.testing.expectEqualStrings("http://127.0.0.1:7", environment.get("FX_TEST_CHATGPT_ISSUER_URL").?);
-    try std.testing.expectEqualStrings("http://127.0.0.1:8", environment.get("FX_TEST_CHATGPT_ORIGIN").?);
-    try std.testing.expectEqualStrings("1", environment.get("FX_EMBEDDED_RUNTIME").?);
-    var iterator = environment.iterator();
+    var environments = try runtimeEnvironments(alloc, try testHostEnvironment(alloc), parsed.value);
+    defer environments.deinit();
+    const own = &environments.own;
+    try std.testing.expectEqualStrings("/state/a", own.get("HOME").?);
+    try std.testing.expectEqualStrings("key-a", own.get("OPENAI_API_KEY").?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", own.get("FX_RESPONSES_BASE_URL").?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:7", own.get("FX_TEST_CHATGPT_ISSUER_URL").?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8", own.get("FX_TEST_CHATGPT_ORIGIN").?);
+    try std.testing.expectEqualStrings("1", own.get("FX_EMBEDDED_RUNTIME").?);
+    var iterator = own.iterator();
     while (iterator.next()) |entry| {
         const key = entry.key_ptr.*;
         if (std.mem.startsWith(u8, key, "OPENAI_")) try std.testing.expectEqualStrings("OPENAI_API_KEY", key);
+    }
+}
+
+test "fork(byok): a program an embedded runtime starts keeps the host's home and gets no provider variable" {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(Config, alloc,
+        \\{"home":"/state/a","workspace_root":"/w","provider":"gateway","api_key":"key-a",
+        \\ "responses_base_url":"http://127.0.0.1:9/v1",
+        \\ "environment":[{"key":"RUSTUP_TOOLCHAIN","value":"stable"},{"key":"XAI_API_KEY","value":"entry-key"},
+        \\                {"key":"MY_KEY","value":""},{"key":"FX_E2E_CHATGPT_ISSUER_URL","value":"http://127.0.0.1:7"}]}
+    , .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    var config = parsed.value;
+    {
+        var environments = try runtimeEnvironments(alloc, try testHostEnvironment(alloc), config);
+        defer environments.deinit();
+        const inherited = &environments.inherited;
+        try std.testing.expectEqualStrings("/Users/example", inherited.get("HOME").?);
+        try std.testing.expectEqualStrings("/usr/bin", inherited.get("PATH").?);
+        try std.testing.expectEqualStrings("http://127.0.0.1:3128", inherited.get("HTTPS_PROXY").?);
+        try std.testing.expectEqualStrings("stable", inherited.get("RUSTUP_TOOLCHAIN").?);
+        // An entry replaces the host's value, so an empty one hides it.
+        try std.testing.expectEqualStrings("", inherited.get("MY_KEY").?);
+        try expectNoProviderVariable(inherited);
+        try std.testing.expectEqual(@as(usize, 5), inherited.count());
+        const own = &environments.own;
+        try std.testing.expectEqualStrings("/state/a", own.get("HOME").?);
+        try std.testing.expectEqualStrings("key-a", own.get("OPENAI_API_KEY").?);
+        try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", own.get("FX_RESPONSES_BASE_URL").?);
+        try std.testing.expectEqualStrings("entry-key", own.get("XAI_API_KEY").?);
+        try std.testing.expectEqualStrings("http://127.0.0.1:7", own.get("FX_TEST_CHATGPT_ISSUER_URL").?);
+        try std.testing.expectEqualStrings("1", own.get("FX_EMBEDDED_RUNTIME").?);
+        try std.testing.expect(own.get("GROK_API_KEY") == null);
+        try std.testing.expect(own.get("OPENAI_BASE_URL") == null);
+        try std.testing.expect(own.get("PATH") == null);
+    }
+    {
+        // The host's provider variables are for fx alone, even when asked for.
+        config.inherit_provider_environment = true;
+        var environments = try runtimeEnvironments(alloc, try testHostEnvironment(alloc), config);
+        defer environments.deinit();
+        try std.testing.expectEqualStrings("host-grok", environments.own.get("GROK_API_KEY").?);
+        try std.testing.expectEqualStrings("http://127.0.0.1:5", environments.own.get("OPENAI_BASE_URL").?);
+        try std.testing.expectEqualStrings("key-a", environments.own.get("OPENAI_API_KEY").?);
+        try expectNoProviderVariable(&environments.inherited);
+        try std.testing.expectEqualStrings("/Users/example", environments.inherited.get("HOME").?);
+    }
+    {
+        // An entry named HOME is the programs' home; fx keeps its own.
+        const entries = [_]EnvironmentEntry{.{ .key = "HOME", .value = "/work/home" }};
+        var environments = try runtimeEnvironments(alloc, try testHostEnvironment(alloc), .{
+            .home = "/state/a",
+            .workspace_root = "/w",
+            .environment = &entries,
+        });
+        defer environments.deinit();
+        try std.testing.expectEqualStrings("/work/home", environments.inherited.get("HOME").?);
+        try std.testing.expectEqualStrings("/state/a", environments.own.get("HOME").?);
     }
 }

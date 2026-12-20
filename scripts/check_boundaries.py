@@ -765,12 +765,14 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         # The fxtool helper is built from the client side of this folder, so
         # what the folder imports stays small and holds no screen or agent.
         # process_group is for the bridge's own probe of the helper, through
-        # fx's one door for starting a child.
+        # fx's one door for starting a child. environment_scope is for the
+        # bridge's test of an embedded runtime's cache folder; io, already
+        # allowed, imports it, so the helper gains no dependency.
         OwnImports(
             "src/core/tool_bridge",
             "The tool bridge may import only shared basics, so the fxtool helper stays small; hand anything else in through its capability:",
             names=frozenset({"std", "builtin", "fuzz_seed", "fxtool_blob"}),
-            paths=tuple(f"src/core/shared/{name}.zig" for name in ("debug_trace", "fmt_rt", "io", "json_depth", "poll_once", "process_group", "terminal_hangup", "test_pty", "testing_allocator", "text_utils", "types"))
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("debug_trace", "environment_scope", "fmt_rt", "io", "json_depth", "poll_once", "process_group", "terminal_hangup", "test_pty", "testing_allocator", "text_utils", "types"))
             + ("src/core/child_env/child_env.zig", "src/core/execution/command_runner.zig"),
         ),
     ),

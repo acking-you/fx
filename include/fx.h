@@ -21,6 +21,11 @@ enum fx_status {
  * Close is idempotent and wakes the control reader. Destroy joins the worker;
  * the host must finish all concurrent read/write calls before destruction.
  * Calls never use stdin/stdout or change the host's environment or cwd.
+ * A program the runtime starts inherits the host's environment as it was at
+ * create, without the names that have a provider prefix (FX_, OPENAI_ and
+ * the like), plus the config's `environment` entries without one, so it
+ * keeps the host's HOME unless an entry sets it and never gets the config's
+ * `home`, `api_key` or `responses_base_url`.
  * Write takes all of its bytes or none: FX_BACKPRESSURE means the input
  * queue (one 8 MiB frame and its newline) has no room yet, so write the
  * same bytes again once fx has read. A write longer than the queue (more

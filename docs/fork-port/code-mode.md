@@ -154,7 +154,10 @@ Port upstream's bridge, generalised from MCP tools to any tool:
   every program fx starts, and from what a login shell's startup files leave behind.
   Unified Exec gains an environment per command (`ExecRequest.environment`, used by both the
   pipe and the pty spawn), built from the scoped environment plus `child_env.apply` plus the two
-  bridge variables and the helper's folder on `PATH` (`ExecRequest.path_folder`). The shared
+  bridge variables and the helper's folder on `PATH` (`ExecRequest.path_folder`). In a libfx
+  runtime the scoped environment is the one its programs inherit: the host's, with the host's
+  `HOME` and without the runtime's own home, key and base URL or any provider-prefixed name
+  (`docs/fork-port/provider.md` section 2). The shared
   folder below goes first, so no project or virtual environment folder (or an empty `PATH`
   entry, which means the working folder) that holds a `fxtool` stands in for it; a bridge's own
   folder goes last, so a folder that is gone later and made again by someone else can never stand
@@ -308,7 +311,10 @@ program). The client is a small separate executable:
   helper's SHA-256>/fxtool`, in the user's cache folder (`$XDG_CACHE_HOME/fx`, else
   `~/.cache/fx`, or `~/Library/Caches/fx` on macOS) or else in `$XDG_RUNTIME_DIR`: folders only
   this user can write, unlike a shared `/tmp`, where another user could make the folder first or
-  make it again after a cleaner removed it. Every command's `PATH` names the same folder, and a
+  make it again after a cleaner removed it. `~` is the home a command has (`io.childGetenv`):
+  in a libfx runtime the host user's, not the runtime's `home`, because the bridge is one per
+  process and user, so every runtime in the process and the fx CLI share the folder and it does
+  not go away with one runtime's state folder. Every command's `PATH` names the same folder, and a
   program a command leaves running keeps a `PATH` entry that stays. A process writes and checks it
   once: the root is taken as no link names it, and every folder from `/` down to it must be a
   folder owned by root or this user that no one else may write, unless it is sticky (as `/tmp`)

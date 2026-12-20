@@ -3385,7 +3385,9 @@ fn shellPath(arena: Allocator) ?[]const u8 {
 }
 
 fn homeDir() ?[]const u8 {
-    return io_mod.homeDir() orelse io_mod.getenv("USERPROFILE");
+    // fork(byok): the turn context names the home a command has, which in an
+    // embedded runtime is the host's, not the folder that holds fx's files.
+    return io_mod.childHomeDir() orelse io_mod.getenv("USERPROFILE");
 }
 
 fn todayUtcText(arena: Allocator) ![]const u8 {
@@ -4246,6 +4248,24 @@ test "turn context names the provider, effort, and speed beside the model, escap
     try expectNotContains(without_selection, "provider:");
     try expectNotContains(without_selection, "fast_mode:");
     try expectContains(without_selection, "model: openai/gpt-5.5\nhome_directory: ");
+}
+
+test "fork(byok): in an embedded runtime the turn context names the home a command has" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const environment_scope = @import("../core/shared/environment_scope.zig");
+    const environment = try environment_scope.createSplitForTest(
+        std.testing.allocator,
+        &.{.{ "HOME", "/Users/example" }},
+        &.{.{ "HOME", "/state/a" }},
+    );
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+
+    const fragment = try writeTurnContext(arena_state.allocator(), "/tmp/workspace", "", null);
+    try expectContains(fragment, "home_directory: /Users/example\n");
+    try expectNotContains(fragment, "/state/a");
 }
 
 test "turn context uses explicit browser workspace and git unavailable state" {

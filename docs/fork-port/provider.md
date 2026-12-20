@@ -147,9 +147,17 @@ byok adds to `_meta.fx`: `"providerControl":{"switch":true,"login":true,"loginMe
 
 byok `src/core/embedding/runtime.zig` `Config` (JSON from `fx_runtime_create`): `provider` (default `gateway`), `api_key`, `responses_base_url`,
 `model`, plus `home`, `workspace_root`, `inherit_provider_environment`, `environment[]`. Effect in byok:
-- builds a **per-instance environment overlay** (`environment_scope`): clones process env, drops `FX_*`, `OPENAI_*`, `GROK_*`, `CODEX_*`
-  unless `inherit_provider_environment`; applies `environment[]`; sets `HOME=home`, `FX_EMBEDDED_RUNTIME=1`;
-  `api_key` → `OPENAI_API_KEY`; `responses_base_url` → `FX_RESPONSES_BASE_URL` (length checks 64 KiB / 16 KiB).
+- builds a **per-instance environment** (`environment_scope`) of two maps (`runtimeEnvironments`); neither changes the process's own.
+  - What a program the runtime starts **inherits**: a clone of the process env without the provider-prefixed names (`provider_prefixes`:
+    `FX_*`, `OPENAI_*`, `GROK_*`, `CODEX_*`, `AI_GATEWAY_*`, `VERCEL_*`, `GEMINI_*`, `GOOGLE_*`, `XAI_*`, `OPENROUTER_*`), then the
+    `environment[]` entries without such a prefix. An entry replaces the host's value, so an empty value blanks a host variable.
+  - What only fx reads, its **own**: `HOME=home`, `FX_EMBEDDED_RUNTIME=1`, `api_key` → `OPENAI_API_KEY`, `responses_base_url` →
+    `FX_RESPONSES_BASE_URL` (length checks 64 KiB / 16 KiB), the provider-prefixed `environment[]` entries, and the host's
+    provider-prefixed names when `inherit_provider_environment`.
+  - fx reads its own map first and the inherited one for every other name (`io.getenv`). A program gets only the inherited one
+    (`io.cloneEnvironMap`, the scoped spawn), so it keeps the host's `HOME` and never gets the key, the base URL or a provider-prefixed
+    name. `~` in a tool path, the turn context's `home_directory` and the shared `fxtool` folder follow the home a program has
+    (`io.childHomeDir`, `io.childGetenv`); fx's profile stays under `home/.fx`.
 - `acp.runWithTransport` with `provider_override=config.provider`, `model_override=config.model`, `home_override`, `workspace_root_override`,
   `default_login_method=.device_code`, `secret_store=host.unavailable_secret_store` (file-backed logins under `home/.fx`).
 - byok BYOK resolution: key = `gateway-auth.json` binding if present, else `OPENAI_API_KEY`; base = binding's base_url, else

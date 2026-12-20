@@ -1290,17 +1290,23 @@ pub fn resetEnvironForTest() void {
 }
 
 pub fn getenv(key: []const u8) ?[]const u8 {
-    const value = getenvExact(key);
-    if (value != null) return value;
-    // Windows sets no HOME; its profile folder is USERPROFILE.
-    if (comptime builtin.target.os.tag == .windows) {
-        if (std.ascii.eqlIgnoreCase(key, "HOME")) return getenvExact("USERPROFILE");
-    }
-    return null;
+    if (getenvExact(key)) |value| return value;
+    return getenvExact(fallbackName(key) orelse return null);
+}
+
+/// The name that stands in for `key` when `key` is unset, or null. Windows
+/// sets no HOME; its profile folder is USERPROFILE.
+fn fallbackName(key: []const u8) ?[]const u8 {
+    if (comptime builtin.target.os.tag != .windows) return null;
+    return if (std.ascii.eqlIgnoreCase(key, "HOME")) "USERPROFILE" else null;
 }
 
 fn getenvExact(key: []const u8) ?[]const u8 {
-    if (environment_scope.current()) |environment| return environment.get(key);
+    if (environment_scope.current()) |environment| {
+        // fork(byok): an embedded runtime's own values come first.
+        if (environment_scope.currentOwn()) |own| if (own.get(key)) |value| return value;
+        return environment.get(key);
+    }
     if (global_environ) |m| return m.get(key);
     if (global_environ_block) |block| return getenvFromBlock(block, key);
     if (global_raw_environ) |raw| return getenvFromLibc(key) orelse getenvFromRaw(raw, key);
@@ -1411,12 +1417,32 @@ pub fn currentProcessId() ProcessId {
 /// absolute path, otherwise `FX_HOME`'s parent, or null when `FX_HOME` is
 /// unset too. An empty or relative `HOME` counts as unset, so fx never builds
 /// profile paths relative to the current folder. Child processes still
-/// inherit `HOME` unchanged.
+/// inherit `HOME` unchanged. In an embedded runtime this is the runtime's own
+/// home; `childHomeDir` is the home a program it starts has.
 pub fn homeDir() ?[]const u8 {
     // With HOME unset, FX_HOME alone names fx's files, so its parent serves.
     const home = getenv("HOME") orelse return profile_paths.fxHomeParent();
     if (!std.Io.Dir.path.isAbsolute(home)) return profile_paths.fxHomeParent();
     return home;
+}
+
+/// fork(byok): `key` as a program fx starts inherits it. An embedded runtime
+/// keeps values of its own that no program gets (`environment_scope`), and
+/// this skips them; anywhere else it is `getenv`.
+pub fn childGetenv(key: []const u8) ?[]const u8 {
+    const inherited = environment_scope.current() orelse return getenv(key);
+    if (inherited.get(key)) |value| return value;
+    return inherited.get(fallbackName(key) orelse return null);
+}
+
+/// fork(byok): the home directory a program fx starts has, and so the one a
+/// `~` path and the model's turn context name. It is `homeDir` except in an
+/// embedded runtime, whose own home holds fx's files while its programs keep
+/// the host's `HOME`: there it is that `HOME` when it is an absolute path,
+/// else null.
+pub fn childHomeDir() ?[]const u8 {
+    if (environment_scope.current() == null) return homeDir();
+    return absolutePath(childGetenv("HOME"));
 }
 
 pub fn e2eFailIfDurableMutationAttempted() void {
@@ -1425,6 +1451,8 @@ pub fn e2eFailIfDurableMutationAttempted() void {
     std.process.exit(86);
 }
 
+/// The installed environment map. In an embedded runtime it is what the
+/// runtime's programs inherit, without the runtime's own values.
 pub fn environMap() ?*const std.process.Environ.Map {
     if (environment_scope.current()) |environment| return environment;
     return global_environ;
@@ -1434,6 +1462,8 @@ pub const CloneEnvironMapError = std.mem.Allocator.Error ||
     std.process.Environ.CreateMapError ||
     error{EnvironmentUnavailable};
 
+/// A copy of the environment a program fx starts inherits, owned by the
+/// caller. In an embedded runtime it holds none of the runtime's own values.
 pub fn cloneEnvironMap(
     alloc: std.mem.Allocator,
 ) CloneEnvironMapError!std.process.Environ.Map {
@@ -2981,6 +3011,75 @@ test "libc environment lookups follow a host that grows the environment" {
     var cloned = try cloneEnvironMap(std.testing.allocator);
     defer cloned.deinit();
     try std.testing.expectEqualStrings("live", cloned.get("FX_IO_LIVE_ENV_150").?);
+}
+
+test "fork(byok): inside a split environment fx reads its own values and a program's home is the host's" {
+    const alloc = std.testing.allocator;
+    {
+        const environment = try environment_scope.createSplitForTest(alloc, &.{
+            .{ "HOME", "/Users/example" },
+            .{ "PATH", "/usr/bin" },
+        }, &.{
+            .{ "HOME", "/state/a" },
+            .{ "OPENAI_API_KEY", "key-a" },
+        });
+        defer environment.release();
+        const guard = environment_scope.enter(environment);
+        defer guard.leave();
+        try std.testing.expectEqualStrings("/state/a", getenv("HOME").?);
+        try std.testing.expectEqualStrings("/state/a", homeDir().?);
+        try std.testing.expectEqualStrings("key-a", getenv("OPENAI_API_KEY").?);
+        try std.testing.expectEqualStrings("/usr/bin", getenv("PATH").?);
+        try std.testing.expect(childGetenv("OPENAI_API_KEY") == null);
+        try std.testing.expectEqualStrings("/usr/bin", childGetenv("PATH").?);
+        try std.testing.expectEqualStrings("/Users/example", childHomeDir().?);
+        try std.testing.expect(environMap().?.get("OPENAI_API_KEY") == null);
+        var cloned = try cloneEnvironMap(alloc);
+        defer cloned.deinit();
+        try std.testing.expectEqualStrings("/Users/example", cloned.get("HOME").?);
+        try std.testing.expect(cloned.get("OPENAI_API_KEY") == null);
+    }
+    {
+        // A relative HOME names no home, and fx's own never stands in for it.
+        const environment = try environment_scope.createSplitForTest(alloc, &.{.{ "HOME", "relative/home" }}, &.{.{ "HOME", "/state/a" }});
+        defer environment.release();
+        const guard = environment_scope.enter(environment);
+        defer guard.leave();
+        try std.testing.expect(childHomeDir() == null);
+        try std.testing.expectEqualStrings("/state/a", homeDir().?);
+    }
+    {
+        // Windows sets no HOME, so there a program's home is USERPROFILE.
+        const environment = try environment_scope.createSplitForTest(alloc, &.{.{ "USERPROFILE", "/Users/example" }}, &.{.{ "HOME", "/state/a" }});
+        defer environment.release();
+        const guard = environment_scope.enter(environment);
+        defer guard.leave();
+        if (builtin.target.os.tag == .windows) {
+            try std.testing.expectEqualStrings("/Users/example", childHomeDir().?);
+        } else {
+            try std.testing.expect(childHomeDir() == null);
+        }
+        try std.testing.expectEqualStrings("/state/a", homeDir().?);
+    }
+
+    // Outside a runtime a program's home is fx's own.
+    const previous_map = global_environ;
+    const previous_block = global_environ_block;
+    const previous_raw = global_raw_environ;
+    const previous_libc = global_libc_environ;
+    defer {
+        global_environ = previous_map;
+        global_environ_block = previous_block;
+        global_raw_environ = previous_raw;
+        global_libc_environ = previous_libc;
+    }
+    var outside = std.process.Environ.Map.init(alloc);
+    defer outside.deinit();
+    try outside.put("HOME", "/Users/example");
+    setEnvironMap(&outside);
+    try std.testing.expectEqualStrings("/Users/example", homeDir().?);
+    try std.testing.expectEqualStrings("/Users/example", childHomeDir().?);
+    try std.testing.expectEqualStrings("/Users/example", childGetenv("HOME").?);
 }
 
 test "only an absolute path counts as a path from the environment" {

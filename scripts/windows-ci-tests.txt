@@ -35,3 +35,7 @@ a wake makes its read end readable
 a listener accepts a client's connection
 a private folder is made once
 on Windows a Git Bash command calls the agent's tools with fxtool.exe
+# fork(byok): an embedded runtime's own environment and the one its programs
+# inherit (docs/fork-port/provider.md section 2); on Windows HOME is USERPROFILE.
+a program an embedded runtime starts keeps the host's home and gets no provider variable
+inside a split environment fx reads its own values and a program's home is the host's

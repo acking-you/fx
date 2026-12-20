@@ -2642,6 +2642,46 @@ test "fork(byok): a command gets no bridge variables that this request did not l
     try std.testing.expectEqualStrings("[unset][unset]", result.stdout);
 }
 
+test "fork(byok): a command an embedded runtime starts gets the host's home and none of the runtime's own values" {
+    if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const environment_scope = @import("../shared/environment_scope.zig");
+    const alloc = std.testing.allocator;
+    const own_names = [_][]const u8{ "OPENAI_API_KEY", "FX_RESPONSES_BASE_URL", "FX_EMBEDDED_RUNTIME" };
+    var inherited = try io_mod.cloneEnvironMap(alloc);
+    var own = std.process.Environ.Map.init(alloc);
+    {
+        errdefer inherited.deinit();
+        errdefer own.deinit();
+        try inherited.put("HOME", "/Users/example");
+        // The test runner's own environment may hold these.
+        for (own_names) |name| _ = inherited.swapRemove(name);
+        try own.put("HOME", "/state/a");
+        try own.put("OPENAI_API_KEY", "key-a");
+        try own.put("FX_RESPONSES_BASE_URL", "http://127.0.0.1:9/v1");
+        try own.put("FX_EMBEDDED_RUNTIME", "1");
+    }
+    const environment = environment_scope.Environment.createSplit(alloc, inherited, own) catch |err| {
+        inherited.deinit();
+        own.deinit();
+        return err;
+    };
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+    var manager = Manager.init(alloc);
+    defer manager.deinit();
+    var result = try manager.exec(alloc, .{
+        .command = "printf '[%s][%s][%s][%s]' \"$HOME\" \"${OPENAI_API_KEY-unset}\" \"${FX_RESPONSES_BASE_URL-unset}\" \"${FX_EMBEDDED_RUNTIME-unset}\"",
+        .cwd = "/tmp",
+        .yield_time_ms = 5_000,
+    });
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("[/Users/example][unset][unset][unset]", result.stdout);
+    // fx itself still reads the runtime's own home and key.
+    try std.testing.expectEqualStrings("/state/a", io_mod.getenv("HOME").?);
+    try std.testing.expectEqualStrings("key-a", io_mod.getenv("OPENAI_API_KEY").?);
+}
+
 test "fork(byok): the end notice comes once when the shell ends, also for a command that never starts" {
     if (!Manager.supported() or builtin.target.os.tag == .windows) return error.SkipZigTest;
     var manager = Manager.init(std.testing.allocator);

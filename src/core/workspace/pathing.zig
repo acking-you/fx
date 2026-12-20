@@ -221,7 +221,8 @@ pub fn resolveWorkspaceOrExternalPath(
         arena,
         workspace_root,
         input_path,
-        io_mod.homeDir(),
+        // fork(byok): `~` is the home a command has (`io.childHomeDir`).
+        io_mod.childHomeDir(),
         .existing,
     );
 }
@@ -233,7 +234,8 @@ pub fn resolve_workspace_or_external_literal_path(
     workspace_root: []const u8,
     path: []const u8,
 ) ![]const u8 {
-    return resolve_workspace_or_external_literal_path_with_home(arena, workspace_root, path, io_mod.homeDir());
+    // fork(byok): `~` is the home a command has (`io.childHomeDir`).
+    return resolve_workspace_or_external_literal_path_with_home(arena, workspace_root, path, io_mod.childHomeDir());
 }
 
 /// Same literal policy with captured HOME bytes. The caller owns the result.
@@ -255,7 +257,8 @@ pub fn resolveWorkspaceOrExternalCreatePath(
         arena,
         workspace_root,
         input_path,
-        io_mod.homeDir(),
+        // fork(byok): `~` is the home a command has (`io.childHomeDir`).
+        io_mod.childHomeDir(),
         .create,
     );
 }
@@ -398,8 +401,9 @@ fn resolveBoundedFileTargetInput(
             .external_intent = true,
         },
         .home_relative => |relative| blk: {
-            // homeDir returns only an absolute path.
-            const home = io_mod.homeDir() orelse return error.HomeNotSet;
+            // fork(byok): `~` is the home a command has. childHomeDir returns
+            // only an absolute path.
+            const home = io_mod.childHomeDir() orelse return error.HomeNotSet;
             break :blk .{
                 .absolute = try normalizeBaseRelativePathInto(scratch, home, relative),
                 .external_intent = true,
@@ -1361,6 +1365,39 @@ test "bounded resolver expands ~ under an absolute HOME and refuses a relative o
         &secondary,
         &components,
     ));
+}
+
+test "fork(byok): in an embedded runtime ~ is the home a command has, not the runtime's own" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "workspace", "host", "state" }) |name| try tmp.dir.createDirPath(io_mod.getIo(), name);
+    try writeTestFile(tmp.dir, "host/file.txt", "host");
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
+    const host_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "host");
+    const state_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "state");
+    const expected = try std.Io.Dir.path.join(arena, &.{ host_home, "file.txt" });
+
+    const environment_scope = @import("../shared/environment_scope.zig");
+    const environment = try environment_scope.createSplitForTest(alloc, &.{.{ "HOME", host_home }}, &.{.{ "HOME", state_home }});
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+
+    var primary: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var secondary: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var components: [8]BoundedFileTargetComponent = undefined;
+    const resolved = try resolveFileMutationTargetBounded(workspace, "~/file.txt", .existing, &primary, &secondary, &components);
+    try std.testing.expectEqualStrings(expected, resolved.canonical_target_path);
+    // The permission check and the read resolve the same file.
+    try std.testing.expectEqualStrings(expected, try resolveWorkspaceOrExternalPath(arena, workspace, "~/file.txt"));
+    try std.testing.expectEqualStrings(expected, try resolve_workspace_or_external_literal_path(arena, workspace, "~/file.txt"));
+    try std.testing.expectEqualStrings(expected, try resolveWorkspaceOrExternalCreatePath(arena, workspace, "~/file.txt"));
+    try std.testing.expectEqualStrings(state_home, io_mod.homeDir().?);
 }
 
 test "bounded resolver resolves missing external final target from existing parent" {

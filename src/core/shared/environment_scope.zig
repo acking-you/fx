@@ -178,7 +178,12 @@ fn scopedGroupConcurrent(
 
 pub const Environment = struct {
     alloc: std.mem.Allocator,
+    /// What a default child process inherits, and what fx reads for every
+    /// name `own` lacks.
     values: std.process.Environ.Map,
+    /// fork(byok): what only this instance's fx reads, looked up before
+    /// `values` and never given to a child. Null for a one-map scope.
+    own: ?std.process.Environ.Map = null,
     references: std.atomic.Value(usize) = .init(1),
 
     /// Takes ownership of `values` on success. The caller retains the initial
@@ -189,12 +194,18 @@ pub const Environment = struct {
         return self;
     }
 
+    /// fork(byok): as `create`, with values of fx's own that no child gets.
+    /// Takes ownership of both maps on success.
+    pub fn createSplit(alloc: std.mem.Allocator, values: std.process.Environ.Map, own: std.process.Environ.Map) !*Environment {
+        const self = try alloc.create(Environment);
+        self.* = .{ .alloc = alloc, .values = values, .own = own };
+        return self;
+    }
+
     pub fn release(self: *Environment) void {
         if (self.references.fetchSub(1, .acq_rel) != 1) return;
-        var iterator = self.values.iterator();
-        // Environ.Map owns duplicated strings, exposed through const slices.
-        while (iterator.next()) |entry| std.crypto.secureZero(u8, @constCast(entry.value_ptr.*));
-        self.values.deinit();
+        wipe(&self.values);
+        if (self.own) |*own| wipe(own);
         self.alloc.destroy(self);
     }
 
@@ -202,6 +213,14 @@ pub const Environment = struct {
         _ = self.references.fetchAdd(1, .monotonic);
     }
 };
+
+/// Zeroes the values of `map`, then frees it.
+fn wipe(map: *std.process.Environ.Map) void {
+    var iterator = map.iterator();
+    // Environ.Map owns duplicated strings, exposed through const slices.
+    while (iterator.next()) |entry| std.crypto.secureZero(u8, @constCast(entry.value_ptr.*));
+    map.deinit();
+}
 
 pub const Guard = struct {
     previous: ?*Environment,
@@ -218,8 +237,31 @@ pub fn enter(environment: *Environment) Guard {
     return guard;
 }
 
+/// The active scope's inherited map: what a child process gets.
 pub fn current() ?*const std.process.Environ.Map {
     return if (active) |environment| &environment.values else null;
+}
+
+/// fork(byok): the active scope's own map, which no child gets. Null outside
+/// a scope and in a one-map scope.
+pub fn currentOwn() ?*const std.process.Environ.Map {
+    const environment = active orelse return null;
+    return if (environment.own) |*own| own else null;
+}
+
+/// Test-only: a split scope whose inherited and own maps hold these name and
+/// value pairs. The caller releases it.
+pub fn createSplitForTest(
+    alloc: std.mem.Allocator,
+    inherited: []const [2][]const u8,
+    own: []const [2][]const u8,
+) !*Environment {
+    if (comptime !builtin.is_test) @compileError("createSplitForTest is test-only");
+    var maps: [2]std.process.Environ.Map = .{ .init(alloc), .init(alloc) };
+    errdefer for (&maps) |*map| map.deinit();
+    for (inherited) |pair| try maps[0].put(pair[0], pair[1]);
+    for (own) |pair| try maps[1].put(pair[0], pair[1]);
+    return Environment.createSplit(alloc, maps[0], maps[1]);
 }
 
 /// Cross-thread envelopes use the C allocator, like owned worker events. The
@@ -269,6 +311,55 @@ test "embedded environment is inherited by nested workers and restores its calle
     worker.join();
     try std.testing.expect(current() == null);
     try std.testing.expect(observed);
+}
+
+test "fork(byok): a child takes the inherited map, and a worker inherits both" {
+    const alloc = std.testing.allocator;
+    const environment = try createSplitForTest(alloc, &.{.{ "HOME", "/Users/example" }}, &.{.{ "HOME", "/state/a" }});
+    defer environment.release();
+    const Worker = struct {
+        fn run(result: *bool) void {
+            const inherited = current() orelse return;
+            const own = currentOwn() orelse return;
+            result.* = std.mem.eql(u8, inherited.get("HOME") orelse return, "/Users/example") and
+                std.mem.eql(u8, own.get("HOME") orelse return, "/state/a");
+        }
+
+        fn parent(result: *bool) void {
+            const child = spawn(.{}, run, .{result}) catch return;
+            child.join();
+        }
+    };
+    var observed = false;
+    {
+        const guard = enter(environment);
+        defer guard.leave();
+        const options = scopedOptions(.{ .argv = &.{"true"} });
+        try std.testing.expect(options.environ_map.? == current().?);
+        try std.testing.expectEqualStrings("/Users/example", options.environ_map.?.get("HOME").?);
+        try std.testing.expectEqualStrings("/state/a", currentOwn().?.get("HOME").?);
+        const worker = try spawn(.{}, Worker.parent, .{&observed});
+        worker.join();
+    }
+    try std.testing.expect(observed);
+    try std.testing.expect(current() == null);
+    try std.testing.expect(currentOwn() == null);
+
+    // A one-map scope has no values of fx's own.
+    var values = std.process.Environ.Map.init(alloc);
+    values.put("HOME", "/Users/example") catch |err| {
+        values.deinit();
+        return err;
+    };
+    const single = Environment.create(alloc, values) catch |err| {
+        values.deinit();
+        return err;
+    };
+    defer single.release();
+    const guard = enter(single);
+    defer guard.leave();
+    try std.testing.expect(currentOwn() == null);
+    try std.testing.expectEqualStrings("/Users/example", current().?.get("HOME").?);
 }
 
 test "tasks an embedded runtime starts run in its environment" {
