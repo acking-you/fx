@@ -138,8 +138,17 @@ The words of both hints are two constants at the top of `code_mode_hint.zig`, ap
 rules that decide when a hint is given, so they can be tuned after a run against a real model.
 
 Known limits: `jq` may be missing on a host; in ask mode the hinted command asks a person, as
-any `exec_command` call does; a loop of `fxtool` calls prints one summary line on standard
-error for each call.
+any `exec_command` call does.
+
+A loop does not fill its result with summary lines. `fxtool` prints the shape summary of a
+result on standard error when its standard output is not a terminal, which tells a model what
+a redirected or piped call wrote. The bridge counts the results it gave each command
+(`Registration.answered_calls`) and asks the client for the summary of the first three only
+(`bridge.summarized_calls`, the reply header's `summary` key: absent, `"last"`, or `"none"`).
+The third line is followed by `fxtool: later calls of this command print no summary.`, and
+later calls print nothing after their result. Before this, a loop of 300 calls with its
+output redirected filled the whole 16 KiB result with about 300 identical lines. A client
+from before the key prints every summary; errors still go to standard error for every call.
 
 ## Which tools
 

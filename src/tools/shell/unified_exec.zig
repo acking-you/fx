@@ -1025,6 +1025,25 @@ test "fork(byok): an exec_command command calls the agent's tools with fxtool, a
     defer no_input.deinit(alloc);
     try std.testing.expectEqualStrings("exit=2\n", no_input.stdout);
     try std.testing.expectEqual(@as(u32, 1), agent.calls.load(.acquire));
+
+    // A command that loops gets a summary line for its first results only,
+    // and the last of those lines says so.
+    const looper = try tool_bridge.register(agent.lend(agent_id), null, "", .{});
+    defer tool_bridge.commandEnded(tool_bridge.commandId(looper));
+    defer tool_bridge.unfollow(looper);
+    var loop = try manager.exec(alloc, .{
+        .command = "for i in 1 2 3 4 5; do fxtool read_file '{\"path\":\"a.txt\"}' >/dev/null; done",
+        .cwd = "/tmp",
+        .yield_time_ms = 10_000,
+        .extra_environment = looper.environment(),
+        .path_folder = .{ .folder = looper.helperDir() },
+    });
+    defer loop.deinit(alloc);
+    errdefer std.debug.print("loop stderr: {s}\n", .{loop.stderr});
+    try std.testing.expectEqual(@as(u32, 6), agent.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, tool_bridge.summarized_calls), std.mem.count(u8, loop.stderr, "fxtool: wrote "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, loop.stderr, "later calls of this command print no summary"));
+    try std.testing.expect(std.mem.endsWith(u8, loop.stderr, "print no summary.\n"));
 }
 
 test "fork(byok): on Windows a Git Bash command calls the agent's tools with fxtool.exe" {

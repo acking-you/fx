@@ -445,8 +445,10 @@ pub const usage_text =
     \\
     \\JSON is the tool's arguments as one object; - reads it from stdin; none means {}.
     \\A relative path in JSON is read from the workspace root, not the current folder.
-    \\stdout holds only the tool's result. Exit codes: 0 ok, 1 failed, 2 usage,
-    \\3 unavailable, 4 busy, 5 denied, 6 tool error, 7 result too large.
+    \\stdout holds only the tool's result. When stdout is not a terminal, stderr
+    \\gets one line on the result's shape, for a command's first three results.
+    \\Exit codes: 0 ok, 1 failed, 2 usage, 3 unavailable, 4 busy, 5 denied,
+    \\6 tool error, 7 result too large.
     \\
 ;
 
@@ -724,7 +726,7 @@ fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operatio
                 // fork(byok): where stdout and stderr share one pipe, the line
                 // starts on its own rather than after the result's last byte.
                 const lead = if (reply.bytes.len > 0 and reply.bytes[reply.bytes.len - 1] != '\n' and stdoutIsStderr(io)) "\n" else "";
-                try err.print("{s}fxtool: {s}\n", .{ lead, try shapeSummary(arena, reply.bytes) });
+                try writeSummary(arena, err, lead, reply);
             }
             return exit.ok;
         },
@@ -749,6 +751,33 @@ fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operatio
             return if (reply.header.reason == .busy) exit.busy else if (reply.header.reason == .malformed or reply.header.reason == .too_large) exit.usage else exit.unavailable;
         },
     }
+}
+
+/// fork(byok): what a command's later calls say in place of a summary, once.
+const summaries_end_text = "fxtool: later calls of this command print no summary.\n";
+
+/// fork(byok): the summary line of a call's result, as much of it as the
+/// bridge asks for (`wire.Summary`). `lead` starts the line on its own.
+fn writeSummary(arena: Allocator, err: *Writer, lead: []const u8, reply: Reply) !void {
+    if (reply.header.summary == .none) return;
+    try err.print("{s}fxtool: {s}\n", .{ lead, try shapeSummary(arena, reply.bytes) });
+    if (reply.header.summary == .last) try err.writeAll(summaries_end_text);
+}
+
+test "fork(byok): a call's summary line follows what the bridge asks for" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = "first\nsecond";
+    var err: Writer.Allocating = .init(arena);
+    try writeSummary(arena, &err.writer, "", .{ .header = .{ .status = .ok, .bytes = bytes.len }, .bytes = bytes });
+    try std.testing.expectEqualStrings("fxtool: wrote 12 bytes of text in 2 lines\n", err.written());
+    err.clearRetainingCapacity();
+    try writeSummary(arena, &err.writer, "\n", .{ .header = .{ .status = .ok, .summary = .last, .bytes = bytes.len }, .bytes = bytes });
+    try std.testing.expectEqualStrings("\nfxtool: wrote 12 bytes of text in 2 lines\n" ++ summaries_end_text, err.written());
+    err.clearRetainingCapacity();
+    try writeSummary(arena, &err.writer, "\n", .{ .header = .{ .status = .ok, .summary = .none, .bytes = bytes.len }, .bytes = bytes });
+    try std.testing.expectEqualStrings("", err.written());
 }
 
 /// Whether this process's stdout is a terminal, where the data is already in

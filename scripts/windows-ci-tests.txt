@@ -44,6 +44,9 @@ a wake makes its read end readable
 a listener accepts a client's connection
 a private folder is made once
 on Windows a Git Bash command calls the agent's tools with fxtool.exe
+a reply says how much summary its client prints, and leaves the key out for the full one
+a call's summary line follows what the bridge asks for
+a command's first results get a summary, the last of them says so, and later ones none
 # fork(byok): an embedded runtime's own environment and the one its programs
 # inherit (docs/fork-port/provider.md section 2); on Windows HOME is USERPROFILE.
 a program an embedded runtime starts keeps the host's home and gets no provider variable

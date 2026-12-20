@@ -141,6 +141,10 @@ pub const Registration = struct {
     /// Requests whose work uses the agent's capability. The registration ends
     /// only after they end. Guarded by the bridge mutex.
     in_use: u32 = 0,
+    /// fork(byok): calls of this command that were answered with a result,
+    /// which decides how much summary the next one prints (`summaryFor`).
+    /// Guarded by the bridge mutex.
+    answered_calls: u32 = 0,
     /// The user's requests as the shell call that started the command saw
     /// them, owned, for each check's automatic review.
     root_user_intent_context: []u8,
@@ -1749,13 +1753,35 @@ const ReplyHead = struct {
     status: wire.Status,
     reason: ?wire.Reason = null,
     too_large: bool = false,
+    summary: wire.Summary = .full,
 };
+
+/// fork(byok): calls of one command whose result's summary the client
+/// prints. A command that loops over many inputs gets these and no more, so
+/// its own output is not lost among summary lines.
+pub const summarized_calls: u32 = 3;
+
+/// fork(byok): how much summary the client prints for a command's next
+/// result, after `answered` earlier ones. The last one says that it is the
+/// last. Pure.
+fn summaryFor(answered: u32) wire.Summary {
+    if (answered + 1 < summarized_calls) return .full;
+    return if (answered + 1 == summarized_calls) .last else .none;
+}
+
+test "fork(byok): a command's first results get a summary, the last of them says so, and later ones none" {
+    try std.testing.expectEqual(wire.Summary.full, summaryFor(0));
+    try std.testing.expectEqual(wire.Summary.full, summaryFor(summarized_calls - 2));
+    try std.testing.expectEqual(wire.Summary.last, summaryFor(summarized_calls - 1));
+    try std.testing.expectEqual(wire.Summary.none, summaryFor(summarized_calls));
+    try std.testing.expectEqual(wire.Summary.none, summaryFor(std.math.maxInt(u32) - 1));
+}
 
 /// `writeReply` with every header field.
 fn writeReplyAs(stream: sock.Conn, head: ReplyHead, bytes: []const u8) bool {
     var buffer: [256]u8 = undefined;
     var header: std.Io.Writer = .fixed(&buffer);
-    wire.writeHeader(&header, .{ .status = head.status, .reason = head.reason, .too_large = head.too_large, .bytes = bytes.len }) catch return false;
+    wire.writeHeader(&header, .{ .status = head.status, .reason = head.reason, .too_large = head.too_large, .summary = head.summary, .bytes = bytes.len }) catch return false;
     const fd = stream.handle();
     // macOS can block a large `send` on a Unix socket whose client does not
     // read, even with MSG_DONTWAIT, so the stall limit needs a non-blocking socket.
@@ -2306,6 +2332,12 @@ fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
     }
     const reply = live.reply;
     const reply_event = live.reply_event;
+    // fork(byok): a result of a call counts toward the command's summaries.
+    var summary: wire.Summary = .full;
+    if (reply != null and reply.? == .ok and request.operation == .call) {
+        summary = summaryFor(registration.answered_calls);
+        registration.answered_calls +|= 1;
+    }
     bridge.mutex.unlock(io);
     const outcome = reply orelse return;
     const answer: struct { status: wire.Status, reason: ?wire.Reason = null, too_large: bool = false, bytes: []const u8 } = switch (outcome) {
@@ -2324,7 +2356,7 @@ fn serve(stream: sock.Conn, wake_read: sock.Socket) void {
         .ended => .{ .status = .refused, .reason = .closed, .bytes = endedText(reply_event, waited_for) },
         .no_turn => .{ .status = .refused, .reason = .unauthorized, .bytes = noTurnText(arena, turn_wait_limit_ms) },
     };
-    const delivered = writeReplyAs(stream, .{ .status = answer.status, .reason = answer.reason, .too_large = answer.too_large }, answer.bytes);
+    const delivered = writeReplyAs(stream, .{ .status = answer.status, .reason = answer.reason, .too_large = answer.too_large, .summary = summary }, answer.bytes);
     bridge.mutex.lockUncancelable(io);
     _ = step(.{ .reply_done = .{ .id = work.id, .delivery = if (delivered) .delivered else .lost } });
     bridge.mutex.unlock(io);

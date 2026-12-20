@@ -313,6 +313,19 @@ pub const Reason = enum {
     }
 };
 
+/// fork(byok): what the client prints on standard error after a call's
+/// result that does not go to a terminal. A command that loops over many
+/// inputs would otherwise get one summary line for every call.
+pub const Summary = enum {
+    /// The result's shape summary.
+    full,
+    /// The summary, then one line that says later calls of the command
+    /// print none.
+    last,
+    /// Nothing.
+    none,
+};
+
 pub const Header = struct {
     status: Status,
     reason: ?Reason = null,
@@ -320,6 +333,9 @@ pub const Header = struct {
     /// from one call, so none of it came. A client from before this key
     /// ignores it and reads a failure with the same words.
     too_large: bool = false,
+    /// fork(byok): with `ok`. A client from before this key prints the
+    /// summary for every call.
+    summary: Summary = .full,
     bytes: u64,
 };
 
@@ -327,6 +343,7 @@ pub fn writeHeader(writer: *std.Io.Writer, header: Header) std.Io.Writer.Error!v
     try fmt_rt.print(writer, "{{\"v\":{d},\"status\":\"{s}\"", .{ bridge_core.protocol_version, @tagName(header.status) });
     if (header.reason) |reason| try fmt_rt.print(writer, ",\"reason\":\"{s}\"", .{@tagName(reason)});
     if (header.too_large) try writer.writeAll(",\"too_large\":true");
+    if (header.summary != .full) try fmt_rt.print(writer, ",\"summary\":\"{s}\"", .{@tagName(header.summary)});
     try fmt_rt.print(writer, ",\"bytes\":{d}}}\n", .{header.bytes});
 }
 
@@ -355,12 +372,37 @@ pub fn parseHeader(arena: Allocator, line: []const u8) HeaderError!Header {
         if (raw != .bool) return error.MalformedReply;
         break :blk raw.bool;
     } else false;
+    // fork(byok): a word a later bridge may add reads as the full summary.
+    const summary: Summary = if (value.object.get("summary")) |raw| blk: {
+        if (raw != .string) return error.MalformedReply;
+        break :blk std.meta.stringToEnum(Summary, raw.string) orelse .full;
+    } else .full;
     return .{
         .status = std.meta.stringToEnum(Status, status.string) orelse return error.MalformedReply,
         .reason = reason,
         .too_large = too_large,
+        .summary = summary,
         .bytes = @intCast(bytes.integer),
     };
+}
+
+test "fork(byok): a reply says how much summary its client prints, and leaves the key out for the full one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeHeader(&out.writer, .{ .status = .ok, .summary = .last, .bytes = 7 });
+    try std.testing.expectEqualStrings("{\"v\":1,\"status\":\"ok\",\"summary\":\"last\",\"bytes\":7}\n", out.written());
+    try std.testing.expectEqual(Summary.last, (try parseHeader(arena, out.written()[0 .. out.written().len - 1])).summary);
+    try std.testing.expectEqual(Summary.none, (try parseHeader(arena, "{\"v\":1,\"status\":\"ok\",\"summary\":\"none\",\"bytes\":7}")).summary);
+    // The full summary keeps the line a client from before the key reads.
+    out.clearRetainingCapacity();
+    try writeHeader(&out.writer, .{ .status = .ok, .bytes = 7 });
+    try std.testing.expectEqualStrings("{\"v\":1,\"status\":\"ok\",\"bytes\":7}\n", out.written());
+    try std.testing.expectEqual(Summary.full, (try parseHeader(arena, "{\"v\":1,\"status\":\"ok\",\"bytes\":7}")).summary);
+    // A word this client does not know is the full summary, not an error.
+    try std.testing.expectEqual(Summary.full, (try parseHeader(arena, "{\"v\":1,\"status\":\"ok\",\"summary\":\"brief\",\"bytes\":7}")).summary);
+    try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"ok\",\"summary\":true,\"bytes\":7}"));
 }
 
 test "a result too large is a failure that says so, which a client that knows no such key reads as a failure" {
