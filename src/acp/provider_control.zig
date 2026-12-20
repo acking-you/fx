@@ -938,10 +938,19 @@ fn handleConfigure(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message)
     const base_url = params.string("baseUrl") orelse return writeError(state, alloc, msg, ErrorCode.invalid_params, "Missing baseUrl");
     const api_key = params.string("apiKey") orelse return writeError(state, alloc, msg, ErrorCode.invalid_params, "Missing apiKey");
     if (api_key.len == 0) return writeError(state, alloc, msg, ErrorCode.invalid_params, "apiKey must not be empty");
-    byok_binding.validate(base_url, api_key) catch
-        return writeError(state, alloc, msg, ErrorCode.invalid_params, "Invalid Gateway baseUrl or apiKey");
+    if (configureRefusal(base_url, api_key)) |text| return writeError(state, alloc, msg, ErrorCode.invalid_params, text);
     const byok = model_provider.parse(byok_binding.provider_id).?;
     try startJob(state, alloc, msg, .configure, byok, .{ .base_url = base_url, .api_key = api_key });
+}
+
+/// fork(byok): why `fx/provider/configure` refuses the pair, or null. The
+/// base URL's reason says what the URL must be, so a host can show it.
+fn configureRefusal(base_url: []const u8, api_key: []const u8) ?[]const u8 {
+    byok_binding.checkBaseUrl(base_url) catch |err| return switch (err) {
+        inline else => |known| "Invalid baseUrl: " ++ comptime byok_binding.baseUrlAdvice(known),
+    };
+    if (!byok_binding.validApiKey(api_key)) return "Invalid apiKey";
+    return null;
 }
 
 // ----------------------------------------------------------------------------
@@ -1184,6 +1193,16 @@ test "provider control maps wire names to providers and back" {
     try std.testing.expect(launchProviderFromWire("codex").? == .codex);
     try std.testing.expectEqualStrings("lab", launchProviderFromWire("lab").?.label());
     try std.testing.expect(launchProviderFromWire("Codex") == null);
+}
+
+test "fork(byok): provider control says why it refuses a configure pair" {
+    const insecure = configureRefusal("http://192.168.77.77:9/v1", "k") orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings("Invalid baseUrl: base_url uses https, or http only for localhost, 127.0.0.1, or [::1]", insecure);
+    const invalid = configureRefusal("not a url", "k") orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings("Invalid baseUrl: base_url is an http or https URL with no user, query, or fragment", invalid);
+    try std.testing.expectEqualStrings("Invalid apiKey", configureRefusal("https://api.example.test/v1", "a\nb").?);
+    try std.testing.expect(configureRefusal("https://api.example.test/v1", "k") == null);
+    try std.testing.expect(configureRefusal("http://127.0.0.1:9/v1", "k") == null);
 }
 
 test "provider control picks the session's model, then the saved one, then the list's first" {

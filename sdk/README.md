@@ -558,9 +558,11 @@ This fork also embeds fx in a native program through the C ABI in `include/fx.h`
 
 An `environment` entry replaces the host's value for fx and its programs, so an entry with an empty value hides a host variable, such as the variable an application reads its own key from. Give a key that only fx should read a name with a provider prefix, such as `FX_`.
 
+`responses_base_url` must use `https`, or `http` only for `localhost`, `127.0.0.1`, or `[::1]`, with no user, query, or fragment. `fx_runtime_create` refuses any other with `FX_ERROR`, and `fx_last_error` names the error and the rule, such as `InsecureBaseUrl: base_url uses https, or http only for localhost, 127.0.0.1, or [::1]`. An `FX_RESPONSES_BASE_URL` or `OPENAI_BASE_URL` in `environment` is not checked at create; when it names a URL fx will not use, the `gateway` connection gets no key and sends no request, and no other URL stands in for it.
+
 Without `XDG_CACHE_HOME`, the `fxtool` helper that commands use to call the agent's tools lives in the host user's cache folder (`~/Library/Caches/fx` on macOS, `~/.cache/fx` on Linux), which every runtime in the process and the fx CLI share.
 
-Up to fx 0.0.23, a program got `HOME` set to the runtime's `home`, the runtime's key and base URL, `FX_EMBEDDED_RUNTIME`, every `environment` entry, and with `inherit_provider_environment` the host's provider variables, and `fxtool` lived under `home`. To give programs the runtime's `home` again, add `{"key": "HOME", "value": "<home>"}` to `environment`.
+Up to fx 0.0.23, a program got `HOME` set to the runtime's `home`, the runtime's key and base URL, `FX_EMBEDDED_RUNTIME`, every `environment` entry, and with `inherit_provider_environment` the host's provider variables, and `fxtool` lived under `home`. To give programs the runtime's `home` again, add `{"key": "HOME", "value": "<home>"}` to `environment`. A base URL fx would not use was passed over for `https://api.openai.com/v1`, which then got the key; now create fails, so point `responses_base_url` at a URL that meets the rule above.
 
 ## The fx terminal in a browser
 

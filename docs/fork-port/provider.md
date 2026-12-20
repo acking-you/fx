@@ -78,8 +78,10 @@ login/submitCode, login/cancel, setup/status, usage (+ non-provider read-only me
 
 ### 1.5 `fx/provider/configure` — infx `configure_provider(base_url, api_key)` sends `{"baseUrl":"http://127.0.0.1:PORT","apiKey":"k"}`
 - Errors (`-32602`): `"Missing params"`, `"Invalid params"`, `"Params must be object"`, `"Missing baseUrl"`, `"Missing apiKey"`,
-  `"apiKey must not be empty"`, `"Invalid Gateway baseUrl or apiKey"` (gateway_session.validate: URL ≤2048 bytes, no whitespace/control,
-  `provider_route.validateBaseUrl`; key ≤8192 bytes, no control chars), `"baseUrl must use HTTPS or loopback HTTP with an explicit port"`, `"Invalid baseUrl"`.
+  `"apiKey must not be empty"`, `"Invalid baseUrl: <advice>"` (`byok_binding.checkBaseUrl`: URL ≤2048 bytes, no whitespace/control,
+  `configured_provider.validateBaseUrl`; the advice is `failure_advice`'s sentence for `InvalidBaseUrl` or `InsecureBaseUrl`, such as
+  `"Invalid baseUrl: base_url uses https, or http only for localhost, 127.0.0.1, or [::1]"`), `"Invalid apiKey"` (key ≤8192 bytes, no
+  control chars).
 - chat URL = base (trailing `/` trimmed) + `/responses` unless it already ends in `/responses`; models URL = base + `/models`.
 - Job `configure_byok`: fetch `/models` with `Bearer apiKey`, select model, **persist** `~/.fx/gateway-auth.json`
   (`{"version":1,"base_url":"...","api_key":"..."}\n`, private fx dir, lock file `gateway-auth.lock`; failure → `-32603 "Failed to save Gateway URL and API key"`),
@@ -147,6 +149,9 @@ byok adds to `_meta.fx`: `"providerControl":{"switch":true,"login":true,"loginMe
 
 byok `src/core/embedding/runtime.zig` `Config` (JSON from `fx_runtime_create`): `provider` (default `gateway`), `api_key`, `responses_base_url`,
 `model`, plus `home`, `workspace_root`, `inherit_provider_environment`, `environment[]`. Effect in byok:
+- create refuses a `responses_base_url` fx will not use (`byok_binding.checkNamedBaseUrl`, on the trimmed URL without a trailing
+  `/responses`) with `InvalidBaseUrl` or `InsecureBaseUrl`, whatever the provider, and `fx_last_error` reads `"<name>: <advice>"`
+  (`runtime.createAdvice`). `environment[]` entries are not checked at create, since programs fx starts may read them.
 - builds a **per-instance environment** (`environment_scope`) of two maps (`runtimeEnvironments`); neither changes the process's own.
   - What a program the runtime starts **inherits**: a clone of the process env without the provider-prefixed names (`provider_prefixes`:
     `FX_*`, `OPENAI_*`, `GROK_*`, `CODEX_*`, `AI_GATEWAY_*`, `VERCEL_*`, `GEMINI_*`, `GOOGLE_*`, `XAI_*`, `OPENROUTER_*`), then the
@@ -161,7 +166,9 @@ byok `src/core/embedding/runtime.zig` `Config` (JSON from `fx_runtime_create`): 
 - `acp.runWithTransport` with `provider_override=config.provider`, `model_override=config.model`, `home_override`, `workspace_root_override`,
   `default_login_method=.device_code`, `secret_store=host.unavailable_secret_store` (file-backed logins under `home/.fx`).
 - byok BYOK resolution: key = `gateway-auth.json` binding if present, else `OPENAI_API_KEY`; base = binding's base_url, else
-  `FX_RESPONSES_BASE_URL`, else `OPENAI_BASE_URL`, else `https://api.openai.com/v1`.
+  `FX_RESPONSES_BASE_URL`, else `OPENAI_BASE_URL`, else `https://api.openai.com/v1`. The first set variable decides: one that names a
+  URL fx will not use leaves the environment without a pair, so `byok` gets no key and sends nothing, and the next variable and the
+  default are never tried.
 - infx test `native_turn_streams_and_isolates_provider_credentials`: two runtimes in one process with different `api_key`/`base_url` must
   send `Bearer key-a` only to model A — **so this must not use process-global setenv**.
 
@@ -209,7 +216,8 @@ model metadata) and add one built-in, synthesized connection `byok`:
   Other switch sites to extend: `configured_provider.zig:binding_identity` (hash tag only), `gateway/configured_transport.zig:492`
   (Authorization = resolved token, same as `.bearer`), `core/cli/doctor_runtime.zig:526`, `core/mods/verbs.zig:1434`.
 - `byok_binding.definition(owned_alloc) Definition`: `id="byok"`, `protocol=.@"openai-responses"`, `base_url` = binding base_url, else
-  `FX_RESPONSES_BASE_URL`, else `OPENAI_BASE_URL`, else `https://api.openai.com/v1` (normalized: trim `/`, strip trailing `/responses`),
+  `FX_RESPONSES_BASE_URL`, else `OPENAI_BASE_URL`, else `https://api.openai.com/v1` (normalized: trim `/`, strip trailing `/responses`;
+  a refused environment URL keeps the default here, but `loadApiKeyFor` then gives the connection no key),
   `auth=.byok_profile`, `fetch_models=true`, no metadata.
 - Inject it in `config_runtime.loadConfiguredProviders` and in `Registry.parse`'s callers used at startup (`startup_state`), appended after
   settings definitions; reserve the id `byok` in `configured_provider` (`reserved_provider_advice`). A settings entry named `byok` is refused.

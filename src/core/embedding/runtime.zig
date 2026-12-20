@@ -10,6 +10,7 @@ const jsonrpc = @import("../../acp/jsonrpc.zig");
 const io_mod = @import("../shared/io.zig");
 const environment_scope = @import("../shared/environment_scope.zig");
 const provider_control = @import("../../acp/provider_control.zig");
+const byok_binding = @import("../auth/byok_binding.zig");
 const http_pool = @import("../shared/http_pool.zig");
 const byte_queue = @import("byte_queue.zig");
 const builtin_context = @import("../../builtins/context.zig");
@@ -77,7 +78,13 @@ pub const Config = struct {
     api_key: ?[]const u8 = null,
     /// The host's Responses base URL for `gateway`, such as
     /// `https://api.openai.com/v1`: this runtime's `FX_RESPONSES_BASE_URL`.
-    /// fork(byok): only fx reads it; no program fx starts gets it.
+    /// fork(byok): only fx reads it; no program fx starts gets it. It uses
+    /// https, or http to 127.0.0.1, [::1] or localhost, with no user, query
+    /// or fragment, in at most 2048 bytes after trimming; create refuses any
+    /// other, whatever provider is selected. `environment` entries are not
+    /// checked at create, since an `OPENAI_BASE_URL` there may be meant for
+    /// a program fx starts; a URL there that fx will not use leaves
+    /// `gateway` without a key.
     responses_base_url: ?[]const u8 = null,
     /// Lets fx read the host's provider variables (`provider_prefixes`),
     /// which are left out by default so one runtime's settings stay its own.
@@ -142,7 +149,11 @@ pub const Runtime = struct {
         else
             null;
         if (config.api_key) |key| if (!validText(key, 64 * 1024)) return error.InvalidApiKey;
-        if (config.responses_base_url) |url| if (!validText(url, 16 * 1024)) return error.InvalidBaseUrl;
+        if (config.responses_base_url) |url| {
+            if (!validText(url, 16 * 1024)) return error.InvalidBaseUrl;
+            // fork(byok): never a silent fall back to another URL (R4.8).
+            try byok_binding.checkNamedBaseUrl(url);
+        }
         const permission: ?types.PermissionMode = if (config.permission) |value|
             types.PermissionMode.parse(value) orelse return error.InvalidPermission
         else
@@ -443,6 +454,15 @@ fn validPath(path: []const u8) bool {
         std.mem.findScalar(u8, path, 0) == null;
 }
 
+/// fork(byok): what a config field refused with `err` must hold, for
+/// `fx_last_error`, or null when `err` has no stated rule.
+pub fn createAdvice(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.InvalidBaseUrl, error.InsecureBaseUrl => |known| byok_binding.baseUrlAdvice(known),
+        else => null,
+    };
+}
+
 fn validText(value: []const u8, max: usize) bool {
     return value.len > 0 and value.len <= max and std.mem.findScalar(u8, value, 0) == null;
 }
@@ -483,6 +503,22 @@ test "embedded config refuses unknown fields and relative paths" {
     try std.testing.expectError(error.InvalidToolSchema, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"a\",\"description\":\"x\",\"parameters\":{\"type\":\"string\"}}]}"));
     try std.testing.expectError(error.DuplicateToolName, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"a\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}},{\"name\":\"a\",\"description\":\"y\",\"parameters\":{\"type\":\"object\"}}]}"));
     try std.testing.expectError(error.InvalidHostTool, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"tools\":[{\"name\":\"bad name\",\"description\":\"x\",\"parameters\":{\"type\":\"object\"}}]}"));
+}
+
+/// Expects `Runtime.create` to refuse a config whose `responses_base_url` is
+/// `url`, with `expected`. `url` holds no character JSON escapes.
+fn expectBaseUrlRefused(url: []const u8, expected: anyerror) !void {
+    var buffer: [256]u8 = undefined;
+    const config = try std.mem.print(&buffer, "{{\"home\":\"/h\",\"workspace_root\":\"/w\",\"responses_base_url\":\"{s}\"}}", .{url});
+    try std.testing.expectError(expected, Runtime.create(std.testing.allocator, config));
+}
+
+test "fork(byok): an embedded runtime refuses a base URL fx will not send to" {
+    for ([_][]const u8{ "http://192.168.77.77:9/v1", "http://0.0.0.0:9/v1" }) |url| try expectBaseUrlRefused(url, error.InsecureBaseUrl);
+    for ([_][]const u8{ "not a url", "", "   " }) |url| try expectBaseUrlRefused(url, error.InvalidBaseUrl);
+    const advice = createAdvice(error.InsecureBaseUrl) orelse return error.TestExpectedAdvice;
+    try std.testing.expect(std.mem.find(u8, advice, "http only for localhost, 127.0.0.1, or [::1]") != null);
+    try std.testing.expect(createAdvice(error.InvalidPath) == null);
 }
 
 test "fork(byok): a runtime config may set code_mode, and leaving it out follows the setting" {

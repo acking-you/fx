@@ -5,8 +5,12 @@
 //! fx serves it as one built-in configured connection named `byok`
 //! (`definition`): the binding's URL and key win; without a binding the
 //! connection reads `FX_RESPONSES_BASE_URL`/`OPENAI_BASE_URL` and
-//! `OPENAI_API_KEY`. Every read goes to the profile under `io.homeDir()`, so
-//! two embedded runtimes with different homes never share a binding.
+//! `OPENAI_API_KEY`. The first of those URL variables that is set decides,
+//! and one that names a URL fx will not use (`checkBaseUrl`) leaves the
+//! environment without a pair: the connection gets no key, as when none is
+//! set, and never falls back to another URL. Every read goes to the profile
+//! under `io.homeDir()`, so two embedded runtimes with different homes never
+//! share a binding.
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
@@ -192,7 +196,9 @@ pub fn stringify(alloc: Allocator, binding: Binding) ![]u8 {
 /// `OPENAI_API_KEY`, else null. Null too when the pair now names another URL,
 /// as after a configure by another fx on the same home: the key never goes to
 /// a host it was not saved for, and the connection reads both again on its
-/// next switch. Caller owns and wipes it.
+/// next switch. The environment's key pairs with the environment's URL, or
+/// with `default_base_url` only when no variable names one; a named URL fx
+/// will not use pairs it with none. Caller owns and wipes it.
 pub fn loadApiKeyFor(alloc: Allocator, base_url: []const u8) !?[]u8 {
     if (load(alloc) catch null) |found| {
         var binding = found;
@@ -211,8 +217,15 @@ pub fn loadApiKeyFor(alloc: Allocator, base_url: []const u8) !?[]u8 {
     }
     const value = io_mod.envOverrideText(api_key_env) orelse return null;
     if (!validApiKey(value)) return null;
-    const env_url = try resolveBaseUrl(alloc);
-    defer alloc.free(env_url);
+    // fork(byok): a refused URL is never replaced by the default (R4.8).
+    const env_url: []const u8 = switch (environmentUrl()) {
+        .unset => default_base_url,
+        .named => |url| url,
+        .refused => |refusal| {
+            debug_trace.logf("auth", "BYOK key withheld: {s} names a base URL fx will not use err={t}", .{ refusal.variable, refusal.reason });
+            return null;
+        },
+    };
     if (!std.mem.eql(u8, env_url, base_url)) {
         debug_trace.logf("auth", "BYOK key withheld: the environment names another base URL", .{});
         return null;
@@ -245,28 +258,92 @@ pub fn keySource(alloc: Allocator) KeySource {
 }
 
 /// The connection's base URL, by the binding's precedence, normalized to
-/// an API prefix: no trailing `/` and no trailing `/responses`. Caller owns it.
+/// an API prefix: no trailing `/` and no trailing `/responses`. Without a
+/// binding it is the URL the environment names, else `default_base_url`.
+/// Caller owns it.
 pub fn resolveBaseUrl(alloc: Allocator) ![]u8 {
     if (load(alloc) catch null) |found| {
         var binding = found;
         defer binding.deinit(alloc);
         return normalizeBaseUrl(alloc, binding.base_url);
     }
-    for ([_][]const u8{ "FX_RESPONSES_BASE_URL", "OPENAI_BASE_URL" }) |name| {
-        const raw = io_mod.envOverrideText(name) orelse continue;
-        const normalized = try normalizeBaseUrl(alloc, raw);
-        if (validBaseUrl(normalized)) return normalized;
-        alloc.free(normalized);
-    }
-    return alloc.dupe(u8, default_base_url);
+    return switch (environmentUrl()) {
+        .named => |url| alloc.dupe(u8, url),
+        // fork(byok): after `.refused` the connection is unconfigured, as
+        // `loadApiKeyFor` gives it no key; the default URL only names it.
+        .unset, .refused => alloc.dupe(u8, default_base_url),
+    };
 }
 
 pub fn normalizeBaseUrl(alloc: Allocator, raw: []const u8) ![]u8 {
+    return alloc.dupe(u8, normalizedBaseUrl(raw));
+}
+
+/// `raw` as an API prefix, borrowing from `raw`.
+fn normalizedBaseUrl(raw: []const u8) []const u8 {
     var value = std.mem.trim(u8, raw, " \t\r\n");
     value = std.mem.trimEnd(u8, value, "/");
     if (std.mem.endsWith(u8, value, "/responses")) value = value[0 .. value.len - "/responses".len];
-    value = std.mem.trimEnd(u8, value, "/");
-    return alloc.dupe(u8, value);
+    return std.mem.trimEnd(u8, value, "/");
+}
+
+/// fork(byok): why fx will not use a base URL, as the settings parser names
+/// it (`configured_provider.failure_advice`).
+pub const BaseUrlError = error{ InvalidBaseUrl, InsecureBaseUrl };
+
+/// fork(byok): the one check of a `byok` base URL. The policy is
+/// `configured_provider.validateBaseUrl`'s; this adds the binding's bounds.
+pub fn checkBaseUrl(value: []const u8) BaseUrlError!void {
+    if (value.len == 0 or value.len > max_base_url_bytes) return error.InvalidBaseUrl;
+    for (value) |byte| {
+        if (std.ascii.isWhitespace(byte) or std.ascii.isControl(byte)) return error.InvalidBaseUrl;
+    }
+    _ = configured_provider.validateBaseUrl(value) catch |err| return switch (err) {
+        error.InsecureBaseUrl => error.InsecureBaseUrl,
+        else => error.InvalidBaseUrl,
+    };
+}
+
+/// fork(byok): `checkBaseUrl` for a URL a host or the environment names, in
+/// the form the connection uses (`normalizeBaseUrl`).
+pub fn checkNamedBaseUrl(raw: []const u8) BaseUrlError!void {
+    return checkBaseUrl(normalizedBaseUrl(raw));
+}
+
+/// fork(byok): what a base URL refused with `err` must be.
+pub fn baseUrlAdvice(err: BaseUrlError) []const u8 {
+    return configured_provider.failure_advice(err) orelse @errorName(err);
+}
+
+/// fork(byok): the variables that name the environment's base URL, in the
+/// order they are read.
+const base_url_variables = [_][]const u8{ "FX_RESPONSES_BASE_URL", "OPENAI_BASE_URL" };
+
+const EnvironmentUrl = union(enum) {
+    unset,
+    /// Normalized, borrowing the variable's value.
+    named: []const u8,
+    refused: struct { variable: []const u8, reason: BaseUrlError },
+};
+
+/// fork(byok): the first set variable decides, and a URL fx will not use is
+/// refused, never passed over for the next variable or the default. `values`
+/// holds each of `base_url_variables`' text, null when unset.
+fn decideEnvironmentUrl(values: [base_url_variables.len]?[]const u8) EnvironmentUrl {
+    for (base_url_variables, values) |variable, value| {
+        const url = normalizedBaseUrl(value orelse continue);
+        checkBaseUrl(url) catch |reason| return .{ .refused = .{ .variable = variable, .reason = reason } };
+        return .{ .named = url };
+    }
+    return .unset;
+}
+
+/// fork(byok): the environment's base URL. A blank variable is unset
+/// (`io.envOverrideText`). `.named` borrows environment storage.
+fn environmentUrl() EnvironmentUrl {
+    var values: [base_url_variables.len]?[]const u8 = undefined;
+    for (base_url_variables, &values) |variable, *value| value.* = io_mod.envOverrideText(variable);
+    return decideEnvironmentUrl(values);
 }
 
 /// The synthesized `byok` connection, its slices owned by `owned`.
@@ -410,12 +487,7 @@ fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const
 }
 
 pub fn validBaseUrl(value: []const u8) bool {
-    if (value.len == 0 or value.len > max_base_url_bytes) return false;
-    for (value) |byte| {
-        if (std.ascii.isWhitespace(byte) or std.ascii.isControl(byte)) return false;
-    }
-    if (std.ascii.startsWithIgnoreCase(value, "ws://") or std.ascii.startsWithIgnoreCase(value, "wss://")) return false;
-    _ = configured_provider.validateBaseUrl(value) catch return false;
+    checkBaseUrl(value) catch return false;
     return true;
 }
 
@@ -526,4 +598,113 @@ test "BYOK key goes only to the base URL its pair names" {
     try std.testing.expect(sendsTo("https://gateway.example.test/v1", "sk-gateway"));
     try std.testing.expect(!sendsTo(default_base_url, "sk-env"));
     try std.testing.expect(!sendsTo(default_base_url, "sk-gateway"));
+}
+
+/// Test-only: a scope whose environment holds `home`, the environment's key
+/// `sk-env`, and `pairs`. The caller releases it.
+fn testEnvironment(alloc: Allocator, home: []const u8, pairs: []const [2][]const u8) !*environment_scope.Environment {
+    var values = std.process.Environ.Map.init(alloc);
+    errdefer values.deinit();
+    try values.put("HOME", home);
+    try values.put(api_key_env, "sk-env");
+    for (pairs) |pair| try values.put(pair[0], pair[1]);
+    return environment_scope.Environment.create(alloc, values);
+}
+
+fn expectNoKeyFor(alloc: Allocator, base_url: []const u8) !void {
+    const key = (try loadApiKeyFor(alloc, base_url)) orelse return;
+    secret.zeroAndFree(alloc, key);
+    return error.TestUnexpectedKey;
+}
+
+/// With `pairs` set, the environment holds no pair: no URL gets its key,
+/// and the `byok` connection stays, on the default URL, without one.
+fn expectWithheld(alloc: Allocator, home: []const u8, pairs: []const [2][]const u8, urls: []const []const u8) !void {
+    const environment = try testEnvironment(alloc, home, pairs);
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+    try expectNoKeyFor(alloc, default_base_url);
+    for (urls) |url| try expectNoKeyFor(alloc, url);
+    try std.testing.expect(!sendsTo(default_base_url, "sk-env"));
+    var registry = try withDefinition(alloc, null);
+    defer registry.deinit(alloc);
+    const byok = registry.get(provider_id) orelse return error.TestExpectedByokConnection;
+    try std.testing.expectEqualStrings(default_base_url, byok.base_url);
+}
+
+/// With `pairs` set, the environment's key goes to `base_url` and nowhere
+/// else.
+fn expectKeyOnlyFor(alloc: Allocator, home: []const u8, pairs: []const [2][]const u8, base_url: []const u8) !void {
+    const environment = try testEnvironment(alloc, home, pairs);
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+    const resolved = try resolveBaseUrl(alloc);
+    defer alloc.free(resolved);
+    try std.testing.expectEqualStrings(base_url, resolved);
+    const key = (try loadApiKeyFor(alloc, base_url)) orelse return error.TestExpectedKey;
+    defer secret.zeroAndFree(alloc, key);
+    try std.testing.expectEqualStrings("sk-env", key);
+    try std.testing.expect(sendsTo(base_url, "sk-env"));
+    try expectNoKeyFor(alloc, default_base_url);
+}
+
+test "fork(byok): a base URL the environment names but fx will not use holds no pair" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io_mod.getIo(), ".", alloc);
+    defer alloc.free(home);
+    const lan = "http://192.168.77.77:9/v1";
+    const gateway = "https://gw.example.test/v1";
+    try expectWithheld(alloc, home, &.{.{ "FX_RESPONSES_BASE_URL", lan }}, &.{lan});
+    try expectWithheld(alloc, home, &.{.{ "FX_RESPONSES_BASE_URL", "not a url" }}, &.{"not a url"});
+    try expectWithheld(alloc, home, &.{.{ "OPENAI_BASE_URL", "http://0.0.0.0:9/v1" }}, &.{"http://0.0.0.0:9/v1"});
+    // A refused first variable never falls through to the next one.
+    try expectWithheld(alloc, home, &.{ .{ "FX_RESPONSES_BASE_URL", lan }, .{ "OPENAI_BASE_URL", gateway } }, &.{ lan, gateway });
+    // A blank variable is unset, so the next one decides.
+    try expectKeyOnlyFor(alloc, home, &.{ .{ "FX_RESPONSES_BASE_URL", " " }, .{ "OPENAI_BASE_URL", gateway } }, gateway);
+    try expectKeyOnlyFor(alloc, home, &.{.{ "FX_RESPONSES_BASE_URL", "http://127.0.0.1:9/v1/responses/" }}, "http://127.0.0.1:9/v1");
+}
+
+test "fork(byok): the environment's base URL is the first set variable, refused or not" {
+    try std.testing.expectEqual(EnvironmentUrl.unset, decideEnvironmentUrl(.{ null, null }));
+    const named = decideEnvironmentUrl(.{ null, "https://gw.example.test/v1/responses/" });
+    try std.testing.expectEqualStrings("https://gw.example.test/v1", named.named);
+    const first = decideEnvironmentUrl(.{ "http://127.0.0.1:9/v1", "https://gw.example.test/v1" });
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", first.named);
+    const insecure = decideEnvironmentUrl(.{ "http://192.168.77.77:9/v1", "https://gw.example.test/v1" });
+    try std.testing.expectEqualStrings("FX_RESPONSES_BASE_URL", insecure.refused.variable);
+    try std.testing.expectEqual(error.InsecureBaseUrl, insecure.refused.reason);
+    const invalid = decideEnvironmentUrl(.{ null, "not a url" });
+    try std.testing.expectEqualStrings("OPENAI_BASE_URL", invalid.refused.variable);
+    try std.testing.expectEqual(error.InvalidBaseUrl, invalid.refused.reason);
+}
+
+test "fork(byok): checkBaseUrl names why a base URL is refused" {
+    const Row = struct { []const u8, ?BaseUrlError };
+    const long_url: [max_base_url_bytes + 1]u8 = @splat('a');
+    const rows = [_]Row{
+        .{ "http://192.168.77.77:9/v1", error.InsecureBaseUrl },
+        .{ "http://0.0.0.0:9/v1", error.InsecureBaseUrl },
+        .{ "wss://api.example.test/v1", error.InsecureBaseUrl },
+        .{ "ftp://a.test/v1", error.InsecureBaseUrl },
+        .{ "not a url", error.InvalidBaseUrl },
+        .{ "", error.InvalidBaseUrl },
+        .{ "https://user:secret@example.com", error.InvalidBaseUrl },
+        .{ "https://example.com/v1?x=1", error.InvalidBaseUrl },
+        .{ &long_url, error.InvalidBaseUrl },
+        .{ "https://api.example.test/v1", null },
+        .{ "http://[::1]:8080/v1", null },
+    };
+    for (rows) |row| {
+        const url, const expected = row;
+        if (expected) |err| try std.testing.expectError(err, checkBaseUrl(url)) else try checkBaseUrl(url);
+        try std.testing.expectEqual(expected == null, validBaseUrl(url));
+    }
+    try checkNamedBaseUrl(" https://api.example.test/v1/responses/\n");
+    try std.testing.expectError(error.InsecureBaseUrl, checkNamedBaseUrl(" http://192.168.77.77:9/v1/ "));
+    try std.testing.expectEqualStrings(configured_provider.failure_advice(error.InsecureBaseUrl).?, baseUrlAdvice(error.InsecureBaseUrl));
+    try std.testing.expectEqualStrings(configured_provider.failure_advice(error.InvalidBaseUrl).?, baseUrlAdvice(error.InvalidBaseUrl));
 }

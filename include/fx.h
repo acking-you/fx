@@ -33,7 +33,12 @@ enum fx_status {
  * with "FrameTooLarge" from fx_last_error. */
 uint32_t fx_abi_version(void);
 const char *fx_revision(void);
-/* Thread-local error text, valid until the next failing call on that thread. */
+/* Thread-local error text, valid until the next failing call on that thread.
+ * fx_runtime_create gives FX_ERROR for a config it refuses. The text starts
+ * with the error's name and, for a field with a stated rule, continues with
+ * ": " and what the field accepts, for example "InsecureBaseUrl: base_url
+ * uses https, or http only for localhost, 127.0.0.1, or [::1]" for a
+ * responses_base_url fx will not send to. */
 const char *fx_last_error(void);
 int fx_runtime_create(const uint8_t *config, size_t length, fx_runtime **output);
 int fx_runtime_write(fx_runtime *runtime, const uint8_t *bytes, size_t length);

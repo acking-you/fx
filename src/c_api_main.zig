@@ -11,13 +11,27 @@ pub const Handle = opaque {};
 threadlocal var error_buffer: [256]u8 = @splat(0);
 
 fn fail(err: anyerror) c_int {
-    _ = std.mem.printSentinel(&error_buffer, "{s}", .{@errorName(err)}, 0) catch unreachable;
+    return failWith(err, null);
+}
+
+/// fork(byok): `fail` whose message continues with ": " and `advice`, what
+/// the refused field must hold. The name alone stands when both do not fit.
+fn failWith(err: anyerror, advice: ?[]const u8) c_int {
+    // An error name always fits the buffer.
+    writeAdvice(err, advice) catch {
+        _ = std.mem.printSentinel(&error_buffer, "{s}", .{@errorName(err)}, 0) catch unreachable;
+    };
     return switch (err) {
         error.Closed => 3,
         error.Backpressure => 4,
         error.OutOfMemory => 5,
         else => 2,
     };
+}
+
+fn writeAdvice(err: anyerror, advice: ?[]const u8) error{ NoAdvice, NoSpaceLeft }!void {
+    const text = advice orelse return error.NoAdvice;
+    _ = try std.mem.printSentinel(&error_buffer, "{s}: {s}", .{ @errorName(err), text }, 0);
 }
 
 /// fork(byok): code 1, a null or empty argument. It sets the message too, so
@@ -51,7 +65,7 @@ export fn fx_runtime_create(config: ?[*]const u8, length: usize, output: ?*?*Han
     const destination = output orelse return invalid();
     destination.* = null;
     const bytes = config orelse return invalid();
-    const instance = runtime.Runtime.create(std.heap.c_allocator, bytes[0..length]) catch |err| return fail(err);
+    const instance = runtime.Runtime.create(std.heap.c_allocator, bytes[0..length]) catch |err| return failWith(err, runtime.createAdvice(err));
     destination.* = @ptrCast(instance);
     return 0;
 }

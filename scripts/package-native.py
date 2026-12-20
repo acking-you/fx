@@ -39,6 +39,18 @@ def check_darwin_member_alignment(archive):
         position = start + size + (start + size) % 2
 
 
+def check_base_url_refused(executable, stage, revision):
+    """fork(byok): create refuses a base URL fx will not send to and says why,
+    instead of running against another URL."""
+    config = stage / "refused-config.json"
+    config.write_text(json.dumps({"home": str(stage / "home"), "workspace_root": str(stage / "workspace"),
+                                  "responses_base_url": "http://192.168.77.77:9/v1"}))
+    result = subprocess.run([str(executable), str(config), revision], capture_output=True, text=True, timeout=30)
+    reason = result.stderr.strip()
+    if result.returncode != 3 or not reason.startswith("InsecureBaseUrl: ") or "127.0.0.1" not in reason:
+        raise SystemExit(f"native smoke did not refuse an insecure base URL: exit {result.returncode}, {reason!r}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, choices=TARGETS)
@@ -86,6 +98,7 @@ def main():
         config = stage / "config.json"
         config.write_text(json.dumps({"home": str(stage / "home"), "workspace_root": str(stage / "workspace")}))
         subprocess.run([str(executable), str(config), revision], check=True, timeout=30)
+        check_base_url_refused(executable, stage, revision)
         subprocess.run([sys.executable, "scripts/smoke-native-cancel.py", str(executable), revision], check=True, timeout=60)
         subprocess.run([sys.executable, "scripts/smoke-native-reexec.py", str(executable), revision], check=True, timeout=60)
         destination = output / f"fx-native-{args.target}.tar.gz"
