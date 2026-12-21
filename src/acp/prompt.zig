@@ -1455,6 +1455,7 @@ const AcpContext = struct {
             .gateway_chat_url = self.state.cfg.gateway_chat_url,
             .gateway_models_path = self.state.cfg.gateway_models_path,
             .agent_step_limit = session.agent_step_limit,
+            .recovery_retry_budget_ms = self.state.cfg.recovery_retry_budget_ms,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
@@ -3917,6 +3918,7 @@ fn buildAgentConfig(
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
         .cancel_flag = &session.cancel_flag,
+        .recovery_retry_budget_ms = state.cfg.recovery_retry_budget_ms,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .enforce_response_language = !state.cfg.minimalKernel(),
@@ -10128,6 +10130,28 @@ test "ACP prompt agent config carries request options from active session" {
     }
     try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
     try std.testing.expect(tool_ctx.agent_settings.ultrafast_mode);
+}
+
+test "fork(byok): an embedded host's retry budget reaches each turn and its subagents, and fx acp sets none" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var state = try initTestAcpState(alloc, workspace, .auto);
+    defer state.deinit();
+    var sign_in_arena = std.heap.ArenaAllocator.init(alloc);
+    defer sign_in_arena.deinit();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    const session = &state.active_session.?;
+
+    try std.testing.expectEqual(@as(?u64, null), buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" }).recovery_retry_budget_ms);
+    try std.testing.expectEqual(@as(?u64, null), (try ctx.toolContext(sign_in_arena.allocator())).recovery_retry_budget_ms);
+
+    state.cfg.recovery_retry_budget_ms = 1_500;
+    try std.testing.expectEqual(@as(?u64, 1_500), buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" }).recovery_retry_budget_ms);
+    try std.testing.expectEqual(@as(?u64, 1_500), (try ctx.toolContext(sign_in_arena.allocator())).recovery_retry_budget_ms);
 }
 
 test "ACP returns a tool-call write the session refuses to the runtime" {

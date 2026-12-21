@@ -168,6 +168,10 @@ pub const Context = struct {
     gateway_chat_url: []const u8,
     gateway_models_path: []const u8 = "/v1/models",
     agent_step_limit: usize,
+    /// fork(byok): the host's retry budget, which a subagent's turn takes
+    /// for its own model requests (`agent_runtime.Config.recovery_retry_budget_ms`).
+    /// Only an embedded runtime sets it.
+    recovery_retry_budget_ms: ?u64 = null,
     tool_registry: tool_dispatch.Registry = .{},
     host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,

@@ -89,6 +89,12 @@ pub const Config = struct {
     /// fork(byok): an embedding host's CodeMode choice, over the `code_mode`
     /// setting. `fx/toolMode/set` still switches it afterwards.
     code_mode_override: ?bool = null,
+    /// fork(byok): an embedding host's retry budget for every model request
+    /// of a session's turns and their subagents
+    /// (`agent_runtime.Config.recovery_retry_budget_ms`). Null, as `fx acp`
+    /// and the libfx kernels leave it, resends after a transient failure
+    /// until the turn is cancelled.
+    recovery_retry_budget_ms: ?u64 = null,
     /// fork(byok): the sign-in `fx/provider/login/start` uses when its params
     /// name none. Embedded hosts default to a device code.
     default_login_method: LoginMethod = .browser,

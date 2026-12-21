@@ -26,6 +26,7 @@ const model_provider = @import("../config/model_provider.zig");
 const types = @import("../shared/types.zig");
 const builtin_tools = @import("../../builtins/tools.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
+const recovery = @import("../recovery/recovery.zig");
 
 const queue_limit = 8 * 1024 * 1024;
 /// fork(byok): input takes one whole frame the ACP reader accepts
@@ -106,6 +107,13 @@ pub const Config = struct {
     /// The mode every new session starts in, as `FX_PERMISSION_MODE` takes
     /// it (`ask`, `auto`, `yolo`). Null starts in the saved mode.
     permission: ?[]const u8 = null,
+    /// fork(byok): how long, in milliseconds from a model request's first
+    /// failure that is not the request's fault, fx may still resend it
+    /// (`recovery.hostRetryBudget`). It covers every request of a turn and
+    /// of its subagents. Null keeps `recovery.default_retry_budget_ms`, 0
+    /// resends none, and more than `recovery.max_host_retry_budget_ms` is
+    /// refused.
+    retry_budget_ms: ?u64 = null,
     /// Entries added to the environment fx reads. fork(byok): the programs
     /// fx starts get the entries whose name has no provider prefix
     /// (`provider_prefixes`). An entry replaces the host's value, so an
@@ -128,6 +136,8 @@ pub const Runtime = struct {
     environment: *environment_scope.Environment,
     /// `tools` in `host_tool_runtime`'s JSON shape, or null when none.
     tools_json: ?[]u8,
+    /// fork(byok): `Config.retry_budget_ms` as every model request gets it.
+    retry_budget_ms: u64,
     input: byte_queue.Queue,
     output: byte_queue.Queue,
     thread: ?std.Thread = null,
@@ -160,6 +170,7 @@ pub const Runtime = struct {
             null;
         if (config.instructions) |value| if (value.len > max_instructions_bytes or
             std.mem.findScalar(u8, value, 0) != null) return error.InvalidInstructions;
+        const retry_budget_ms = try recovery.hostRetryBudget(config.retry_budget_ms);
         try validateHostTools(config.tools);
         if (config.environment.len > max_environment_entries) return error.TooManyEnvironmentEntries;
         for (config.environment) |entry| {
@@ -193,6 +204,7 @@ pub const Runtime = struct {
             .permission = permission,
             .environment = environment,
             .tools_json = tools_json,
+            .retry_budget_ms = retry_budget_ms,
             .input = byte_queue.Queue.init(allocator, input_queue_limit),
             .output = byte_queue.Queue.init(allocator, queue_limit),
         };
@@ -277,6 +289,7 @@ pub const Runtime = struct {
             .embedded_tools_json = self.tools_json,
             .embedded_native_tools = config.native_tools,
             .code_mode_override = config.code_mode,
+            .recovery_retry_budget_ms = self.retry_budget_ms,
             // A host signs in through `fx/provider/*` after it starts, so a
             // missing credential is no reason to refuse `initialize`, and a
             // host has no browser of its own to open.
@@ -459,6 +472,7 @@ fn validPath(path: []const u8) bool {
 pub fn createAdvice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.InvalidBaseUrl, error.InsecureBaseUrl => |known| byok_binding.baseUrlAdvice(known),
+        error.InvalidRetryBudget => std.fmt.comptimePrint("retry_budget_ms is at most {d}, one day in milliseconds", .{recovery.max_host_retry_budget_ms}),
         else => null,
     };
 }
@@ -519,6 +533,19 @@ test "fork(byok): an embedded runtime refuses a base URL fx will not send to" {
     const advice = createAdvice(error.InsecureBaseUrl) orelse return error.TestExpectedAdvice;
     try std.testing.expect(std.mem.find(u8, advice, "http only for localhost, 127.0.0.1, or [::1]") != null);
     try std.testing.expect(createAdvice(error.InvalidPath) == null);
+}
+
+test "fork(byok): an embedded runtime takes a retry budget up to a day and says why it refuses a longer one" {
+    const alloc = std.testing.allocator;
+    const zero = try std.json.parseFromSlice(Config, alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"retry_budget_ms\":0}", .{ .allocate = .alloc_always });
+    defer zero.deinit();
+    try std.testing.expectEqual(@as(?u64, 0), zero.value.retry_budget_ms);
+    const unset = try std.json.parseFromSlice(Config, alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\"}", .{ .allocate = .alloc_always });
+    defer unset.deinit();
+    try std.testing.expectEqual(@as(?u64, null), unset.value.retry_budget_ms);
+    try std.testing.expectError(error.InvalidRetryBudget, Runtime.create(alloc, "{\"home\":\"/h\",\"workspace_root\":\"/w\",\"retry_budget_ms\":86400001}"));
+    const advice = createAdvice(error.InvalidRetryBudget) orelse return error.TestExpectedAdvice;
+    try std.testing.expectEqualStrings("retry_budget_ms is at most 86400000, one day in milliseconds", advice);
 }
 
 test "fork(byok): a runtime config may set code_mode, and leaving it out follows the setting" {

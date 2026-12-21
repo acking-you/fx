@@ -43,9 +43,10 @@
 (* before decoding, saving, or sending (CrashLoopStops). Otherwise fx      *)
 (* stops on its own only after the third unreadable reply, or the third OS *)
 (* error that Zig has no name for, in one request (ending the turn without *)
-(* reporting it to the module), or when a budgeted host (`fx ask`) spends  *)
-(* its retry budget (`BudgetEnds`, ending with done_failed). Non-budgeted  *)
-(* hosts (TUI, ACP, subagents, libfx) add no time cap. A provider can name *)
+(* reporting it to the module), or when a budgeted host (`fx ask`, or an   *)
+(* embedded runtime and its subagents) spends its retry budget             *)
+(* (`BudgetEnds`, ending with done_failed). Other hosts (TUI, `fx acp`,    *)
+(* their subagents, JavaScript libfx) add no time cap. A provider can name *)
 (* its own waits for its 5xx failures, as the Google AI Ultra plan does    *)
 (* for a 503 or 504 (`capped`): the module waits exactly those, and the    *)
 (* failure after the last one ends the request with done_failed on every  *)
@@ -89,8 +90,8 @@ ASSUME /\ MaxFaults \in Nat /\ Ladder \in 1..4 /\ Bug \in Bugs
 Min(a, b) == IF a < b THEN a ELSE b
 
 \* done_failed: fx ended the turn on its own error, because the request
-\* needs the user on a host that cannot ask, or a budgeted host (fx ask)
-\* ended the turn because its retry budget ran out.
+\* needs the user on a host that cannot ask, or a budgeted host (fx ask, an
+\* embedded runtime) ended the turn because its retry budget ran out.
 \* done_crash_loop: a start found the turn at CrashLoopAfter abrupt deaths.
 Phases   == {"working", "waiting", "need_user", "done_ok", "done_cancel",
              "done_failed", "done_crash_loop", "stopped"}
@@ -103,7 +104,7 @@ Alarms   == {"waiting", "retrying", "need_user", "stopped", "failed"}
 MaxAttempt == 3   \* attempts saturate here; status only distinguishes 1 from >1
 FilterResends == 3   \* recovery.zig content_filter_resends
 CrashLoopAfter == 3   \* recovery.zig crash_loop_after
-Budget == 2          \* transient failures before a budgeted host (`fx ask`) ends
+Budget == 2          \* transient failures before a budgeted host (`fx ask`, an embedded runtime) ends
 Schedule == 2        \* a capped request's own waits (google_gemini.zig plan_unavailable_resend_waits_ms)
 
 VARIABLES
@@ -128,7 +129,7 @@ VARIABLES
     askedSignIn,    \* the module waits for a sign-in, so it resends now and then
     polling,        \* the send on the wire is such a resend (SignInPoll)
     unattended,     \* the host cannot ask the user (request_recovery.zig canAskUser)
-    budgeted,       \* the host bounds transient retries (`fx ask`)
+    budgeted,       \* the host bounds transient retries (`fx ask`, an embedded runtime)
     budgetUsed,     \* transient failures counted toward `Budget`
     capped,         \* the provider names its own waits for its 5xx (the Google AI Ultra plan)
     capUsed,        \* a capped request's 5xx failures in this process
@@ -189,7 +190,8 @@ TypeOK ==
     /\ refuses \in BOOLEAN
 
 \* start(null): the plan is save, send .{}. Three host kinds: asking,
-\* unattended without budget, and unattended with budget (`fx ask`).
+\* unattended without budget, and unattended with budget (`fx ask`, an
+\* embedded runtime).
 Init ==
     /\ phase = "working"
     /\ status = "clear"

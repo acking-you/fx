@@ -6,8 +6,8 @@
 //! starts no thread, keeps no global state, and never allocates, so the same
 //! events at the same times always produce the same plans.
 //!
-//! Only `succeeded` finishes a request successfully. `user_cancel` ends it, an
-//! `fx ask` retry budget (`retry_budget_ms`) ends it
+//! Only `succeeded` finishes a request successfully. `user_cancel` ends it, a
+//! retry budget (`retry_budget_ms`: `fx ask`, an embedded runtime) ends it
 //! (`tests/tla/recovery/Recovery.tla` BudgetEnds), and so does a start that
 //! counts `crash_loop_after` crashes of its turn (CrashLoopStops). Otherwise
 //! every failure waits: for time, or for the user when only they can fix it
@@ -81,8 +81,9 @@ pub const Start = struct {
     /// (`tests/tla/recovery/Recovery.tla` NoFalseAlarm).
     continues: bool = false,
     /// Optional retry budget in milliseconds from the request's first failure;
-    /// null keeps retrying transient failures without a time cap. Only `fx ask`
-    /// sets this (`tests/tla/recovery/Recovery.tla` BudgetEnds).
+    /// null keeps retrying transient failures without a time cap. `fx ask`
+    /// sets this (`tests/tla/recovery/Recovery.tla` BudgetEnds), and
+    /// fork(byok): so does an embedded runtime (`hostRetryBudget`).
     retry_budget_ms: ?u64 = null,
 };
 
@@ -242,7 +243,7 @@ pub const State = struct {
     polling: bool = false,
     /// The user continued while that resend was on the wire.
     continue_pending: bool = false,
-    /// Optional budget in milliseconds from `first_failure_ms` (`fx ask`).
+    /// Optional budget in milliseconds from `first_failure_ms` (`Start.retry_budget_ms`).
     retry_budget_ms: ?u64 = null,
     /// When the first failure of this request happened, for `retry_budget_ms`.
     first_failure_ms: ?u64 = null,
@@ -331,11 +332,16 @@ const short_columns = 46;
 /// connection's longest one is 147 bytes: a 64-byte name, a bound such as
 /// `86399999 ms`, and its setting.
 pub const max_cause_text_bytes = 160;
-/// Default retry budget for `fx ask`: 5 minutes from the request's first
-/// failure (`tests/tla/recovery/Recovery.tla` BudgetEnds).
+/// Default retry budget for a host nobody watches, `fx ask` and an embedded
+/// runtime: 5 minutes from the request's first failure
+/// (`tests/tla/recovery/Recovery.tla` BudgetEnds).
 pub const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
 /// Shortest budget `FX_TEST_RECOVERY_RETRY_BUDGET_MS` may set.
 pub const min_test_retry_budget_ms: u64 = 100;
+/// fork(byok): the longest budget an embedding host may set. A longer one
+/// is most likely in the wrong unit, such as microseconds, so the host's
+/// create refuses it rather than let a request wait for days.
+pub const max_host_retry_budget_ms: u64 = 24 * 60 * 60 * 1_000;
 
 /// Returns `default_retry_budget_ms`, or `value` when it is a whole number of
 /// milliseconds from `min_test_retry_budget_ms` to the default.
@@ -344,6 +350,15 @@ pub fn retryBudgetFromValue(value: ?[]const u8) u64 {
     const parsed = std.fmt.parseInt(u64, text, 10) catch return default_retry_budget_ms;
     if (parsed < min_test_retry_budget_ms or parsed > default_retry_budget_ms) return default_retry_budget_ms;
     return parsed;
+}
+
+/// fork(byok): an embedding host's budget: `default_retry_budget_ms` when it
+/// sets none, else its own. Zero ends a request at its first transient
+/// failure.
+pub fn hostRetryBudget(requested_ms: ?u64) error{InvalidRetryBudget}!u64 {
+    const budget_ms = requested_ms orelse return default_retry_budget_ms;
+    if (budget_ms > max_host_retry_budget_ms) return error.InvalidRetryBudget;
+    return budget_ms;
 }
 
 // Events.
@@ -599,8 +614,8 @@ fn sendPlanned(state: *State, now_ms: u64) Plan {
 }
 
 /// A transient failure waits before the next send, unless a budgeted host
-/// (`fx ask`) would pass its budget (`tests/tla/recovery/Recovery.tla`
-/// NoHotRetry, BudgetEnds).
+/// (`fx ask`, an embedded runtime) would pass its budget
+/// (`tests/tla/recovery/Recovery.tla` NoHotRetry, BudgetEnds).
 fn waitAfter(state: *State, failure: Failure, now_ms: u64) Plan {
     if (state.first_failure_ms == null) state.first_failure_ms = now_ms;
     if (failure.resend_waits_ms) |waits| return waitOnSchedule(state, failure, waits, now_ms);
@@ -2702,6 +2717,39 @@ test "retryBudgetFromValue takes whole milliseconds in range" {
     try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("300000"));
     try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("300001"));
     try testing.expectEqual(default_retry_budget_ms, retryBudgetFromValue("18446744073709551616"));
+}
+
+test "fork(byok): an embedding host's retry budget is the default, its own, or refused past a day" {
+    try testing.expectEqual(default_retry_budget_ms, try hostRetryBudget(null));
+    try testing.expectEqual(@as(u64, 0), try hostRetryBudget(0));
+    try testing.expectEqual(@as(u64, 30_000), try hostRetryBudget(30_000));
+    try testing.expectEqual(max_host_retry_budget_ms, try hostRetryBudget(max_host_retry_budget_ms));
+    try testing.expectEqual(@as(u64, 24 * 60 * 60 * 1_000), max_host_retry_budget_ms);
+    try testing.expectError(error.InvalidRetryBudget, hostRetryBudget(max_host_retry_budget_ms + 1));
+    try testing.expectError(error.InvalidRetryBudget, hostRetryBudget(std.math.maxInt(u64)));
+}
+
+test "fork(byok): a zero retry budget ends a request at its first transient failure, with no wait" {
+    const waits = [_]u32{ 2_000, 4_000 };
+    const failures = [_]Failure{
+        .{ .kind = .offline },
+        .{ .kind = .dropped },
+        .{ .kind = .unreadable },
+        .{ .kind = .server },
+        .{ .kind = .server, .resend_waits_ms = &waits },
+        .{ .kind = .rate_limited },
+        .{ .kind = .rate_limited, .retry_after_ms = 1 },
+        .{ .kind = .refused },
+    };
+    for (failures) |failure| {
+        var state: State = .{};
+        _ = step(&state, .{ .start = .{ .retry_budget_ms = 0 } }, 10_000);
+        const plan = step(&state, .{ .failed = failure }, 10_000);
+        try testing.expectEqual(@as(?Finish, .failed), plan.finish);
+        try testing.expect(plan.send == null);
+        try testing.expectEqual(Phase.idle, state.phase);
+        try testing.expect(nextAutomaticTry(&state) == null);
+    }
 }
 
 test "without a retry budget, transient failures never end on time" {

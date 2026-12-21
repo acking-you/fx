@@ -31,8 +31,9 @@
 //! transient failure for as long as it lasts, except for unreadable replies and
 //! OS errors that Zig has no name for: only Esc ends a request whose other
 //! failures keep coming. `fx ask` sets `retry_budget_ms` (5 minutes from the
-//! request's first failure), after which transient failures end the request on
-//! its error.
+//! request's first failure), and fork(byok): an embedded runtime sets its
+//! host's (`recovery.hostRetryBudget`), after which transient failures end the
+//! request on its error.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -115,7 +116,8 @@ pub const RequestRecovery = struct {
     /// end the turn instead (`canAskUser`).
     continue_flag: ?*std.atomic.Value(bool) = null,
     /// Optional retry budget in milliseconds from a request's first failure.
-    /// Only `fx ask` sets this; null keeps retrying without a time cap.
+    /// `fx ask` and fork(byok) an embedded runtime set this; null keeps
+    /// retrying without a time cap.
     retry_budget_ms: ?u64 = null,
     /// Set by the same host when the sign-in it opened for this request
     /// closes without a new login (`recovery.Event.sign_in_closed`).
@@ -963,7 +965,7 @@ pub const RequestRecovery = struct {
                 self.recovery_shown = false;
                 self.stopped_by_crash_loop = true;
             },
-            // The retry budget passed (`fx ask`): drop any saved record and
+            // The retry budget passed (`fx ask`, an embedded runtime): drop any saved record and
             // keep `recovery_shown` set so `endWithError` emits `failed` even
             // when the first failure exceeded the budget.
             .failed => {
