@@ -246,7 +246,7 @@ pub const keys = [_]Key{
     .{ .name = "provider_order", .where = .project_safe, .kind = .strings, .extra = &.{ .max_items = provider_order.max_entries }, .description = "Preferred AI Gateway providers, in order" },
     .{ .name = "provider_strict", .where = .project_safe, .kind = .boolean, .description = "Send AI Gateway model requests only to the providers in provider_order; web search backends are search engines, not providers, so it does not limit them" },
     .{ .name = "providers", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "Named custom model connections" },
-    .{ .name = "review_model", .where = .profile, .kind = .string, .description = "The AI Gateway model that reviews actions in auto mode" },
+    .{ .name = "review_model", .where = .profile, .kind = .string, .description = "The model that reviews actions in auto mode on AI Gateway, Google, and the byok connection" },
     .{ .name = "rex_resume_rule", .where = .profile, .kind = .boolean, .description = "Add fx's resume command to Rex's config, so Rex reopens sessions after a restart" },
     .{ .name = "rex_session_rename", .where = .profile, .kind = .boolean, .description = "In a Rex tab, name the Rex session after the chat's title when Rex lets agents rename sessions" },
     .{ .name = "sandbox", .where = .retired, .kind = .any, .description = retired_description },

@@ -564,6 +564,8 @@ Without `XDG_CACHE_HOME`, the `fxtool` helper that commands use to call the agen
 
 In the `auto` permission mode an embedded runtime sends every `exec_command` call to the safety review, a model request on the runtime's own connection, before the command runs. The fx CLI lets a routine command such as `git status` skip that review after a check that runs a second copy of the fx program. A library has no such copy, and fx never starts the host program in its place. Up to fx 0.0.23 that check started the host program a second time and failed, so those commands were reviewed there as well.
 
+On the `gateway` connection the review asks the runtime's endpoint for the model that the `review_model` setting names, in `<home>/.fx/settings.json` or as an `environment` entry `FX_REVIEW_MODEL`, so a host can give one runtime a faster model of the same endpoint for its reviews. Without one, the session's model reviews. The endpoint must serve that model: a review it refuses, as with HTTP 404, is not sent again and no other model reviews in its place, so the command runs only if the client's permission request allows it. Up to fx 0.0.24 that review always asked for the session's model.
+
 Up to fx 0.0.23, a program got `HOME` set to the runtime's `home`, the runtime's key and base URL, `FX_EMBEDDED_RUNTIME`, every `environment` entry, and with `inherit_provider_environment` the host's provider variables, and `fxtool` lived under `home`. To give programs the runtime's `home` again, add `{"key": "HOME", "value": "<home>"}` to `environment`. A base URL fx would not use was passed over for `https://api.openai.com/v1`, which then got the key; now create fails, so point `responses_base_url` at a URL that meets the rule above.
 
 ## The fx terminal in a browser
