@@ -224,6 +224,14 @@ model metadata) and add one built-in, synthesized connection `byok`:
 - Model selection for `.configured` with `fetch_models` and no saved model: use `catalog.items[0]` (upstream currently errors
   `"Configure a model for the selected provider"`).
 - Keep byok semantics: binding wins over env; it is a pair (URL+key) and survives switching away and back.
+- Safety review (fork(byok)): in the `auto` permission mode a `byok` session's actions are reviewed by the model that the `review_model`
+  setting or `FX_REVIEW_MODEL` names, on the same endpoint with the same key, else by the session's model
+  (`gateway/chat_completions.zig:reviewerModel`). Settings cannot define `byok`, so it has no `reviewer_model` of its own. A connection from
+  settings keeps its `reviewer_model`, else the session's model, and ignores `review_model`, which often names an AI Gateway model its
+  endpoint does not serve. The value goes out as the model name, so it must name a model the endpoint serves. A review the endpoint refuses,
+  as with HTTP 400 or 404, fails closed like any refused review: fx sends it once, the session's model does not stand in, and the action is
+  held, with a prompt where a person can answer. A rate limit, a 5xx, or a lost connection is sent again within the review's two-minute
+  budget, as for every review.
 
 ### 4.2 `/provider gateway <url> <key>` → **port as an argument form of upstream `/provider`**
 Upstream `/provider` (`app_auth_runtime.runProviderCommand(app, agent)`) opens the picker and ignores args. Change: `runProviderCommand(app, agent, args)`

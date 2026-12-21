@@ -10,13 +10,21 @@ pub const AnswerServer = struct {
     state: *State,
     thread: std.Thread,
 
-    /// The request head an answer server read, kept for the test that started it.
+    /// The request head an answer server read, and the start of the body
+    /// after it, kept for the test that started it.
     pub const RequestHead = struct {
         buf: [16 * 1024]u8 = undefined,
         len: usize = 0,
+        body_buf: [1024]u8 = undefined,
+        body_len: usize = 0,
 
         pub fn bytes(self: *const RequestHead) []const u8 {
             return self.buf[0..self.len];
+        }
+
+        /// The body's first `body_buf.len` bytes, or all of a shorter body.
+        pub fn bodyStart(self: *const RequestHead) []const u8 {
+            return self.body_buf[0..self.body_len];
         }
     };
 
@@ -120,13 +128,17 @@ fn readRequestHead(zio: std.Io, stream: std.Io.net.Stream, captured: ?*AnswerSer
         head[len] = try reader.interface.takeByte();
         len += 1;
         if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) {
+            // Read the request's body too: a server that closes with it
+            // unread resets the connection under the answer.
+            var body_len = contentLength(head[0..len]);
             if (captured) |kept| {
                 @memcpy(kept.buf[0..len], head[0..len]);
                 kept.len = len;
+                kept.body_len = @min(body_len, kept.body_buf.len);
+                try reader.interface.readSliceAll(kept.body_buf[0..kept.body_len]);
+                body_len -= kept.body_len;
             }
-            // Read the request's body too: a server that closes with it
-            // unread resets the connection under the answer.
-            try reader.interface.discardAll(contentLength(head[0..len]));
+            try reader.interface.discardAll(body_len);
             return;
         }
     }

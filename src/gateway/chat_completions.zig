@@ -458,7 +458,35 @@ fn fetch_cli_catalog(raw: ?*anyopaque, alloc: Allocator, input: gateway_provider
 const Review = struct { definition: *const definitions.Definition, input: classifier.ProviderInput };
 fn review(raw: ?*anyopaque, alloc: Allocator, input: classifier.ProviderInput, request: classifier.ReviewRequest) !classifier.ParseOutcome {
     var state = Review{ .definition = definition_at(raw), .input = input };
-    return classifier.Reviewer.withTransportModel(.{ .context = &state, .build_fn = build_review, .send_fn = send_review }, input.cancel_flag, classifier.Reviewer.default_timeout_ms, state.definition.reviewer_model orelse request.review_turn.model).review(alloc, request);
+    const model = reviewerModel(state.definition, input.reviewer_model, request.review_turn.model);
+    return classifier.Reviewer.withTransportModel(.{ .context = &state, .build_fn = build_review, .send_fn = send_review }, input.cancel_flag, classifier.Reviewer.default_timeout_ms, model).review(alloc, request);
+}
+
+/// The model that reviews an action on `definition`: the connection's own
+/// `reviewer_model`, else the session's model. fork(byok): settings cannot
+/// define the `byok` connection, so on it the `review_model` setting
+/// (`setting`, empty when unset) names the reviewer. A connection from
+/// settings ignores that setting, which often names an AI Gateway model its
+/// endpoint does not serve.
+fn reviewerModel(definition: *const definitions.Definition, setting: []const u8, session_model: []const u8) []const u8 {
+    if (definition.reviewer_model) |model| return model;
+    if (definition.auth == .byok_profile and setting.len > 0) return setting;
+    return session_model;
+}
+
+test "fork(byok): only the byok connection takes its reviewer from the review_model setting" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\ "named":{"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"reviewer_model":"named-review"}}
+    );
+    defer registry.deinit(alloc);
+    var byok = registry.get("local").?.*;
+    byok.auth = .byok_profile;
+    try std.testing.expectEqualStrings("setting-review", reviewerModel(&byok, "setting-review", "session-model"));
+    try std.testing.expectEqualStrings("session-model", reviewerModel(&byok, "", "session-model"));
+    try std.testing.expectEqualStrings("session-model", reviewerModel(registry.get("local").?, "setting-review", "session-model"));
+    try std.testing.expectEqualStrings("named-review", reviewerModel(registry.get("named").?, "setting-review", "session-model"));
 }
 fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const u8, instructions: []const types.ChatMessage, messages: []const types.ChatMessage, follow_up: []const types.ChatMessage, target_id: []const u8, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool)) ![]u8 {
     // This reviewer does not read stored answers, so it never gets read turns.
@@ -612,6 +640,124 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
         if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);
     }
+}
+
+const raw_answer_testing = @import("raw_answer_testing.zig");
+
+/// fork(byok): one safety review of a `write_file` call in a session on
+/// `session-model`, on the `byok` connection, whose base URL and key come
+/// from the environment, with the `review_model` setting `setting`. A
+/// loopback server answers its first send with `answer` and keeps the
+/// request in `head`. The caller frees the outcome.
+fn reviewOnByokForTest(alloc: Allocator, setting: []const u8, answer: []const u8, head: *raw_answer_testing.AnswerServer.RequestHead, log: *classifier.AttemptLog) !classifier.ParseOutcome {
+    const server = try raw_answer_testing.AnswerServer.startCapturing(alloc, answer, head);
+    var outcome = reviewOnByokAtForTest(alloc, server, setting, log) catch |err| {
+        server.abandon();
+        return err;
+    };
+    errdefer outcome.deinit(alloc);
+    // A review that never reached the server leaves it waiting to accept.
+    if (head.len == 0) {
+        server.abandon();
+        return error.TestReviewNotSent;
+    }
+    try server.finish();
+    return outcome;
+}
+
+fn reviewOnByokAtForTest(alloc: Allocator, server: raw_answer_testing.AnswerServer, setting: []const u8, log: *classifier.AttemptLog) !classifier.ParseOutcome {
+    const byok_binding = @import("../core/auth/byok_binding.zig");
+    const environment_scope = @import("../core/shared/environment_scope.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(io.getIo(), ".", alloc);
+    defer alloc.free(home);
+    const base_url = try server.url(alloc, "/v1");
+    defer alloc.free(base_url);
+    const environment = created: {
+        var values = std.process.Environ.Map.init(alloc);
+        // The environment owns the map once it exists.
+        errdefer values.deinit();
+        // HOME holds no saved binding, so the connection pairs the
+        // environment's key with the environment's URL.
+        try values.put("HOME", home);
+        try values.put(byok_binding.api_key_env, "sk-review-test");
+        try values.put("FX_RESPONSES_BASE_URL", base_url);
+        break :created try environment_scope.Environment.create(alloc, values);
+    };
+    defer environment.release();
+    const guard = environment_scope.enter(environment);
+    defer guard.leave();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const definition = try byok_binding.definition(arena.allocator(), alloc);
+    const reviewer = bundle(&definition).permission_reviewer.?;
+    return reviewer.review_fn(reviewer.context, alloc, .{
+        .credential = "sk-review-test",
+        .credential_source = .configured,
+        .reviewer_model = setting,
+    }, .{
+        .review_turn = .{
+            .model = "session-model",
+            .pending_assistant = .{ .role = .assistant, .tool_calls = &.{.{ .id = "call_review", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\"}" }} },
+            .target_call_id = "call_review",
+            .origin = .root,
+            .trusted_root_context = "User asked to change a.txt.",
+        },
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = "write_file", .arguments_json = "{\"path\":\"a.txt\"}" } },
+        .attempt_log = log,
+    });
+}
+
+/// The model a Responses request body that starts with `body` names.
+fn sentModelForTest(body: []const u8) []const u8 {
+    const prefix = "{\"model\":\"";
+    if (!std.mem.startsWith(u8, body, prefix)) return "";
+    const rest = body[prefix.len..];
+    return rest[0 .. std.mem.findScalar(u8, rest, '"') orelse rest.len];
+}
+
+test "fork(byok): the byok connection's safety review asks for the review_model setting's model" {
+    const alloc = std.testing.allocator;
+    const call = "{\"type\":\"function_call\",\"call_id\":\"review\",\"name\":\"" ++ classifier.tool_name ++ "\",\"arguments\":\"{\\\"decision\\\":\\\"clear\\\"}\"}";
+    const decision = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":" ++ call ++ "}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ call ++ "}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n";
+    const answer = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ decision.len, decision });
+    const cases = [_]struct { setting: []const u8, model: []const u8 }{
+        .{ .setting = "review-model", .model = "review-model" },
+        // With no setting the session's model reviews, as before.
+        .{ .setting = "", .model = "session-model" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: setting \"{s}\"\n", .{case.setting});
+        var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+        var log: classifier.AttemptLog = .{};
+        var outcome = try reviewOnByokForTest(alloc, case.setting, answer, &head, &log);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqualStrings(case.model, sentModelForTest(head.bodyStart()));
+        try std.testing.expectEqual(classifier.HostDisposition.clear, classifier.hostDisposition(outcome));
+        try std.testing.expectEqual(@as(usize, 1), log.sends());
+    }
+}
+
+test "fork(byok): a review model the byok endpoint refuses holds the action after one send" {
+    const alloc = std.testing.allocator;
+    const answer = try raw_answer_testing.httpAnswer(alloc, "404 Not Found", "{\"error\":{\"message\":\"The model `review-model` does not exist or you do not have access to it.\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\"}}");
+    defer alloc.free(answer);
+    var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+    var log: classifier.AttemptLog = .{};
+    var outcome = try reviewOnByokForTest(alloc, "review-model", answer, &head, &log);
+    defer outcome.deinit(alloc);
+    try std.testing.expectEqualStrings("review-model", sentModelForTest(head.bodyStart()));
+    // The same send cannot pass, and the session's model does not stand in
+    // for the one the person named: the review fails closed, as any review
+    // the endpoint refuses does.
+    try std.testing.expectEqual(classifier.ParseOutcome{ .invalid = .transport_permanent }, outcome);
+    try std.testing.expectEqual(classifier.HostDisposition.unavailable, classifier.hostDisposition(outcome));
+    try std.testing.expectEqual(@as(usize, 1), log.sends());
 }
 
 test "eb03: ChatMessage.input_id leaves configured protocol request bodies byte-identical" {
