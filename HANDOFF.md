@@ -820,3 +820,13 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
   `fx acp`, the TUI, `fx ask` and the JavaScript libfx keep their behavior; a command's safety review
   keeps its own two minutes. `scripts/smoke-native-retry-budget.py` checks it on every native target.
   infx's `Builder::retry_budget` follows once a release has the field.
+- Reviewer model for `byok` (2026-12-21, PR 59), built after 0.0.24: in auto mode a `byok`
+  session's safety review asks for the model that `review_model` or `FX_REVIEW_MODEL` names
+  (`gateway/chat_completions.zig:reviewerModel`); a connection from settings still ignores the
+  setting, and a model the endpoint refuses fails closed after one send. This is the knob the
+  0.0.24 entry above calls the next step for auto mode. Its effect on wall time with a faster
+  review model has not been measured.
+- Release: PRs 59 and 60 each passed CI (56 checks) and were squash-merged into byok
+  (ee442e7e, f9791855), which do not conflict; version bumped to 0.0.25 on top, so the Release
+  workflow's full CI is the first run of the two together. Next: move infx to v0.0.25 with
+  `Builder::retry_budget` and the review model note.

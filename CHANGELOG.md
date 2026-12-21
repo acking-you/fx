@@ -1,8 +1,23 @@
 # fx
 
-## 0.0.24
+## 0.0.25
 
 <!-- release:start -->
+
+**An embedded runtime can review commands with a faster model, and no longer resends a failing model request forever.**
+
+### New Features
+
+- An embedded runtime takes `retry_budget_ms`: how long fx resends a model request after a failure that is not the request's fault. Zero resends nothing, and more than a day is refused.
+
+### Fixes
+
+- In auto mode, the safety review of a `byok` session uses the model that `review_model` or `FX_REVIEW_MODEL` names. A review model the endpoint refuses holds the action; the session's model does not stand in.
+- An embedded runtime ends a model request that keeps failing five minutes after its first failure, instead of resending it until the turn is cancelled.
+
+<!-- release:end -->
+
+## 0.0.24
 
 **Models now use CodeMode: fx names an app's tools and repeats the `fxtool` command where it pays. Commands report their end and exit code, and an embedded runtime keeps its home and key from the programs it starts.**
 
@@ -20,8 +35,6 @@
 - A base URL fx cannot use is refused, with the reason, when an embedded runtime is created and by `fx/provider/configure`, instead of the key going to `api.openai.com`.
 - An app that embeds fx as a library is no longer started a second time when the agent runs a routine command such as `git status` in auto mode.
 - In auto mode, a command that names its own shell always goes to the safety review, and fx no longer starts that shell before the review.
-
-<!-- release:end -->
 
 ## 0.0.23
 
