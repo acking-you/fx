@@ -814,3 +814,9 @@ libfx hosts have no `fx` binary, same admission as a direct call, per-command to
     was cancelled when Setup Zig timed out (ziglang.org download).
   - Full local unit run had 10 failures in unrelated areas (rex_rule, change_tracker as root,
     web_fetch, clipboard handoff) under heavy parallel load; CI is the judge for those.
+- Retry budget for an embedded runtime (2026-12-21), built after 0.0.24: `fx_runtime_create`
+  takes `retry_budget_ms` (null: five minutes, 0: no resend, over a day: `InvalidRetryBudget`) for
+  every model request of a session's turns and their subagents, through the rule `fx ask` uses.
+  `fx acp`, the TUI, `fx ask` and the JavaScript libfx keep their behavior; a command's safety review
+  keeps its own two minutes. `scripts/smoke-native-retry-budget.py` checks it on every native target.
+  infx's `Builder::retry_budget` follows once a release has the field.

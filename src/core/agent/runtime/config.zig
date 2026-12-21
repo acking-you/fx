@@ -49,7 +49,9 @@ pub const Config = struct {
     /// flag. Without it, such a request ends the turn.
     recovery_continue_flag: ?*std.atomic.Value(bool) = null,
     /// Optional retry budget in milliseconds from a request's first failure.
-    /// Only `fx ask` sets this; null retries transient failures without a cap.
+    /// `fx ask` sets this, and fork(byok): an embedded runtime sets it for
+    /// its turns and their subagents. Null retries transient failures
+    /// without a cap.
     recovery_retry_budget_ms: ?u64 = null,
     /// Call-scoped output flag set when the turn ended because
     /// `recovery_retry_budget_ms` ran out. Only `fx ask` sets this.

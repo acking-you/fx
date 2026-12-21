@@ -100,6 +100,7 @@ def main():
         subprocess.run([str(executable), str(config), revision], check=True, timeout=30)
         check_base_url_refused(executable, stage, revision)
         subprocess.run([sys.executable, "scripts/smoke-native-cancel.py", str(executable), revision], check=True, timeout=60)
+        subprocess.run([sys.executable, "scripts/smoke-native-retry-budget.py", str(executable), revision], check=True, timeout=120)
         subprocess.run([sys.executable, "scripts/smoke-native-reexec.py", str(executable), revision], check=True, timeout=60)
         destination = output / f"fx-native-{args.target}.tar.gz"
         with tarfile.open(destination, "w:gz") as bundle:

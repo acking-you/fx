@@ -165,6 +165,9 @@ byok `src/core/embedding/runtime.zig` `Config` (JSON from `fx_runtime_create`): 
     (`io.childHomeDir`, `io.childGetenv`); fx's profile stays under `home/.fx`.
 - `acp.runWithTransport` with `provider_override=config.provider`, `model_override=config.model`, `home_override`, `workspace_root_override`,
   `default_login_method=.device_code`, `secret_store=host.unavailable_secret_store` (file-backed logins under `home/.fx`).
+- `retry_budget_ms` → `recovery_retry_budget_ms` (`recovery.hostRetryBudget`: null gives `default_retry_budget_ms`, five minutes;
+  more than a day is refused with `InvalidRetryBudget`). ACP puts it in every turn's agent config and in the tool context, from which
+  a subagent's turn takes it. `fx acp`, the TUI and `fx ask`'s subagents have none.
 - byok BYOK resolution: key = `gateway-auth.json` binding if present, else `OPENAI_API_KEY`; base = binding's base_url, else
   `FX_RESPONSES_BASE_URL`, else `OPENAI_BASE_URL`, else `https://api.openai.com/v1`. The first set variable decides: one that names a
   URL fx will not use leaves the environment without a pair, so `byok` gets no key and sends nothing, and the next variable and the

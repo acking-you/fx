@@ -421,6 +421,7 @@ pub fn run(
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
             .cancel_flag = cancel,
+            .recovery_retry_budget_ms = config.tool_context.recovery_retry_budget_ms,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,
@@ -1673,6 +1674,15 @@ const RoutedChildForTest = struct {
     run_error: ?execution.ServiceError = null,
     rule_calls: usize = 0,
     rule_saw_raw_transport: bool = false,
+    /// Every request fails with HTTP 503.
+    unavailable: bool = false,
+    /// The run's cancel, which a run that keeps resending gets at its
+    /// `requests_before_cancel`th request, so it ends instead of looping.
+    cancel: ?*std.atomic.Value(bool) = null,
+    /// How the run ended when it returned no error.
+    outcome: ?execution.RunOutcome = null,
+
+    const requests_before_cancel = 3;
 
     fn secret(self: *const RoutedChildForTest) []const u8 {
         return self.secret_buf[0..self.secret_len];
@@ -1686,6 +1696,10 @@ const RoutedChildForTest = struct {
         const bytes = request.credential.secret() orelse "";
         self.secret_len = @min(bytes.len, self.secret_buf.len);
         @memcpy(self.secret_buf[0..self.secret_len], bytes[0..self.secret_len]);
+        if (self.unavailable) {
+            if (self.requests >= requests_before_cancel) if (self.cancel) |flag| flag.store(true, .seq_cst);
+            return .{ .failed = .{ .kind = .unavailable, .http_status = .service_unavailable } };
+        }
         return .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
     }
 
@@ -1753,6 +1767,10 @@ const RoutedChildCase = struct {
     rule: ?RouteCredential = null,
     /// When the parent's credential is due for a refresh; null when never.
     credential_refresh_after_ms: ?i64 = null,
+    /// The host's retry budget the parent's tool context carries.
+    retry_budget_ms: ?u64 = null,
+    /// Every request of the child fails with HTTP 503.
+    unavailable: bool = false,
 };
 
 /// A refresh time long past, so the parent's credential is due now.
@@ -1897,7 +1915,8 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .provider = provider,
     });
     defer admission.deinit(alloc);
-    var observed: RoutedChildForTest = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var observed: RoutedChildForTest = .{ .unavailable = case.unavailable, .cancel = &cancel };
     const fake_stream: @import("../gateway/provider_set.zig").Bundle = .{
         .agent_stream = .{ .context = &observed, .stream_fn = RoutedChildForTest.stream },
     };
@@ -1907,7 +1926,6 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .gateway_key = case.host_gateway_key,
         .raw_transport = &observed,
     };
-    var cancel = std.atomic.Value(bool).init(false);
     var parent_cancel = std.atomic.Value(bool).init(false);
     const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
     const config = Config{
@@ -1927,6 +1945,7 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
             .gateway_retry_count = 1,
             .gateway_chat_url = "",
             .agent_step_limit = 8,
+            .recovery_retry_budget_ms = case.retry_budget_ms,
             .permission_mode = .yolo,
             .permission_grants = &.{},
             .permission_rules = .{},
@@ -1975,7 +1994,8 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         },
         else => return err,
     };
-    try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
+    observed.outcome = outcome;
+    if (!case.unavailable) try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
     observed.rule_calls = host_rule.calls;
     observed.rule_saw_raw_transport = host_rule.raw_transport_seen;
     return observed;
@@ -2068,6 +2088,24 @@ test "a cancel during a child's route credential ends the run as a cancel with n
     try std.testing.expectEqual(@as(?execution.ServiceError, error.Cancelled), observed.run_error);
     try std.testing.expect(observed.failure == null);
     try std.testing.expectEqual(@as(usize, 0), observed.requests);
+}
+
+test "fork(byok): a child's model request ends within the retry budget its host set" {
+    // Zero resends nothing after a 503.
+    const zero = try runRoutedChildForTest(.{ .provider = .gateway, .model = "parent-model", .unavailable = true, .retry_budget_ms = 0 });
+    try std.testing.expectEqual(@as(usize, 1), zero.requests);
+    try std.testing.expectEqual(@as(?execution.ServiceError, error.ProviderFailed), zero.run_error);
+    try std.testing.expect(std.mem.startsWith(u8, zero.failure.?.view(), "provider_http_error: "));
+    // 1.5 s takes the first wait, at most 1 s, but not the second, at least 1.6 s.
+    const short = try runRoutedChildForTest(.{ .provider = .gateway, .model = "parent-model", .unavailable = true, .retry_budget_ms = 1_500 });
+    try std.testing.expectEqual(@as(usize, 2), short.requests);
+    try std.testing.expectEqual(@as(?execution.ServiceError, error.ProviderFailed), short.run_error);
+    // Without a budget, as under `fx ask` and the TUI, the child resends
+    // until its cancel.
+    const unbounded = try runRoutedChildForTest(.{ .provider = .gateway, .model = "parent-model", .unavailable = true });
+    try std.testing.expectEqual(@as(usize, RoutedChildForTest.requests_before_cancel), unbounded.requests);
+    try std.testing.expectEqual(@as(?execution.ServiceError, null), unbounded.run_error);
+    try std.testing.expectEqual(@as(?execution.RunOutcome, .paused), unbounded.outcome);
 }
 
 test "a child whose route credential fails names the error and sends nothing" {
